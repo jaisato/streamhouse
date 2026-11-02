@@ -21,7 +21,7 @@ Requisitos: [uv](https://docs.astral.sh/uv/) 0.13 o superior y, para la platafor
 
 ```bash
 make install    # dependencias con uv (Python 3.12)
-make ci         # lint, tipos, tests con cobertura y auditoría de dependencias
+make ci         # lint, tipos, tests con cobertura, auditoría y comprobaciones del repo
 uv run streamhouse --version
 
 make env        # crea .env con secretos aleatorios (no se versiona)

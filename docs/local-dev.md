@@ -11,7 +11,7 @@ falla. La arquitectura y sus motivos están en la [especificación de diseño](d
 |---|---|---|
 | Docker Engine con Compose | Compose v2 o posterior (probado con Docker 29.9 y Compose 5.6) | `make up`, `make test-integration` |
 | [uv](https://docs.astral.sh/uv/) | 0.13 o superior | dependencias y CLI; gestiona Python 3.12 |
-| `bash`, `make` y `openssl` | los del sistema | `make env` genera los secretos con `openssl rand` |
+| `bash`, `make` y `openssl` | bash 4 o superior (los scripts usan `mapfile`); `make` y `openssl`, los del sistema | `make env` genera los secretos con `openssl rand` |
 | Java | 17 o 21 | solo `make s3-compat` (y los tests de PySpark a partir de la fase de streaming) |
 
 El perfil `core` descarga unos 1,9 GB de imágenes (Kafka 705 MB, SeaweedFS 735 MB y Postgres 424 MB) y en reposo

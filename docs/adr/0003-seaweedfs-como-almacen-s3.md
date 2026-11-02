@@ -10,7 +10,8 @@ viven en un almacén compatible con S3 que tiene que ser el mismo en local y en 
 alojarse uno mismo y no costar nada.
 
 MinIO era la opción habitual, pero ya no lo es. El 2026-11-02 se comprobó que el repositorio `minio/minio` está
-archivado en GitHub (solo lectura, bajo AGPL-3.0, con el último cambio el 2026-04-24), que su README empieza con
+archivado en GitHub (solo lectura, bajo AGPL-3.0; último commit en `master` el 2026-02-12 y último push, en una rama de
+Dependabot, el 2026-04-24), que su README empieza con
 «THIS REPOSITORY IS NO LONGER MAINTAINED» y que `minio/minio` devuelve 404 en Docker Hub:
 `docker manifest inspect minio/minio:latest` responde `denied` y `quay.io/minio/minio:latest` no tiene manifiesto.
 MinIO lo confirma en su entrada «MinIO AIStor vs MinIO OSS: Technical Comparison»

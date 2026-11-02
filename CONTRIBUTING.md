@@ -11,7 +11,7 @@
 ```bash
 make install                 # uv sync con todas las extras y el grupo dev
 uv run pre-commit install    # ganchos: ruff, gitleaks, uv lock e higiene de ficheros
-make ci                      # lo mismo que el CI: lint, tipos, tests con cobertura y auditoría
+make ci                      # lo mismo que el CI: lint, tipos, tests, auditoría y comprobaciones del repo
 ```
 
 ## Flujo de trabajo
