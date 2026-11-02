@@ -51,7 +51,9 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   `make env`, `make up`, `make down`, `make down-volumes`, `make ps` y `make logs`. El almacén solo se da por sano
   cuando el master de SeaweedFS tiene líder, y `objectstore-init` escribe un objeto de calentamiento en cada bucket:
   la primera escritura espera a que el master reserve volúmenes (unos 10 s en un arranque en frío, más de 20 s tras
-  un reinicio), y así no la hereda el primer cliente real. `make up` espera a que terminen los trabajos de
+  un reinicio), y así no la hereda el primer cliente real. Cada bucket crece de un volumen en un volumen
+  (`WEED_MASTER_VOLUME_GROWTH_COPY_1=1`) en lugar de siete, para que un disco pequeño, como el de un runner de CI,
+  tenga huecos para todos los buckets. `make up` espera a que terminen los trabajos de
   inicialización, no solo a que los servicios estén sanos, y solo mira los servicios de los perfiles activos. Postgres
   se da por sano cuando contesta por TCP, no por el socket del servidor temporal del primer arranque, y cada servicio
   declara su política de reinicio (un test lo exige) porque la espera la usa para reconocer los trabajos de

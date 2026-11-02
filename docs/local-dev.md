@@ -195,6 +195,12 @@ docker compose exec postgres psql -U streamhouse -d streamhouse
   o el reinicio del demonio de Docker), `objectstore-init` no se vuelve a ejecutar y las primeras escrituras pueden
   bloquearse 20 s o más, cerca de los 30 s de tiempo de lectura del cliente. Espera a que `make ps` lo muestre
   `healthy` y repite; `make down && make up` lo evita.
+- **`InternalError` al escribir en un bucket y `No writable volumes and no free volumes left` en
+  `make logs SERVICE=objectstore`.** SeaweedFS reparte el disco en huecos de 1 GB (disco libre entre el tamaño de
+  volumen) y cada bucket necesita al menos uno. `compose.yaml` fija `WEED_MASTER_VOLUME_GROWTH_COPY_1=1` para que cada
+  bucket crezca de uno en uno; con el valor por defecto (siete volúmenes por bucket) un runner de CI, con pocos GB
+  libres, se quedaba sin huecos en el tercer bucket. Si aparece con este ajuste, el disco está casi lleno: libera
+  espacio o mueve los datos de Docker.
 - **`Falta la variable STREAMHOUSE_S3_ACCESS_KEY`** (u otra): no hay `.env`. Ejecuta `make env`.
 - **`address already in use`.** Otro proceso tiene el 9092, el 8333, el 5432 o el 8089 (`ss -ltnp | grep 5432` dice
   cuál). Páralo, o cambia el puerto del host en `compose.override.yaml` y la variable del cliente que corresponda
