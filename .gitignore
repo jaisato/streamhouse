@@ -1,0 +1,49 @@
+# Python y uv
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.benchmarks/
+
+# Entorno y secretos
+.env
+.env.*
+!.env.example
+
+# Worktrees locales (una rama por feature)
+.worktrees/
+
+# Datos y artefactos de ejecución
+data/
+checkpoints/
+spark-warehouse/
+metastore_db/
+derby.log
+dbt/target/
+dbt/logs/
+dbt/dbt_packages/
+gx/uncommitted/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+terraform.tfvars
+crash.log
+
+# Editores y sistema
+.idea/
+.vscode/
+.DS_Store
+*:Zone.Identifier
+.claude/settings.local.json
