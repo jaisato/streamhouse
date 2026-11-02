@@ -21,6 +21,15 @@ dependencies = [
 [project.scripts]
 streamhouse = "streamhouse.cli:app"
 
+[project.optional-dependencies]
+producer = [
+  "confluent-kafka>=2.16,<3",
+]
+serving = [
+  "boto3>=1.43,<2",
+  "psycopg[binary]>=3.3,<4",
+]
+
 [dependency-groups]
 dev = [
   "hypothesis>=6.170",
@@ -31,6 +40,7 @@ dev = [
   "pytest-cov>=7.1",
   "pyyaml>=6.0.3",
   "ruff==0.17.3",
+  "types-boto3[s3]>=1.43",
   "types-pyyaml>=6.0.12",
 ]
 

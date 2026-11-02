@@ -1,0 +1,166 @@
+"""Per-component settings: each process only has to provide the secrets it actually uses."""
+
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+import pytest
+from pydantic import ValidationError
+
+from streamhouse.config import (
+    DatabaseSettings,
+    KafkaSettings,
+    S3Settings,
+    describe_settings_error,
+)
+
+
+def test_kafka_settings_default_to_the_local_broker_and_need_no_secret() -> None:
+    assert KafkaSettings().bootstrap_servers == "localhost:9092"
+
+
+def test_kafka_settings_read_the_prefixed_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_KAFKA_BOOTSTRAP_SERVERS", "kafka:19092,kafka2:19092")
+
+    assert KafkaSettings().bootstrap_servers == "kafka:19092,kafka2:19092"
+
+
+def test_s3_settings_defaults_and_buckets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "clave-de-acceso")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "clave-secreta")
+
+    settings = S3Settings()
+
+    assert settings.endpoint == "http://localhost:8333"
+    assert settings.region == "us-east-1"
+    assert settings.buckets == ("lakehouse", "exports", "quality")
+    assert settings.access_key.get_secret_value() == "clave-de-acceso"
+    assert settings.secret_key.get_secret_value() == "clave-secreta"
+
+
+def test_s3_settings_buckets_follow_the_configured_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "a")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "b")
+    monkeypatch.setenv("STREAMHOUSE_S3_LAKEHOUSE_BUCKET", "lago")
+    monkeypatch.setenv("STREAMHOUSE_S3_EXPORTS_BUCKET", "salidas")
+    monkeypatch.setenv("STREAMHOUSE_S3_QUALITY_BUCKET", "calidad")
+
+    assert S3Settings().buckets == ("lago", "salidas", "calidad")
+
+
+def test_s3_secrets_are_not_shown_in_the_repr(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "clave-de-acceso")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "clave-secreta")
+
+    text = repr(S3Settings())
+
+    assert "clave-de-acceso" not in text
+    assert "clave-secreta" not in text
+
+
+def test_database_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", "clave")
+
+    settings = DatabaseSettings()
+
+    assert (settings.host, settings.port, settings.name, settings.user) == (
+        "localhost",
+        5432,
+        "streamhouse",
+        "streamhouse",
+    )
+    assert "clave" not in repr(settings)
+
+
+def test_dsn_quotes_special_characters(monkeypatch: pytest.MonkeyPatch) -> None:
+    password = "p@ss/w:rd#1?x%20 &="
+    monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", password)
+    monkeypatch.setenv("STREAMHOUSE_DB_HOST", "db.internal")
+    monkeypatch.setenv("STREAMHOUSE_DB_PORT", "6543")
+
+    dsn = DatabaseSettings().dsn()
+
+    assert dsn == (
+        "postgresql://streamhouse:p%40ss%2Fw%3Ard%231%3Fx%2520%20%26%3D@db.internal:6543/streamhouse"
+    )
+    parts = urlsplit(dsn)
+    assert unquote(parts.password or "") == password
+    assert (parts.username, parts.hostname, parts.port, parts.path) == (
+        "streamhouse",
+        "db.internal",
+        6543,
+        "/streamhouse",
+    )
+
+
+def test_dsn_quotes_user_and_database_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", "clave")
+    monkeypatch.setenv("STREAMHOUSE_DB_USER", "ana:corp/x")
+    monkeypatch.setenv("STREAMHOUSE_DB_NAME", "datos/2026")
+
+    dsn = DatabaseSettings().dsn()
+
+    assert dsn == "postgresql://ana%3Acorp%2Fx:clave@localhost:5432/datos%2F2026"
+    parts = urlsplit(dsn)
+    assert (unquote(parts.username or ""), parts.password) == ("ana:corp/x", "clave")
+    assert unquote(parts.path) == "/datos/2026"
+
+
+@pytest.mark.parametrize(
+    ("model", "variables"),
+    [
+        (S3Settings, ["STREAMHOUSE_S3_ACCESS_KEY", "STREAMHOUSE_S3_SECRET_KEY"]),
+        (DatabaseSettings, ["STREAMHOUSE_DB_PASSWORD"]),
+    ],
+)
+def test_component_settings_missing_secret_names_variable(
+    model: type[S3Settings | DatabaseSettings], variables: list[str]
+) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        model()
+
+    lines = describe_settings_error(excinfo.value, model)
+
+    assert lines == [f"Falta la variable {variable}" for variable in variables]
+
+
+def test_invalid_value_is_reported_by_variable_without_echoing_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", "clave-que-no-debe-salir")
+    monkeypatch.setenv("STREAMHOUSE_DB_PORT", "no-es-un-puerto")
+
+    with pytest.raises(ValidationError) as excinfo:
+        DatabaseSettings()
+
+    lines = describe_settings_error(excinfo.value, DatabaseSettings)
+    assert len(lines) == 1
+    assert lines[0].startswith("Valor no válido en STREAMHOUSE_DB_PORT")
+    assert "clave-que-no-debe-salir" not in str(excinfo.value)
+    assert "no-es-un-puerto" not in str(excinfo.value)
+
+
+def test_components_read_only_their_own_variables_from_a_shared_dotenv(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text(
+        "POSTGRES_PASSWORD=ajena\n"
+        "STREAMHOUSE_LOG_LEVEL=DEBUG\n"
+        "STREAMHOUSE_KAFKA_BOOTSTRAP_SERVERS=kafka:19092\n"
+        "STREAMHOUSE_S3_ACCESS_KEY=clave-de-acceso\n"
+        "STREAMHOUSE_S3_SECRET_KEY=clave-secreta\n"
+        "STREAMHOUSE_DB_PASSWORD=clave-de-la-base\n"
+    )
+
+    assert KafkaSettings().bootstrap_servers == "kafka:19092"
+    assert S3Settings().access_key.get_secret_value() == "clave-de-acceso"
+    assert DatabaseSettings().password.get_secret_value() == "clave-de-la-base"
+
+
+def test_a_process_without_database_secret_can_still_use_kafka_and_s3(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "a")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "b")
+
+    assert KafkaSettings().bootstrap_servers
+    assert S3Settings().buckets
+    with pytest.raises(ValidationError):
+        DatabaseSettings()

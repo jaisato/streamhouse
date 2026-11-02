@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from typing import Any, Literal
+from urllib.parse import quote
 
 from pydantic import SecretBytes, SecretStr, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -49,6 +50,56 @@ class Settings(BaseSettings):
             if isinstance(getattr(self, name), SecretStr | SecretBytes):
                 data[name] = REDACTED
         return data
+
+
+class KafkaSettings(BaseSettings):
+    """Kafka connection (``STREAMHOUSE_KAFKA_*``)."""
+
+    model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_KAFKA_")
+
+    bootstrap_servers: str = "localhost:9092"
+
+
+class S3Settings(BaseSettings):
+    """S3-compatible object store (``STREAMHOUSE_S3_*``): endpoint, credentials and buckets."""
+
+    model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_S3_")
+
+    endpoint: str = "http://localhost:8333"
+    access_key: SecretStr
+    secret_key: SecretStr
+    region: str = "us-east-1"
+    lakehouse_bucket: str = "lakehouse"
+    exports_bucket: str = "exports"
+    quality_bucket: str = "quality"
+
+    @property
+    def buckets(self) -> tuple[str, ...]:
+        """Every bucket the platform expects to find in the store."""
+        return (self.lakehouse_bucket, self.exports_bucket, self.quality_bucket)
+
+
+class DatabaseSettings(BaseSettings):
+    """Postgres connection of the application database (``STREAMHOUSE_DB_*``)."""
+
+    model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_DB_")
+
+    host: str = "localhost"
+    port: int = 5432
+    name: str = "streamhouse"
+    user: str = "streamhouse"
+    password: SecretStr
+
+    def dsn(self) -> str:
+        """Return the ``postgresql://`` URI of the database, with every part percent-encoded.
+
+        ``quote`` leaves ``/`` alone unless told otherwise, so ``safe=""`` is what keeps a password
+        containing ``/``, ``@``, ``:`` or ``#`` from changing the meaning of the URI.
+        """
+        user = quote(self.user, safe="")
+        password = quote(self.password.get_secret_value(), safe="")
+        name = quote(self.name, safe="")
+        return f"postgresql://{user}:{password}@{self.host}:{self.port}/{name}"
 
 
 def describe_settings_error(error: ValidationError, model: type[BaseSettings]) -> list[str]:

@@ -9,7 +9,7 @@ COMPOSE ?= docker compose
 COMPOSE_DUMMY_ENV := POSTGRES_PASSWORD=x STREAMHOUSE_DB_PASSWORD=x AIRFLOW_DB_PASSWORD=x \
 	STREAMHOUSE_S3_ACCESS_KEY=x STREAMHOUSE_S3_SECRET_KEY=x
 
-.PHONY: help install lock lint format typecheck test audit repo-checks ci clean env up down down-volumes ps logs
+.PHONY: help install lock lint format typecheck test audit repo-checks ci clean env up down down-volumes ps logs smoke
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -68,3 +68,6 @@ ps: ## Estado de los servicios
 
 logs: ## Sigue los logs; SERVICE=<nombre> para uno solo
 	$(COMPOSE) --profile '*' logs -f --tail=100 $(SERVICE)
+
+smoke: ## Comprueba que Kafka, el almacén S3 y Postgres responden (lee .env; requiere make up)
+	$(UV) run streamhouse ops smoke
