@@ -11,10 +11,12 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 - `make smoke` (`streamhouse ops smoke`): comprueba que Kafka (metadatos e ida y vuelta de un mensaje único por el
   topic `streamhouse.smoke`), el almacén S3 (existencia de los buckets y escritura, lectura y borrado de un objeto) y
   Postgres (`select 1` y versión del servidor) responden. Imprime una línea por servicio y sale con código 1 si
-  alguno falla; los detalles nombran el servicio y su endpoint y nunca incluyen secretos.
+  alguno falla, también si no se puede construir el cliente S3, sin interrumpir las demás comprobaciones; los
+  detalles nombran el servicio y su endpoint y nunca incluyen secretos.
 - Configuración por componente (`KafkaSettings`, `S3Settings` y `DatabaseSettings`, con los prefijos
-  `STREAMHOUSE_KAFKA_`, `STREAMHOUSE_S3_` y `STREAMHOUSE_DB_`): cada proceso solo exige los secretos que usa. Los
-  clientes de Kafka, S3 y Postgres son extras opcionales (`producer` y `serving`) y la CLI sigue funcionando sin ellos.
+  `STREAMHOUSE_KAFKA_`, `STREAMHOUSE_S3_` y `STREAMHOUSE_DB_`): cada proceso solo exige los secretos que usa, y
+  `STREAMHOUSE_S3_ENDPOINT` debe ser una URL `http://` o `https://` con host. Los clientes de Kafka, S3 y Postgres son
+  extras opcionales (`producer` y `serving`) y la CLI sigue funcionando sin ellos.
 - Plataforma local con Docker Compose (perfil `core`): Kafka 4.4 en modo KRaft, SeaweedFS como almacén S3 con los
   buckets `lakehouse`, `exports` y `quality`, y Postgres 17 con las bases de datos de la aplicación y de Airflow.
   Inicialización idempotente, puertos solo en `127.0.0.1`, Kafka UI en el perfil `ui` y objetivos

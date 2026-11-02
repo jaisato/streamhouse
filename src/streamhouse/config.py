@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from functools import lru_cache
 from typing import Any, Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from pydantic import SecretBytes, SecretStr, ValidationError, field_validator
+from pydantic_core import PydanticCustomError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Environment = Literal["local", "ci", "production"]
@@ -72,6 +73,21 @@ class S3Settings(BaseSettings):
     lakehouse_bucket: str = "lakehouse"
     exports_bucket: str = "exports"
     quality_bucket: str = "quality"
+
+    @field_validator("endpoint")
+    @classmethod
+    def _require_http_url_with_host(cls, value: str) -> str:
+        """Reject a value boto3 cannot use (``localhost:8333`` parses as scheme ``localhost``).
+
+        The message never repeats ``value``: an endpoint can carry credentials.
+        """
+        parts = urlsplit(value)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise PydanticCustomError(
+                "endpoint_url",
+                "debe ser una URL http:// o https:// con host, por ejemplo http://localhost:8333",
+            )
+        return value
 
     @property
     def buckets(self) -> tuple[str, ...]:

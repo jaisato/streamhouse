@@ -47,6 +47,68 @@ def test_s3_settings_buckets_follow_the_configured_names(monkeypatch: pytest.Mon
     assert S3Settings().buckets == ("lago", "salidas", "calidad")
 
 
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://localhost:8333",
+        "https://s3.eu-central-1.amazonaws.com",
+        "http://objectstore:8333",
+        "https://almacen.example.com:9000/prefijo",
+        "HTTP://LOCALHOST:8333",
+    ],
+)
+def test_s3_endpoint_accepts_http_and_https_urls_with_a_host(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "a")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "b")
+    monkeypatch.setenv("STREAMHOUSE_S3_ENDPOINT", endpoint)
+
+    assert S3Settings().endpoint == endpoint
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "localhost:8333",
+        "localhost",
+        "//localhost:8333",
+        "ftp://localhost:8333",
+        "http://",
+        "http://:8333",
+        "https:///bucket",
+        pytest.param("", id="empty"),
+    ],
+)
+def test_s3_endpoint_without_http_scheme_or_host_is_reported_by_variable(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "a")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "b")
+    monkeypatch.setenv("STREAMHOUSE_S3_ENDPOINT", endpoint)
+
+    with pytest.raises(ValidationError) as excinfo:
+        S3Settings()
+
+    [line] = describe_settings_error(excinfo.value, S3Settings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_S3_ENDPOINT: ")
+    assert "http://" in line  # says what a valid value looks like
+
+
+def test_s3_endpoint_error_does_not_echo_the_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    # An endpoint can carry credentials (user:password@host); the report must not repeat it.
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "a")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "b")
+    monkeypatch.setenv("STREAMHOUSE_S3_ENDPOINT", "usuario:clave-secreta@localhost:8333")
+
+    with pytest.raises(ValidationError) as excinfo:
+        S3Settings()
+
+    lines = describe_settings_error(excinfo.value, S3Settings)
+    assert lines
+    assert all("clave-secreta" not in text for text in [*lines, str(excinfo.value)])
+
+
 def test_s3_secrets_are_not_shown_in_the_repr(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "clave-de-acceso")
     monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "clave-secreta")

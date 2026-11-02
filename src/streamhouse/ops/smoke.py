@@ -251,13 +251,25 @@ def check_postgres(
     return CheckResult("postgres", True, f"{service}: PostgreSQL {version}", _elapsed_ms(start))
 
 
+def _check_s3(s3: S3Settings) -> CheckResult:
+    """Build the S3 client and check the store; a client that cannot be built is a failed check."""
+    start = time.perf_counter()
+    try:
+        client = make_s3_client(s3)
+    except Exception as error:
+        detail = f"s3 {s3.endpoint}: crear el cliente: {_describe(error)}"
+        return CheckResult("s3", False, detail, _elapsed_ms(start))
+    return check_object_store(client, s3.buckets)
+
+
 def run_smoke(kafka: KafkaSettings, s3: S3Settings, db: DatabaseSettings) -> list[CheckResult]:
     """Run the Kafka, S3 and Postgres checks one after another and return their results.
 
-    A failing service does not stop the others, so one run shows everything that is wrong.
+    A failing service does not stop the others, and neither does an S3 client that cannot even be
+    built (that is reported as a failed check), so one run shows everything that is wrong.
     """
     return [
         check_kafka(kafka.bootstrap_servers),
-        check_object_store(make_s3_client(s3), s3.buckets),
+        _check_s3(s3),
         check_postgres(db.dsn()),
     ]

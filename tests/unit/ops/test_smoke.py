@@ -720,6 +720,75 @@ def test_run_smoke_runs_each_check_with_its_own_settings(monkeypatch: pytest.Mon
     assert seen["postgres"] == database.dsn()
 
 
+def test_run_smoke_reports_a_client_that_cannot_be_built_and_runs_the_other_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    s3 = S3Settings(
+        access_key=SecretStr("a"), secret_key=SecretStr("b"), endpoint="http://almacen_1:9000"
+    )
+    calls: list[str] = []
+
+    def fake_kafka(bootstrap: str) -> CheckResult:
+        calls.append("kafka")
+        return CheckResult("kafka", True, "k", 1.0)
+
+    def broken_client(settings: S3Settings) -> object:
+        calls.append("make_s3_client")
+        raise ValueError("Invalid endpoint: http://almacen_1:9000")
+
+    def fake_object_store(client: object, buckets: tuple[str, ...]) -> CheckResult:
+        calls.append("check_object_store")
+        return CheckResult("s3", True, "s", 2.0)
+
+    def fake_postgres(dsn: str) -> CheckResult:
+        calls.append("postgres")
+        return CheckResult("postgres", True, "p", 3.0)
+
+    monkeypatch.setattr(smoke, "check_kafka", fake_kafka)
+    monkeypatch.setattr(smoke, "make_s3_client", broken_client)
+    monkeypatch.setattr(smoke, "check_object_store", fake_object_store)
+    monkeypatch.setattr(smoke, "check_postgres", fake_postgres)
+
+    results = run_smoke(KafkaSettings(), s3, DatabaseSettings(password=SecretStr("c")))
+
+    assert [(result.name, result.ok) for result in results] == [
+        ("kafka", True),
+        ("s3", False),
+        ("postgres", True),
+    ]
+    assert results[1].detail == (
+        "s3 http://almacen_1:9000: crear el cliente: "
+        "ValueError: Invalid endpoint: http://almacen_1:9000"
+    )
+    assert results[1].duration_ms >= 0
+    # Nothing is probed with a client that does not exist, and the other services still run.
+    assert calls == ["kafka", "make_s3_client", "postgres"]
+
+
+def test_run_smoke_reports_boto3_rejecting_the_client_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # No double for make_s3_client here: botocore itself refuses a malformed region name.
+    s3 = S3Settings(access_key=SecretStr("a"), secret_key=SecretStr("b"), region="no es una región")
+    monkeypatch.setattr(
+        smoke, "check_kafka", lambda bootstrap: CheckResult("kafka", True, "k", 1.0)
+    )
+    monkeypatch.setattr(
+        smoke, "check_postgres", lambda dsn: CheckResult("postgres", True, "p", 3.0)
+    )
+
+    results = run_smoke(KafkaSettings(), s3, DatabaseSettings(password=SecretStr("c")))
+
+    assert [(result.name, result.ok) for result in results] == [
+        ("kafka", True),
+        ("s3", False),
+        ("postgres", True),
+    ]
+    assert results[1].detail.startswith(
+        "s3 http://localhost:8333: crear el cliente: InvalidRegionError"
+    )
+
+
 # --- streamhouse ops smoke ------------------------------------------------------------------
 
 runner = CliRunner()
@@ -822,6 +891,54 @@ def test_ops_smoke_reports_invalid_values_by_variable_name(
     assert "Valor no válido en STREAMHOUSE_DB_PORT" in result.output
     assert "clave-de-la-base" not in result.output
     assert runs == []
+
+
+def test_ops_smoke_rejects_a_scheme_less_s3_endpoint_before_running_any_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _platform_environment(monkeypatch)
+    monkeypatch.setenv("STREAMHOUSE_S3_ENDPOINT", "localhost:8333")
+    runs: list[object] = []
+
+    def fake_run(*settings: Any) -> list[CheckResult]:
+        runs.append(settings)
+        return PASSED
+
+    monkeypatch.setattr(smoke, "run_smoke", fake_run)
+
+    result = runner.invoke(app, ["ops", "smoke"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)  # a reported error, not a crash
+    assert "Valor no válido en STREAMHOUSE_S3_ENDPOINT" in result.output
+    assert "Traceback" not in result.output
+    assert runs == []
+
+
+def test_ops_smoke_reports_an_unbuildable_s3_client_as_a_failed_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _platform_environment(monkeypatch)
+
+    def broken_client(settings: S3Settings) -> object:
+        raise ValueError("Invalid endpoint: http://almacen_1:9000")
+
+    monkeypatch.setattr(smoke, "make_s3_client", broken_client)
+    monkeypatch.setattr(smoke, "check_kafka", lambda bootstrap: PASSED[0])
+    monkeypatch.setattr(smoke, "check_postgres", lambda dsn: PASSED[2])
+
+    result = runner.invoke(app, ["ops", "smoke"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)  # a reported error, not a crash
+    assert "Traceback" not in result.output
+    rows = [line.split(maxsplit=4) for line in result.output.strip().splitlines()]
+    assert [(row[0], row[1]) for row in rows] == [
+        ("OK", "kafka"),
+        ("FALLO", "s3"),
+        ("OK", "postgres"),
+    ]
+    assert "crear el cliente" in rows[1][4]
 
 
 def test_ops_help_lists_the_smoke_command() -> None:
