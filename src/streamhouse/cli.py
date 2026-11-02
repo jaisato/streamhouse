@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from typing import Annotated
 
 import typer
 
 from streamhouse import __version__
+from streamhouse.config import Settings
 
 app = typer.Typer(
     name="streamhouse",
@@ -14,6 +16,8 @@ app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
 )
+config_app = typer.Typer(help="Inspect the effective configuration.", no_args_is_help=True)
+app.add_typer(config_app, name="config")
 
 
 def _print_version(value: bool) -> None:
@@ -35,3 +39,9 @@ def main(
     ] = False,
 ) -> None:
     """Run streamhouse components from the command line."""
+
+
+@config_app.command("show")
+def config_show() -> None:
+    """Print the effective settings as JSON, with secrets masked."""
+    typer.echo(json.dumps(Settings().redacted(), indent=2, sort_keys=True))
