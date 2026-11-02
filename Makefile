@@ -10,13 +10,14 @@ help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
 
-install: ## Instala dependencias (todas las extras y el grupo dev)
-	$(UV) sync --all-extras
+install: ## Instala dependencias exactas de uv.lock (todas las extras y el grupo dev)
+	$(UV) sync --locked --all-extras
 
 lock: ## Regenera uv.lock
 	$(UV) lock
 
-lint: ## ruff check y ruff format --check
+lint: ## uv.lock al día, ruff check y ruff format --check
+	$(UV) lock --check
 	$(UV) run ruff check .
 	$(UV) run ruff format --check .
 

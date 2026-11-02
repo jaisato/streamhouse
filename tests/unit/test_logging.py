@@ -1,5 +1,7 @@
+import io
 import json
 import logging
+import sys
 
 import pytest
 
@@ -51,3 +53,13 @@ def test_console_renderer_is_plain_text(capsys: pytest.CaptureFixture[str]) -> N
     assert "readable" in out
     with pytest.raises(json.JSONDecodeError):
         json.loads(out)
+
+
+def test_handler_writes_to_the_current_stdout(monkeypatch: pytest.MonkeyPatch) -> None:
+    configure_logging(level="INFO", json_output=True)
+    replacement = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", replacement)
+
+    get_logger("streamhouse.test").info("after swap")
+
+    assert json.loads(replacement.getvalue())["event"] == "after swap"

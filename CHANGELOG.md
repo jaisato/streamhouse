@@ -9,7 +9,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 ### Añadido
 
 - Proyecto Python con uv (Python 3.12) y CLI `streamhouse` con `--version` y `config show`.
-- Configuración por variables `STREAMHOUSE_*` con secretos enmascarados y logging JSON estructurado.
+- Configuración por variables `STREAMHOUSE_*` con secretos enmascarados, errores que nombran la variable de entorno
+  sin mostrar valores, y logging JSON estructurado configurado desde la CLI.
 - Tooling: ruff, mypy estricto, pytest con cobertura mínima del 85 %, pip-audit, pre-commit con gitleaks y Makefile.
 - Documentación base: spec de diseño, ADR-0001 sobre el stack y el alcance, plantilla de PR, `SECURITY.md` y
   `CONTRIBUTING.md`.

@@ -15,7 +15,6 @@
 ## Cómo se ha probado
 
 - [ ] `make ci` en local: lint, tipos, tests con cobertura ≥ 85 % y auditoría
-- [ ] `make test-integration`, si la PR toca Kafka, el almacén S3, Postgres o Spark
 - [ ] Otras comprobaciones (smoke, e2e, caos, perf):
 
 ## Checklist

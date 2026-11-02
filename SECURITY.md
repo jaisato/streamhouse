@@ -12,8 +12,9 @@ impacto y cómo reproducirlo. La respuesta llega en un plazo de 72 horas.
 ## Medidas en vigor
 
 - Los secretos solo viven en `.env`, ignorado por git, y en los secretos de GitHub. Nunca tienen valor por defecto en
-  el código: si falta uno, la aplicación no arranca y el error nombra la variable.
-- gitleaks revisa cada commit mediante pre-commit.
+  el código: si falta uno, la aplicación no arranca y la CLI indica qué variable de entorno falta.
+- Los errores de validación de la configuración nunca incluyen los valores leídos del entorno ni de `.env`.
+- gitleaks revisa cada commit en los clones que tienen instalados los ganchos de pre-commit.
 - Las dependencias están fijadas en `uv.lock` y `make audit` las contrasta con la base de avisos de PyPI (pip-audit).
 - La salida de `streamhouse config show` enmascara los secretos.
 

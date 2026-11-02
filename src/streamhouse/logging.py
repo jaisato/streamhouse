@@ -4,9 +4,17 @@ from __future__ import annotations
 
 import logging
 import sys
+from typing import TYPE_CHECKING, TextIO
 
 import structlog
 from structlog.typing import Processor
+
+from streamhouse.config import LogLevel
+
+if TYPE_CHECKING:
+    _StreamHandler = logging.StreamHandler[TextIO]
+else:
+    _StreamHandler = logging.StreamHandler
 
 _SHARED_PROCESSORS: list[Processor] = [
     structlog.contextvars.merge_contextvars,
@@ -18,11 +26,30 @@ _SHARED_PROCESSORS: list[Processor] = [
 ]
 
 
-def configure_logging(level: str = "INFO", json_output: bool = True) -> None:
+class _CurrentStdoutHandler(_StreamHandler):
+    """Stream handler that writes to whatever ``sys.stdout`` is when a record is emitted.
+
+    Binding the stream at configure time would keep a reference to a replaced (and possibly
+    closed) stdout, as happens with output capture in tests or in embedded runners.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(sys.stdout)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.stream = sys.stdout
+        super().emit(record)
+
+    def flush(self) -> None:
+        self.stream = sys.stdout
+        super().flush()
+
+
+def configure_logging(level: LogLevel = "INFO", json_output: bool = True) -> None:
     """Route structlog and stdlib logging through a single stdout handler.
 
-    Calling it again replaces the previous configuration, so the CLI can reconfigure after
-    reading settings and tests can switch formats.
+    Calling it again replaces the previous configuration; the CLI calls it once with the
+    values from the settings.
     """
     renderer: Processor = (
         structlog.processors.JSONRenderer()
@@ -39,7 +66,7 @@ def configure_logging(level: str = "INFO", json_output: bool = True) -> None:
         foreign_pre_chain=_SHARED_PROCESSORS,
         processors=[structlog.stdlib.ProcessorFormatter.remove_processors_meta, renderer],
     )
-    handler = logging.StreamHandler(sys.stdout)
+    handler = _CurrentStdoutHandler()
     handler.setFormatter(formatter)
     root = logging.getLogger()
     root.handlers[:] = [handler]

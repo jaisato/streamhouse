@@ -31,4 +31,5 @@ make ci                      # lo mismo que el CI: lint, tipos, tests con cobert
 - Python 3.12, ruff con `line-length = 100` y mypy estricto sobre `src/`.
 - Identificadores, docstrings y comentarios de código en inglés; documentación y mensajes de commit en castellano.
 - Cobertura mínima del 85 % de líneas y ramas sobre `tests/unit`.
-- Ningún secreto en el repositorio: `.env` está ignorado y gitleaks vigila cada commit.
+- Ningún secreto en el repositorio: `.env` está ignorado y gitleaks revisa cada commit cuando los ganchos de
+  pre-commit están instalados.

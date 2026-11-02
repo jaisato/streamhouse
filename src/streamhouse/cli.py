@@ -6,9 +6,11 @@ import json
 from typing import Annotated
 
 import typer
+from pydantic import ValidationError
 
 from streamhouse import __version__
-from streamhouse.config import Settings
+from streamhouse.config import Settings, describe_settings_error, get_settings
+from streamhouse.logging import configure_logging
 
 app = typer.Typer(
     name="streamhouse",
@@ -39,9 +41,16 @@ def main(
     ] = False,
 ) -> None:
     """Run streamhouse components from the command line."""
+    try:
+        settings = get_settings()
+    except ValidationError as error:
+        for line in describe_settings_error(error, Settings):
+            typer.echo(line, err=True)
+        raise typer.Exit(code=1) from None
+    configure_logging(settings.log_level, settings.log_json)
 
 
 @config_app.command("show")
 def config_show() -> None:
     """Print the effective settings as JSON, with secrets masked."""
-    typer.echo(json.dumps(Settings().redacted(), indent=2, sort_keys=True))
+    typer.echo(json.dumps(get_settings().redacted(), indent=2, sort_keys=True))

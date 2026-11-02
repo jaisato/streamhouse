@@ -42,6 +42,7 @@ de un único servidor pequeño.
 
 - Los 16 GB del servidor obligan a fijar límites de memoria por servicio y a ejecutar las tareas de Airflow de una en
   una.
-- Delta sobre S3 sin escrituras condicionales impone un único escritor por tabla; lo desarrolla un ADR posterior.
+- Sin DynamoDB y sin escrituras condicionales en el log de Delta, cada tabla admite un único escritor; lo desarrolla
+  un ADR posterior.
 - La compatibilidad con Databricks se demuestra con el formato Delta y con un bundle que ejecuta parte del pipeline en
   Databricks Free Edition.

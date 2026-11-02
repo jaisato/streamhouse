@@ -37,13 +37,14 @@ del README salen de mediciones reales.
 
 ## 3. Decisiones de diseño
 
-Cada decisión técnica tiene su ADR en `docs/adr/`.
+Cada decisión técnica queda en un ADR en `docs/adr/` al implementarse.
 
 1. **SeaweedFS como almacén S3.** El repositorio de MinIO está archivado desde el 24-04-2026 y su imagen ya no se
    puede descargar de Docker Hub. SeaweedFS (Apache-2.0) es el servicio `objectstore`; RustFS queda de reserva tras la
    misma variable `STREAMHOUSE_S3_ENDPOINT`.
-2. **Un único escritor Delta.** Delta 4.4 solo ofrece `S3SingleDriverLogStore` para S3, que no protege a dos drivers
-   escribiendo en la misma tabla. El driver de streaming es el único proceso que escribe en Delta; OPTIMIZE, VACUUM y
+2. **Un único escritor Delta.** Para S3, Delta 4.4 ofrece `S3SingleDriverLogStore`, que no protege a dos drivers
+   escribiendo en la misma tabla, y `S3DynamoDBLogStore`, que exige DynamoDB. Este despliegue no tiene DynamoDB y
+   Delta no usa las escrituras condicionales de S3. El driver de streaming es el único proceso que escribe en Delta; OPTIMIZE, VACUUM y
    los backfills corren dentro de él a través de un plano de control HTTP que Airflow invoca.
 3. **La API lee con DuckDB sobre Silver.** Sin espejo en Postgres: una sola fuente de verdad. Postgres guarda lo
    operativo (claves, concesiones, exportaciones, auditoría y metadatos de Airflow).
