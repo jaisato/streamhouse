@@ -14,8 +14,11 @@ impacto y cómo reproducirlo. La respuesta llega en un plazo de 72 horas.
 - Los secretos solo viven en `.env`, ignorado por git, y en los secretos de GitHub. Nunca tienen valor por defecto en
   el código: si falta uno, la aplicación no arranca y la CLI indica qué variable de entorno falta.
 - Los errores de validación de la configuración nunca incluyen los valores leídos del entorno ni de `.env`.
-- gitleaks revisa cada commit en los clones que tienen instalados los ganchos de pre-commit.
-- Las dependencias están fijadas en `uv.lock` y `make audit` las contrasta con la base de avisos de PyPI (pip-audit).
+- gitleaks revisa cada commit en los clones que tienen instalados los ganchos de pre-commit, y el CI lo repite sobre
+  todo el historial en cada PR y en cada push a `main`.
+- Las dependencias están fijadas en `uv.lock`; el CI las contrasta con la base de avisos de PyPI (pip-audit) en cada
+  ejecución y Dependabot propone actualizaciones agrupadas cada mes.
+- Las acciones de GitHub van fijadas por SHA y los workflows parten de `permissions: {}`.
 - La salida de `streamhouse config show` enmascara los secretos.
 
 Esta página se amplía en cada fase con las medidas que esa fase introduce: datos sintéticos y seudonimización con el

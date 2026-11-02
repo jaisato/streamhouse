@@ -4,7 +4,7 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 UV ?= uv
 
-.PHONY: help install lock lint format typecheck test audit ci clean
+.PHONY: help install lock lint format typecheck test audit repo-checks ci clean
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -35,7 +35,10 @@ audit: ## Auditoría de vulnerabilidades de las dependencias fijadas (pip-audit)
 	$(UV) export --frozen --all-extras --all-groups --no-emit-project --format requirements-txt \
 		| $(UV) run pip-audit --requirement /dev/stdin --disable-pip --progress-spinner off
 
-ci: lint typecheck test audit ## Lo mismo que el CI
+repo-checks: ## Comprobaciones de ficheros del repo (actionlint; gitleaks corre en pre-commit)
+	$(UV) tool run --from 'actionlint-py==1.7.12.25' actionlint -no-color
+
+ci: lint typecheck test audit repo-checks ## Lo mismo que el CI
 
 clean: ## Borra cachés y artefactos locales
 	rm -rf .pytest_cache .mypy_cache .ruff_cache .hypothesis htmlcov .coverage coverage.xml dist build

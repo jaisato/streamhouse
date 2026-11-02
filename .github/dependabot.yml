@@ -1,0 +1,25 @@
+# Actualizaciones mensuales y agrupadas: una PR por ecosistema para no gastar minutos de CI
+# en PR de un solo paquete que fallarían la auditoría por los demás avisos del mismo lote.
+version: 2
+updates:
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      python:
+        patterns: ["*"]
+    commit-message:
+      prefix: deps
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci

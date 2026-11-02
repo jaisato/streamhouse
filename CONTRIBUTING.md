@@ -26,6 +26,20 @@ make ci                      # lo mismo que el CI: lint, tipos, tests con cobert
 6. Cada decisión con alternativas reales queda en un ADR en `docs/adr/`, y cada cambio visible en `CHANGELOG.md`
    bajo `[Unreleased]`.
 
+## CI y protección de `main`
+
+- `.github/workflows/ci.yml` corre en cada PR y en cada push a `main` con dos jobs, que son los checks obligatorios de
+  `main`: **Calidad** (uv, ruff, mypy, tests con cobertura ≥ 85 % y pip-audit, que avisa sin bloquear) y
+  **Repositorio** (actionlint y gitleaks sobre todo el historial). Motivos del diseño en el
+  [ADR-0002](docs/adr/0002-ci-en-un-solo-job-con-uv.md).
+- `make ci` reproduce en local lo mismo que el CI.
+- `main` exige PR, los dos checks en verde, historial lineal y conversaciones resueltas, y no admite force-push.
+  Para aplicarlo desde la CLI:
+
+  ```bash
+  gh api -X PUT repos/jaisato/streamhouse/branches/main/protection --input .github/branch-protection.json
+  ```
+
 ## Estilo
 
 - Python 3.12, ruff con `line-length = 100` y mypy estricto sobre `src/`.
