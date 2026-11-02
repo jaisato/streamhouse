@@ -54,6 +54,7 @@ def test_s3_settings_buckets_follow_the_configured_names(monkeypatch: pytest.Mon
         "https://s3.eu-central-1.amazonaws.com",
         "http://objectstore:8333",
         "https://almacen.example.com:9000/prefijo",
+        "https://almacen.example.com:9000/prefijo@v1",  # "@" in the path is not userinfo
         "HTTP://LOCALHOST:8333",
     ],
 )
@@ -107,6 +108,57 @@ def test_s3_endpoint_error_does_not_echo_the_value(monkeypatch: pytest.MonkeyPat
     lines = describe_settings_error(excinfo.value, S3Settings)
     assert lines
     assert all("clave-secreta" not in text for text in [*lines, str(excinfo.value)])
+
+
+CREDENTIAL_PARTS = ("ana-admin", "t0p-s3cr3t-clave", "AKIAEJEMPLO")
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        pytest.param("http://ana-admin:t0p-s3cr3t-clave@objectstore:8333", id="user_and_password"),
+        pytest.param("http://:t0p-s3cr3t-clave@objectstore:8333", id="password_only"),
+        pytest.param("http://ana-admin@objectstore:8333", id="user_only"),
+        pytest.param("https://AKIAEJEMPLO:t0p-s3cr3t-clave@s3.example.com", id="https_access_key"),
+    ],
+)
+def test_s3_endpoint_with_credentials_is_rejected_without_echoing_them(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "a")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "b")
+    monkeypatch.setenv("STREAMHOUSE_S3_ENDPOINT", endpoint)
+
+    with pytest.raises(ValidationError) as excinfo:
+        S3Settings()
+
+    [line] = describe_settings_error(excinfo.value, S3Settings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_S3_ENDPOINT: ")
+    # It says where the credentials belong instead of repeating them.
+    assert "STREAMHOUSE_S3_ACCESS_KEY" in line
+    assert "STREAMHOUSE_S3_SECRET_KEY" in line
+    everything = f"{line}\n{excinfo.value}\n{excinfo.value!r}"
+    assert [part for part in CREDENTIAL_PARTS if part in everything] == []
+
+
+def test_s3_endpoint_the_url_parser_rejects_is_reported_without_echoing_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # urlsplit raises ValueError for this netloc (the fullwidth "#" turns into a delimiter under
+    # NFKC) and CPython's message quotes the whole netloc, credentials included.
+    endpoint = "http://ana-admin:t0p-s3cr3t-clave@exa\uff03mple.com"
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "a")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "b")
+    monkeypatch.setenv("STREAMHOUSE_S3_ENDPOINT", endpoint)
+
+    with pytest.raises(ValidationError) as excinfo:
+        S3Settings()
+
+    [line] = describe_settings_error(excinfo.value, S3Settings)
+    everything = f"{line}\n{excinfo.value}\n{excinfo.value!r}"
+    assert [part for part in (*CREDENTIAL_PARTS, "exa\uff03mple") if part in everything] == []
+    assert line.startswith("Valor no válido en STREAMHOUSE_S3_ENDPOINT: ")
+    assert "http://" in line  # the usual hint about what a valid value looks like
 
 
 def test_s3_secrets_are_not_shown_in_the_repr(monkeypatch: pytest.MonkeyPatch) -> None:

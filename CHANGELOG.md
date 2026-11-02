@@ -15,8 +15,9 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   detalles nombran el servicio y su endpoint y nunca incluyen secretos.
 - Configuración por componente (`KafkaSettings`, `S3Settings` y `DatabaseSettings`, con los prefijos
   `STREAMHOUSE_KAFKA_`, `STREAMHOUSE_S3_` y `STREAMHOUSE_DB_`): cada proceso solo exige los secretos que usa, y
-  `STREAMHOUSE_S3_ENDPOINT` debe ser una URL `http://` o `https://` con host. Los clientes de Kafka, S3 y Postgres son
-  extras opcionales (`producer` y `serving`) y la CLI sigue funcionando sin ellos.
+  `STREAMHOUSE_S3_ENDPOINT` debe ser una URL `http://` o `https://` con host y sin usuario ni contraseña (esas van en
+  `STREAMHOUSE_S3_ACCESS_KEY` y `STREAMHOUSE_S3_SECRET_KEY`). Los clientes de Kafka, S3 y Postgres son extras opcionales
+  (`producer` y `serving`) y la CLI sigue funcionando sin ellos.
 - Plataforma local con Docker Compose (perfil `core`): Kafka 4.4 en modo KRaft, SeaweedFS como almacén S3 con los
   buckets `lakehouse`, `exports` y `quality`, y Postgres 17 con las bases de datos de la aplicación y de Airflow.
   Inicialización idempotente, puertos solo en `127.0.0.1`, Kafka UI en el perfil `ui` y objetivos

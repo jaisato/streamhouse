@@ -915,6 +915,38 @@ def test_ops_smoke_rejects_a_scheme_less_s3_endpoint_before_running_any_check(
     assert runs == []
 
 
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        pytest.param("http://ana-admin:t0p-s3cr3t-clave@objectstore_1:8333", id="credentials"),
+        pytest.param(
+            "http://ana-admin:t0p-s3cr3t-clave@exa\uff03mple.com", id="url_the_parser_rejects"
+        ),
+    ],
+)
+def test_ops_smoke_never_prints_credentials_found_in_the_s3_endpoint(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    _platform_environment(monkeypatch)
+    monkeypatch.setenv("STREAMHOUSE_S3_ENDPOINT", endpoint)
+    runs: list[object] = []
+
+    def fake_run(*settings: Any) -> list[CheckResult]:
+        runs.append(settings)
+        return PASSED
+
+    monkeypatch.setattr(smoke, "run_smoke", fake_run)
+
+    result = runner.invoke(app, ["ops", "smoke"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)  # a reported error, not a crash
+    assert "Valor no válido en STREAMHOUSE_S3_ENDPOINT" in result.output
+    assert "ana-admin" not in result.output
+    assert "t0p-s3cr3t-clave" not in result.output
+    assert runs == []  # nothing runs, so no check can print the endpoint either
+
+
 def test_ops_smoke_reports_an_unbuildable_s3_client_as_a_failed_check(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

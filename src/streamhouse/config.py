@@ -61,6 +61,9 @@ class KafkaSettings(BaseSettings):
     bootstrap_servers: str = "localhost:9092"
 
 
+_ENDPOINT_FORMAT = "debe ser una URL http:// o https:// con host, por ejemplo http://localhost:8333"
+
+
 class S3Settings(BaseSettings):
     """S3-compatible object store (``STREAMHOUSE_S3_*``): endpoint, credentials and buckets."""
 
@@ -76,16 +79,25 @@ class S3Settings(BaseSettings):
 
     @field_validator("endpoint")
     @classmethod
-    def _require_http_url_with_host(cls, value: str) -> str:
-        """Reject a value boto3 cannot use (``localhost:8333`` parses as scheme ``localhost``).
+    def _require_http_url_without_credentials(cls, value: str) -> str:
+        """Reject an endpoint boto3 cannot use, or one that carries a user or a password.
 
-        The message never repeats ``value``: an endpoint can carry credentials.
+        ``localhost:8333`` parses as scheme ``localhost``, which boto3 refuses. The credentials
+        belong in ``access_key`` and ``secret_key``: the smoke check prints the endpoint, so a
+        ``user:password@`` here would end up in its output. No message repeats ``value``, nor the
+        text of the parser's own error, which quotes the whole netloc.
         """
-        parts = urlsplit(value)
+        try:
+            parts = urlsplit(value)
+        except ValueError:
+            raise PydanticCustomError("endpoint_url", _ENDPOINT_FORMAT) from None
         if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise PydanticCustomError("endpoint_url", _ENDPOINT_FORMAT)
+        if "@" in parts.netloc:
             raise PydanticCustomError(
-                "endpoint_url",
-                "debe ser una URL http:// o https:// con host, por ejemplo http://localhost:8333",
+                "endpoint_credentials",
+                "no debe incluir usuario ni contraseña: las credenciales van en "
+                "STREAMHOUSE_S3_ACCESS_KEY y STREAMHOUSE_S3_SECRET_KEY",
             )
         return value
 
