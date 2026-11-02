@@ -9,7 +9,7 @@ COMPOSE ?= docker compose
 COMPOSE_DUMMY_ENV := POSTGRES_PASSWORD=x STREAMHOUSE_DB_PASSWORD=x AIRFLOW_DB_PASSWORD=x \
 	STREAMHOUSE_S3_ACCESS_KEY=x STREAMHOUSE_S3_SECRET_KEY=x
 
-.PHONY: help install lock lint format typecheck test test-integration audit repo-checks ci clean env up down down-volumes ps logs smoke
+.PHONY: help install lock lint format typecheck test test-integration audit repo-checks ci clean env up down down-volumes ps logs smoke s3-compat
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -74,3 +74,10 @@ logs: ## Sigue los logs; SERVICE=<nombre> para uno solo
 
 smoke: ## Comprueba que Kafka, el almacén S3 y Postgres responden (lee .env; requiere make up)
 	$(UV) run streamhouse ops smoke
+
+# PySpark, delta-spark y DuckDB son paquetes efímeros (--with): no son dependencias del proyecto
+# hasta la fase de streaming. Las versiones son las del diseño (sección 8). La primera ejecución
+# descarga PySpark, los jars de Maven y las extensiones de DuckDB.
+s3-compat: ## PoC de compatibilidad S3 (Spark/S3A + Delta, DuckDB, URL firmada); requiere make up y Java 17 o 21
+	$(UV) run --all-extras --locked --with pyspark==4.1.4 --with delta-spark==4.4.1 --with duckdb==1.5.5 \
+		python scripts/poc/s3_compat_check.py

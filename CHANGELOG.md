@@ -8,6 +8,24 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
+- Prueba de concepto de compatibilidad S3 (`make s3-compat`, `scripts/poc/s3_compat_check.py`): contra el almacén de
+  `.env`, Spark 4.1.4 en modo local crea por S3A (hadoop-aws 3.4.2) una tabla Delta 4.4.1 particionada, sin deletion
+  vectors, column mapping ni checkpoints v2, y hace 12 appends, lo que fuerza un checkpoint en la versión 10; DuckDB
+  1.5.5 la lee con `delta_scan` y obtiene las mismas cifras; y una URL firmada de boto3 se descarga con `urllib` con
+  contenido idéntico. Imprime una línea por comprobación y sale con 1 si alguna falla o si algo queda en el almacén:
+  todo se escribe bajo `_poc/<id>/` y se borra, también los prefijos vacíos que SeaweedFS conserva. Si el almacén no
+  responde falla en unos segundos, sin arrancar Spark, y las claves S3 no salen en ningún mensaje ni en la línea de
+  comandos de la JVM. PySpark, delta-spark y DuckDB se instalan de forma efímera con `uv run --with`, sin entrar en las
+  dependencias del proyecto. SeaweedFS 4.51 pasa las tres comprobaciones; una ejecución en régimen estable tarda unos
+  23 s.
+- ADR-0003, «SeaweedFS como almacén S3»: la retirada de MinIO (repositorio archivado y sin imagen en Docker Hub), las
+  alternativas (RustFS, Garage, MinIO compilado, AIStor Free y LocalStack) y las consecuencias medidas: el
+  calentamiento y la espera al líder del master, `-s3.externalUrl` detrás de un proxy, los directorios vacíos y el
+  almacén de un solo nodo.
+- `docs/local-dev.md`: guía de la plataforma local con requisitos, comandos, perfiles, puertos, origen de las
+  credenciales, cómo se decide que está lista, `make s3-compat` y los problemas más frecuentes. El README suma la
+  plataforma local a la puesta en marcha y marca la fase 0 como hecha y la 1 como en curso, y `CONTRIBUTING.md` recoge
+  `make test-integration` y que `integration.yml` solo corre con un push a `main` y a mano.
 - Tests de integración (`make test-integration`): las tres comprobaciones del smoke y el comando `ops smoke` contra
   Kafka 4.4, SeaweedFS 4.51 (arrancado con el `entrypoint.sh` real) y Postgres 17 en contenedores de Testcontainers,
   con las mismas imágenes y el mismo bloque KRaft que `compose.yaml`. No forman parte de `pytest` ni de la cobertura.

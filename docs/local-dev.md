@@ -1,0 +1,198 @@
+# Plataforma local
+
+Guía de la plataforma de desarrollo: qué levanta, cómo se maneja, cómo sabe que está lista y qué hacer cuando algo
+falla. La arquitectura y sus motivos están en la [especificación de diseño](design/2026-11-02-streamhouse-design.md)
+(sección 9) y en los [ADR](adr/README.md); el del almacén S3 es el
+[ADR-0003](adr/0003-seaweedfs-como-almacen-s3.md).
+
+## Requisitos
+
+| Herramienta | Versión | Para qué |
+|---|---|---|
+| Docker Engine con Compose | Compose v2 o posterior (probado con Docker 29.9 y Compose 5.6) | `make up`, `make test-integration` |
+| [uv](https://docs.astral.sh/uv/) | 0.13 o superior | dependencias y CLI; gestiona Python 3.12 |
+| `bash`, `make` y `openssl` | los del sistema | `make env` genera los secretos con `openssl rand` |
+| Java | 17 o 21 | solo `make s3-compat` (y los tests de PySpark a partir de la fase de streaming) |
+
+El perfil `core` descarga unos 1,9 GB de imágenes (Kafka 705 MB, SeaweedFS 735 MB y Postgres 424 MB) y en reposo
+ocupa unos 620 MiB de RAM (Kafka 456, SeaweedFS 136 y Postgres 24 MiB).
+
+## Primer arranque
+
+```bash
+make install    # dependencias de uv.lock, con las extras que usa make smoke
+make env        # crea .env con secretos aleatorios
+make up         # levanta la plataforma y espera a que esté lista
+make smoke      # Kafka, el almacén S3 y Postgres responden
+```
+
+`make smoke` imprime una línea por servicio y sale con 1 si alguno falla:
+
+```text
+OK     kafka         84 ms  kafka localhost:9092: 1 broker(s); ida y vuelta por streamhouse.smoke[0]@10
+OK     s3            21 ms  s3 http://localhost:8333: buckets lakehouse, exports, quality; put/get/delete de _smoke/5143361d…
+OK     postgres       6 ms  postgres localhost:5432/streamhouse: PostgreSQL 17.11
+```
+
+## Comandos
+
+| Comando | Qué hace |
+|---|---|
+| `make env` | Crea `.env` a partir de `.env.example` con secretos aleatorios y permisos 600. Si ya existe no lo toca: `./scripts/gen-env.sh --force` lo regenera. |
+| `make up` | Levanta los perfiles de `COMPOSE_PROFILES` (por defecto `core`) y espera a que estén listos. |
+| `make smoke` | Comprueba que Kafka, el almacén S3 y Postgres responden (`streamhouse ops smoke`, con la configuración de `.env`). |
+| `make test-integration` | Tests de integración contra Kafka, SeaweedFS y Postgres reales, en contenedores propios de Testcontainers. Necesita Docker, pero no `make up` ni `.env`: usan puertos aleatorios y credenciales de prueba, y tardan unos 23 s. |
+| `make s3-compat` | Prueba de compatibilidad S3: Spark con Delta por S3A, DuckDB y una URL firmada, contra el almacén de `.env`. Necesita `make up` y Java 17 o 21 (ver [más abajo](#compatibilidad-s3-make-s3-compat)). |
+| `make ps` | Estado de todos los servicios, también los parados. |
+| `make logs` | Sigue los logs: `make logs SERVICE=objectstore` para un solo servicio. |
+| `make down` | Para todos los servicios y conserva los volúmenes. |
+| `make down-volumes` | Para todos los servicios y borra sus volúmenes: Kafka, el almacén S3 y Postgres vuelven a empezar vacíos. |
+
+`make help` lista todos los objetivos del proyecto.
+
+## Perfiles
+
+`make up` levanta los perfiles de la variable `COMPOSE_PROFILES`, que `.env` fija en `core`. Una variable del entorno
+tiene prioridad sobre `.env`, así que se puede cambiar para una sola orden:
+
+```bash
+COMPOSE_PROFILES=core,ui make up    # core y Kafka UI
+```
+
+`make down`, `make down-volumes` y `make ps` usan `--profile '*'`: paran y muestran todo, sea cual sea la variable.
+
+| Perfil | Servicios | Estado |
+|---|---|---|
+| `core` | `kafka`, `objectstore` (SeaweedFS), `objectstore-init` (trabajo de un solo uso que crea los buckets) y `postgres` | disponible |
+| `ui` | `kafka-ui` | disponible |
+| `streaming`, `orchestration`, `serving` | Spark y simulador, Airflow, API y cuadro de mando | llegan en fases posteriores |
+
+## Puertos
+
+| Servicio | En el host | Perfil | Para qué |
+|---|---|---|---|
+| Kafka | `127.0.0.1:9092` | `core` | Clientes del host (CLI, tests, simulador). Entre contenedores se usa `kafka:19092`. |
+| SeaweedFS (API S3) | `127.0.0.1:8333` | `core` | `STREAMHOUSE_S3_ENDPOINT=http://localhost:8333`, con acceso por ruta. |
+| Postgres | `127.0.0.1:5432` | `core` | Bases de datos `streamhouse` y `airflow`. |
+| Kafka UI | `127.0.0.1:8089` | `ui` | Consola web de Kafka (el contenedor escucha en el 8080). |
+
+Todos se publican solo en `127.0.0.1` (`compose.override.yaml`): no se alcanzan desde otras máquinas. Los demás
+puertos de los contenedores (el master, el servidor de volúmenes y el filer de SeaweedFS, y los listeners internos de
+Kafka) no se publican.
+
+## Credenciales
+
+Los secretos salen de `.env`, que `make env` genera a partir de `.env.example` con valores de `openssl rand -hex 24` y
+deja con permisos 600. `.env` está en `.gitignore` y gitleaks vigila los commits y el historial del CI: no se sube
+nunca. Compose lo lee para sustituir variables, y la aplicación (`make smoke`, `make s3-compat`) lo lee desde la raíz
+del proyecto; una variable del entorno tiene prioridad sobre el fichero.
+
+| Variable | Quién la usa |
+|---|---|
+| `STREAMHOUSE_S3_ACCESS_KEY` y `STREAMHOUSE_S3_SECRET_KEY` | La identidad S3 que SeaweedFS crea al arrancar (`deploy/seaweedfs/entrypoint.sh`) y todos los clientes S3. |
+| `POSTGRES_PASSWORD` | El superusuario `postgres`. |
+| `STREAMHOUSE_DB_PASSWORD` y `AIRFLOW_DB_PASSWORD` | Los roles `streamhouse` y `airflow`, que crea `deploy/postgres/init/01-databases.sh`. |
+
+Solo admiten letras y números: el entrypoint de SeaweedFS rechaza otros caracteres. Cambiar las claves S3 solo pide
+`make down && make up`, porque la identidad se regenera en cada arranque. Las contraseñas de Postgres se aplican al
+crear el volumen, así que si cambian hay que empezar de cero con `make down-volumes`.
+
+## Cómo sabe `make up` que la plataforma está lista
+
+`make up` no vuelve hasta que `scripts/wait-for-stack.sh` imprime `Stack listo`, y para eso no basta con que los
+contenedores existan:
+
+- **Healthchecks.** Kafka: `kafka-broker-api-versions.sh` contra el listener interno, cada 10 s. SeaweedFS: el
+  `/cluster/status` del master debe contener `"IsLeader":true` y la pasarela S3 debe contestar en `/healthz`, cada
+  5 s. Postgres: `pg_isready`, cada 5 s.
+- **Trabajo de inicialización.** `objectstore-init` espera a que `objectstore` esté sano, crea los buckets
+  `lakehouse`, `exports` y `quality` (200 si los crea, 409 si ya existían, así que se puede repetir) y escribe y borra
+  un objeto de calentamiento (`_init/warmup`) en cada uno.
+- **Espera.** `wait-for-stack.sh` consulta `docker compose ps -a` cada 2 s. Los servicios de larga duración tienen que
+  estar `healthy` (o `running` si no tienen healthcheck) y los trabajos de un solo uso, con política de reinicio `no`,
+  tienen que haber terminado con código 0. Si uno termina con otro código, muestra sus últimos logs y sale con 1. A
+  los 180 s sale con 1 y nombra lo que falta; `WAIT_TIMEOUT=300 make up` amplía el plazo.
+
+`docker compose up --wait` no sirve para esto: da por fallido cualquier contenedor que termina, incluso los trabajos
+de inicialización que terminan bien.
+
+El calentamiento existe porque SeaweedFS no acepta la primera escritura hasta que su master es líder y ha repartido
+ids de volumen, y eso tarda: unos 10 s en un arranque en frío y más de 20 s tras un reinicio. Si esa espera la
+heredara el primer cliente real (un job de Spark, `make smoke`), podría agotar su tiempo. Con el calentamiento la paga
+`make up`, de forma previsible. Las medidas están en el [ADR-0003](adr/0003-seaweedfs-como-almacen-s3.md).
+
+## Compatibilidad S3 (`make s3-compat`)
+
+`make s3-compat` ejecuta `scripts/poc/s3_compat_check.py` contra el almacén de `.env` y comprueba lo que el proyecto
+va a pedirle:
+
+1. **delta-spark.** Spark 4.1.4 en modo local crea por S3A (hadoop-aws 3.4.2) una tabla Delta 4.4.1 particionada, sin
+   deletion vectors, column mapping ni checkpoints v2, hace 12 appends, lo que fuerza un checkpoint en la versión 10, y
+   la relee.
+2. **duckdb.** DuckDB 1.5.5 lee esa tabla con `delta_scan` (extensiones `delta` y `httpfs`, secreto S3 de acceso por
+   ruta) y obtiene las mismas cifras que Spark.
+3. **url-firmada.** boto3 firma un `GetObject` del bucket `exports` y `urllib` lo descarga: contenido idéntico.
+
+Todo se escribe bajo `_poc/<id de la ejecución>/` en `lakehouse` y `exports` y se borra al terminar, también si algo
+falla. El script sale con 0 si las tres comprobaciones pasan y con 1 si no (`make` lo muestra como `Error 1`):
+
+```text
+Compatibilidad S3 de http://localhost:8333 (ejecución fe239b3f9b9e)
+OK     delta-spark     19154 ms  Spark 4.1.4 + Delta 4.4.1 por S3A: 13 versiones, 3000 filas en 24 ficheros, checkpoint en la versión 10; protocolo lector 1 / escritor 2
+OK     duckdb            111 ms  DuckDB 1.5.5 (delta_scan sobre el checkpoint y el log): 3000 filas, suma de energy_wh 1498500 y 3 días, como Spark
+OK     url-firmada        23 ms  GetObject firmado con boto3 sobre el bucket exports (60 s de validez): 67 bytes idénticos
+OK     limpieza           93 ms  borrados 53 objeto(s) en lakehouse y 1 en exports (prefijo _poc/fe239b3f9b9e/); no queda nada
+3/3 OK
+```
+
+- PySpark, delta-spark y DuckDB todavía no son dependencias del proyecto (llegan con la fase de streaming): `uv run
+  --with` los instala en un entorno efímero, con las versiones del diseño.
+- La primera ejecución necesita red y tarda unos 3 minutos: uv construye PySpark a partir de su sdist (1 min 30 s, una
+  sola vez), Spark resuelve y descarga 37 jars de Maven (70 s, unos 700 MB que quedan en `~/.ivy2.5.2`) y DuckDB baja
+  sus extensiones (en `~/.duckdb`). Las siguientes tardan unos 25 s.
+- Java: basta con `java` en el `PATH` o con `JAVA_HOME`; con Java 21 funciona tal cual.
+- Si el almacén no está levantado o las claves no valen, lo dice en unos segundos y no arranca Spark. Para probar otro
+  almacén (RustFS, la reserva del ADR-0003) arráncalo con los buckets `lakehouse` y `exports` y apunta
+  `STREAMHOUSE_S3_ENDPOINT` y las claves hacia él en el entorno o en `.env`.
+
+## Mirar dentro
+
+```bash
+# buckets del almacén, con el cliente del proyecto
+uv run python -c "from streamhouse.config import S3Settings; from streamhouse.storage.s3 import make_s3_client; print([b['Name'] for b in make_s3_client(S3Settings()).list_buckets()['Buckets']])"
+
+# consola SQL de la base de la aplicación
+docker compose exec postgres psql -U streamhouse -d streamhouse
+```
+
+## Problemas frecuentes
+
+- **Docker no está en marcha.** `make up` falla al momento con `failed to connect to the docker API` (las versiones
+  antiguas de Compose dicen `Cannot connect to the Docker daemon`), y `make test-integration` con
+  `Error while fetching server API version`. Arranca Docker (Docker Desktop o `sudo systemctl start docker`; en WSL2,
+  activa la integración de Docker Desktop con tu distribución) y comprueba `docker info`.
+- **`make up` tarda.** Es lo esperado: un arranque en frío (volúmenes nuevos) tarda unos 20 s, y un reinicio con los
+  datos de antes (`make down && make up`), entre 32 y 46 s, porque tras un reinicio el master de SeaweedFS tarda
+  15-23 s en ganar su elección y `objectstore-init` espera a que la gane. Si pasa de 180 s, mira `make ps` y
+  `make logs SERVICE=objectstore`, o amplía el plazo con `WAIT_TIMEOUT=300 make up`.
+- **`make smoke` va lento o falla tras reiniciar solo el almacén.** Si se reinicia únicamente `objectstore` (una caída,
+  o el reinicio del demonio de Docker), `objectstore-init` no se vuelve a ejecutar y las primeras escrituras pueden
+  bloquearse 20 s o más, cerca de los 30 s de tiempo de lectura del cliente. Espera a que `make ps` lo muestre
+  `healthy` y repite; `make down && make up` lo evita.
+- **`Falta la variable STREAMHOUSE_S3_ACCESS_KEY`** (u otra): no hay `.env`. Ejecuta `make env`.
+- **`address already in use`.** Otro proceso tiene el 9092, el 8333, el 5432 o el 8089 (`ss -ltnp | grep 5432` dice
+  cuál). Páralo, o cambia el puerto del host en `compose.override.yaml` y la variable del cliente que corresponda
+  (`STREAMHOUSE_DB_PORT`, `STREAMHOUSE_S3_ENDPOINT`...). Dos copias del repositorio tampoco pueden levantar la
+  plataforma a la vez: comparten el nombre de proyecto de compose (`streamhouse`), los volúmenes y los puertos.
+- **`localhost:9092` o `kafka:19092`.** Kafka anuncia dos direcciones. Un cliente que corre en el host usa
+  `localhost:9092` (`STREAMHOUSE_KAFKA_BOOTSTRAP_SERVERS`, y `KAFKA_HOST_ADVERTISED` en `.env` es lo que anuncia el
+  broker); uno que corre en un contenedor de la red de compose usa `kafka:19092`. Al revés no funciona: `kafka` no se
+  resuelve en el host y `localhost` dentro de un contenedor es el propio contenedor. Los topics no se crean solos
+  (`KAFKA_AUTO_CREATE_TOPICS_ENABLE=false`).
+- **Empezar de cero.** `make down-volumes && make up` borra Kafka, el almacén y Postgres (los volúmenes
+  `streamhouse_kafka-data`, `streamhouse_objectstore-data` y `streamhouse_postgres-data`). Es la salida cuando algo
+  quedó a medias y es obligatorio tras `./scripts/gen-env.sh --force`, porque Postgres conserva las contraseñas
+  anteriores.
+- **`make s3-compat` falla.** Sin Java: `no hay Java: instala un JDK 17 o 21, o define JAVA_HOME`. Sin red en la
+  primera ejecución falla la descarga de PySpark, de los jars de Maven o de las extensiones de DuckDB. Si el almacén
+  no responde o las claves no valen: `No se puede usar el almacén S3 de ...`; `make smoke` dice qué le pasa.

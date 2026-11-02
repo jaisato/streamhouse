@@ -4,7 +4,7 @@
 
 - [uv](https://docs.astral.sh/uv/) 0.13 o superior: gestiona Python 3.12 y las dependencias.
 - Docker Engine con Compose v2, para la plataforma local y los tests de integración.
-- Java 17 o 21, para los tests de PySpark a partir de la fase de streaming.
+- Java 17 o 21, para `make s3-compat` y, a partir de la fase de streaming, para los tests de PySpark.
 
 ## Puesta en marcha
 
@@ -21,6 +21,8 @@ make ci                      # lo mismo que el CI: lint, tipos, tests con cobert
 3. Commits convencionales con ámbito y descripción en castellano, por ejemplo
    `feat(streaming): dedup por event_id con watermark`.
 4. Antes de empujar, `make ci` en local: en un repositorio privado cada ejecución del CI consume minutos de pago.
+   Si el cambio toca `src/`, `deploy/` o `compose*.yaml`, ejecuta también `make test-integration` (necesita
+   Docker): las PR no lanzan los tests de integración.
 5. PR contra `main` con la plantilla completa. Se fusiona con squash cuando el CI está en verde y la revisión está
    aprobada; el título de la PR pasa a ser el mensaje del commit en `main`.
 6. Cada decisión con alternativas reales queda en un ADR en `docs/adr/`, y cada cambio visible en `CHANGELOG.md`
@@ -34,6 +36,11 @@ make ci                      # lo mismo que el CI: lint, tipos, tests con cobert
   [ADR-0002](docs/adr/0002-ci-en-un-solo-job-con-uv.md).
 - `make ci` reproduce en local las mismas comprobaciones, con una diferencia: en local la auditoría de dependencias
   bloquea y en el CI solo avisa.
+- `.github/workflows/integration.yml` ejecuta `make test-integration` (Kafka, SeaweedFS y Postgres reales en
+  contenedores de Testcontainers) solo con un push a `main` que toque `src/`, `tests/integration/`, `uv.lock`,
+  `compose*.yaml` o `deploy/`, y a mano desde Actions. No corre en las PR ni es un check obligatorio, para no
+  gastar minutos de pago (ADR-0002); por eso `make test-integration` se ejecuta en local antes de empujar.
+  La plataforma local y sus comandos están en [docs/local-dev.md](docs/local-dev.md).
 - `main` exige PR (sin aprobaciones obligatorias), los dos checks en verde, historial lineal y conversaciones
   resueltas, y no admite force-push. Los administradores pueden saltarse la protección (`enforce_admins: false`)
   para fusionar PR cuyo CI no llega a ejecutarse, como las que llevan `[skip ci]` o las que se quedan sin presupuesto
