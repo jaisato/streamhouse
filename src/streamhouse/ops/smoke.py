@@ -241,8 +241,13 @@ def check_postgres(
     password = str(params.get("password") or "")
     # libpq reads connect_timeout=0 as "wait forever", so a sub-second timeout must not become 0.
     connect_timeout = max(1, math.ceil(timeout_s))
+    # connect_timeout ends with the connection. A server that accepts it and then stalls would hold
+    # the query as long as it likes, so the server is also told to cancel it. statement_timeout=0
+    # means "no limit", so again a tiny timeout must not round down to it.
+    statement_timeout_ms = max(1, round(timeout_s * 1000))
+    options = f"-c statement_timeout={statement_timeout_ms}"
     try:
-        with connect(dsn, connect_timeout=connect_timeout) as connection:
+        with connect(dsn, connect_timeout=connect_timeout, options=options) as connection:
             rows = connection.execute("select 1, current_setting('server_version')").fetchall()
         [(_, version)] = rows
     except Exception as error:

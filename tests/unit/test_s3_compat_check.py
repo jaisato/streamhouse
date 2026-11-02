@@ -168,15 +168,15 @@ def test_scrub_ignores_empty_secrets(poc: ModuleType) -> None:
 def test_describe_keeps_the_type_and_puts_the_message_on_one_line(poc: ModuleType) -> None:
     error = ValueError("primera línea\n\tsegunda   línea")
 
-    assert poc.describe(error) == "ValueError: primera línea segunda línea"
+    assert poc.describe(error, []) == "ValueError: primera línea segunda línea"
 
 
 def test_describe_without_a_message_is_just_the_type(poc: ModuleType) -> None:
-    assert poc.describe(TimeoutError()) == "TimeoutError"
+    assert poc.describe(TimeoutError(), []) == "TimeoutError"
 
 
 def test_describe_truncates_long_messages(poc: ModuleType) -> None:
-    text = poc.describe(RuntimeError("x" * 5000))
+    text = poc.describe(RuntimeError("x" * 5000), [])
 
     assert text.endswith("…")
     assert len(text) < 500
@@ -188,9 +188,34 @@ def test_describe_uses_the_java_message_of_a_py4j_error(poc: ModuleType) -> None
             super().__init__("An error occurred while calling o49.save.\n" + "\tat frame\n" * 50)
             self.java_exception = "java.nio.file.AccessDeniedException: s3a://lakehouse/x: 403"
 
-    assert poc.describe(Py4JJavaError()) == (
+    assert poc.describe(Py4JJavaError(), []) == (
         "Py4JJavaError: java.nio.file.AccessDeniedException: s3a://lakehouse/x: 403"
     )
+
+
+def test_describe_removes_the_secrets_from_the_message(poc: ModuleType) -> None:
+    error = PermissionError(f"AccessDenied para {ACCESS_KEY} con {SECRET_KEY}")
+
+    text = poc.describe(error, [ACCESS_KEY, SECRET_KEY])
+
+    assert text == "PermissionError: AccessDenied para *** con ***"
+
+
+def _cut_through(poc: ModuleType, secret: str, *, kept: int = 9) -> str:
+    """A message in which only the first ``kept`` characters of ``secret`` are before the cut."""
+    return "x" * (poc.MAX_DETAIL - kept - 1) + f" {secret} y el resto del mensaje"
+
+
+def test_describe_removes_a_secret_that_the_cut_would_split(poc: ModuleType) -> None:
+    # Cut first and scrub later, and what is left of the key is no longer the key: scrub would not
+    # find it and the head of the secret would go out in the report.
+    error = RuntimeError(_cut_through(poc, SECRET_KEY))
+
+    text = poc.describe(error, [SECRET_KEY])
+
+    assert SECRET_KEY[:6] not in text
+    assert "***" in text
+    assert len(text) <= len("RuntimeError: ") + poc.MAX_DETAIL + 1
 
 
 # --- the run and its prefix -----------------------------------------------------------------
@@ -633,6 +658,19 @@ def test_delete_prefix_fails_if_the_store_keeps_listing_the_directories(poc: Mod
         poc.delete_prefix(client, "lakehouse", f"_poc/{RUN_ID}/")
 
 
+def test_the_cleanup_does_not_report_the_head_of_a_secret_the_cut_splits(
+    poc: ModuleType, settings: S3Settings
+) -> None:
+    class Refusing(FakeS3):
+        def get_paginator(self, operation: str) -> FakeS3:
+            raise PermissionError(_cut_through(poc, SECRET_KEY))
+
+    result = poc.clean_up(_run(poc, settings, Refusing(lakehouse=set(), exports=set())))
+
+    assert not result.ok
+    assert SECRET_KEY[:6] not in result.detail
+
+
 # --- main: output and exit code -------------------------------------------------------------
 
 
@@ -899,3 +937,55 @@ def test_main_reports_a_client_that_cannot_be_built(
     assert code == 1
     assert "crear el cliente" in err
     assert ACCESS_KEY not in err
+
+
+def test_a_failed_check_does_not_report_the_head_of_a_secret_the_cut_splits(
+    poc: ModuleType, settings: S3Settings
+) -> None:
+    def leaking(_run: Any) -> str:
+        raise RuntimeError(_cut_through(poc, SECRET_KEY))
+
+    result = poc._timed(1, "delta-spark", _run(poc, settings, FakeS3()), leaking)
+
+    assert not result.ok
+    assert SECRET_KEY[:6] not in result.detail
+
+
+def test_main_does_not_print_the_head_of_a_secret_the_cut_splits_when_the_client_fails(
+    platform: tuple[ModuleType, FakeS3],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    poc, _client = platform
+
+    def broken(_settings: Any) -> None:
+        raise ValueError(_cut_through(poc, SECRET_KEY))
+
+    monkeypatch.setattr(poc, "make_s3_client", broken)
+
+    code = poc.main()
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "crear el cliente" in captured.err
+    assert SECRET_KEY[:6] not in captured.out + captured.err
+
+
+def test_main_does_not_print_the_head_of_a_secret_the_cut_splits_when_the_store_fails(
+    platform: tuple[ModuleType, FakeS3],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    poc, client = platform
+
+    def refusing(*, Bucket: str) -> dict[str, Any]:
+        raise PermissionError(_cut_through(poc, SECRET_KEY))
+
+    monkeypatch.setattr(client, "head_bucket", refusing)
+
+    code = poc.main()
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "No se puede usar el almacén S3" in captured.err
+    assert SECRET_KEY[:6] not in captured.out + captured.err

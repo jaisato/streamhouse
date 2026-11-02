@@ -141,13 +141,17 @@ def scrub(text: str, secrets: Iterable[str]) -> str:
     return text
 
 
-def describe(error: BaseException) -> str:
-    """Return ``Type: message`` on one line, cut at ``MAX_DETAIL`` characters.
+def describe(error: BaseException, secrets: Iterable[str]) -> str:
+    """Return ``Type: message`` on one line, cut at ``MAX_DETAIL`` characters and without secrets.
+
+    The secrets come out of the whole message before it is cut: cut first and a key that straddles
+    the cut would leave its head behind, which :func:`scrub` could no longer recognise.
 
     A Py4J error carries the whole Java stack trace; its Java exception is what names the cause.
     """
     java_exception = getattr(error, "java_exception", None)
-    message = " ".join(str(java_exception if java_exception is not None else error).split())
+    message = scrub(str(java_exception if java_exception is not None else error), secrets)
+    message = " ".join(message.split())
     if len(message) > MAX_DETAIL:
         message = f"{message[:MAX_DETAIL]}…"
     return f"{type(error).__name__}: {message}" if message else type(error).__name__
@@ -229,7 +233,7 @@ def clean_up(run: Run) -> CheckResult:
         try:
             removed[bucket] = delete_prefix(run.client, bucket, run.prefix)
         except Exception as error:
-            problems.append(f"{bucket}: {describe(error)}")
+            problems.append(f"{bucket}: {describe(error, run.secrets)}")
     if problems:
         detail = "; ".join(problems)
     else:
@@ -477,7 +481,7 @@ def _timed(position: int, name: str, run: Run, check: Callable[[Run], str]) -> C
     try:
         detail = check(run)
     except Exception as error:
-        return CheckResult(name, False, scrub(describe(error), run.secrets), _elapsed_ms(start))
+        return CheckResult(name, False, describe(error, run.secrets), _elapsed_ms(start))
     return CheckResult(name, True, scrub(detail, run.secrets), _elapsed_ms(start))
 
 
@@ -510,7 +514,7 @@ def main() -> int:
     try:
         client = make_s3_client(settings)
     except Exception as error:
-        message = scrub(describe(error), secrets)
+        message = describe(error, secrets)
         print(f"No se puede crear el cliente S3 de {settings.endpoint}: {message}", file=sys.stderr)
         return 1
 
@@ -519,7 +523,7 @@ def main() -> int:
     except Exception as error:
         print(
             f"No se puede usar el almacén S3 de {settings.endpoint}: "
-            f"{scrub(describe(error), secrets)}. ¿Ha terminado `make up`? Prueba `make smoke`.",
+            f"{describe(error, secrets)}. ¿Ha terminado `make up`? Prueba `make smoke`.",
             file=sys.stderr,
         )
         return 1

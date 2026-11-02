@@ -571,7 +571,9 @@ def test_check_postgres_ok_reports_endpoint_and_server_version() -> None:
     assert PASSWORD not in result.detail
     assert connection.closed
     assert [query.lower().startswith("select 1") for query in connection.queries] == [True]
-    assert calls == [(_dsn(), {"connect_timeout": 5})]
+    assert calls == [
+        (_dsn(), {"connect_timeout": 5, "options": "-c statement_timeout=5000"}),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -591,6 +593,27 @@ def test_check_postgres_never_asks_libpq_for_an_unbounded_wait(
 
     # libpq treats 0 as "wait forever", so a sub-second timeout must not round down to it.
     assert seen == [connect_timeout]
+
+
+@pytest.mark.parametrize(
+    ("timeout_s", "statement_timeout_ms"),
+    [(5, 5000), (2.2, 2200), (0.2, 200), (0.0004, 1)],
+)
+def test_check_postgres_also_bounds_the_query_not_only_the_connection(
+    timeout_s: float, statement_timeout_ms: int
+) -> None:
+    # connect_timeout ends with the connection: a server that accepts it and then stalls would
+    # hold `select 1` for as long as it likes. statement_timeout makes the server cancel it, and 0
+    # would mean "no limit", so a tiny timeout must not round down to it.
+    seen: list[Any] = []
+
+    def connect(conninfo: str, **kwargs: Any) -> FakeConnection:
+        seen.append(kwargs["options"])
+        return FakeConnection()
+
+    check_postgres(_dsn(), timeout_s, connect=connect)
+
+    assert seen == [f"-c statement_timeout={statement_timeout_ms}"]
 
 
 def test_check_postgres_failure_names_service_and_endpoint() -> None:

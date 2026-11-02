@@ -122,12 +122,14 @@ class DatabaseSettings(BaseSettings):
         """Return the ``postgresql://`` URI of the database, with every part percent-encoded.
 
         ``quote`` leaves ``/`` alone unless told otherwise, so ``safe=""`` is what keeps a password
-        containing ``/``, ``@``, ``:`` or ``#`` from changing the meaning of the URI.
+        containing ``/``, ``@``, ``:`` or ``#`` from changing the meaning of the URI. An IPv6 host
+        goes in brackets, or its colons would be read as the start of the port.
         """
         user = quote(self.user, safe="")
         password = quote(self.password.get_secret_value(), safe="")
         name = quote(self.name, safe="")
-        return f"postgresql://{user}:{password}@{self.host}:{self.port}/{name}"
+        host = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
+        return f"postgresql://{user}:{password}@{host}:{self.port}/{name}"
 
 
 def describe_settings_error(error: ValidationError, model: type[BaseSettings]) -> list[str]:

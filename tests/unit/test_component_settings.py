@@ -4,6 +4,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import pytest
+from psycopg.conninfo import conninfo_to_dict
 from pydantic import ValidationError
 
 from streamhouse.config import (
@@ -217,6 +218,29 @@ def test_dsn_quotes_user_and_database_name(monkeypatch: pytest.MonkeyPatch) -> N
     parts = urlsplit(dsn)
     assert (unquote(parts.username or ""), parts.password) == ("ana:corp/x", "clave")
     assert unquote(parts.path) == "/datos/2026"
+
+
+@pytest.mark.parametrize("host", ["::1", "[::1]"])
+def test_dsn_puts_an_ipv6_host_in_brackets_once(monkeypatch: pytest.MonkeyPatch, host: str) -> None:
+    # In a URI the colons of an IPv6 address would be read as the start of the port.
+    monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", "clave")
+    monkeypatch.setenv("STREAMHOUSE_DB_HOST", host)
+
+    dsn = DatabaseSettings().dsn()
+
+    assert dsn == "postgresql://streamhouse:clave@[::1]:5432/streamhouse"
+    parts = urlsplit(dsn)
+    assert (parts.hostname, parts.port) == ("::1", 5432)
+    assert conninfo_to_dict(dsn)["host"] == "::1"
+    assert conninfo_to_dict(dsn)["port"] == "5432"
+
+
+@pytest.mark.parametrize("host", ["localhost", "db.internal", "10.0.0.5"])
+def test_dsn_leaves_other_hosts_as_they_are(monkeypatch: pytest.MonkeyPatch, host: str) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", "clave")
+    monkeypatch.setenv("STREAMHOUSE_DB_HOST", host)
+
+    assert DatabaseSettings().dsn() == f"postgresql://streamhouse:clave@{host}:5432/streamhouse"
 
 
 @pytest.mark.parametrize(
