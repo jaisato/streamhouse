@@ -7,9 +7,17 @@ from typing import Annotated
 
 import typer
 from pydantic import ValidationError
+from pydantic_settings import BaseSettings
 
 from streamhouse import __version__
-from streamhouse.config import Settings, describe_settings_error, get_settings
+from streamhouse.config import (
+    DatabaseSettings,
+    KafkaSettings,
+    S3Settings,
+    Settings,
+    describe_settings_error,
+    get_settings,
+)
 from streamhouse.logging import configure_logging
 
 app = typer.Typer(
@@ -20,6 +28,10 @@ app = typer.Typer(
 )
 config_app = typer.Typer(help="Inspect the effective configuration.", no_args_is_help=True)
 app.add_typer(config_app, name="config")
+ops_app = typer.Typer(
+    help="Check that the platform is up and wired correctly.", no_args_is_help=True
+)
+app.add_typer(ops_app, name="ops")
 
 
 def _print_version(value: bool) -> None:
@@ -54,3 +66,36 @@ def main(
 def config_show() -> None:
     """Print the effective settings as JSON, with secrets masked."""
     typer.echo(json.dumps(get_settings().redacted(), indent=2, sort_keys=True))
+
+
+def _load_settings[T: BaseSettings](model: type[T], errors: list[str]) -> T | None:
+    """Build ``model`` from the environment; on failure add one line per variable to ``errors``."""
+    try:
+        return model()
+    except ValidationError as error:
+        errors.extend(describe_settings_error(error, model))
+        return None
+
+
+@ops_app.command("smoke")
+def ops_smoke() -> None:
+    """Check Kafka, the S3 object store and Postgres; exit 1 if any of them fails."""
+    errors: list[str] = []
+    kafka = _load_settings(KafkaSettings, errors)
+    s3 = _load_settings(S3Settings, errors)
+    database = _load_settings(DatabaseSettings, errors)
+    if kafka is None or s3 is None or database is None:
+        for line in errors:
+            typer.echo(line, err=True)
+        raise typer.Exit(code=1)
+
+    # Imported here because the Kafka, S3 and Postgres clients are optional extras: the rest of the
+    # CLI must keep working when they are not installed.
+    from streamhouse.ops.smoke import run_smoke
+
+    results = run_smoke(kafka, s3, database)
+    for result in results:
+        status = "OK" if result.ok else "FALLO"
+        typer.echo(f"{status:<5}  {result.name:<8}  {result.duration_ms:>6.0f} ms  {result.detail}")
+    if not all(result.ok for result in results):
+        raise typer.Exit(code=1)

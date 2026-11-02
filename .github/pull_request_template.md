@@ -15,6 +15,7 @@
 ## Cómo se ha probado
 
 - [ ] `make ci` en local: lint, tipos, tests con cobertura ≥ 85 % y auditoría
+- [ ] `make test-integration` en local si toca `src/`, `deploy/` o `compose*.yaml` (necesita Docker)
 - [ ] Otras comprobaciones (smoke, e2e, caos, perf):
 
 ## Checklist

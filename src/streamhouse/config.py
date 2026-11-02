@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from functools import lru_cache
 from typing import Any, Literal
+from urllib.parse import quote, urlsplit
 
 from pydantic import SecretBytes, SecretStr, ValidationError, field_validator
+from pydantic_core import PydanticCustomError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Environment = Literal["local", "ci", "production"]
@@ -49,6 +51,85 @@ class Settings(BaseSettings):
             if isinstance(getattr(self, name), SecretStr | SecretBytes):
                 data[name] = REDACTED
         return data
+
+
+class KafkaSettings(BaseSettings):
+    """Kafka connection (``STREAMHOUSE_KAFKA_*``)."""
+
+    model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_KAFKA_")
+
+    bootstrap_servers: str = "localhost:9092"
+
+
+_ENDPOINT_FORMAT = "debe ser una URL http:// o https:// con host, por ejemplo http://localhost:8333"
+
+
+class S3Settings(BaseSettings):
+    """S3-compatible object store (``STREAMHOUSE_S3_*``): endpoint, credentials and buckets."""
+
+    model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_S3_")
+
+    endpoint: str = "http://localhost:8333"
+    access_key: SecretStr
+    secret_key: SecretStr
+    region: str = "us-east-1"
+    lakehouse_bucket: str = "lakehouse"
+    exports_bucket: str = "exports"
+    quality_bucket: str = "quality"
+
+    @field_validator("endpoint")
+    @classmethod
+    def _require_http_url_without_credentials(cls, value: str) -> str:
+        """Reject an endpoint boto3 cannot use, or one that carries a user or a password.
+
+        ``localhost:8333`` parses as scheme ``localhost``, which boto3 refuses. The credentials
+        belong in ``access_key`` and ``secret_key``: the smoke check prints the endpoint, so a
+        ``user:password@`` here would end up in its output. No message repeats ``value``, nor the
+        text of the parser's own error, which quotes the whole netloc.
+        """
+        try:
+            parts = urlsplit(value)
+        except ValueError:
+            raise PydanticCustomError("endpoint_url", _ENDPOINT_FORMAT) from None
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise PydanticCustomError("endpoint_url", _ENDPOINT_FORMAT)
+        if "@" in parts.netloc:
+            raise PydanticCustomError(
+                "endpoint_credentials",
+                "no debe incluir usuario ni contraseña: las credenciales van en "
+                "STREAMHOUSE_S3_ACCESS_KEY y STREAMHOUSE_S3_SECRET_KEY",
+            )
+        return value
+
+    @property
+    def buckets(self) -> tuple[str, ...]:
+        """Every bucket the platform expects to find in the store."""
+        return (self.lakehouse_bucket, self.exports_bucket, self.quality_bucket)
+
+
+class DatabaseSettings(BaseSettings):
+    """Postgres connection of the application database (``STREAMHOUSE_DB_*``)."""
+
+    model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_DB_")
+
+    host: str = "localhost"
+    port: int = 5432
+    name: str = "streamhouse"
+    user: str = "streamhouse"
+    password: SecretStr
+
+    def dsn(self) -> str:
+        """Return the ``postgresql://`` URI of the database, with every part percent-encoded.
+
+        ``quote`` leaves ``/`` alone unless told otherwise, so ``safe=""`` is what keeps a password
+        containing ``/``, ``@``, ``:`` or ``#`` from changing the meaning of the URI. An IPv6 host
+        goes in brackets, or its colons would be read as the start of the port.
+        """
+        user = quote(self.user, safe="")
+        password = quote(self.password.get_secret_value(), safe="")
+        name = quote(self.name, safe="")
+        host = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
+        return f"postgresql://{user}:{password}@{host}:{self.port}/{name}"
 
 
 def describe_settings_error(error: ValidationError, model: type[BaseSettings]) -> list[str]:

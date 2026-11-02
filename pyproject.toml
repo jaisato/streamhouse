@@ -21,6 +21,15 @@ dependencies = [
 [project.scripts]
 streamhouse = "streamhouse.cli:app"
 
+[project.optional-dependencies]
+producer = [
+  "confluent-kafka>=2.16,<3",
+]
+serving = [
+  "boto3>=1.43,<2",
+  "psycopg[binary]>=3.3,<4",
+]
+
 [dependency-groups]
 dev = [
   "hypothesis>=6.170",
@@ -29,7 +38,11 @@ dev = [
   "pre-commit>=4.7",
   "pytest>=9.2",
   "pytest-cov>=7.1",
+  "pyyaml>=6.0.3",
   "ruff==0.17.3",
+  "testcontainers>=4.15",
+  "types-boto3[s3]>=1.43",
+  "types-pyyaml>=6.0.12",
 ]
 
 [build-system]
@@ -51,7 +64,7 @@ src = ["src", "tests"]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "PT", "S"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101", "S105", "S106", "S311"]
+"tests/**" = ["S101", "S105", "S106", "S311", "S603", "S607"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["streamhouse"]

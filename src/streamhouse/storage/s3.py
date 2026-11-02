@@ -1,0 +1,36 @@
+"""boto3 client for the S3-compatible object store (SeaweedFS locally, any S3 in production)."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import boto3
+from botocore.config import Config
+
+from streamhouse.config import S3Settings
+
+if TYPE_CHECKING:
+    from types_boto3_s3 import S3Client
+
+
+def make_s3_client(settings: S3Settings) -> S3Client:
+    """Build an S3 client for ``settings``: SigV4, path-style addressing and bounded timeouts.
+
+    Path-style addressing is what S3-compatible servers without wildcard DNS expect
+    (``http://host:port/bucket/key``). The explicit timeouts and retries keep a dead endpoint
+    from hanging the caller.
+    """
+    return boto3.client(
+        "s3",
+        endpoint_url=settings.endpoint,
+        aws_access_key_id=settings.access_key.get_secret_value(),
+        aws_secret_access_key=settings.secret_key.get_secret_value(),
+        region_name=settings.region,
+        config=Config(
+            signature_version="s3v4",
+            s3={"addressing_style": "path"},
+            retries={"max_attempts": 3, "mode": "standard"},
+            connect_timeout=5,
+            read_timeout=30,
+        ),
+    )

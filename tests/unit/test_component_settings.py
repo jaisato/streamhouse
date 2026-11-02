@@ -1,0 +1,304 @@
+"""Per-component settings: each process only has to provide the secrets it actually uses."""
+
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+import pytest
+from psycopg.conninfo import conninfo_to_dict
+from pydantic import ValidationError
+
+from streamhouse.config import (
+    DatabaseSettings,
+    KafkaSettings,
+    S3Settings,
+    describe_settings_error,
+)
+
+
+def test_kafka_settings_default_to_the_local_broker_and_need_no_secret() -> None:
+    assert KafkaSettings().bootstrap_servers == "localhost:9092"
+
+
+def test_kafka_settings_read_the_prefixed_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_KAFKA_BOOTSTRAP_SERVERS", "kafka:19092,kafka2:19092")
+
+    assert KafkaSettings().bootstrap_servers == "kafka:19092,kafka2:19092"
+
+
+def test_s3_settings_defaults_and_buckets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "clave-de-acceso")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "clave-secreta")
+
+    settings = S3Settings()
+
+    assert settings.endpoint == "http://localhost:8333"
+    assert settings.region == "us-east-1"
+    assert settings.buckets == ("lakehouse", "exports", "quality")
+    assert settings.access_key.get_secret_value() == "clave-de-acceso"
+    assert settings.secret_key.get_secret_value() == "clave-secreta"
+
+
+def test_s3_settings_buckets_follow_the_configured_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "a")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "b")
+    monkeypatch.setenv("STREAMHOUSE_S3_LAKEHOUSE_BUCKET", "lago")
+    monkeypatch.setenv("STREAMHOUSE_S3_EXPORTS_BUCKET", "salidas")
+    monkeypatch.setenv("STREAMHOUSE_S3_QUALITY_BUCKET", "calidad")
+
+    assert S3Settings().buckets == ("lago", "salidas", "calidad")
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://localhost:8333",
+        "https://s3.eu-central-1.amazonaws.com",
+        "http://objectstore:8333",
+        "https://almacen.example.com:9000/prefijo",
+        "https://almacen.example.com:9000/prefijo@v1",  # "@" in the path is not userinfo
+        "HTTP://LOCALHOST:8333",
+    ],
+)
+def test_s3_endpoint_accepts_http_and_https_urls_with_a_host(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "a")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "b")
+    monkeypatch.setenv("STREAMHOUSE_S3_ENDPOINT", endpoint)
+
+    assert S3Settings().endpoint == endpoint
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "localhost:8333",
+        "localhost",
+        "//localhost:8333",
+        "ftp://localhost:8333",
+        "http://",
+        "http://:8333",
+        "https:///bucket",
+        pytest.param("", id="empty"),
+    ],
+)
+def test_s3_endpoint_without_http_scheme_or_host_is_reported_by_variable(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "a")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "b")
+    monkeypatch.setenv("STREAMHOUSE_S3_ENDPOINT", endpoint)
+
+    with pytest.raises(ValidationError) as excinfo:
+        S3Settings()
+
+    [line] = describe_settings_error(excinfo.value, S3Settings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_S3_ENDPOINT: ")
+    assert "http://" in line  # says what a valid value looks like
+
+
+def test_s3_endpoint_error_does_not_echo_the_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    # An endpoint can carry credentials (user:password@host); the report must not repeat it.
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "a")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "b")
+    monkeypatch.setenv("STREAMHOUSE_S3_ENDPOINT", "usuario:clave-secreta@localhost:8333")
+
+    with pytest.raises(ValidationError) as excinfo:
+        S3Settings()
+
+    lines = describe_settings_error(excinfo.value, S3Settings)
+    assert lines
+    assert all("clave-secreta" not in text for text in [*lines, str(excinfo.value)])
+
+
+CREDENTIAL_PARTS = ("ana-admin", "t0p-s3cr3t-clave", "AKIAEJEMPLO")
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        pytest.param("http://ana-admin:t0p-s3cr3t-clave@objectstore:8333", id="user_and_password"),
+        pytest.param("http://:t0p-s3cr3t-clave@objectstore:8333", id="password_only"),
+        pytest.param("http://ana-admin@objectstore:8333", id="user_only"),
+        pytest.param("https://AKIAEJEMPLO:t0p-s3cr3t-clave@s3.example.com", id="https_access_key"),
+    ],
+)
+def test_s3_endpoint_with_credentials_is_rejected_without_echoing_them(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "a")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "b")
+    monkeypatch.setenv("STREAMHOUSE_S3_ENDPOINT", endpoint)
+
+    with pytest.raises(ValidationError) as excinfo:
+        S3Settings()
+
+    [line] = describe_settings_error(excinfo.value, S3Settings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_S3_ENDPOINT: ")
+    # It says where the credentials belong instead of repeating them.
+    assert "STREAMHOUSE_S3_ACCESS_KEY" in line
+    assert "STREAMHOUSE_S3_SECRET_KEY" in line
+    everything = f"{line}\n{excinfo.value}\n{excinfo.value!r}"
+    assert [part for part in CREDENTIAL_PARTS if part in everything] == []
+
+
+def test_s3_endpoint_the_url_parser_rejects_is_reported_without_echoing_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # urlsplit raises ValueError for this netloc (the fullwidth "#" turns into a delimiter under
+    # NFKC) and CPython's message quotes the whole netloc, credentials included.
+    endpoint = "http://ana-admin:t0p-s3cr3t-clave@exa\uff03mple.com"
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "a")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "b")
+    monkeypatch.setenv("STREAMHOUSE_S3_ENDPOINT", endpoint)
+
+    with pytest.raises(ValidationError) as excinfo:
+        S3Settings()
+
+    [line] = describe_settings_error(excinfo.value, S3Settings)
+    everything = f"{line}\n{excinfo.value}\n{excinfo.value!r}"
+    assert [part for part in (*CREDENTIAL_PARTS, "exa\uff03mple") if part in everything] == []
+    assert line.startswith("Valor no válido en STREAMHOUSE_S3_ENDPOINT: ")
+    assert "http://" in line  # the usual hint about what a valid value looks like
+
+
+def test_s3_secrets_are_not_shown_in_the_repr(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "clave-de-acceso")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "clave-secreta")
+
+    text = repr(S3Settings())
+
+    assert "clave-de-acceso" not in text
+    assert "clave-secreta" not in text
+
+
+def test_database_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", "clave")
+
+    settings = DatabaseSettings()
+
+    assert (settings.host, settings.port, settings.name, settings.user) == (
+        "localhost",
+        5432,
+        "streamhouse",
+        "streamhouse",
+    )
+    assert "clave" not in repr(settings)
+
+
+def test_dsn_quotes_special_characters(monkeypatch: pytest.MonkeyPatch) -> None:
+    password = "p@ss/w:rd#1?x%20 &="
+    monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", password)
+    monkeypatch.setenv("STREAMHOUSE_DB_HOST", "db.internal")
+    monkeypatch.setenv("STREAMHOUSE_DB_PORT", "6543")
+
+    dsn = DatabaseSettings().dsn()
+
+    assert dsn == (
+        "postgresql://streamhouse:p%40ss%2Fw%3Ard%231%3Fx%2520%20%26%3D@db.internal:6543/streamhouse"
+    )
+    parts = urlsplit(dsn)
+    assert unquote(parts.password or "") == password
+    assert (parts.username, parts.hostname, parts.port, parts.path) == (
+        "streamhouse",
+        "db.internal",
+        6543,
+        "/streamhouse",
+    )
+
+
+def test_dsn_quotes_user_and_database_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", "clave")
+    monkeypatch.setenv("STREAMHOUSE_DB_USER", "ana:corp/x")
+    monkeypatch.setenv("STREAMHOUSE_DB_NAME", "datos/2026")
+
+    dsn = DatabaseSettings().dsn()
+
+    assert dsn == "postgresql://ana%3Acorp%2Fx:clave@localhost:5432/datos%2F2026"
+    parts = urlsplit(dsn)
+    assert (unquote(parts.username or ""), parts.password) == ("ana:corp/x", "clave")
+    assert unquote(parts.path) == "/datos/2026"
+
+
+@pytest.mark.parametrize("host", ["::1", "[::1]"])
+def test_dsn_puts_an_ipv6_host_in_brackets_once(monkeypatch: pytest.MonkeyPatch, host: str) -> None:
+    # In a URI the colons of an IPv6 address would be read as the start of the port.
+    monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", "clave")
+    monkeypatch.setenv("STREAMHOUSE_DB_HOST", host)
+
+    dsn = DatabaseSettings().dsn()
+
+    assert dsn == "postgresql://streamhouse:clave@[::1]:5432/streamhouse"
+    parts = urlsplit(dsn)
+    assert (parts.hostname, parts.port) == ("::1", 5432)
+    assert conninfo_to_dict(dsn)["host"] == "::1"
+    assert conninfo_to_dict(dsn)["port"] == "5432"
+
+
+@pytest.mark.parametrize("host", ["localhost", "db.internal", "10.0.0.5"])
+def test_dsn_leaves_other_hosts_as_they_are(monkeypatch: pytest.MonkeyPatch, host: str) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", "clave")
+    monkeypatch.setenv("STREAMHOUSE_DB_HOST", host)
+
+    assert DatabaseSettings().dsn() == f"postgresql://streamhouse:clave@{host}:5432/streamhouse"
+
+
+@pytest.mark.parametrize(
+    ("model", "variables"),
+    [
+        (S3Settings, ["STREAMHOUSE_S3_ACCESS_KEY", "STREAMHOUSE_S3_SECRET_KEY"]),
+        (DatabaseSettings, ["STREAMHOUSE_DB_PASSWORD"]),
+    ],
+)
+def test_component_settings_missing_secret_names_variable(
+    model: type[S3Settings | DatabaseSettings], variables: list[str]
+) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        model()
+
+    lines = describe_settings_error(excinfo.value, model)
+
+    assert lines == [f"Falta la variable {variable}" for variable in variables]
+
+
+def test_invalid_value_is_reported_by_variable_without_echoing_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", "clave-que-no-debe-salir")
+    monkeypatch.setenv("STREAMHOUSE_DB_PORT", "no-es-un-puerto")
+
+    with pytest.raises(ValidationError) as excinfo:
+        DatabaseSettings()
+
+    lines = describe_settings_error(excinfo.value, DatabaseSettings)
+    assert len(lines) == 1
+    assert lines[0].startswith("Valor no válido en STREAMHOUSE_DB_PORT")
+    assert "clave-que-no-debe-salir" not in str(excinfo.value)
+    assert "no-es-un-puerto" not in str(excinfo.value)
+
+
+def test_components_read_only_their_own_variables_from_a_shared_dotenv(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text(
+        "POSTGRES_PASSWORD=ajena\n"
+        "STREAMHOUSE_LOG_LEVEL=DEBUG\n"
+        "STREAMHOUSE_KAFKA_BOOTSTRAP_SERVERS=kafka:19092\n"
+        "STREAMHOUSE_S3_ACCESS_KEY=clave-de-acceso\n"
+        "STREAMHOUSE_S3_SECRET_KEY=clave-secreta\n"
+        "STREAMHOUSE_DB_PASSWORD=clave-de-la-base\n"
+    )
+
+    assert KafkaSettings().bootstrap_servers == "kafka:19092"
+    assert S3Settings().access_key.get_secret_value() == "clave-de-acceso"
+    assert DatabaseSettings().password.get_secret_value() == "clave-de-la-base"
+
+
+def test_a_process_without_database_secret_can_still_use_kafka_and_s3(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "a")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "b")
+
+    assert KafkaSettings().bootstrap_servers
+    assert S3Settings().buckets
+    with pytest.raises(ValidationError):
+        DatabaseSettings()

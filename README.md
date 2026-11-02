@@ -17,17 +17,25 @@ una red simulada de puntos de carga de vehículos eléctricos.
 
 ## 🚀 Puesta en marcha
 
-Requisitos: [uv](https://docs.astral.sh/uv/) 0.13 o superior.
+Requisitos: [uv](https://docs.astral.sh/uv/) 0.13 o superior y, para la plataforma local, Docker Engine con Compose.
 
 ```bash
 make install    # dependencias con uv (Python 3.12)
-make ci         # lint, tipos, tests con cobertura y auditoría de dependencias
+make ci         # lint, tipos, tests con cobertura, auditoría y comprobaciones del repo
 uv run streamhouse --version
+
+make env        # crea .env con secretos aleatorios (no se versiona)
+make up         # Kafka, SeaweedFS (almacén S3) y Postgres en local, y espera a que estén listos
+make smoke      # comprueba que los tres responden
+make down       # los para y conserva los datos
 ```
+
+Puertos, perfiles, credenciales y solución de problemas de la plataforma local: [docs/local-dev.md](docs/local-dev.md).
 
 ## 📚 Documentación
 
 - [Especificación de diseño](docs/design/2026-11-02-streamhouse-design.md): arquitectura, decisiones, fases y riesgos.
+- [Plataforma local](docs/local-dev.md): requisitos, comandos, puertos y solución de problemas.
 - [Decisiones de arquitectura (ADR)](docs/adr/README.md).
 - [Cómo contribuir](CONTRIBUTING.md) y [política de seguridad](SECURITY.md).
 - [Changelog](CHANGELOG.md).
@@ -36,8 +44,8 @@ uv run streamhouse --version
 
 | Fase | Estado |
 |---|---|
-| 0 Fundaciones: tooling y CI | 🚧 en curso |
-| 1 Plataforma local, contratos de eventos y simulador | pendiente |
+| 0 Fundaciones: tooling y CI | hecha |
+| 1 Plataforma local, contratos de eventos y simulador | 🚧 en curso |
 | 2 Streaming: Bronze, Silver, agregaciones, resiliencia | pendiente |
 | 3 Orquestación, modelado y calidad | pendiente |
 | 4 API de portabilidad y cuadro de mando | pendiente |
