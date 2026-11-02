@@ -70,7 +70,15 @@ def test_integration_runs_only_on_main_when_something_it_covers_changes_and_by_h
     assert set(triggers) == {"push", "workflow_dispatch"}
     assert triggers["push"] == {
         "branches": ["main"],
-        "paths": ["src/**", "tests/integration/**", "uv.lock", "compose*.yaml", "deploy/**"],
+        "paths": [
+            "src/**",
+            "tests/integration/**",
+            "tests/conftest.py",
+            "uv.lock",
+            "compose*.yaml",
+            "deploy/**",
+            ".github/workflows/integration.yml",
+        ],
     }
 
 
@@ -82,3 +90,22 @@ def test_integration_has_a_single_job_that_runs_the_integration_tests() -> None:
     assert (
         jobs["integration"]["steps"][-1]["run"] == "uv run pytest -m integration tests/integration"
     )
+
+
+def test_integration_pulls_the_images_of_compose_before_running_the_tests() -> None:
+    # On a clean runner the tests would pull the images while they start their containers: the
+    # time is not predictable, and the Kafka container, whose host port is picked before the pull,
+    # may find it taken by the time Docker binds it.
+    steps = _load("integration.yml")["jobs"]["integration"]["steps"]
+    pulls = [
+        (index, line.removeprefix("docker pull ").strip())
+        for index, step in enumerate(steps)
+        for line in step.get("run", "").splitlines()
+        if line.startswith("docker pull ")
+    ]
+    services = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]
+
+    assert {image for _, image in pulls} == {
+        services[name]["image"] for name in ("kafka", "objectstore", "postgres")
+    }
+    assert max(index for index, _ in pulls) < len(steps) - 1  # the tests are the last step

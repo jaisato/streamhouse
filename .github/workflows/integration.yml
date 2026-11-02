@@ -1,6 +1,7 @@
 # Tests de integración contra Kafka, SeaweedFS y Postgres reales (Testcontainers). Solo corre en
-# main, cuando cambia algo que puede afectarles, y a mano: en un repositorio privado cada minuto
-# de Actions se paga, así que las PR no lo ejecutan (ADR-0002). En local, `make test-integration`.
+# main, cuando cambia algo que puede afectarles (también este fichero), y a mano: en un repositorio
+# privado cada minuto de Actions se paga, así que las PR no lo ejecutan (ADR-0002). Ejecuta lo mismo
+# que `make test-integration`.
 name: Integración
 
 on:
@@ -9,9 +10,11 @@ on:
     paths:
       - "src/**"
       - "tests/integration/**"
+      - "tests/conftest.py"
       - "uv.lock"
       - "compose*.yaml"
       - "deploy/**"
+      - ".github/workflows/integration.yml"
   workflow_dispatch:
 
 permissions: {}
@@ -44,6 +47,15 @@ jobs:
 
       - name: Instalar dependencias (uv.lock)
         run: uv sync --locked --all-extras
+
+      # Las mismas imágenes que compose.yaml (lo comprueba tests/unit/test_workflows.py). Descargadas de
+      # antemano, los tests no esperan al pull y no queda una descarga larga entre que se elige el puerto
+      # libre del host para Kafka y que Docker lo publica, ventana en la que otro proceso podría ocuparlo.
+      - name: Descargar las imágenes de Kafka, SeaweedFS y Postgres
+        run: |
+          docker pull apache/kafka:4.4.0
+          docker pull chrislusf/seaweedfs:4.51
+          docker pull postgres:17-alpine
 
       - name: Tests de integración (Kafka, SeaweedFS y Postgres en contenedores)
         run: uv run pytest -m integration tests/integration
