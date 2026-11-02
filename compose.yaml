@@ -1,0 +1,112 @@
+# streamhouse: definición común de servicios. En local se combina automáticamente con
+# compose.override.yaml (puertos en 127.0.0.1); en producción con compose.prod.yaml.
+# Los secretos llegan desde .env (`make env` lo genera); si falta alguno, compose no arranca.
+name: streamhouse
+
+x-restart: &restart
+  restart: unless-stopped
+
+services:
+  kafka:
+    <<: *restart
+    image: apache/kafka:4.4.0
+    profiles: [core]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: CONTROLLER://:29093,PLAINTEXT://:19092,PLAINTEXT_HOST://:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:19092,PLAINTEXT_HOST://${KAFKA_HOST_ADVERTISED:-localhost:9092}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: ${KAFKA_HEAP_OPTS:--Xms512m -Xmx512m}
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:19092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+
+  objectstore:
+    <<: *restart
+    image: chrislusf/seaweedfs:4.51
+    profiles: [core]
+    entrypoint: ["/bin/sh", "/opt/streamhouse/entrypoint.sh"]
+    environment:
+      STREAMHOUSE_S3_ACCESS_KEY: ${STREAMHOUSE_S3_ACCESS_KEY:?define STREAMHOUSE_S3_ACCESS_KEY en .env (make env)}
+      STREAMHOUSE_S3_SECRET_KEY: ${STREAMHOUSE_S3_SECRET_KEY:?define STREAMHOUSE_S3_SECRET_KEY en .env (make env)}
+    volumes:
+      - objectstore-data:/data
+      - ./deploy/seaweedfs/entrypoint.sh:/opt/streamhouse/entrypoint.sh:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8333/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 5s
+
+  objectstore-init:
+    image: chrislusf/seaweedfs:4.51
+    profiles: [core]
+    entrypoint: ["/bin/sh", "/opt/streamhouse/init-buckets.sh"]
+    environment:
+      STREAMHOUSE_S3_ACCESS_KEY: ${STREAMHOUSE_S3_ACCESS_KEY:?define STREAMHOUSE_S3_ACCESS_KEY en .env (make env)}
+      STREAMHOUSE_S3_SECRET_KEY: ${STREAMHOUSE_S3_SECRET_KEY:?define STREAMHOUSE_S3_SECRET_KEY en .env (make env)}
+      STREAMHOUSE_S3_BUCKETS: ${STREAMHOUSE_S3_BUCKETS:-lakehouse exports quality}
+    volumes:
+      - ./deploy/seaweedfs/init-buckets.sh:/opt/streamhouse/init-buckets.sh:ro
+    depends_on:
+      objectstore:
+        condition: service_healthy
+    restart: "no"
+
+  postgres:
+    <<: *restart
+    image: postgres:17-alpine
+    profiles: [core]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?define POSTGRES_PASSWORD en .env (make env)}
+      STREAMHOUSE_DB_PASSWORD: ${STREAMHOUSE_DB_PASSWORD:?define STREAMHOUSE_DB_PASSWORD en .env (make env)}
+      AIRFLOW_DB_PASSWORD: ${AIRFLOW_DB_PASSWORD:?define AIRFLOW_DB_PASSWORD en .env (make env)}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./deploy/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 10s
+
+  kafka-ui:
+    <<: *restart
+    image: ghcr.io/kafbat/kafka-ui:v1.5.0
+    profiles: [ui]
+    environment:
+      KAFKA_CLUSTERS_0_NAME: streamhouse
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:19092
+      JAVA_OPTS: -Xmx192m
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+networks:
+  default:
+    name: streamhouse
+
+volumes:
+  kafka-data:
+  objectstore-data:
+  postgres-data:

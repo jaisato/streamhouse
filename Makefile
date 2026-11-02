@@ -3,8 +3,13 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 UV ?= uv
+COMPOSE ?= docker compose
 
-.PHONY: help install lock lint format typecheck test audit repo-checks ci clean
+# Valores ficticios solo para validar la sintaxis de compose sin un .env real.
+COMPOSE_DUMMY_ENV := POSTGRES_PASSWORD=x STREAMHOUSE_DB_PASSWORD=x AIRFLOW_DB_PASSWORD=x \
+	STREAMHOUSE_S3_ACCESS_KEY=x STREAMHOUSE_S3_SECRET_KEY=x
+
+.PHONY: help install lock lint format typecheck test audit repo-checks ci clean env up down down-volumes ps logs
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -35,10 +40,31 @@ audit: ## Auditoría de vulnerabilidades de las dependencias fijadas (pip-audit)
 	$(UV) export --frozen --all-extras --all-groups --no-emit-project --format requirements-txt \
 		| $(UV) run pip-audit --requirement /dev/stdin --disable-pip --progress-spinner off
 
-repo-checks: ## Comprobaciones de ficheros del repo: actionlint con shellcheck (gitleaks corre en pre-commit)
+repo-checks: ## Comprobaciones de ficheros: actionlint, shellcheck y compose (gitleaks corre en pre-commit)
 	$(UV) tool run --from 'actionlint-py==1.7.12.25' --with 'shellcheck-py==0.11.0.1' actionlint -no-color
+	$(UV) tool run --from 'shellcheck-py==0.11.0.1' shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh
+	$(COMPOSE_DUMMY_ENV) $(COMPOSE) --profile '*' config -q
 
 ci: lint typecheck test audit repo-checks ## Lo que comprueba el CI (aquí la auditoría bloquea; en el CI solo avisa)
 
 clean: ## Borra cachés y artefactos locales
 	rm -rf .pytest_cache .mypy_cache .ruff_cache .hypothesis htmlcov .coverage coverage.xml dist build
+
+env: ## Crea .env con secretos aleatorios a partir de .env.example (no sobrescribe uno existente)
+	./scripts/gen-env.sh
+
+up: ## Levanta los perfiles de COMPOSE_PROFILES (por defecto core) y espera a que estén listos
+	$(COMPOSE) up -d --remove-orphans
+	./scripts/wait-for-stack.sh
+
+down: ## Para todos los servicios conservando los volúmenes
+	$(COMPOSE) --profile '*' down --remove-orphans
+
+down-volumes: ## Para todos los servicios y BORRA sus volúmenes (Kafka, S3 y Postgres)
+	$(COMPOSE) --profile '*' down --remove-orphans --volumes
+
+ps: ## Estado de los servicios
+	$(COMPOSE) --profile '*' ps -a
+
+logs: ## Sigue los logs; SERVICE=<nombre> para uno solo
+	$(COMPOSE) --profile '*' logs -f --tail=100 $(SERVICE)

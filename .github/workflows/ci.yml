@@ -77,6 +77,18 @@ jobs:
       - name: Workflows (actionlint con shellcheck)
         run: pipx run --spec 'actionlint-py==1.7.12.25' actionlint -no-color
 
+      - name: Scripts (shellcheck)
+        run: shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh
+
+      - name: Ficheros compose (local, todos los perfiles)
+        env:
+          POSTGRES_PASSWORD: x
+          STREAMHOUSE_DB_PASSWORD: x
+          AIRFLOW_DB_PASSWORD: x
+          STREAMHOUSE_S3_ACCESS_KEY: x
+          STREAMHOUSE_S3_SECRET_KEY: x
+        run: docker compose --profile '*' config -q
+
       # --log-opts=HEAD: historial completo de la rama analizada (main o la PR), no de otras ramas.
       - name: Secretos en el historial (gitleaks)
         run: >-

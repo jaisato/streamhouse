@@ -1,0 +1,14 @@
+# Solo desarrollo local: publica los puertos en 127.0.0.1 para la CLI, los tests y las UIs.
+services:
+  kafka:
+    ports:
+      - "127.0.0.1:9092:9092"
+  objectstore:
+    ports:
+      - "127.0.0.1:8333:8333"
+  postgres:
+    ports:
+      - "127.0.0.1:5432:5432"
+  kafka-ui:
+    ports:
+      - "127.0.0.1:8089:8080"
