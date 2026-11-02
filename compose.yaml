@@ -50,7 +50,14 @@ services:
       - objectstore-data:/data
       - ./deploy/seaweedfs/entrypoint.sh:/opt/streamhouse/entrypoint.sh:ro
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8333/healthz"]
+      # Sano solo con líder en el master Y con la pasarela S3 respondiendo. Tras un reinicio, la
+      # pasarela contesta a /healthz entre 12 y 20 s antes de que el master gane su elección, y las
+      # escrituras que llegan en ese hueco se quedan bloqueadas decenas de segundos.
+      test:
+        - CMD-SHELL
+        - >-
+          wget -qO- http://127.0.0.1:9333/cluster/status | grep -q '"IsLeader":true'
+          && wget -q -O /dev/null http://127.0.0.1:8333/healthz
       interval: 5s
       timeout: 5s
       retries: 24

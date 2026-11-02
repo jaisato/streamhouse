@@ -21,7 +21,11 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 - Plataforma local con Docker Compose (perfil `core`): Kafka 4.4 en modo KRaft, SeaweedFS como almacén S3 con los
   buckets `lakehouse`, `exports` y `quality`, y Postgres 17 con las bases de datos de la aplicación y de Airflow.
   Inicialización idempotente, puertos solo en `127.0.0.1`, Kafka UI en el perfil `ui` y objetivos
-  `make env`, `make up`, `make down`, `make down-volumes`, `make ps` y `make logs`.
+  `make env`, `make up`, `make down`, `make down-volumes`, `make ps` y `make logs`. El almacén solo se da por sano
+  cuando el master de SeaweedFS tiene líder, y `objectstore-init` escribe un objeto de calentamiento en cada bucket:
+  la primera escritura espera a que el master reserve volúmenes (unos 10 s en un arranque en frío, más de 20 s tras
+  un reinicio), y así no la hereda el primer cliente real. `make up` espera a que terminen los trabajos de
+  inicialización, no solo a que los servicios estén sanos.
 - Proyecto Python con uv (Python 3.12) y CLI `streamhouse` con `--version` y `config show`.
 - Configuración por variables `STREAMHOUSE_*` con secretos enmascarados, errores que nombran la variable de entorno
   sin mostrar valores, y logging JSON estructurado configurado desde la CLI.
