@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 import yaml
 
+from streamhouse.config import S3Settings
 from tests.integration import containers
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -95,6 +96,50 @@ def test_network_has_a_fixed_name() -> None:
 @pytest.mark.parametrize("variable", SECRET_VARIABLES)
 def test_env_example_declares_secret_empty(variable: str) -> None:
     assert re.search(rf"^{variable}=$", (ROOT / ".env.example").read_text(), re.MULTILINE)
+
+
+# The same buckets have two knobs: STREAMHOUSE_S3_BUCKETS is what objectstore-init creates, and the
+# three STREAMHOUSE_S3_*_BUCKET are what the clients use. Left at their defaults they must agree.
+BUCKET_SETTINGS = {
+    "STREAMHOUSE_S3_LAKEHOUSE_BUCKET": "lakehouse_bucket",
+    "STREAMHOUSE_S3_EXPORTS_BUCKET": "exports_bucket",
+    "STREAMHOUSE_S3_QUALITY_BUCKET": "quality_bucket",
+}
+
+
+def _default_buckets() -> tuple[str, ...]:
+    return S3Settings(access_key="a", secret_key="b", _env_file=None).buckets
+
+
+def test_the_default_buckets_that_are_created_are_the_ones_the_clients_use() -> None:
+    environment = _load("compose.yaml")["services"]["objectstore-init"]["environment"]
+    in_compose = re.fullmatch(
+        r"\$\{STREAMHOUSE_S3_BUCKETS:-([^}]*)\}", environment["STREAMHOUSE_S3_BUCKETS"]
+    )
+    in_script = re.search(
+        r'^buckets="\$\{STREAMHOUSE_S3_BUCKETS:-([^}]*)\}"$',
+        (ROOT / "deploy" / "seaweedfs" / "init-buckets.sh").read_text(),
+        re.MULTILINE,
+    )
+
+    assert in_compose
+    assert in_script
+    assert tuple(in_compose.group(1).split()) == _default_buckets()
+    assert tuple(in_script.group(1).split()) == _default_buckets()
+
+
+def test_env_example_documents_both_knobs_of_the_buckets_with_their_defaults() -> None:
+    example = (ROOT / ".env.example").read_text()
+    defaults = S3Settings(access_key="a", secret_key="b", _env_file=None)
+    expected = {
+        "STREAMHOUSE_S3_BUCKETS": " ".join(defaults.buckets),
+        **{variable: getattr(defaults, field) for variable, field in BUCKET_SETTINGS.items()},
+    }
+
+    # They are optional, so they are documented commented out.
+    documented = dict(re.findall(r'^# (STREAMHOUSE_S3_\w*BUCKETS?)="?([^"\n]*?)"?$', example, re.M))
+
+    assert documented == expected
 
 
 # What the SeaweedFS master answers at /cluster/status: a single node that leads reports

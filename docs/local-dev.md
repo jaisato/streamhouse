@@ -41,7 +41,7 @@ OK     postgres       6 ms  postgres localhost:5432/streamhouse: PostgreSQL 17.1
 | `make env` | Crea `.env` a partir de `.env.example` con secretos aleatorios y permisos 600. Si ya existe no lo toca: `./scripts/gen-env.sh --force` lo regenera. |
 | `make up` | Levanta los perfiles de `COMPOSE_PROFILES` (por defecto `core`) y espera a que estén listos. |
 | `make smoke` | Comprueba que Kafka, el almacén S3 y Postgres responden (`streamhouse ops smoke`, con la configuración de `.env`). |
-| `make test-integration` | Tests de integración contra Kafka, SeaweedFS y Postgres reales, en contenedores propios de Testcontainers. Necesita Docker, pero no `make up` ni `.env`: usan puertos aleatorios y credenciales de prueba, y tardan unos 23 s. |
+| `make test-integration` | Tests de integración contra Kafka, SeaweedFS y Postgres reales, en contenedores propios de Testcontainers. Necesita Docker, pero no `make up` ni `.env`: usan puertos aleatorios y credenciales de prueba, y tardan unos 23 s. El workflow `integration.yml` (con un push a `main` que toque algo que les afecte, y a mano) ejecuta `uv run pytest -m integration tests/integration`, el mismo comando que este objetivo. |
 | `make s3-compat` | Prueba de compatibilidad S3: Spark con Delta por S3A, DuckDB y una URL firmada, contra el almacén de `.env`. Necesita `make up` y Java 17 o 21 (ver [más abajo](#compatibilidad-s3-make-s3-compat)). |
 | `make ps` | Estado de todos los servicios, también los parados. |
 | `make logs` | Sigue los logs: `make logs SERVICE=objectstore` para un solo servicio. |
@@ -80,7 +80,7 @@ Todos se publican solo en `127.0.0.1` (`compose.override.yaml`): no se alcanzan 
 puertos de los contenedores (el master, el servidor de volúmenes y el filer de SeaweedFS, y los listeners internos de
 Kafka) no se publican.
 
-## Credenciales
+## Credenciales y buckets
 
 Los secretos salen de `.env`, que `make env` genera a partir de `.env.example` con valores de `openssl rand -hex 24` y
 deja con permisos 600. `.env` está en `.gitignore` y gitleaks vigila los commits y el historial del CI: no se sube
@@ -92,10 +92,16 @@ del proyecto; una variable del entorno tiene prioridad sobre el fichero.
 | `STREAMHOUSE_S3_ACCESS_KEY` y `STREAMHOUSE_S3_SECRET_KEY` | La identidad S3 que SeaweedFS crea al arrancar (`deploy/seaweedfs/entrypoint.sh`) y todos los clientes S3. |
 | `POSTGRES_PASSWORD` | El superusuario `postgres`. |
 | `STREAMHOUSE_DB_PASSWORD` y `AIRFLOW_DB_PASSWORD` | Los roles `streamhouse` y `airflow`, que crea `deploy/postgres/init/01-databases.sh`. |
+| `STREAMHOUSE_S3_BUCKETS` (opcional) | Los buckets que crea `objectstore-init`, separados por espacios. Por defecto, `lakehouse exports quality`. |
+| `STREAMHOUSE_S3_LAKEHOUSE_BUCKET`, `STREAMHOUSE_S3_EXPORTS_BUCKET` y `STREAMHOUSE_S3_QUALITY_BUCKET` (opcionales) | Los buckets que usan los clientes (`make smoke`, `make s3-compat` y, más adelante, Spark y la API). Por defecto, `lakehouse`, `exports` y `quality`. |
 
-Solo admiten letras y números: el entrypoint de SeaweedFS rechaza otros caracteres. Cambiar las claves S3 solo pide
-`make down && make up`, porque la identidad se regenera en cada arranque. Las contraseñas de Postgres se aplican al
-crear el volumen, así que si cambian hay que empezar de cero con `make down-volumes`.
+Los buckets tienen dos mandos para lo mismo: `STREAMHOUSE_S3_BUCKETS` fija los que se crean y las tres
+`STREAMHOUSE_S3_*_BUCKET` los que se usan. Los valores por defecto coinciden y los dos están, comentados, en
+`.env.example`; si cambias uno, cambia el otro, o los clientes buscarán buckets que no existen.
+
+Los secretos solo admiten letras y números: el entrypoint de SeaweedFS rechaza otros caracteres. Cambiar las claves
+S3 solo pide `make down && make up`, porque la identidad se regenera en cada arranque. Las contraseñas de Postgres se
+aplican al crear el volumen, así que si cambian hay que empezar de cero con `make down-volumes`.
 
 ## Cómo sabe `make up` que la plataforma está lista
 
@@ -104,14 +110,21 @@ contenedores existan:
 
 - **Healthchecks.** Kafka: `kafka-broker-api-versions.sh` contra el listener interno, cada 10 s. SeaweedFS: el
   `/cluster/status` del master debe contener `"IsLeader":true` y la pasarela S3 debe contestar en `/healthz`, cada
-  5 s. Postgres: `pg_isready`, cada 5 s.
+  5 s. Postgres: `pg_isready` por TCP (`-h 127.0.0.1`), cada 5 s; por el socket Unix también contestaría el servidor
+  temporal que el entrypoint de la imagen levanta en el primer arranque, y daría `healthy` antes de tiempo.
 - **Trabajo de inicialización.** `objectstore-init` espera a que `objectstore` esté sano, crea los buckets
   `lakehouse`, `exports` y `quality` (200 si los crea, 409 si ya existían, así que se puede repetir) y escribe y borra
-  un objeto de calentamiento (`_init/warmup`) en cada uno.
-- **Espera.** `wait-for-stack.sh` consulta `docker compose ps -a` cada 2 s. Los servicios de larga duración tienen que
-  estar `healthy` (o `running` si no tienen healthcheck) y los trabajos de un solo uso, con política de reinicio `no`,
-  tienen que haber terminado con código 0. Si uno termina con otro código, muestra sus últimos logs y sale con 1. A
-  los 180 s sale con 1 y nombra lo que falta; `WAIT_TIMEOUT=300 make up` amplía el plazo.
+  un objeto de calentamiento (`_init/warmup`) en cada uno. Cada petición tiene un plazo de 60 s, para que un almacén que
+  acepta la conexión y no contesta no cuelgue `make up`, y las claves llegan a `curl` por la entrada estándar, no por su
+  línea de comandos.
+- **Espera.** `wait-for-stack.sh` consulta `docker compose ps -a` cada 2 s, solo por los servicios de los perfiles
+  activos (`docker compose config --services`): un contenedor parado de otro perfil, como un `kafka-ui` que se mató en
+  otra sesión, no cuenta como error. Los servicios de larga duración tienen que estar `healthy` (o `running` si no
+  tienen healthcheck) y los trabajos de un solo uso, con política de reinicio `no`, tienen que haber terminado con
+  código 0. Si uno termina con otro código, muestra sus últimos logs y sale con 1. A los 180 s sale con 1 y nombra lo
+  que falta; `WAIT_TIMEOUT=300 make up` amplía el plazo. Como distingue unos de otros por la política de reinicio, todo
+  servicio de `compose.yaml` la declara (un test lo exige): uno que la olvidara pasaría por un trabajo de
+  inicialización y `make up` agotaría el plazo sin explicar por qué.
 
 `docker compose up --wait` no sirve para esto: da por fallido cualquier contenedor que termina, incluso los trabajos
 de inicialización que terminan bien.
@@ -134,7 +147,9 @@ va a pedirle:
 3. **url-firmada.** boto3 firma un `GetObject` del bucket `exports` y `urllib` lo descarga: contenido idéntico.
 
 Todo se escribe bajo `_poc/<id de la ejecución>/` en `lakehouse` y `exports` y se borra al terminar, también si algo
-falla. El script sale con 0 si las tres comprobaciones pasan y con 1 si no (`make` lo muestra como `Error 1`):
+falla. El informe va a la salida estándar y el progreso (`[1/3] delta-spark...`) a la de errores. El script sale con 0
+si las tres comprobaciones pasan y la limpieza deja el almacén como estaba, y con 1 si falla una comprobación o la
+limpieza no lo consigue (`make` lo muestra como `Error 1`):
 
 ```text
 Compatibilidad S3 de http://localhost:8333 (ejecución fe239b3f9b9e)
@@ -147,9 +162,10 @@ OK     limpieza           93 ms  borrados 53 objeto(s) en lakehouse y 1 en expor
 
 - PySpark, delta-spark y DuckDB todavía no son dependencias del proyecto (llegan con la fase de streaming): `uv run
   --with` los instala en un entorno efímero, con las versiones del diseño.
-- La primera ejecución necesita red y tarda unos 3 minutos: uv construye PySpark a partir de su sdist (1 min 30 s, una
-  sola vez), Spark resuelve y descarga 37 jars de Maven (70 s, unos 700 MB que quedan en `~/.ivy2.5.2`) y DuckDB baja
-  sus extensiones (en `~/.duckdb`). Las siguientes tardan unos 25 s.
+- La primera ejecución necesita red y tarda algo más de 3 minutos: uv construye antes PySpark a partir de su sdist
+  (1 min 30 s, una sola vez y fuera del tiempo del script) y el script tarda unos 110 s más, porque Spark resuelve y
+  descarga 37 jars de Maven (70 s; unos 700 MB de descarga que ocupan 1,4 GB en disco, en `~/.ivy2.5.2`) y DuckDB baja
+  sus extensiones (en `~/.duckdb`). Las siguientes, con las cachés llenas, tardan 19–25 s.
 - Java: basta con `java` en el `PATH` o con `JAVA_HOME`; con Java 21 funciona tal cual.
 - Si el almacén no está levantado o las claves no valen, lo dice en unos segundos y no arranca Spark. Para probar otro
   almacén (RustFS, la reserva del ADR-0003) arráncalo con los buckets `lakehouse` y `exports` y apunta

@@ -10,10 +10,13 @@ viven en un almacén compatible con S3 que tiene que ser el mismo en local y en 
 alojarse uno mismo y no costar nada.
 
 MinIO era la opción habitual, pero ya no lo es. El 2026-11-02 se comprobó que el repositorio `minio/minio` está
-archivado en GitHub desde el 2026-04-24 (solo lectura, bajo AGPL-3.0, y su README dice que ya no se mantiene) y que
-`minio/minio` devuelve 404 en Docker Hub: `docker manifest inspect minio/minio:latest` responde `denied` y
-`quay.io/minio/minio:latest` no tiene manifiesto. MinIO confirma en sus preguntas frecuentes que la edición abierta
-está al final de su vida, con el código congelado y sin correcciones ni parches de seguridad.
+archivado en GitHub (solo lectura, bajo AGPL-3.0, con el último cambio el 2026-04-24), que su README empieza con
+«THIS REPOSITORY IS NO LONGER MAINTAINED» y que `minio/minio` devuelve 404 en Docker Hub:
+`docker manifest inspect minio/minio:latest` responde `denied` y `quay.io/minio/minio:latest` no tiene manifiesto.
+MinIO lo confirma en su entrada «MinIO AIStor vs MinIO OSS: Technical Comparison»
+(<https://www.min.io/blog/minio-aistor-vs-minio-oss-technical-comparison>): «As of late 2025, MinIO Open Source
+Community Edition is no longer maintained», sin nuevas funciones ni correcciones de errores y con el desarrollo
+congelado.
 
 El almacén tiene que funcionar con tres clientes concretos: Spark 4.1 con Delta 4.4 a través de S3A (hadoop-aws 3.4.2,
 que trae el AWS SDK v2), DuckDB 1.5 con su extensión `delta` y boto3 para las URL firmadas. La especificación
@@ -32,7 +35,7 @@ construir encima.
   (`scripts/poc/s3_compat_check.py`) la ejecuta contra el almacén de `.env`, y hay que repetirla al subir la versión
   de SeaweedFS, de Spark, de Delta o de DuckDB.
 
-Resultado de `make s3-compat` contra SeaweedFS 4.51, 22,7 s en total en régimen estable:
+Resultado de `make s3-compat` contra SeaweedFS 4.51; en régimen estable (cachés llenas) tarda 19–25 s en total:
 
 | Comprobación | Resultado | Medido |
 |---|---|---|
@@ -42,8 +45,8 @@ Resultado de `make s3-compat` contra SeaweedFS 4.51, 22,7 s en total en régimen
 | Limpieza | OK, 93 ms | Borra los 53 objetos de `lakehouse`, el de `exports` y todos los prefijos vacíos: el almacén queda como estaba. |
 
 La primera ejecución tarda más: 110 s en total, 97 s de ellos en la comprobación de Spark, que resuelve y descarga
-37 jars de Maven (unos 700 MB), además de la descarga de las extensiones de DuckDB y de los 90 s que uv necesita para
-construir PySpark a partir de su sdist.
+37 jars de Maven (unos 700 MB de descarga, 1,4 GB en disco), además de la descarga de las extensiones de DuckDB. A eso
+se suman, una sola vez y fuera de esos 110 s, los 90 s que uv necesita para construir PySpark a partir de su sdist.
 
 ## Alternativas consideradas
 

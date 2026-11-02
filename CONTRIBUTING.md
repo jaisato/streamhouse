@@ -32,14 +32,15 @@ make ci                      # lo mismo que el CI: lint, tipos, tests con cobert
 
 - `.github/workflows/ci.yml` corre en cada PR y en cada push a `main` con dos jobs, que son los checks obligatorios de
   `main`: **Calidad** (uv, ruff, mypy, tests con cobertura ≥ 85 % y pip-audit, que avisa sin bloquear) y
-  **Repositorio** (actionlint y gitleaks sobre todo el historial). Motivos del diseño en el
-  [ADR-0002](docs/adr/0002-ci-en-un-solo-job-con-uv.md).
+  **Repositorio** (actionlint, shellcheck sobre los scripts, validación de los ficheros compose y gitleaks sobre todo
+  el historial). Motivos del diseño en el [ADR-0002](docs/adr/0002-ci-en-un-solo-job-con-uv.md).
 - `make ci` reproduce en local las mismas comprobaciones, con una diferencia: en local la auditoría de dependencias
   bloquea y en el CI solo avisa.
-- `.github/workflows/integration.yml` ejecuta `make test-integration` (Kafka, SeaweedFS y Postgres reales en
-  contenedores de Testcontainers) solo con un push a `main` que toque `src/`, `tests/integration/`, `uv.lock`,
-  `compose*.yaml` o `deploy/`, y a mano desde Actions. No corre en las PR ni es un check obligatorio, para no
-  gastar minutos de pago (ADR-0002); por eso `make test-integration` se ejecuta en local antes de empujar.
+- `.github/workflows/integration.yml` ejecuta lo mismo que `make test-integration` (Kafka, SeaweedFS y Postgres
+  reales en contenedores de Testcontainers) solo con un push a `main` que toque `src/`, `tests/integration/`,
+  `tests/conftest.py`, `uv.lock`, `compose*.yaml`, `deploy/` o el propio workflow, y a mano desde Actions. No corre
+  en las PR ni es un check obligatorio, para no gastar minutos de pago (ADR-0002); por eso `make test-integration`
+  se ejecuta en local antes de empujar.
   La plataforma local y sus comandos están en [docs/local-dev.md](docs/local-dev.md).
 - `main` exige PR (sin aprobaciones obligatorias), los dos checks en verde, historial lineal y conversaciones
   resueltas, y no admite force-push. Los administradores pueden saltarse la protección (`enforce_admins: false`)
