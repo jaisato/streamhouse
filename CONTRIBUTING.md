@@ -1,0 +1,35 @@
+# Cómo contribuir
+
+## Requisitos
+
+- [uv](https://docs.astral.sh/uv/) 0.13 o superior: gestiona Python 3.12 y las dependencias.
+- Docker Engine con Compose v2, para la plataforma local y los tests de integración.
+- Java 17 o 21, para los tests de PySpark a partir de la fase de streaming.
+
+## Puesta en marcha
+
+```bash
+make install                 # uv sync con todas las extras y el grupo dev
+uv run pre-commit install    # ganchos: ruff, gitleaks, uv lock e higiene de ficheros
+make ci                      # lo mismo que el CI: lint, tipos, tests con cobertura y auditoría
+```
+
+## Flujo de trabajo
+
+1. Una rama por feature desde `main`, con prefijo `feat/`, `fix/`, `docs/`, `ci/`, `build/`, `test/` o `chore/`.
+2. TDD: primero el test que falla, después el código mínimo que lo hace pasar.
+3. Commits convencionales con ámbito y descripción en castellano, por ejemplo
+   `feat(streaming): dedup por event_id con watermark`.
+4. Antes de empujar, `make ci` en local: en un repositorio privado cada ejecución del CI consume minutos de pago.
+5. PR contra `main` con la plantilla completa. Se fusiona con squash cuando el CI está en verde y la revisión está
+   aprobada; el título de la PR pasa a ser el mensaje del commit en `main`.
+6. Cada decisión con alternativas reales queda en un ADR en `docs/adr/`, y cada cambio visible en `CHANGELOG.md`
+   bajo `[Unreleased]`.
+
+## Estilo
+
+- Python 3.12, ruff con `line-length = 100` y mypy estricto sobre `src/`.
+- Identificadores, docstrings y comentarios de código en inglés; documentación y mensajes de commit en castellano.
+- Cobertura mínima del 85 % de líneas y ramas sobre `tests/unit`.
+- Ningún secreto en el repositorio: `.env` está ignorado y gitleaks revisa cada commit cuando los ganchos de
+  pre-commit están instalados.

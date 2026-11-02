@@ -1,0 +1,10 @@
+"""streamhouse: real-time streaming lakehouse with an EU Data Act portability API."""
+
+from importlib.metadata import PackageNotFoundError, version
+
+try:
+    __version__ = version("streamhouse")
+except PackageNotFoundError:  # pragma: no cover - source tree imported without installing
+    __version__ = "0.0.0+unknown"
+
+__all__ = ["__version__"]
