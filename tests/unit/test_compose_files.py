@@ -6,6 +6,7 @@ and settings the integration tests use are compared with the ones compose declar
 
 import os
 import re
+import shlex
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -63,6 +64,28 @@ def test_long_running_services_have_healthchecks() -> None:
         optional_ui = "ui" in service.get("profiles", [])
         if not (one_shot or optional_ui):
             assert "healthcheck" in service, f"{name} sin healthcheck"
+
+
+def test_every_service_declares_its_restart_policy() -> None:
+    # scripts/wait-for-stack.sh takes a container without a healthcheck and with restart `no` for
+    # an initialisation job and waits for it to exit; with `unless-stopped` it is ready once it is
+    # running. A service that forgets `restart` gets compose's default, `no`: if it is long-running
+    # and has no healthcheck, `make up` would wait for it until the timeout without saying why.
+    for name, service in _load("compose.yaml")["services"].items():
+        assert service.get("restart") in ("unless-stopped", "no"), f"{name} sin restart explícito"
+
+
+def test_postgres_is_healthy_only_when_the_real_server_answers_over_tcp() -> None:
+    # On the first start the entrypoint runs a temporary server that listens on the Unix socket
+    # only. pg_isready through the socket would say "healthy" while it is still initialising;
+    # through TCP it only says so once the real server is up.
+    test = _load("compose.yaml")["services"]["postgres"]["healthcheck"]["test"]
+    assert test[0] == "CMD-SHELL"
+    command = shlex.split(test[1])
+
+    assert command[0] == "pg_isready"
+    assert "-h" in command, "sin -h, pg_isready va por el socket Unix"
+    assert command[command.index("-h") + 1] == "127.0.0.1"
 
 
 def test_network_has_a_fixed_name() -> None:

@@ -14,21 +14,28 @@ set -eu
 endpoint="${STREAMHOUSE_S3_INTERNAL_ENDPOINT:-http://objectstore:8333}"
 buckets="${STREAMHOUSE_S3_BUCKETS:-lakehouse exports quality}"
 
+request_max_time=60 # segundos que espera cada petición (la primera escritura de un bucket es la lenta)
 warmup_key="_init/warmup"
-warmup_max_time=60 # segundos que espera cada petición
 warmup_attempts=3
 warmup_pause=3 # segundos entre intentos
 
-# Imprime el código HTTP de una petición firmada (000 si curl no llega a obtener respuesta).
-# Uso: s3_status MÉTODO RUTA [opciones de curl...]
+# Imprime el código HTTP de una petición firmada (000 si curl no llega a obtener respuesta o se
+# agota su plazo). Uso: s3_status MÉTODO RUTA [opciones de curl...]
+#
+# Las claves no van en la línea de comandos, donde `ps` las enseñaría a cualquier usuario de la
+# máquina mientras dura la petición: curl lee `user` de su configuración, que le llega por la entrada
+# estándar (`-K -`). Son alfanuméricas (lo exige entrypoint.sh), así que no hace falta escaparlas.
 s3_status() {
   method=$1
   path=$2
   shift 2
   curl -s -o /dev/null -w '%{http_code}' \
+    --max-time "$request_max_time" \
     --aws-sigv4 "aws:amz:us-east-1:s3" \
-    --user "${STREAMHOUSE_S3_ACCESS_KEY}:${STREAMHOUSE_S3_SECRET_KEY}" \
-    -X "$method" "$@" "${endpoint}/${path}" || true
+    -K - \
+    -X "$method" "$@" "${endpoint}/${path}" <<EOF || true
+user = "${STREAMHOUSE_S3_ACCESS_KEY}:${STREAMHOUSE_S3_SECRET_KEY}"
+EOF
 }
 
 # Escribe y borra el objeto de calentamiento de un bucket, con un número acotado de intentos.
@@ -36,10 +43,10 @@ warm_up() {
   bucket=$1
   attempt=1
   while :; do
-    put=$(s3_status PUT "${bucket}/${warmup_key}" --max-time "$warmup_max_time" --data-binary warmup)
+    put=$(s3_status PUT "${bucket}/${warmup_key}" --data-binary warmup)
     delete="-"
     if [ "$put" = 200 ]; then
-      delete=$(s3_status DELETE "${bucket}/${warmup_key}" --max-time "$warmup_max_time")
+      delete=$(s3_status DELETE "${bucket}/${warmup_key}")
       if [ "$delete" = 204 ]; then
         echo "bucket ${bucket}: calentado"
         return 0

@@ -1,8 +1,9 @@
 """Behaviour of deploy/seaweedfs/init-buckets.sh against a fake ``curl``: no Docker, no network.
 
 The fake answers each ``METHOD /path`` from a script of status codes (or a timeout, which is what
-``curl --max-time`` produces) and records every call, so the tests can check what the script
-sent and how it reacts to each answer.
+``curl --max-time`` produces) and records every call, with its command line and the configuration
+it was given on stdin (``-K -``), so the tests can check what the script sent and how it reacts to
+each answer.
 """
 
 import json
@@ -16,6 +17,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "deploy" / "seaweedfs" / "init-buckets.sh"
 BUCKETS = ["lakehouse", "exports", "quality"]
+ACCESS_KEY = "accesoDePrueba"
 SECRET_KEY = "claveDePrueba"
 
 FAKE_CURL = """\
@@ -28,10 +30,14 @@ args = sys.argv[1:]
 method = args[args.index("-X") + 1]
 route = f"{method} /{args[-1].split('/', 3)[3]}"
 max_time = args[args.index("--max-time") + 1] if "--max-time" in args else None
+config = ""
+if "-K" in args:
+    assert args[args.index("-K") + 1] == "-", "the curl configuration must come from stdin"
+    config = sys.stdin.read()
 
 state_file = Path(os.environ["FAKE_STATE"])
 state = json.loads(state_file.read_text())
-state["calls"].append({"route": route, "max_time": max_time})
+state["calls"].append({"route": route, "max_time": max_time, "args": args, "config": config})
 queue = state["responses"].get(route, [])
 result = queue.pop(0) if queue else {"PUT": 200, "DELETE": 204}[method]
 state_file.write_text(json.dumps(state))
@@ -72,7 +78,7 @@ def run_init(
 
     env = {
         "PATH": f"{bin_dir}:/usr/bin:/bin",
-        "STREAMHOUSE_S3_ACCESS_KEY": "accesoDePrueba",
+        "STREAMHOUSE_S3_ACCESS_KEY": ACCESS_KEY,
         "STREAMHOUSE_S3_SECRET_KEY": SECRET_KEY,
         "STREAMHOUSE_S3_BUCKETS": " ".join(BUCKETS),
         "FAKE_STATE": str(state),
@@ -133,6 +139,38 @@ def test_warm_up_waits_for_the_master_with_a_generous_timeout(tmp_path: Path) ->
     timeouts = [call["max_time"] for call in calls if call["route"].endswith("/_init/warmup")]
     assert timeouts
     assert all(value is not None and int(value) >= 30 for value in timeouts)
+
+
+def test_every_request_has_a_time_limit(tmp_path: Path) -> None:
+    # A store that accepts the connection and never answers must not hold `make up` forever.
+    _, calls, _ = run_init(tmp_path)
+
+    assert calls
+    assert [call["route"] for call in calls if call["max_time"] is None] == []
+
+
+def test_a_bucket_creation_that_times_out_fails_before_any_warm_up(tmp_path: Path) -> None:
+    result, calls, _ = run_init(tmp_path, {"PUT /exports": ["timeout"]})
+
+    assert result.returncode == 1
+    assert "exports" in result.stderr
+    assert "000" in result.stderr
+    assert routes(calls) == ["PUT /lakehouse", "PUT /exports"]
+
+
+def test_the_credentials_reach_curl_through_stdin_and_never_through_its_command_line(
+    tmp_path: Path,
+) -> None:
+    # `ps` shows the command line of a running process to every user of the machine.
+    result, calls, _ = run_init(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert calls
+    for call in calls:
+        command_line = " ".join(call["args"])
+        assert ACCESS_KEY not in command_line, call["route"]
+        assert SECRET_KEY not in command_line, call["route"]
+        assert f'user = "{ACCESS_KEY}:{SECRET_KEY}"' in call["config"], call["route"]
 
 
 def test_warm_up_is_retried_after_a_timeout(tmp_path: Path) -> None:

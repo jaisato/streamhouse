@@ -3,6 +3,12 @@
 # Los secretos llegan desde .env (`make env` lo genera); si falta alguno, compose no arranca.
 name: streamhouse
 
+# Cada servicio declara su política de reinicio, aunque sea con `<<: *restart` (lo comprueba
+# tests/unit/test_compose_files.py): scripts/wait-for-stack.sh la usa para distinguir los servicios de
+# larga duración de los trabajos de inicialización. Un contenedor sin healthcheck y con `restart: "no"`
+# es un trabajo, y `make up` espera a que termine con código 0; con `unless-stopped` basta con que esté
+# `running`. Un servicio nuevo que no declare `restart` hereda el `no` de compose, se toma por un trabajo
+# y, si no termina nunca, `make up` agota el plazo sin decir por qué.
 x-restart: &restart
   restart: unless-stopped
 
@@ -91,7 +97,10 @@ services:
       - postgres-data:/var/lib/postgresql/data
       - ./deploy/postgres/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      # Por TCP, no por el socket Unix: en el primer arranque el entrypoint de la imagen levanta un
+      # servidor temporal que solo escucha en el socket (para ejecutar los scripts de inicialización) y
+      # daría `healthy` antes de que exista el servidor definitivo.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d postgres"]
       interval: 5s
       timeout: 5s
       retries: 24

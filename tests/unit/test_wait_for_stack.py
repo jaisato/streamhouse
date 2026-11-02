@@ -1,7 +1,9 @@
 """Behaviour of scripts/wait-for-stack.sh against a fake ``docker``: no Docker, no real waiting.
 
 The fake answers ``docker compose ps`` with a script of polls, one list of lines per call (the
-last one repeats), and ``docker inspect`` with the restart policy of each container.
+last one repeats) and only for the services it is asked about, like compose does; ``docker compose
+config --services`` with the services of the active profiles; and ``docker inspect`` with the
+restart policy of each container.
 """
 
 import json
@@ -23,10 +25,16 @@ state = json.loads(state_file.read_text())
 args = sys.argv[1:]
 
 if args[:2] == ["compose", "ps"]:
+    asked = args[args.index("--format") + 2 :]  # the service names that follow the format
     polls = state["polls"]
     for line in polls[min(state["ps_calls"], len(polls) - 1)]:
-        print(line)
+        if not asked or line.split()[0] in asked:
+            print(line)
     state["ps_calls"] += 1
+    state["ps_services"].append(asked)
+elif args[:3] == ["compose", "config", "--services"]:
+    for service in state["services"]:
+        print(service)
 elif args[:1] == ["inspect"]:
     print(state["restart"].get(args[-1], "unless-stopped"))
 elif args[:2] == ["compose", "logs"]:
@@ -54,8 +62,12 @@ def wait_for_stack(
     *,
     restart: dict[str, str] | None = None,
     timeout_s: int = 60,
+    services: list[str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
-    """Run the script with the fakes first on PATH; return its result and the fake's final state."""
+    """Run the script with the fakes first on PATH; return its result and the fake's final state.
+
+    ``services`` are the ones of the active profiles; by default, those that appear in the polls.
+    """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     docker = bin_dir / "docker"
@@ -65,8 +77,19 @@ def wait_for_stack(
     for fake in (docker, sleep):
         fake.chmod(0o755)
     state = tmp_path / "state.json"
+    if services is None:
+        services = sorted({line.split()[0] for poll in polls for line in poll})
     state.write_text(
-        json.dumps({"polls": polls, "restart": restart or {}, "ps_calls": 0, "logs": []})
+        json.dumps(
+            {
+                "polls": polls,
+                "restart": restart or {},
+                "services": services,
+                "ps_calls": 0,
+                "ps_services": [],
+                "logs": [],
+            }
+        )
     )
 
     result = subprocess.run(
@@ -137,3 +160,41 @@ def test_a_job_that_fails_stops_the_wait_and_shows_its_logs(tmp_path: Path) -> N
     assert result.returncode == 1
     assert "objectstore-init(exit 1)" in result.stderr
     assert state["logs"] == ["objectstore-init"]
+
+
+def test_only_looks_at_the_services_of_the_active_profiles(tmp_path: Path) -> None:
+    # `ps -a` also lists the stopped containers of the profiles that are not active, such as a
+    # kafka-ui that was killed in an earlier session: they are not part of this stack.
+    stopped_ui = "kafka-ui exited - 137 streamhouse-kafka-ui-1"
+
+    result, state = wait_for_stack(
+        tmp_path,
+        [[KAFKA, INIT_DONE, stopped_ui]],
+        restart=ONE_SHOT,
+        services=["kafka", "objectstore-init"],
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "Stack listo" in result.stdout
+    assert state["ps_services"] == [["kafka", "objectstore-init"]]
+
+
+def test_a_service_of_an_active_profile_that_exited_badly_is_still_an_error(
+    tmp_path: Path,
+) -> None:
+    crashed_ui = "kafka-ui exited - 137 streamhouse-kafka-ui-1"
+
+    result, state = wait_for_stack(tmp_path, [[KAFKA, crashed_ui]], services=["kafka", "kafka-ui"])
+
+    assert result.returncode == 1
+    assert "kafka-ui(exit 137)" in result.stderr
+    assert state["logs"] == ["kafka-ui"]
+
+
+def test_fails_without_asking_for_everything_when_no_profile_is_active(tmp_path: Path) -> None:
+    # With no services to ask about, `ps -a` would list every container of the project.
+    result, state = wait_for_stack(tmp_path, [[KAFKA]], services=[])
+
+    assert result.returncode == 1
+    assert "COMPOSE_PROFILES" in result.stderr
+    assert state["ps_calls"] == 0
