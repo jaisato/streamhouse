@@ -135,7 +135,7 @@ class SeaweedFSContainer(DockerContainer):
     REGION = "us-east-1"
     BUCKETS = ("lakehouse", "exports", "quality")
 
-    def __init__(self, image: str = SEAWEEDFS_IMAGE, server_args: Sequence[str] = ()) -> None:
+    def __init__(self, image: str = SEAWEEDFS_IMAGE, server_args: tuple[str, ...] = ()) -> None:
         super().__init__(image, entrypoint=["/bin/sh", ENTRYPOINT_IN_CONTAINER])
         if server_args:
             # Extra `weed server` flags: the entrypoint forwards its arguments to the server.

@@ -54,8 +54,8 @@ services:
       STREAMHOUSE_S3_SECRET_KEY: ${STREAMHOUSE_S3_SECRET_KEY:?define STREAMHOUSE_S3_SECRET_KEY en .env (make env)}
       # Cada bucket es una colección de SeaweedFS, que por defecto crece 7 volúmenes de 1 GB a la
       # vez, y los huecos de volumen salen del disco libre: en un disco pequeño (un runner de CI)
-      # el tercer bucket se quedaba sin volúmenes («No free volumes left»). Con 1, cada bucket
-      # empieza con un volumen y crece de uno en uno.
+      # el tercer bucket se quedaba sin volúmenes («No writable volumes and no free volumes left»).
+      # Con 1, cada bucket empieza con un volumen y crece de uno en uno.
       WEED_MASTER_VOLUME_GROWTH_COPY_1: "1"
     volumes:
       - objectstore-data:/data
