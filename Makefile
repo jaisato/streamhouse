@@ -1,0 +1,40 @@
+# Interfaz única del proyecto. `make help` lista los objetivos.
+.DEFAULT_GOAL := help
+SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
+UV ?= uv
+
+.PHONY: help install lock lint format typecheck test audit ci clean
+
+help: ## Muestra esta ayuda
+	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
+		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
+
+install: ## Instala dependencias (todas las extras y el grupo dev)
+	$(UV) sync --all-extras
+
+lock: ## Regenera uv.lock
+	$(UV) lock
+
+lint: ## ruff check y ruff format --check
+	$(UV) run ruff check .
+	$(UV) run ruff format --check .
+
+format: ## Aplica los arreglos automáticos de ruff y el formateo
+	$(UV) run ruff check --fix .
+	$(UV) run ruff format .
+
+typecheck: ## mypy estricto sobre src/
+	$(UV) run mypy
+
+test: ## Tests unitarios con cobertura (mínimo 85 %)
+	$(UV) run pytest --cov --cov-report=term-missing
+
+audit: ## Auditoría de vulnerabilidades de las dependencias fijadas (pip-audit)
+	$(UV) export --frozen --all-extras --all-groups --no-emit-project --format requirements-txt \
+		| $(UV) run pip-audit --requirement /dev/stdin --disable-pip --progress-spinner off
+
+ci: lint typecheck test audit ## Lo mismo que el CI
+
+clean: ## Borra cachés y artefactos locales
+	rm -rf .pytest_cache .mypy_cache .ruff_cache .hypothesis htmlcov .coverage coverage.xml dist build

@@ -1,0 +1,25 @@
+# Registro de decisiones de arquitectura (ADR)
+
+Cada decisión con alternativas reales se documenta en un ADR numerado. Un ADR aceptado no se reescribe: si la
+decisión cambia, se escribe uno nuevo que lo sustituye y el antiguo pasa a «sustituido».
+
+| ADR | Título | Estado |
+|---|---|---|
+| [0001](0001-stack-y-alcance.md) | Stack y alcance | Aceptado |
+
+## Plantilla
+
+```markdown
+# NNNN. Título
+
+- Estado: propuesto | aceptado | sustituido por NNNN
+- Fecha: AAAA-MM-DD
+
+## Contexto
+
+## Decisión
+
+## Alternativas consideradas
+
+## Consecuencias
+```
