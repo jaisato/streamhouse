@@ -35,10 +35,10 @@ audit: ## Auditoría de vulnerabilidades de las dependencias fijadas (pip-audit)
 	$(UV) export --frozen --all-extras --all-groups --no-emit-project --format requirements-txt \
 		| $(UV) run pip-audit --requirement /dev/stdin --disable-pip --progress-spinner off
 
-repo-checks: ## Comprobaciones de ficheros del repo (actionlint; gitleaks corre en pre-commit)
-	$(UV) tool run --from 'actionlint-py==1.7.12.25' actionlint -no-color
+repo-checks: ## Comprobaciones de ficheros del repo: actionlint con shellcheck (gitleaks corre en pre-commit)
+	$(UV) tool run --from 'actionlint-py==1.7.12.25' --with 'shellcheck-py==0.11.0.1' actionlint -no-color
 
-ci: lint typecheck test audit repo-checks ## Lo mismo que el CI
+ci: lint typecheck test audit repo-checks ## Lo que comprueba el CI (aquí la auditoría bloquea; en el CI solo avisa)
 
 clean: ## Borra cachés y artefactos locales
 	rm -rf .pytest_cache .mypy_cache .ruff_cache .hypothesis htmlcov .coverage coverage.xml dist build

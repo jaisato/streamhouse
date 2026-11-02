@@ -1,5 +1,5 @@
-# Actualizaciones mensuales y agrupadas: una PR por ecosistema para no gastar minutos de CI
-# en PR de un solo paquete que fallarían la auditoría por los demás avisos del mismo lote.
+# Actualizaciones mensuales y agrupadas: una sola PR por ecosistema y mes, para gastar los
+# mínimos minutos de CI. Los títulos siguen Conventional Commits: build(deps): … y ci(deps): …
 version: 2
 updates:
   - package-ecosystem: uv
@@ -12,7 +12,8 @@ updates:
       python:
         patterns: ["*"]
     commit-message:
-      prefix: deps
+      prefix: build
+      include: scope
 
   - package-ecosystem: github-actions
     directory: /
@@ -23,3 +24,4 @@ updates:
         patterns: ["*"]
     commit-message:
       prefix: ci
+      include: scope
