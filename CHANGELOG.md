@@ -8,6 +8,11 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
+- Tests de integración (`make test-integration`): las tres comprobaciones del smoke y el comando `ops smoke` contra
+  Kafka 4.4, SeaweedFS 4.51 (arrancado con el `entrypoint.sh` real) y Postgres 17 en contenedores de Testcontainers,
+  con las mismas imágenes y el mismo bloque KRaft que `compose.yaml`. No forman parte de `pytest` ni de la cobertura.
+  El workflow `integration.yml` solo se dispara con un push a `main` que toque `src/`, `tests/integration/`,
+  `uv.lock`, `compose*.yaml` o `deploy/`, o a mano; nunca en las PR.
 - `make smoke` (`streamhouse ops smoke`): comprueba que Kafka (metadatos e ida y vuelta de un mensaje único por el
   topic `streamhouse.smoke`), el almacén S3 (existencia de los buckets y escritura, lectura y borrado de un objeto) y
   Postgres (`select 1` y versión del servidor) responden. Imprime una línea por servicio y sale con código 1 si

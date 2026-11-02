@@ -1,6 +1,7 @@
 """Checks of the compose files: required secrets, local-only ports, pinned images, health.
 
-Besides static checks, the objectstore healthcheck is run against a fake ``wget``.
+Besides static checks, the objectstore healthcheck is run against a fake ``wget``, and the images
+and settings the integration tests use are compared with the ones compose declares.
 """
 
 import os
@@ -11,6 +12,8 @@ from typing import Any
 
 import pytest
 import yaml
+
+from tests.integration import containers
 
 ROOT = Path(__file__).resolve().parents[2]
 SECRET_VARIABLES = (
@@ -120,3 +123,35 @@ def test_objectstore_is_healthy_only_with_a_master_leader_and_an_s3_gateway(
     )
 
     assert (result.returncode == 0) is healthy
+
+
+def test_integration_containers_use_the_images_of_compose() -> None:
+    services = _load("compose.yaml")["services"]
+
+    assert services["kafka"]["image"] == containers.KAFKA_IMAGE
+    assert services["objectstore"]["image"] == containers.SEAWEEDFS_IMAGE
+    assert services["postgres"]["image"] == containers.POSTGRES_IMAGE
+
+
+def test_integration_kafka_runs_the_kraft_block_of_compose() -> None:
+    compose = {
+        key: str(value)
+        for key, value in _load("compose.yaml")["services"]["kafka"]["environment"].items()
+    }
+    broker = containers.kafka_environment(9092)
+
+    # Compose interpolates these two from .env; the tests advertise their own port and fix the heap.
+    for key in ("KAFKA_ADVERTISED_LISTENERS", "KAFKA_HEAP_OPTS"):
+        del compose[key]
+        del broker[key]
+    assert broker == compose
+
+
+def test_integration_seaweedfs_starts_through_the_entrypoint_of_compose() -> None:
+    objectstore = _load("compose.yaml")["services"]["objectstore"]
+
+    assert objectstore["entrypoint"] == ["/bin/sh", containers.ENTRYPOINT_IN_CONTAINER]
+    assert (
+        f"./deploy/seaweedfs/entrypoint.sh:{containers.ENTRYPOINT_IN_CONTAINER}:ro"
+        in objectstore["volumes"]
+    )

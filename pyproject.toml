@@ -40,6 +40,7 @@ dev = [
   "pytest-cov>=7.1",
   "pyyaml>=6.0.3",
   "ruff==0.17.3",
+  "testcontainers>=4.15",
   "types-boto3[s3]>=1.43",
   "types-pyyaml>=6.0.12",
 ]

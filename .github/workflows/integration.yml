@@ -1,0 +1,49 @@
+# Tests de integración contra Kafka, SeaweedFS y Postgres reales (Testcontainers). Solo corre en
+# main, cuando cambia algo que puede afectarles, y a mano: en un repositorio privado cada minuto
+# de Actions se paga, así que las PR no lo ejecutan (ADR-0002). En local, `make test-integration`.
+name: Integración
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "tests/integration/**"
+      - "uv.lock"
+      - "compose*.yaml"
+      - "deploy/**"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: integration-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  integration:
+    name: Integración
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.6"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Instalar dependencias (uv.lock)
+        run: uv sync --locked --all-extras
+
+      - name: Tests de integración (Kafka, SeaweedFS y Postgres en contenedores)
+        run: uv run pytest -m integration tests/integration
