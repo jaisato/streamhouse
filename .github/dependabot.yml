@@ -1,0 +1,27 @@
+# Actualizaciones mensuales y agrupadas: una sola PR por ecosistema y mes, para gastar los
+# mínimos minutos de CI. Los títulos siguen Conventional Commits: build(deps): … y ci(deps): …
+version: 2
+updates:
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      python:
+        patterns: ["*"]
+    commit-message:
+      prefix: build
+      include: scope
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+      include: scope
