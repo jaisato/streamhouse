@@ -112,6 +112,11 @@ def _master_has_a_leader(status: str) -> bool:
     return '"IsLeader":true' in status
 
 
+#: SeaweedFS tuning shared with the ``objectstore`` service of ``compose.yaml`` (a unit test keeps
+#: them equal): each bucket grows one volume at a time instead of 7, so few volume slots suffice.
+SEAWEEDFS_TUNING = {"WEED_MASTER_VOLUME_GROWTH_COPY_1": "1"}
+
+
 class SeaweedFSContainer(DockerContainer):
     """SeaweedFS (master, volume server, filer and S3 gateway) started by the real entrypoint.
 
@@ -130,10 +135,15 @@ class SeaweedFSContainer(DockerContainer):
     REGION = "us-east-1"
     BUCKETS = ("lakehouse", "exports", "quality")
 
-    def __init__(self, image: str = SEAWEEDFS_IMAGE) -> None:
+    def __init__(self, image: str = SEAWEEDFS_IMAGE, server_args: Sequence[str] = ()) -> None:
         super().__init__(image, entrypoint=["/bin/sh", ENTRYPOINT_IN_CONTAINER])
+        if server_args:
+            # Extra `weed server` flags: the entrypoint forwards its arguments to the server.
+            self.with_command(list(server_args))
         self.with_env("STREAMHOUSE_S3_ACCESS_KEY", self.ACCESS_KEY)
         self.with_env("STREAMHOUSE_S3_SECRET_KEY", self.SECRET_KEY)
+        for name, value in SEAWEEDFS_TUNING.items():
+            self.with_env(name, value)
         self.with_volume_mapping(
             ROOT / "deploy" / "seaweedfs" / "entrypoint.sh", ENTRYPOINT_IN_CONTAINER
         )

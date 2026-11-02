@@ -223,3 +223,20 @@ def test_integration_seaweedfs_starts_through_the_entrypoint_of_compose() -> Non
         f"./deploy/seaweedfs/entrypoint.sh:{containers.ENTRYPOINT_IN_CONTAINER}:ro"
         in objectstore["volumes"]
     )
+
+
+def test_objectstore_grows_one_volume_per_bucket() -> None:
+    # Each bucket is a SeaweedFS collection. The default growth of 7 volumes per collection runs
+    # out of volume slots on small disks (slots = free disk / 1 GB): a CI runner failed the first
+    # write to the third bucket with "No free volumes left".
+    environment = _load("compose.yaml")["services"]["objectstore"]["environment"]
+
+    assert str(environment["WEED_MASTER_VOLUME_GROWTH_COPY_1"]) == "1"
+
+
+def test_integration_seaweedfs_uses_the_volume_growth_of_compose() -> None:
+    environment = _load("compose.yaml")["services"]["objectstore"]["environment"]
+
+    growth = str(environment["WEED_MASTER_VOLUME_GROWTH_COPY_1"])
+
+    assert {"WEED_MASTER_VOLUME_GROWTH_COPY_1": growth} == containers.SEAWEEDFS_TUNING
