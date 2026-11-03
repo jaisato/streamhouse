@@ -5,7 +5,7 @@ Schema that is published under ``schemas/``, so the two cannot describe differen
 the JSON as it is written, not as the lakehouse will store it:
 UUIDs, datetimes, decimals and enumerations are ``STRING`` (the next layer casts them), integers are
 ``BIGINT`` (the contract bounds them to 64 bits), measurements are ``DOUBLE`` and ``payload`` is a
-``STRUCT``. Nullability is not part of a DDL string: every column accepts null.
+``STRUCT``. The DDL declares no ``NOT NULL``: every column accepts null.
 """
 
 from __future__ import annotations

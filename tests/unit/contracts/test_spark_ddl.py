@@ -97,7 +97,7 @@ def test_the_ddl_is_a_flat_list_of_columns_and_one_struct(event_type: EventType)
     ddl = wire_ddl(EVENT_MODELS[event_type])
 
     assert re.fullmatch(r"[a-z_]+ [A-Z]+(, [a-z_]+ [A-Z]+)*, payload STRUCT<[^<>]+>", ddl)
-    assert "NOT NULL" not in ddl  # nullability is not part of the wire format
+    assert "NOT NULL" not in ddl  # every column accepts null
 
 
 # --- how each kind of field is mapped --------------------------------------------------------

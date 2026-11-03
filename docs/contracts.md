@@ -109,6 +109,11 @@ Campos del `payload` de cada uno. Los que no llevan «opcional» son obligatorio
 - **Menor: solo añade y se tolera.** Un cambio menor añade campos opcionales; no quita, no renombra ni cambia el tipo o
   el sentido de ninguno. El lector ignora los campos que no conoce (los esquemas no llevan
   `additionalProperties: false`), así que el código que entiende `1.0` lee también `1.1` o `1.7`.
+- **Lo que no cabe en un menor.** Un lector `1.0` rechaza lo que su contrato no prevé, así que tres cambios que parecen
+  inocentes requieren una versión mayor: añadir un valor a una enumeración (`StopReason`, `ChargePointErrorCode`,
+  `ChargePointStatus`, `IdTagType`, `PaymentMethod` o `PaymentStatus`), que rechaza con `VALIDATION_FAILED`; añadir un
+  tipo de evento, que rechaza con `UNKNOWN_EVENT_TYPE`; y ampliar un rango o una longitud (los 8 conectores, los 50
+  caracteres de `info`, los dígitos de un decimal), que también rechaza con `VALIDATION_FAILED`.
 - **Otro mayor se rechaza.** Un mayor nuevo puede renombrar campos y añadir tipos de evento, así que el lector lo
   rechaza con `UNSUPPORTED_SCHEMA_VERSION` antes de mirar nada más. Los ficheros de esquema llevan el mayor en el
   nombre (`<EventType>.v1.json`), de modo que cada mayor tiene los suyos.
@@ -181,7 +186,7 @@ en este orden:
 | `event_type` | El tipo del evento. Las dos primeras repiten lo que dice el valor, para enrutar o rechazar sin parsearlo. |
 | `content_type` | `application/json`. |
 | `producer_id` | Quién lo envía. |
-| `trace_id` | Solo si se da. |
+| `trace_id` | Solo si se da: `None` omite la cabecera y cualquier texto, aunque esté vacío, la escribe. |
 
 ## Mensajes rechazados y DLQ
 
@@ -233,10 +238,22 @@ la versión de Pydantic.
 
 - `price_total` es exactamente `price_energy + price_time`, y `started_at` no es posterior a `event_time`.
 - Cuántos dígitos tiene un decimal: el esquema da la sintaxis y su `description` los límites.
-- Que la fecha exista (el mes 13 o la hora 24) si el validador no comprueba `format`.
+- Que la fecha exista, si el validador no comprueba `format`: el mes 13, la hora 24 y el segundo intercalar `23:59:60`
+  tienen la forma de una fecha y el patrón los acepta. Tampoco dice que el offset sea válido (uno de 24 horas o más, o
+  con 60 minutos o más como `+02:60`, pasa el patrón) ni que el instante exista en UTC: `0001-01-01T00:00:00+02:00` cae
+  antes del año 1 al convertirlo. El decodificador rechaza todo eso.
 - Que un entero no se escriba como `5.0`: para JSON Schema `5.0` es un entero.
 - El límite de 64 bits en un validador que lee los números como `double` (JavaScript, por ejemplo): para él 2^63 y
   2^63 − 1 son el mismo número.
+
+**Spark tampoco las comprueba.** `from_json` con el DDL solo comprueba tipos: un campo que no encaja da `NULL`, y
+ninguna de las reglas de arriba se aplica. La cuarentena de Silver debe, por tanto, aplicar las reglas del decodificador
+(la suma del recibo, `started_at`, los dígitos de los decimales y que las fechas existan) además de convertir los
+tipos. Y `try_to_timestamp` de Spark 4.1.4 devuelve `NULL` para un offset de más de ±18:00, que el patrón y el
+decodificador aceptan hasta ±23:59.
+
+No hay ninguna regla `produced_at ≥ event_time`, a propósito: los relojes de los puntos de carga se desvían, y esos
+desfases son válidos por contrato.
 
 Un detalle del validador `jsonschema` de Python, que vale para cualquier `pattern` (decimales, fechas, UUID, puntos de
 carga, seudónimos y versiones): lee `$` también antes de un salto de línea final, así que `"19.44\n"` pasa el patrón
@@ -275,7 +292,7 @@ Tipa el JSON tal como se escribe, no como lo guardará el lakehouse:
 | Booleano | `BOOLEAN` (hoy no hay ninguno) |
 | `payload` | `STRUCT<campo: TIPO, ...>` |
 
-Todas las columnas aceptan `null`: la nulabilidad no es parte de una cadena DDL. `connector_id` es `BIGINT` también en
+El DDL no declara `NOT NULL`: todas las columnas aceptan `null`. `connector_id` es `BIGINT` también en
 `Heartbeat`, donde siempre vale `null`, para que las siete columnas del sobre sean iguales en los seis tipos. El DDL
 sale del mismo esquema JSON que se publica, así que los dos no pueden describir mensajes distintos.
 

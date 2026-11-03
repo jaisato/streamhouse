@@ -13,8 +13,8 @@ def build_headers(
     The order is fixed: ``schema_version`` and ``event_type`` repeat what the value says, so a
     consumer can route or reject a message without decoding it; ``content_type`` names the encoding
     of the value; ``producer_id`` says who sent it; and ``trace_id`` closes the list, but only when
-    it is given. The version is the one the event carries, which is not always the one this code
-    writes.
+    it is not ``None``: any text, an empty one included, is written as a header. The version is the
+    one the event carries, which is not always the one this code writes.
     """
     headers = [
         ("schema_version", event.schema_version.encode("utf-8")),

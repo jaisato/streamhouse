@@ -6,10 +6,11 @@ with :func:`topic_for` and :func:`key_for`, and ``topics init`` creates the topi
 create topics on its own.
 
 Kafka orders the records of one partition only, and records with the same key go to the same
-partition. Events are keyed by charge point, so everything a charge point reports stays in order,
-and a consumer reads the start of a session before its end although both travel on one topic. A
-payment receipt is keyed by its session instead: the receipts of one session (a capture and a later
-refund) must stay in order, and nothing needs them ordered against the charge point's other events.
+partition. Events are keyed by charge point, so everything a charge point reports stays in order
+within each topic, and a consumer reads the start of a session before its end because both travel
+on one topic with the same key. A payment receipt is keyed by its session instead: the receipts of
+one session (a capture and a later refund) must stay in order, and nothing needs them ordered
+against the charge point's other events.
 """
 
 from __future__ import annotations

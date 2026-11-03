@@ -209,6 +209,14 @@ def test_trace_id_header_is_added_last_and_only_when_given() -> None:
     assert with_trace == [*without, ("trace_id", b"trace-0001")]
 
 
+def test_an_empty_trace_id_is_written_as_an_empty_header() -> None:
+    """Only ``None`` leaves the header out; any text, even an empty one, is written as it is."""
+    headers = build_headers(heartbeat(), producer_id="sim-01", trace_id="")
+
+    assert headers[-1] == ("trace_id", b"")
+    assert [name for name, _ in headers].count("trace_id") == 1
+
+
 @pytest.mark.parametrize("event", ALL_EVENTS, ids=type_name)
 def test_event_type_header_reads_back_as_the_event_type(event: Any) -> None:
     headers = dict(build_headers(event, producer_id="sim-01"))
