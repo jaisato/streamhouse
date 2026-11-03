@@ -1,0 +1,168 @@
+{
+  "$comment": "Generated from streamhouse.contracts by `make schemas`; do not edit by hand.",
+  "$defs": {
+    "PaymentMethod": {
+      "description": "How a session was paid.",
+      "enum": [
+        "CARD",
+        "APP_WALLET",
+        "RFID_CONTRACT"
+      ],
+      "title": "PaymentMethod",
+      "type": "string"
+    },
+    "PaymentReceiptPayload": {
+      "description": "What a session cost, with the VAT rate applied and how it was paid.\n\n``price_total`` is exactly ``price_energy`` plus ``price_time``.",
+      "properties": {
+        "currency": {
+          "const": "EUR",
+          "title": "Currency",
+          "type": "string"
+        },
+        "driver_pseudo_id": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Driver Pseudo Id",
+          "type": "string"
+        },
+        "energy_kwh": {
+          "description": "Decimal as plain text such as '19.44': digits with an optional fraction, never a JSON number; at most 12 digits, 3 of them after the point; not less than 0.",
+          "pattern": "^[0-9]+(\\.[0-9]+)?$",
+          "title": "Energy Kwh",
+          "type": "string"
+        },
+        "payment_method": {
+          "$ref": "#/$defs/PaymentMethod"
+        },
+        "price_energy": {
+          "description": "Decimal as plain text such as '19.44': digits with an optional fraction, never a JSON number; at most 12 digits, 2 of them after the point; not less than 0.",
+          "pattern": "^[0-9]+(\\.[0-9]+)?$",
+          "title": "Price Energy",
+          "type": "string"
+        },
+        "price_time": {
+          "description": "Decimal as plain text such as '19.44': digits with an optional fraction, never a JSON number; at most 12 digits, 2 of them after the point; not less than 0.",
+          "pattern": "^[0-9]+(\\.[0-9]+)?$",
+          "title": "Price Time",
+          "type": "string"
+        },
+        "price_total": {
+          "description": "Decimal as plain text such as '19.44': digits with an optional fraction, never a JSON number; at most 12 digits, 2 of them after the point; not less than 0.",
+          "pattern": "^[0-9]+(\\.[0-9]+)?$",
+          "title": "Price Total",
+          "type": "string"
+        },
+        "receipt_id": {
+          "format": "uuid",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+          "title": "Receipt Id",
+          "type": "string"
+        },
+        "session_id": {
+          "format": "uuid",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+          "title": "Session Id",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/PaymentStatus"
+        },
+        "tariff_id": {
+          "maxLength": 36,
+          "minLength": 1,
+          "title": "Tariff Id",
+          "type": "string"
+        },
+        "vat_rate": {
+          "description": "Decimal as plain text such as '19.44': digits with an optional fraction, never a JSON number; at most 5 digits, 4 of them after the point; not less than 0; not greater than 1.",
+          "pattern": "^[0-9]+(\\.[0-9]+)?$",
+          "title": "Vat Rate",
+          "type": "string"
+        }
+      },
+      "required": [
+        "receipt_id",
+        "session_id",
+        "driver_pseudo_id",
+        "energy_kwh",
+        "tariff_id",
+        "price_energy",
+        "price_time",
+        "price_total",
+        "currency",
+        "vat_rate",
+        "payment_method",
+        "status"
+      ],
+      "title": "PaymentReceiptPayload",
+      "type": "object"
+    },
+    "PaymentStatus": {
+      "description": "State of the payment a receipt reports.",
+      "enum": [
+        "CAPTURED",
+        "FAILED",
+        "REFUNDED"
+      ],
+      "title": "PaymentStatus",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The receipt of a finished session.",
+  "properties": {
+    "charge_point_id": {
+      "pattern": "^CP-[A-Z]{2}-[A-Z]{3}-[0-9]{4}$",
+      "title": "Charge Point Id",
+      "type": "string"
+    },
+    "connector_id": {
+      "maximum": 8,
+      "minimum": 1,
+      "title": "Connector Id",
+      "type": "integer"
+    },
+    "event_id": {
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+      "title": "Event Id",
+      "type": "string"
+    },
+    "event_time": {
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(?:Z|[+-](?:(?:0[0-9]|1[0-7]):[0-5][0-9]|18:00))$",
+      "title": "Event Time",
+      "type": "string"
+    },
+    "event_type": {
+      "const": "PaymentReceipt",
+      "title": "Event Type",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/PaymentReceiptPayload"
+    },
+    "produced_at": {
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(?:Z|[+-](?:(?:0[0-9]|1[0-7]):[0-5][0-9]|18:00))$",
+      "title": "Produced At",
+      "type": "string"
+    },
+    "schema_version": {
+      "pattern": "^1\\.[0-9]+$",
+      "title": "Schema Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "event_id",
+    "event_type",
+    "schema_version",
+    "event_time",
+    "produced_at",
+    "charge_point_id",
+    "connector_id",
+    "payload"
+  ],
+  "title": "PaymentReceipt",
+  "type": "object"
+}

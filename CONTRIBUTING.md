@@ -22,7 +22,9 @@ make ci                      # lo mismo que el CI: lint, tipos, tests, auditorí
    `feat(streaming): dedup por event_id con watermark`.
 4. Antes de empujar, `make ci` en local: en un repositorio privado cada ejecución del CI consume minutos de pago.
    Si el cambio toca `src/`, `deploy/` o `compose*.yaml`, ejecuta también `make test-integration` (necesita
-   Docker): las PR no lanzan los tests de integración.
+   Docker): las PR no lanzan los tests de integración. Si cambias un modelo de `streamhouse.contracts` o actualizas
+   Pydantic, ejecuta `make schemas` y haz commit de `schemas/`: el test de deriva de `make ci` compara esos ficheros con
+   los modelos (una PR de Dependabot que suba Pydantic se pone en rojo por eso hasta que se regeneren).
 5. PR contra `main` con la plantilla completa. Se fusiona con squash cuando el CI está en verde y la revisión está
    aprobada; el título de la PR pasa a ser el mensaje del commit en `main`.
 6. Cada decisión con alternativas reales queda en un ADR en `docs/adr/`, y cada cambio visible en `CHANGELOG.md`

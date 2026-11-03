@@ -1,0 +1,4 @@
+# Fin de línea LF en todo el repositorio: el test de deriva de los esquemas compara bytes y los
+# scripts corren en contenedores Linux. Sin esto, un checkout en Windows con core.autocrlf=true
+# convertiría schemas/*.json y scripts/*.sh a CRLF.
+* text=auto eol=lf

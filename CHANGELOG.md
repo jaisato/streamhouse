@@ -8,6 +8,35 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
+- Contratos de eventos (`streamhouse.contracts`), modelos y serde: los enums de OCPP 1.6 y un modelo Pydantic v2
+  inmutable por cada uno de los seis eventos (sobre común con `event_id` UUIDv7, `schema_version` de mayor 1, fechas con
+  zona horaria normalizadas a UTC y `payload` tipado, con las reglas de conector y de importes), más `encode_event` y
+  `decode_event`. Los enteros caben en un `BIGINT`; la energía, los importes y el IVA son decimales de dígitos acotados
+  que viajan como texto (`"19.44"`) y no se aceptan como números JSON, que pasarían antes por un `float`; y los textos
+  libres (`firmware_version`, `tariff_id` e `info`) tienen longitud mínima y máxima. `decode_event` no convierte tipos
+  (`"7"` no vale como entero) y solo admite las fechas (RFC 3339 con zona de hasta ±18:00, el límite de Spark) y los
+  UUID (8-4-4-4-12 con guiones) en su forma canónica, la misma que publica el esquema. Ante un mensaje que no cumple el
+  contrato lanza `ContractError` con un motivo tipificado y un detalle que nombra los campos sin repetir nunca los
+  valores recibidos.
+- Contratos de eventos, topics, claves y cabeceras: el registro de topics (`TOPICS`, `DLQ_TOPIC` y `ALL_TOPICS`, con
+  particiones y retención), `topic_for`, `key_for` (clave de partición: el punto de carga, o la sesión en
+  `PaymentReceipt`) y `build_headers` (`schema_version`, `event_type`, `content_type`, `producer_id` y `trace_id` si se
+  da, todas con valores en bytes UTF-8). Kafka solo ordena dentro de una partición de un topic, y la clave decide cuál.
+- Contratos de eventos, esquemas, DDL y tests de propiedades: el contrato se publica para quien no use Python.
+  `schemas/<Evento>.v1.json` es el esquema JSON (Draft 2020-12) de cada uno de los seis eventos y describe el cable, no
+  lo que Pydantic admitiría en Python: los decimales son texto canónico, los enteros llevan sus límites de 64 bits, los
+  textos libres sus longitudes y las fechas exigen zona horaria; las fechas y los UUID llevan además un `pattern`, el
+  mismo que lee el decodificador, porque la mayoría de los validadores no comprueban `format`. Se generan desde los
+  modelos con `make schemas` (`streamhouse contracts export-schemas --out schemas`) y un test los compara byte a byte
+  con lo que producen, para que no se desvíen. `wire_ddl` da el DDL de Spark con el que `from_json` lee cada evento
+  (UUID, fechas, decimales y enumeraciones como `STRING`, enteros como `BIGINT`, medidas como `DOUBLE` y `payload` como
+  `STRUCT`); se comprobó con PySpark 4.1.4. Los tests de propiedades (Hypothesis) exigen que cualquier evento válido
+  haga el viaje de ida y vuelta y valide contra su esquema, que ningún mensaje, por aleatorio o corrupto que sea, haga
+  saltar algo que no sea `ContractError`, y que el decodificador no lea ninguna grafía de una fecha o un UUID que el
+  esquema rechace; `jsonschema` entra como dependencia de desarrollo. Los campos, el versionado (un menor solo añade y
+  se tolera; un valor nuevo de una enumeración, un tipo de evento o un rango más ancho exigen otro mayor, y otro mayor,
+  también `01.0`, es `UNSUPPORTED_SCHEMA_VERSION`), los topics, la DLQ y el orden, que solo se garantiza dentro de una
+  partición, están en [docs/contracts.md](docs/contracts.md).
 - Prueba de concepto de compatibilidad S3 (`make s3-compat`, `scripts/poc/s3_compat_check.py`): contra el almacén de
   `.env`, Spark 4.1.4 en modo local crea por S3A (hadoop-aws 3.4.2) una tabla Delta 4.4.1 particionada, sin deletion
   vectors, column mapping ni checkpoints v2, y hace 12 appends, lo que fuerza un checkpoint en la versión 10; DuckDB

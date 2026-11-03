@@ -1,0 +1,153 @@
+{
+  "$comment": "Generated from streamhouse.contracts by `make schemas`; do not edit by hand.",
+  "$defs": {
+    "MeterValuesPayload": {
+      "description": "One reading of a connector: cumulative energy, instantaneous power, voltage and current.",
+      "properties": {
+        "current_a": {
+          "maximum": 600,
+          "minimum": 0,
+          "title": "Current A",
+          "type": "number"
+        },
+        "driver_pseudo_id": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Driver Pseudo Id"
+        },
+        "meter_wh": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "title": "Meter Wh",
+          "type": "integer"
+        },
+        "power_w": {
+          "maximum": 400000,
+          "minimum": 0,
+          "title": "Power W",
+          "type": "number"
+        },
+        "session_id": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Session Id"
+        },
+        "soc_pct": {
+          "anyOf": [
+            {
+              "maximum": 100,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Soc Pct"
+        },
+        "temperature_c": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Temperature C"
+        },
+        "voltage_v": {
+          "maximum": 1000,
+          "minimum": 0,
+          "title": "Voltage V",
+          "type": "number"
+        }
+      },
+      "required": [
+        "meter_wh",
+        "power_w",
+        "voltage_v",
+        "current_a"
+      ],
+      "title": "MeterValuesPayload",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Periodic reading of one connector.",
+  "properties": {
+    "charge_point_id": {
+      "pattern": "^CP-[A-Z]{2}-[A-Z]{3}-[0-9]{4}$",
+      "title": "Charge Point Id",
+      "type": "string"
+    },
+    "connector_id": {
+      "maximum": 8,
+      "minimum": 1,
+      "title": "Connector Id",
+      "type": "integer"
+    },
+    "event_id": {
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+      "title": "Event Id",
+      "type": "string"
+    },
+    "event_time": {
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(?:Z|[+-](?:(?:0[0-9]|1[0-7]):[0-5][0-9]|18:00))$",
+      "title": "Event Time",
+      "type": "string"
+    },
+    "event_type": {
+      "const": "MeterValues",
+      "title": "Event Type",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/MeterValuesPayload"
+    },
+    "produced_at": {
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(?:Z|[+-](?:(?:0[0-9]|1[0-7]):[0-5][0-9]|18:00))$",
+      "title": "Produced At",
+      "type": "string"
+    },
+    "schema_version": {
+      "pattern": "^1\\.[0-9]+$",
+      "title": "Schema Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "event_id",
+    "event_type",
+    "schema_version",
+    "event_time",
+    "produced_at",
+    "charge_point_id",
+    "connector_id",
+    "payload"
+  ],
+  "title": "MeterValues",
+  "type": "object"
+}

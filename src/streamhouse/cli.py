@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -18,6 +19,7 @@ from streamhouse.config import (
     describe_settings_error,
     get_settings,
 )
+from streamhouse.contracts import export_schemas
 from streamhouse.logging import configure_logging
 
 app = typer.Typer(
@@ -32,6 +34,8 @@ ops_app = typer.Typer(
     help="Check that the platform is up and wired correctly.", no_args_is_help=True
 )
 app.add_typer(ops_app, name="ops")
+contracts_app = typer.Typer(help="Work with the event contracts.", no_args_is_help=True)
+app.add_typer(contracts_app, name="contracts")
 
 
 def _print_version(value: bool) -> None:
@@ -99,3 +103,14 @@ def ops_smoke() -> None:
         typer.echo(f"{status:<5}  {result.name:<8}  {result.duration_ms:>6.0f} ms  {result.detail}")
     if not all(result.ok for result in results):
         raise typer.Exit(code=1)
+
+
+@contracts_app.command("export-schemas")
+def contracts_export_schemas(
+    out: Annotated[
+        Path, typer.Option("--out", help="Directory to write the JSON Schema files to.")
+    ] = Path("schemas"),
+) -> None:
+    """Write the JSON Schema of every event type, one file each, from the event models."""
+    for path in export_schemas(out):
+        typer.echo(path)

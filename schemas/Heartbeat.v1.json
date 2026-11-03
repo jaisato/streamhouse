@@ -1,0 +1,98 @@
+{
+  "$comment": "Generated from streamhouse.contracts by `make schemas`; do not edit by hand.",
+  "$defs": {
+    "HeartbeatPayload": {
+      "description": "Liveness data of a charge point.",
+      "properties": {
+        "firmware_version": {
+          "maxLength": 50,
+          "minLength": 1,
+          "title": "Firmware Version",
+          "type": "string"
+        },
+        "signal_dbm": {
+          "anyOf": [
+            {
+              "maximum": 0,
+              "minimum": -120,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Signal Dbm"
+        },
+        "uptime_s": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "title": "Uptime S",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "firmware_version",
+        "uptime_s"
+      ],
+      "title": "HeartbeatPayload",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Liveness signal of a charge point, which belongs to no connector.",
+  "properties": {
+    "charge_point_id": {
+      "pattern": "^CP-[A-Z]{2}-[A-Z]{3}-[0-9]{4}$",
+      "title": "Charge Point Id",
+      "type": "string"
+    },
+    "connector_id": {
+      "default": null,
+      "title": "Connector Id",
+      "type": "null"
+    },
+    "event_id": {
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+      "title": "Event Id",
+      "type": "string"
+    },
+    "event_time": {
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(?:Z|[+-](?:(?:0[0-9]|1[0-7]):[0-5][0-9]|18:00))$",
+      "title": "Event Time",
+      "type": "string"
+    },
+    "event_type": {
+      "const": "Heartbeat",
+      "title": "Event Type",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/HeartbeatPayload"
+    },
+    "produced_at": {
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(?:Z|[+-](?:(?:0[0-9]|1[0-7]):[0-5][0-9]|18:00))$",
+      "title": "Produced At",
+      "type": "string"
+    },
+    "schema_version": {
+      "pattern": "^1\\.[0-9]+$",
+      "title": "Schema Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "event_id",
+    "event_type",
+    "schema_version",
+    "event_time",
+    "produced_at",
+    "charge_point_id",
+    "payload"
+  ],
+  "title": "Heartbeat",
+  "type": "object"
+}

@@ -1,0 +1,120 @@
+{
+  "$comment": "Generated from streamhouse.contracts by `make schemas`; do not edit by hand.",
+  "$defs": {
+    "IdTagType": {
+      "description": "How the driver identified at the charge point.",
+      "enum": [
+        "RFID",
+        "APP",
+        "PLUG_AND_CHARGE"
+      ],
+      "title": "IdTagType",
+      "type": "string"
+    },
+    "SessionStartedPayload": {
+      "description": "A driver started charging; ``pepper_version`` tells which secret pseudonymised the driver.",
+      "properties": {
+        "driver_pseudo_id": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Driver Pseudo Id",
+          "type": "string"
+        },
+        "id_tag_type": {
+          "$ref": "#/$defs/IdTagType"
+        },
+        "meter_start_wh": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "title": "Meter Start Wh",
+          "type": "integer"
+        },
+        "pepper_version": {
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "title": "Pepper Version",
+          "type": "integer"
+        },
+        "session_id": {
+          "format": "uuid",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+          "title": "Session Id",
+          "type": "string"
+        },
+        "tariff_id": {
+          "maxLength": 36,
+          "minLength": 1,
+          "title": "Tariff Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "driver_pseudo_id",
+        "pepper_version",
+        "id_tag_type",
+        "meter_start_wh",
+        "tariff_id"
+      ],
+      "title": "SessionStartedPayload",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "A charging session began on a connector.",
+  "properties": {
+    "charge_point_id": {
+      "pattern": "^CP-[A-Z]{2}-[A-Z]{3}-[0-9]{4}$",
+      "title": "Charge Point Id",
+      "type": "string"
+    },
+    "connector_id": {
+      "maximum": 8,
+      "minimum": 1,
+      "title": "Connector Id",
+      "type": "integer"
+    },
+    "event_id": {
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+      "title": "Event Id",
+      "type": "string"
+    },
+    "event_time": {
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(?:Z|[+-](?:(?:0[0-9]|1[0-7]):[0-5][0-9]|18:00))$",
+      "title": "Event Time",
+      "type": "string"
+    },
+    "event_type": {
+      "const": "SessionStarted",
+      "title": "Event Type",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/SessionStartedPayload"
+    },
+    "produced_at": {
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(?:Z|[+-](?:(?:0[0-9]|1[0-7]):[0-5][0-9]|18:00))$",
+      "title": "Produced At",
+      "type": "string"
+    },
+    "schema_version": {
+      "pattern": "^1\\.[0-9]+$",
+      "title": "Schema Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "event_id",
+    "event_type",
+    "schema_version",
+    "event_time",
+    "produced_at",
+    "charge_point_id",
+    "connector_id",
+    "payload"
+  ],
+  "title": "SessionStarted",
+  "type": "object"
+}

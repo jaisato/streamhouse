@@ -36,6 +36,7 @@ Puertos, perfiles, credenciales y solución de problemas de la plataforma local:
 
 - [Especificación de diseño](docs/design/2026-11-02-streamhouse-design.md): arquitectura, decisiones, fases y riesgos.
 - [Plataforma local](docs/local-dev.md): requisitos, comandos, puertos y solución de problemas.
+- [Contratos de eventos](docs/contracts.md): campos, versionado, topics, esquemas JSON y DDL de Spark.
 - [Decisiones de arquitectura (ADR)](docs/adr/README.md).
 - [Cómo contribuir](CONTRIBUTING.md) y [política de seguridad](SECURITY.md).
 - [Changelog](CHANGELOG.md).
