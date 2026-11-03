@@ -3,9 +3,11 @@
 The strategies build only valid events, inside the bounds the contract fixes: decimals as canonical
 text within their digits, integers within 64 bits, datetimes with an offset and identifiers that
 match their patterns. Hypothesis then looks for what the hand-picked cases of the other test files
-missed, on two sides. A valid event must round-trip and validate against its JSON Schema. And no
+missed, on three sides. A valid event must round-trip and validate against its JSON Schema. No
 message, whether random, corrupted or well-formed with a hostile value, may do anything but decode
-or be refused with a ``ContractError``.
+or be refused with a ``ContractError``. And a date or a UUID is judged as the contract says: the
+decoder reads no spelling that the schema rejects, and a date in the shape of the wire as pydantic
+does.
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ from __future__ import annotations
 import json
 import string
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -22,6 +24,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from jsonschema import Draft202012Validator
+from pydantic import AwareDatetime, TypeAdapter, ValidationError
 
 from streamhouse.contracts import (
     EVENT_MODELS,
@@ -52,12 +55,12 @@ from streamhouse.contracts import (
     encode_event,
     wire_json_schema,
 )
-from streamhouse.contracts.events import INT64_MAX, MAX_CONNECTORS
-from tests.unit.contracts.factories import set_path
+from streamhouse.contracts.events import INT64_MAX, MAX_CONNECTORS, UtcDatetime
+from tests.unit.contracts.factories import meter_values, set_path, wire
 
 #: Enough examples to find what a table of cases misses, few enough to keep ``make ci`` quick. The
 #: deadline is off because a loaded CI machine would turn a slow example into a flaky failure.
-FUZZ = settings(max_examples=250, deadline=None)
+FUZZ = settings(max_examples=250, deadline=None, print_blob=True)
 
 # --- building blocks -------------------------------------------------------------------------
 
@@ -247,6 +250,11 @@ def test_there_is_a_strategy_for_every_event_type() -> None:
     assert set(EVENT_STRATEGIES) == set(EventType)
 
 
+def test_a_failure_prints_the_code_that_reproduces_it() -> None:
+    """A failure seen only in the log of the CI can be replayed with ``@reproduce_failure``."""
+    assert FUZZ.print_blob is True
+
+
 # --- valid events ----------------------------------------------------------------------------
 
 
@@ -375,3 +383,113 @@ def test_a_valid_event_with_one_hostile_value_never_raises_other_than_contract_e
     set_path(document, paths[index % len(paths)], value)
 
     assert_decodes_or_is_a_contract_error(json.dumps(document))
+
+
+# --- the text of dates and ids ---------------------------------------------------------------
+
+
+def _two_digits(low: int, high: int) -> st.SearchStrategy[int]:
+    """A field of two digits that is in its range three times in four and anywhere otherwise."""
+    in_range = st.integers(min_value=low, max_value=high)
+    return in_range | in_range | in_range | st.integers(min_value=0, max_value=99)
+
+
+@st.composite
+def _date_time_texts(draw: st.DrawFn) -> str:
+    """Text in the shape of the wire, with values that may not exist (month 13, +02:60)."""
+    year = draw(st.integers(min_value=0, max_value=9999))
+    month, day = draw(_two_digits(1, 12)), draw(_two_digits(1, 28))
+    hour, minute, second = (
+        draw(_two_digits(0, 23)),
+        draw(_two_digits(0, 59)),
+        draw(_two_digits(0, 59)),
+    )
+    digits = draw(st.text(string.digits, max_size=12))
+    # An offset has minutes beyond 59 half of the time: it is where Python and pydantic differ.
+    minutes = st.integers(min_value=0, max_value=59) | st.integers(min_value=60, max_value=99)
+    offset = draw(
+        st.just("Z")
+        | st.builds("{}{:02d}:{:02d}".format, st.sampled_from("+-"), _two_digits(0, 23), minutes)
+    )
+    fraction = f".{digits}" if digits else ""
+    return (
+        f"{year:04d}-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:{second:02d}{fraction}{offset}"
+    )
+
+
+#: What the model read before the gate: pydantic's own parser, which is lax and handles every
+#: shape of the wire. The gate may narrow the shapes but, inside them, it must read the same.
+_PYDANTIC_DATETIME = TypeAdapter(AwareDatetime)
+_GATED_DATETIME = TypeAdapter(UtcDatetime)
+
+
+def _utc_as_pydantic_reads_it(text: str) -> datetime | None:
+    try:
+        return _PYDANTIC_DATETIME.validate_python(text).astimezone(UTC)
+    except (ValidationError, OverflowError):  # not an instant, or one that UTC cannot hold
+        return None
+
+
+@FUZZ
+@given(text=_date_time_texts())
+def test_the_date_gate_reads_in_the_shape_of_the_wire_what_pydantic_reads(text: str) -> None:
+    """``datetime.fromisoformat`` is not pydantic's parser: it reads the offset +02:60 as +03:00."""
+    try:
+        read: datetime | None = _GATED_DATETIME.validate_python(text)
+    except ValidationError:
+        read = None
+
+    assert read == _utc_as_pydantic_reads_it(text)
+
+
+_SPELLING_CHARACTERS = list("0123456789abcdefABCDEF-:.,+TtZz _{}")
+_RESPELLINGS = st.lists(
+    st.tuples(
+        st.sampled_from(("replace", "insert", "delete")),
+        st.integers(min_value=0, max_value=64),
+        st.sampled_from(_SPELLING_CHARACTERS),
+    ),
+    min_size=1,
+    max_size=3,
+)
+
+
+def respell(text: str, edits: Sequence[tuple[str, int, str]]) -> str:
+    """Apply character edits (replace, insert, delete) at positions taken modulo the length."""
+    characters = list(text)
+    for kind, position, character in edits:
+        if kind == "insert":
+            characters.insert(position % (len(characters) + 1), character)
+        elif characters:  # nothing left to replace or delete in an empty text
+            index = position % len(characters)
+            if kind == "replace":
+                characters[index] = character
+            else:
+                del characters[index]
+    return "".join(characters)
+
+
+@pytest.mark.parametrize(
+    ("path", "seed"),
+    [
+        pytest.param(("event_time",), "2026-11-03T10:15:30.250000Z", id="date-time"),
+        pytest.param(("produced_at",), "2026-11-03T12:15:30+02:00", id="date-time-with-offset"),
+        pytest.param(("event_id",), "0198a1f2-7b3c-7d4e-8a5f-1c2d3e4f5a6b", id="uuid"),
+        pytest.param(
+            ("payload", "session_id"), "0198A1F2-7B3C-7D4E-8A5F-1C2D3E4F5A6B", id="upper-case-uuid"
+        ),
+    ],
+)
+@FUZZ
+@given(edits=_RESPELLINGS)
+def test_the_decoder_reads_no_spelling_of_a_date_or_uuid_that_the_schema_rejects(
+    path: tuple[str, ...], seed: str, edits: Sequence[tuple[str, int, str]]
+) -> None:
+    """A message that gets by the decoder also validates against the schema that is published."""
+    document = wire(meter_values())
+    set_path(document, path, respell(seed, edits))
+
+    if isinstance(decode_or_refusal(json.dumps(document)), ContractError):
+        return  # refused: the schema may accept it, as it cannot tell that month 13 does not exist
+
+    assert VALIDATORS[EventType.MeterValues].is_valid(document), document

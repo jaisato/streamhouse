@@ -26,6 +26,7 @@ from streamhouse.contracts import (
 from tests.unit.contracts.factories import (
     ALL_EVENTS,
     EVENT_TIME,
+    SESSION_ID,
     case,
     drop_path,
     dumps,
@@ -332,6 +333,84 @@ def test_decode_datetime_outside_the_utc_range_is_a_field_error(value: str) -> N
 
     assert error.reason is REASONS.VALIDATION_FAILED
     assert error.detail.startswith("event_time: ")
+
+
+@pytest.mark.parametrize(
+    ("path", "text"),
+    [
+        pytest.param(("event_time",), "1700000000", id="epoch-seconds"),
+        pytest.param(("event_time",), "2026-11-03 10:15:30Z", id="space-instead-of-T"),
+        pytest.param(("event_time",), "2026-11-03t10:15:30z", id="lowercase-t-and-z"),
+        pytest.param(("produced_at",), "2026-11-03T10:15Z", id="no-seconds"),
+        pytest.param(("payload", "started_at"), "2026-11-03T09:33:30+0200", id="offset-no-colon"),
+        pytest.param(("event_time",), "2026-11-03T10:15:30,250Z", id="comma-fraction"),
+        pytest.param(("event_id",), "0198a1f27b3c7d4e8a5f1c2d3e4f5a6b", id="uuid-no-hyphens"),
+        pytest.param(("payload", "session_id"), f"urn:uuid:{SESSION_ID}", id="uuid-urn"),
+        pytest.param(("payload", "session_id"), f"{{{SESSION_ID}}}", id="uuid-braces"),
+    ],
+)
+def test_decode_rejects_a_date_or_uuid_that_is_not_in_the_canonical_form(
+    path: tuple[str, ...], text: str
+) -> None:
+    """Pydantic reads these spellings, and the JSON Schema rejects them."""
+    document = wire(session_ended())
+    set_path(document, path, text)
+
+    error = contract_error(dumps(document))
+
+    assert error.reason is REASONS.VALIDATION_FAILED
+    assert error.detail.startswith(".".join(path) + ": ")
+    assert text not in error.detail
+
+
+def test_decode_says_which_spelling_a_date_and_a_uuid_must_have() -> None:
+    """A producer in another language reads this in the dead-letter queue."""
+    document = wire(meter_values())
+    document["event_time"] = "yesterday"
+    document["event_id"] = "tomorrow"
+
+    error = contract_error(dumps(document))
+
+    assert sorted(error.detail.split("; ")) == [
+        "event_id: Input should be a UUID in the hyphenated 8-4-4-4-12 form",
+        "event_time: Input should be an RFC 3339 date-time with seconds and an offset, "
+        "such as '2026-11-03T10:15:30Z'",
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "2026-13-45T25:61:61Z",
+        "2026-11-03T23:59:60Z",
+        "2026-02-30T10:15:30Z",
+        "2026-11-03T10:15:30+02:60",
+    ],
+)
+def test_decode_never_quotes_a_date_with_the_right_shape_and_an_impossible_value(text: str) -> None:
+    """The ``ValueError`` of ``fromisoformat`` names the text, so it must neither leak nor chain."""
+    document = wire(meter_values())
+    document["event_time"] = text
+
+    error = contract_error(dumps(document))
+
+    assert error.reason is REASONS.VALIDATION_FAILED
+    assert error.detail.startswith("event_time: ")
+    assert text not in error.detail
+    assert text not in str(error)
+    assert text not in repr(error)
+    assert error.__cause__ is None
+    assert error.__context__ is None
+
+
+def test_decode_keeps_the_microseconds_of_a_fraction_and_drops_the_rest() -> None:
+    """The reader truncates to microseconds, like Spark, instead of rejecting a longer fraction."""
+    document = wire(meter_values())
+    document["event_time"] = "2026-11-03T10:15:30.123456789Z"
+
+    decoded = decode_event(dumps(document))
+
+    assert decoded.event_time == datetime(2026, 11, 3, 10, 15, 30, 123_456, tzinfo=UTC)
 
 
 # --- decoding: JSON types are not coerced ----------------------------------------------------

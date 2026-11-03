@@ -22,7 +22,13 @@ from typing import Any
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaMode, JsonSchemaValue
 from pydantic_core import CoreSchema, core_schema
 
-from streamhouse.contracts.events import EVENT_MODELS, SCHEMA_MAJOR, BaseEvent
+from streamhouse.contracts.events import (
+    EVENT_MODELS,
+    SCHEMA_MAJOR,
+    WIRE_DATETIME_REGEX,
+    WIRE_UUID_REGEX,
+    BaseEvent,
+)
 
 # ``format`` is only an annotation for most validators, so each string that has one also carries the
 # ``pattern`` that every validator enforces. The patterns spell out ``[0-9]`` and the hexadecimal
@@ -31,13 +37,13 @@ from streamhouse.contracts.events import EVENT_MODELS, SCHEMA_MAJOR, BaseEvent
 
 #: A decimal travels as plain text: digits with an optional fraction, no sign, exponent or spaces.
 _DECIMAL_PATTERN = r"^[0-9]+(\.[0-9]+)?$"
-_HEX = "[0-9a-fA-F]"
-_UUID_PATTERN = f"^{_HEX}{{8}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{4}}-{_HEX}{{12}}$"
-#: RFC 3339 date-time. The offset is required: a time without one is ambiguous, and the models
-#: reject it. The ranges of the fields (month 13, hour 24) are left to ``format`` and the decoder.
-_DATETIME_PATTERN = (
-    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
-)
+#: The patterns of a UUID and of a date-time are the expressions that the decoder reads, and nothing
+#: else (they live in ``events``, which this module imports), so a producer that follows the schema
+#: is never refused for the spelling of one. A date-time needs an offset because a time without one
+#: is ambiguous. That the month exists or the hour is below 24 is left to ``format`` and to the
+#: decoder.
+_UUID_PATTERN = f"^{WIRE_UUID_REGEX}$"
+_DATETIME_PATTERN = f"^{WIRE_DATETIME_REGEX}$"
 
 #: A reader of a schema file should know that it is not the place to change the contract.
 _GENERATED = "Generated from streamhouse.contracts by `make schemas`; do not edit by hand."

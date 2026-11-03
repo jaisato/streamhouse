@@ -132,9 +132,16 @@ El decodificador no convierte tipos: un texto no es un entero, un número no es 
 - **Los enteros caben en un `BIGINT`**: ninguno pasa de 2^63 − 1 (y cada campo tiene además el mínimo y el máximo de las
   tablas). Se escriben sin parte decimal ni exponente (`5`, no `5.0` ni `5e0`) y nunca como texto o booleano. Un campo
   `float` sí acepta un entero (`7360`).
-- **Las fechas llevan siempre zona horaria**: `2026-11-03T10:15:30.250Z` o `2026-11-03T12:15:30+02:00`. Una fecha sin
-  zona es ambigua y se rechaza. `encode_event` las escribe en UTC con `Z` y `decode_event` las normaliza a UTC.
-- **Los UUID** se escriben con guiones, en minúsculas o mayúsculas.
+- **Las fechas tienen una sola forma**, la de RFC 3339: `2026-11-03T10:15:30.250Z` o `2026-11-03T12:15:30+02:00`, con la
+  `T` y la `Z` en mayúsculas, segundos obligatorios, fracción opcional y una zona horaria obligatoria, que es `Z` o
+  `±hh:mm`. Una fecha sin zona es ambigua y se rechaza, y también cualquier otra grafía que un analizador sí leería:
+  los segundos desde la época (`1700000000`), un espacio en lugar de la `T`, sin segundos (`2026-11-03T10:15Z`),
+  `+0200` o una coma para la fracción. El esquema las rechaza (y Spark lee algunas, como la época o una fecha sin
+  segundos, como `NULL`), así que el decodificador las rechaza también. La fracción puede tener los dígitos que se
+  quiera, pero el lector conserva los microsegundos y trunca el resto, igual que Spark. `encode_event` las escribe en
+  UTC con `Z` y `decode_event` las normaliza a UTC.
+- **Los UUID** tienen una sola forma: 8-4-4-4-12 dígitos hexadecimales con guiones, en mayúsculas o minúsculas. Sin
+  guiones, entre llaves o con el prefijo `urn:uuid:` no se aceptan.
 
 ## Topics, claves y cabeceras
 
@@ -228,10 +235,9 @@ la versión de Pydantic.
 - El límite de 64 bits en un validador que lee los números como `double` (JavaScript, por ejemplo): para él 2^63 y
   2^63 − 1 son el mismo número.
 
-El decodificador es además algo más tolerante que el esquema con la forma de los UUID y las fechas (acepta un UUID sin
-guiones o `2026-11-03 10:15Z`). Los productores deben ceñirse al esquema, que es el contrato. Y un detalle del validador
-`jsonschema` de Python: lee `$` también antes de un salto de línea final, así que `"19.44\n"` pasa el patrón de un
-decimal y el decodificador lo rechaza.
+Un detalle del validador `jsonschema` de Python, que vale para cualquier `pattern` (decimales, fechas, UUID, puntos de
+carga, seudónimos y versiones): lee `$` también antes de un salto de línea final, así que `"19.44\n"` pasa el patrón
+de un decimal, y un UUID seguido de `\n` el de un UUID, mientras que el decodificador los rechaza.
 
 ## DDL de Spark
 

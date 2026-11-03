@@ -19,10 +19,6 @@ from streamhouse.contracts.events import EVENT_MODELS, SCHEMA_MAJOR, Event
 #: Built once and reused: a ``TypeAdapter`` compiles the validator and serializer of the union.
 _EVENT_ADAPTER: TypeAdapter[Event] = TypeAdapter(Event)
 
-#: pydantic messages that quote the input, with the text to report instead (the UUID parser names
-#: the first character it could not read).
-_INPUT_FREE_MESSAGES = {"uuid_parsing": "Input should be a valid UUID"}
-
 
 class ContractErrorReason(StrEnum):
     """Why a message was rejected; kept with the quarantined message and counted in metrics."""
@@ -70,7 +66,11 @@ def decode_event(raw: bytes | str) -> Event:
        or a date, and ``5.0`` is not an integer (an integer is a valid float). The one string that
        stands for a number is a decimal (energy, prices, VAT), which must be plain text such as
        ``"19.44"``; a JSON number is rejected there because it goes through a float first and would
-       lose its scale and digits. ``detail`` lists the path and the problem of every failing field.
+       lose its scale and digits. A date and a UUID are text in one spelling each, the one that the
+       JSON Schema publishes (``2026-11-03T10:15:30Z`` and 8-4-4-4-12 with hyphens); the epoch in
+       seconds, a date with a space or without seconds, a UUID without hyphens and the like are
+       refused: the schema rejects them, and Spark reads some as ``NULL``. ``detail`` lists the
+       path and the problem of every failing field.
     """
     document = _parse_object(raw)
     _check_schema_major(document)
@@ -125,5 +125,5 @@ def _describe(error: ValidationError) -> str:
         # The first element of every location is the tag of the union member (the event type),
         # which says nothing the caller does not know; an error of the event itself has no more.
         path = ".".join(str(part) for part in item["loc"][1:]) or "event"
-        problems.append(f"{path}: {_INPUT_FREE_MESSAGES.get(item['type'], item['msg'])}")
+        problems.append(f"{path}: {item['msg']}")
     return "; ".join(problems)

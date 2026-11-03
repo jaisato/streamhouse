@@ -29,11 +29,12 @@ from streamhouse.contracts import (
     export_schemas,
     wire_json_schema,
 )
-from streamhouse.contracts.events import INT64_MAX
+from streamhouse.contracts.events import INT64_MAX, WIRE_DATETIME_REGEX, WIRE_UUID_REGEX
 from tests.unit.contracts.factories import (
     ALL_EVENTS,
     BUILDERS,
     DRIVER_PSEUDO_ID,
+    EVENT_ID,
     case,
     drop_path,
     dumps,
@@ -611,6 +612,18 @@ DATETIME_TEXTS = [
     ("2026-11-03T10:15:30.Z", False),
     ("", False),
     ("now", False),
+    # The other spellings of an instant that a parser may read: the wire has one.
+    ("1700000000", False),  # seconds since the epoch
+    ("2026-11-03 10:15:30Z", False),  # a space instead of the T
+    ("2026-11-03t10:15:30Z", False),
+    ("2026-11-03T10:15:30z", False),
+    ("2026-11-03T10:15Z", False),  # no seconds
+    ("2026-11-03T10:15:30+0200", False),  # no colon in the offset
+    ("2026-11-03T10:15:30+02", False),  # no minutes in the offset
+    ("2026-11-03T10:15:30+02:00:00", False),  # seconds in the offset
+    ("2026-11-03T10:15:30,250Z", False),  # a comma for the point
+    ("20261103T101530Z", False),  # the basic format of ISO 8601
+    (f"202{ARABIC_INDIC_ONE}-11-03T10:15:30Z", False),  # not an ASCII digit
 ]
 
 
@@ -641,6 +654,14 @@ def test_datetime_text_is_judged_alike_by_schema_and_decoder(
         ("0198a1f2-7b3c-7d4e-8a5f-1c2d3e4f5a6g", False),
         ("not-a-uuid", False),
         ("", False),
+        # The other spellings that a UUID parser may read: the wire has one.
+        ("0198a1f27b3c7d4e8a5f1c2d3e4f5a6b", False),  # no hyphens
+        ("0198a1f2-7b3c7d4e-8a5f-1c2d3e4f5a6b", False),  # hyphens in the wrong places
+        ("urn:uuid:0198a1f2-7b3c-7d4e-8a5f-1c2d3e4f5a6b", False),
+        ("{0198a1f2-7b3c-7d4e-8a5f-1c2d3e4f5a6b}", False),
+        (" 0198a1f2-7b3c-7d4e-8a5f-1c2d3e4f5a6b", False),
+        ("0198a1f2-7b3c-7d4e-8a5f-1c2d3e4f5a6b ", False),
+        (f"{ARABIC_INDIC_ONE}198a1f2-7b3c-7d4e-8a5f-1c2d3e4f5a6b", False),  # not an ASCII digit
     ],
 )
 def test_uuid_text_is_judged_alike_by_schema_and_decoder(
@@ -719,9 +740,29 @@ def test_a_decoded_offset_is_the_same_instant_in_utc() -> None:
         case(payment_receipt, "payload.vat_rate", "0.00001", "five-places"),
         # ``5.0`` is an integer for JSON Schema, and a float for the decoder.
         case(meter_values, "payload.meter_wh", 5.0, "integer-written-as-float"),
-        # ``format`` is not asserted by default: only the decoder checks that the date exists.
+        # ``format`` is not asserted by default: only the decoder checks that the instant exists.
         case(meter_values, "event_time", "2026-13-03T10:15:30Z", "month-13"),
         case(meter_values, "event_time", "2026-11-03T24:00:00Z", "hour-24"),
+        case(meter_values, "event_time", "2026-02-30T10:15:30Z", "february-30"),
+        case(meter_values, "event_time", "2026-11-03T23:59:60Z", "leap-second"),
+        case(meter_values, "event_time", "2026-11-03T10:15:30+24:00", "offset-of-24-hours"),
+        # Python reads +02:60 as +03:00, but it is not an offset in RFC 3339 and Spark rejects it.
+        case(meter_values, "event_time", "2026-11-03T10:15:30+02:60", "offset-minutes-60"),
+        case(meter_values, "event_time", "0001-01-01T00:00:00+02:00", "before-year-1-in-utc"),
+        case(meter_values, "event_time", "9999-12-31T23:59:59-02:00", "after-year-9999-in-utc"),
+        # Python's ``jsonschema`` reads ``$`` also before a final newline, so every ``pattern`` of
+        # the schemas lets one through; the decoder does not.
+        case(payment_receipt, "payload.price_total", "19.44\n", "decimal-final-newline"),
+        case(meter_values, "event_time", "2026-11-03T10:15:30Z\n", "date-time-final-newline"),
+        case(meter_values, "event_id", f"{EVENT_ID}\n", "uuid-final-newline"),
+        case(meter_values, "charge_point_id", "CP-ES-MAD-0001\n", "charge-point-final-newline"),
+        case(meter_values, "schema_version", "1.0\n", "version-final-newline"),
+        case(
+            session_started,
+            "payload.driver_pseudo_id",
+            f"{DRIVER_PSEUDO_ID}\n",
+            "pseudonym-final-newline",
+        ),
     ],
 )
 def test_rules_the_schema_cannot_express_are_enforced_by_the_decoder(
@@ -738,23 +779,85 @@ def test_rules_the_schema_cannot_express_are_enforced_by_the_decoder(
         decode_event(dumps(document))
 
 
-@pytest.mark.parametrize(
-    ("path", "value"),
-    [
-        (("event_id",), "0198a1f27b3c7d4e8a5f1c2d3e4f5a6b"),
-        (("event_time",), "2026-11-03 10:15:30Z"),
-        (("event_time",), "2026-11-03T10:15Z"),
-    ],
-    ids=["uuid-without-hyphens", "space-instead-of-T", "no-seconds"],
-)
-def test_the_decoder_is_more_tolerant_than_the_schema_about_the_form_of_uuids_and_dates(
-    validators: Mapping[EventType, Draft202012Validator], path: tuple[str, ...], value: str
-) -> None:
-    document = wire(meter_values())
-    set_path(document, path, value)
+def _formatted_fields() -> list[Any]:
+    """Each date-time and UUID field of each event, as the schema describes it.
 
-    assert not validators[EventType.MeterValues].is_valid(document)
-    decode_event(dumps(document))
+    Found in the schema rather than listed by hand, so that a field added later without the gate of
+    the decoder is tested like the others. Each item is ``(build, path, format, pattern)``.
+    """
+    fields = []
+    for build in BUILDERS.values():
+        schema = wire_json_schema(type(build()))
+        for prefix, properties in (
+            ((), schema["properties"]),
+            (("payload",), payload_schema(schema)["properties"]),
+        ):
+            for name, node in properties.items():
+                node = without_null(node) if "anyOf" in node else node
+                if node.get("format") in ("date-time", "uuid"):
+                    fields.append((build, (*prefix, name), node["format"], node["pattern"]))
+    return fields
+
+
+FORMATTED_FIELDS = [
+    pytest.param(build, path, kind, id=f"{build.__name__}.{'.'.join(path)}")
+    for build, path, kind, _ in _formatted_fields()
+]
+
+#: Spellings that a parser may read as a date or a UUID and that the contract does not allow.
+NON_CANONICAL_TEXTS = {
+    "date-time": [
+        ("1700000000", "epoch-seconds"),
+        ("2026-11-03 10:15:30Z", "space-instead-of-T"),
+        ("2026-11-03t10:15:30Z", "lowercase-t"),
+        ("2026-11-03T10:15:30z", "lowercase-z"),
+        ("2026-11-03T10:15Z", "no-seconds"),
+        ("2026-11-03T10:15:30+0200", "offset-without-colon"),
+        ("2026-11-03T10:15:30,250Z", "comma-fraction"),
+        ("2026-11-03T10:15:30", "no-offset"),
+        ("20261103T101530Z", "basic-format"),
+    ],
+    "uuid": [
+        ("0198a1f27b3c7d4e8a5f1c2d3e4f5a6b", "no-hyphens"),
+        ("urn:uuid:0198a1f2-7b3c-7d4e-8a5f-1c2d3e4f5a6b", "urn"),
+        ("{0198a1f2-7b3c-7d4e-8a5f-1c2d3e4f5a6b}", "braces"),
+        ("0198a1f2-7b3c7d4e-8a5f-1c2d3e4f5a6b", "hyphens-in-the-wrong-places"),
+    ],
+}
+
+
+def test_the_date_time_and_uuid_fields_are_all_found() -> None:
+    kinds = [kind for _, _, kind, _ in _formatted_fields()]
+
+    # event_time and produced_at of the six events and started_at; event_id of the six events,
+    # session_id of four, and receipt_id.
+    assert kinds.count("date-time") == 2 * len(BUILDERS) + 1
+    assert kinds.count("uuid") == len(BUILDERS) + 4 + 1
+
+
+def test_the_published_patterns_are_the_expressions_that_the_decoder_reads() -> None:
+    """One definition, in ``events``: the schema anchors it, so the two cannot drift apart."""
+    expected = {"date-time": f"^{WIRE_DATETIME_REGEX}$", "uuid": f"^{WIRE_UUID_REGEX}$"}
+
+    for build, path, kind, pattern in _formatted_fields():
+        assert pattern == expected[kind], f"{build.__name__}.{'.'.join(path)}"
+
+
+@pytest.mark.parametrize(("build", "path", "kind"), FORMATTED_FIELDS)
+def test_every_date_time_and_uuid_field_rejects_other_spellings_in_schema_and_decoder(
+    validators: Mapping[EventType, Draft202012Validator],
+    build: Any,
+    path: tuple[str, ...],
+    kind: str,
+) -> None:
+    """The decoder reads the one spelling that the schema allows, in every field that has one."""
+    for text, label in NON_CANONICAL_TEXTS[kind]:
+        document = wire(build())
+        set_path(document, path, text)
+
+        assert not validators[build().event_type].is_valid(document), f"the schema accepts {label}"
+        with pytest.raises(ContractError):
+            decode_event(dumps(document))
 
 
 # --- the generator refuses what it cannot describe -------------------------------------------

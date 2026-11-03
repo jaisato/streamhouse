@@ -7,11 +7,13 @@ Schema and the Spark DDL are derived from them.
 Every model is immutable and ignores fields it does not know, so a later *minor* schema version
 (which only adds optional fields) is still read by this code. Integers are bounded to 64 bits
 (the next layer stores them as ``BIGINT``), and energy, prices and VAT are decimals with a fixed
-number of digits that travel as plain text such as ``"19.44"``.
+number of digits that travel as plain text such as ``"19.44"``. Dates and UUIDs travel as text in
+one spelling each (see ``WIRE_DATETIME_REGEX`` and ``WIRE_UUID_REGEX``).
 """
 
 from __future__ import annotations
 
+import contextlib
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -64,10 +66,72 @@ def _to_utc(value: datetime) -> datetime:
         ) from None
 
 
+# A UUID and a date-time have one spelling each on the wire. The JSON Schema publishes these
+# expressions, between ``^`` and ``$``, as the ``pattern`` of every such field, and the gates below
+# read nothing else, so the decoder and the schema cannot disagree about what a producer may send.
+# Pydantic's own parsers are laxer (they read the epoch in seconds, a date with a space or without
+# seconds, a UUID without hyphens...): the schema rejects those spellings and Spark reads some of
+# them as ``NULL``.
+
+#: A UUID: 8-4-4-4-12 hexadecimal digits with hyphens, in lower or upper case.
+WIRE_UUID_REGEX = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+#: A date-time of RFC 3339: capital ``T`` and ``Z``, seconds, an optional fraction and an offset
+#: (``Z``, or a sign and ``hh:mm``). It gives the shape only: that the month exists, or that the
+#: hour is below 24, is checked when the text is read.
+WIRE_DATETIME_REGEX = (
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})"
+)
+_WIRE_UUID = re.compile(WIRE_UUID_REGEX)
+_WIRE_DATETIME = re.compile(WIRE_DATETIME_REGEX)
+
+
+def _wire_uuid(value: object) -> object:
+    """Return ``value`` as a ``UUID`` if it is one, or wire text of one; else reject it.
+
+    It runs before pydantic's own validation, which would also read a UUID without hyphens, in
+    braces, as ``urn:uuid:...`` or from 16 bytes. It returns the ``UUID`` and not the text because,
+    under ``validate_json(strict=True)``, the validator that follows sees Python input, and in
+    strict mode that has to be a ``UUID`` already.
+    """
+    if isinstance(value, UUID):
+        return value
+    if isinstance(value, str) and _WIRE_UUID.fullmatch(value):
+        return UUID(value)
+    raise PydanticCustomError(
+        "uuid_format", "Input should be a UUID in the hyphenated 8-4-4-4-12 form"
+    )
+
+
+def _wire_datetime(value: object) -> object:
+    """Return ``value`` as a ``datetime`` if it is one, or wire text of one; else reject it.
+
+    It runs before pydantic's own validation, which would also read the epoch in seconds, a space
+    for the ``T``, no seconds, an offset such as ``+0200`` or a comma for the point. Like
+    :func:`_wire_uuid` it returns the ``datetime`` and not the text. Text in the right shape whose
+    value does not exist (month 13, hour 24, a leap second) is rejected too. A fraction longer than
+    six digits is cut to microseconds, as Spark does.
+    """
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str) and _WIRE_DATETIME.fullmatch(value):
+        # ``fromisoformat`` reads the offset +02:60 as +03:00; pydantic and Spark reject it.
+        offset_minutes = 0 if value.endswith("Z") else int(value[-2:])
+        if offset_minutes < 60:
+            # A value that does not exist (month 13...) raises a ValueError that quotes the text.
+            with contextlib.suppress(ValueError):
+                return datetime.fromisoformat(value)
+    raise PydanticCustomError(
+        "datetime_format",
+        "Input should be an RFC 3339 date-time with seconds and an offset, "
+        "such as '2026-11-03T10:15:30Z'",
+    )
+
+
 # The patterns use ``[0-9]`` rather than ``\d``: pydantic's regex engine (like Python's) lets ``\d``
 # match any Unicode digit, but in JSON Schema it is ASCII-only, so the exported schema would reject
 # ids that the model accepts.
-UtcDatetime = Annotated[AwareDatetime, AfterValidator(_to_utc)]
+UtcDatetime = Annotated[AwareDatetime, BeforeValidator(_wire_datetime), AfterValidator(_to_utc)]
+WireUuid = Annotated[UUID, BeforeValidator(_wire_uuid)]
 SchemaVersion = Annotated[str, Field(pattern=rf"^{SCHEMA_MAJOR}\.[0-9]+$")]
 ChargePointId = Annotated[str, Field(pattern=r"^CP-[A-Z]{2}-[A-Z]{3}-[0-9]{4}$")]
 #: The HMAC-SHA256 pseudonym of a driver: 64 lowercase hexadecimal digits.
@@ -96,9 +160,7 @@ def _canonical_decimal(value: object) -> Decimal:
         return value
     if isinstance(value, str) and _CANONICAL_DECIMAL.fullmatch(value):
         return Decimal(value)
-    raise PydanticCustomError(
-        "decimal_format", "Input should be a Decimal or a decimal string such as '19.44'"
-    )
+    raise PydanticCustomError("decimal_format", "Input should be a decimal string such as '19.44'")
 
 
 def _plain_text(value: Decimal) -> str:
@@ -113,16 +175,18 @@ _DECIMAL_TEXT = (
     BeforeValidator(_canonical_decimal),
     PlainSerializer(_plain_text, return_type=str, when_used="json"),
 )
-#: Money in euro cents, up to 9 999 999 999.99.
+#: Money in euros with cent precision, up to 9 999 999 999.99.
 Euros = Annotated[Decimal, Field(ge=0, max_digits=12, decimal_places=2), *_DECIMAL_TEXT]
 #: Energy in kWh: a counter in Wh divided by 1000 is exact to 3 places.
 EnergyKwh = Annotated[Decimal, Field(ge=0, max_digits=12, decimal_places=3), *_DECIMAL_TEXT]
 #: A fraction from 0 to 1 with up to 4 places, such as the 0.21 of the Spanish VAT.
 VatRate = Annotated[Decimal, Field(ge=0, le=1, max_digits=5, decimal_places=4), *_DECIMAL_TEXT]
 
-#: Context for adding two amounts. Both have at most 12 digits, so 28 make the sum exact. Every
-#: attribute is spelled out: ``Context()`` fills the omitted ones from the process-wide
-#: ``decimal.DefaultContext``, and this check must not depend on what other code did to it.
+#: Context for adding two amounts. Each has at most 12 digits, not counting trailing zeros, so the
+#: sum has at most 13 and 28 hold it: rounding to 28 only drops trailing zeros, which do not change
+#: a value, so the sum is exact. Every attribute is spelled out: ``Context()`` fills the omitted
+#: ones from the process-wide ``decimal.DefaultContext``, and this check must not depend on what
+#: other code did to it.
 _SUM_CONTEXT = Context(
     prec=28,
     rounding=ROUND_HALF_EVEN,
@@ -149,7 +213,7 @@ class BasePayload(BaseModel):
 class MeterValuesPayload(BasePayload):
     """One reading of a connector: cumulative energy, instantaneous power, voltage and current."""
 
-    session_id: UUID | None = None
+    session_id: WireUuid | None = None
     driver_pseudo_id: PseudoId | None = None
     meter_wh: NonNegativeInt64
     power_w: Annotated[float, Field(ge=0, le=400_000)]
@@ -178,7 +242,7 @@ class HeartbeatPayload(BasePayload):
 class SessionStartedPayload(BasePayload):
     """A driver started charging; ``pepper_version`` tells which secret pseudonymised the driver."""
 
-    session_id: UUID
+    session_id: WireUuid
     driver_pseudo_id: PseudoId
     pepper_version: PositiveInt64
     id_tag_type: IdTagType
@@ -189,7 +253,7 @@ class SessionStartedPayload(BasePayload):
 class SessionEndedPayload(BasePayload):
     """A charging session ended; ``started_at`` is when it began."""
 
-    session_id: UUID
+    session_id: WireUuid
     driver_pseudo_id: PseudoId
     meter_stop_wh: NonNegativeInt64
     stop_reason: StopReason
@@ -202,8 +266,8 @@ class PaymentReceiptPayload(BasePayload):
     ``price_total`` is exactly ``price_energy`` plus ``price_time``.
     """
 
-    receipt_id: UUID
-    session_id: UUID
+    receipt_id: WireUuid
+    session_id: WireUuid
     driver_pseudo_id: PseudoId
     energy_kwh: EnergyKwh
     tariff_id: str
@@ -236,7 +300,7 @@ class BaseEvent(BaseModel):
 
     model_config = _MODEL_CONFIG
 
-    event_id: UUID
+    event_id: WireUuid
     event_type: EventType
     schema_version: SchemaVersion
     event_time: UtcDatetime

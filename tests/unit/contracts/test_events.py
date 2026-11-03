@@ -8,7 +8,7 @@ import functools
 import time
 import uuid
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Literal, get_args
@@ -182,11 +182,17 @@ DATETIME_FIELDS = [
 
 @pytest.mark.parametrize(("build", "path"), DATETIME_FIELDS)
 @pytest.mark.parametrize(
-    "naive",
-    ["2026-11-03T10:15:30", datetime(2026, 11, 3, 10, 15, 30)],
-    ids=["iso-string", "datetime-object"],
+    ("naive", "error_type"),
+    [
+        # Text without an offset is not in the form of the wire at all...
+        pytest.param("2026-11-03T10:15:30", "datetime_format", id="iso-string"),
+        # ...while a datetime object has the right type and only lacks the time zone.
+        pytest.param(datetime(2026, 11, 3, 10, 15, 30), "timezone_aware", id="datetime-object"),
+    ],
 )
-def test_naive_datetime_rejected(build: Any, path: FieldPath, naive: object) -> None:
+def test_naive_datetime_rejected(
+    build: Any, path: FieldPath, naive: object, error_type: str
+) -> None:
     event = build()
     document = wire(event)
     set_path(document, path, naive)
@@ -196,7 +202,7 @@ def test_naive_datetime_rejected(build: Any, path: FieldPath, naive: object) -> 
 
     [error] = excinfo.value.errors()
     assert tuple(error["loc"]) == path
-    assert error["type"] == "timezone_aware"
+    assert error["type"] == error_type
 
 
 UTC_INSTANT = datetime(2026, 11, 3, 10, 15, 30, tzinfo=UTC)
@@ -236,6 +242,226 @@ def test_datetime_outside_the_utc_range_rejected(value: str) -> None:
     document["event_time"] = value
 
     assert failing_locations(MeterValues, document) == [("event_time",)]
+
+
+# The text of a date-time has one form on the wire, the one the JSON Schema publishes as a
+# ``pattern``: ``T`` and ``Z`` in capitals, seconds, an optional fraction and an offset (``Z`` or
+# ``+hh:mm``). Pydantic's own parser would also read the epoch, a space, no seconds or ``+0200``;
+# the schema rejects them, and Spark turns some of them into ``NULL``.
+
+DATETIME_MESSAGE = (
+    "Input should be an RFC 3339 date-time with seconds and an offset, "
+    "such as '2026-11-03T10:15:30Z'"
+)
+
+CANONICAL_DATETIMES = [
+    pytest.param("2026-11-03T10:15:30Z", UTC_INSTANT, id="zulu"),
+    pytest.param("2026-11-03T10:15:30+00:00", UTC_INSTANT, id="plus-zero-offset"),
+    pytest.param("2026-11-03T10:15:30-00:00", UTC_INSTANT, id="minus-zero-offset"),
+    pytest.param("2026-11-03T12:15:30+02:00", UTC_INSTANT, id="plus-02:00"),
+    pytest.param("2026-11-03T13:14:30+02:59", UTC_INSTANT, id="plus-02:59"),
+    pytest.param(
+        "2026-11-03T10:15:30+23:59", UTC_INSTANT - timedelta(hours=23, minutes=59), id="max"
+    ),
+    pytest.param(
+        "2026-11-03T10:15:30-23:59", UTC_INSTANT + timedelta(hours=23, minutes=59), id="min"
+    ),
+    pytest.param("2026-11-03T10:15:30.1Z", UTC_INSTANT.replace(microsecond=100_000), id="1-digit"),
+    pytest.param(
+        "2026-11-03T10:15:30.250000Z", UTC_INSTANT.replace(microsecond=250_000), id="6-digits"
+    ),
+    # The reader keeps microseconds and drops the rest, as Spark does: it never rounds up.
+    pytest.param(
+        "2026-11-03T10:15:30.123456789Z", UTC_INSTANT.replace(microsecond=123_456), id="9-digits"
+    ),
+    pytest.param(
+        "2026-11-03T10:15:30.9999999Z", UTC_INSTANT.replace(microsecond=999_999), id="7-nines"
+    ),
+    pytest.param("2026-11-03T10:15:30.0000009Z", UTC_INSTANT, id="below-a-microsecond"),
+]
+
+NON_CANONICAL_DATETIMES = [
+    pytest.param("1700000000", id="epoch-seconds"),
+    pytest.param("2026-11-03 10:15:30Z", id="space-instead-of-T"),
+    pytest.param("2026-11-03t10:15:30Z", id="lowercase-t"),
+    pytest.param("2026-11-03T10:15:30z", id="lowercase-z"),
+    pytest.param("2026-11-03T10:15Z", id="no-seconds"),
+    pytest.param("2026-11-03T10:15:30+0200", id="offset-without-colon"),
+    pytest.param("2026-11-03T10:15:30+02", id="offset-without-minutes"),
+    pytest.param("2026-11-03T10:15:30+02:00:00", id="offset-with-seconds"),
+    pytest.param("2026-11-03T10:15:30,250Z", id="comma-fraction"),
+    pytest.param("2026-11-03T10:15:30.Z", id="point-without-digits"),
+    pytest.param("20261103T101530Z", id="basic-format"),
+    pytest.param("2026-11-03", id="date-only"),
+    pytest.param("", id="empty"),
+    pytest.param(" 2026-11-03T10:15:30Z", id="leading-space"),
+    pytest.param("2026-11-03T10:15:30Z ", id="trailing-space"),
+    pytest.param("2026-11-03T10:15:30Z\n", id="trailing-newline"),
+    pytest.param(f"2026-11-03T10:15:{ARABIC_INDIC_DIGITS[:2]}Z", id="non-ascii-digits"),
+    # The right shape with a value that does not exist.
+    pytest.param("0000-01-01T00:00:00Z", id="year-0"),
+    pytest.param("2026-13-03T10:15:30Z", id="month-13"),
+    pytest.param("2026-02-30T10:15:30Z", id="february-30"),
+    pytest.param("2026-11-03T24:00:00Z", id="hour-24"),
+    pytest.param("2026-11-03T10:60:00Z", id="minute-60"),
+    pytest.param("2026-11-03T23:59:60Z", id="leap-second"),
+    pytest.param("2026-11-03T10:15:30+24:00", id="offset-of-24-hours"),
+    # Python reads +02:60 as +03:00; it is not an offset in RFC 3339 and Spark rejects it.
+    pytest.param("2026-11-03T10:15:30+02:60", id="offset-minutes-60"),
+    pytest.param("2026-11-03T10:15:30-02:99", id="offset-minutes-99"),
+]
+
+
+@pytest.mark.parametrize("name", ["event_time", "produced_at"])
+@pytest.mark.parametrize(("text", "instant"), CANONICAL_DATETIMES)
+def test_datetime_text_in_the_canonical_form_is_read(
+    name: str, text: str, instant: datetime
+) -> None:
+    document = wire(meter_values())
+    document[name] = text
+
+    parsed = getattr(MeterValues.model_validate(document), name)
+
+    assert parsed == instant
+    assert parsed.tzinfo is UTC
+
+
+@pytest.mark.parametrize(("build", "path"), DATETIME_FIELDS)
+@pytest.mark.parametrize("text", NON_CANONICAL_DATETIMES)
+def test_datetime_text_in_another_form_is_rejected(build: Any, path: FieldPath, text: str) -> None:
+    event = build()
+    document = wire(event)
+    set_path(document, path, text)
+
+    with pytest.raises(ValidationError) as excinfo:
+        type(event).model_validate(document)
+
+    [error] = excinfo.value.errors()
+    assert tuple(error["loc"]) == path
+    assert error["type"] == "datetime_format"
+    # One fixed text for every input, so that it cannot quote the message it rejects, and no
+    # wrapped exception either: the one that ``fromisoformat`` raises names the text.
+    assert error["msg"] == DATETIME_MESSAGE
+    assert "ctx" not in error
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        1_700_000_000,
+        1_700_000_000.5,
+        True,
+        None,
+        b"2026-11-03T10:15:30Z",
+        date(2026, 11, 3),
+        [],
+        {},
+    ],
+    ids=["int", "float", "bool", "null", "bytes", "date", "list", "dict"],
+)
+def test_datetime_of_another_type_is_rejected(value: object) -> None:
+    document = wire(meter_values())
+    document["event_time"] = value
+
+    with pytest.raises(ValidationError) as excinfo:
+        MeterValues.model_validate(document)
+
+    [error] = excinfo.value.errors()
+    assert (tuple(error["loc"]), error["type"]) == (("event_time",), "datetime_format")
+
+
+# The text of a UUID has one form on the wire as well: 8-4-4-4-12 hexadecimal digits with hyphens.
+# The UUID class would also read it without hyphens, in braces, as ``urn:uuid:...`` or as 16 bytes.
+
+UUID_MESSAGE = "Input should be a UUID in the hyphenated 8-4-4-4-12 form"
+UUID_TEXT = "0198a1f2-7b3c-7d4e-8a5f-1c2d3e4f5a6b"
+
+UUID_FIELDS = [
+    pytest.param(build, path, id=f"{build.__name__}.{'.'.join(path)}")
+    for build, path in [
+        (meter_values, ("event_id",)),
+        (meter_values, ("payload", "session_id")),
+        (session_started, ("payload", "session_id")),
+        (session_ended, ("payload", "session_id")),
+        (payment_receipt, ("payload", "session_id")),
+        (payment_receipt, ("payload", "receipt_id")),
+    ]
+]
+
+NON_CANONICAL_UUIDS = [
+    pytest.param("0198a1f27b3c7d4e8a5f1c2d3e4f5a6b", id="no-hyphens"),
+    pytest.param("0198a1f2-7b3c7d4e-8a5f-1c2d3e4f5a6b", id="hyphens-in-the-wrong-places"),
+    pytest.param(f"urn:uuid:{UUID_TEXT}", id="urn"),
+    pytest.param(f"{{{UUID_TEXT}}}", id="braces"),
+    pytest.param(f" {UUID_TEXT}", id="leading-space"),
+    pytest.param(f"{UUID_TEXT} ", id="trailing-space"),
+    pytest.param(f"{UUID_TEXT}\n", id="trailing-newline"),
+    pytest.param("0198a1f2-7b3c-7d4e-8a5f-1c2d3e4f5a6g", id="not-hexadecimal"),
+    pytest.param(f"{chr(0x661)}198a1f2-7b3c-7d4e-8a5f-1c2d3e4f5a6b", id="non-ascii-digit"),
+    pytest.param("not-a-uuid", id="word"),
+    pytest.param("", id="empty"),
+]
+
+
+@pytest.mark.parametrize(("build", "path"), UUID_FIELDS)
+@pytest.mark.parametrize(
+    "text",
+    [UUID_TEXT, UUID_TEXT.upper(), "00000000-0000-0000-0000-000000000000"],
+    ids=["lower", "upper", "nil"],
+)
+def test_uuid_text_in_the_canonical_form_is_read(build: Any, path: FieldPath, text: str) -> None:
+    event = build()
+    document = wire(event)
+    set_path(document, path, text)
+
+    parsed = functools.reduce(getattr, path, type(event).model_validate(document))
+
+    assert parsed == uuid.UUID(text)
+    assert type(parsed) is uuid.UUID
+
+
+@pytest.mark.parametrize(("build", "path"), UUID_FIELDS)
+@pytest.mark.parametrize("text", NON_CANONICAL_UUIDS)
+def test_uuid_text_in_another_form_is_rejected(build: Any, path: FieldPath, text: str) -> None:
+    event = build()
+    document = wire(event)
+    set_path(document, path, text)
+
+    with pytest.raises(ValidationError) as excinfo:
+        type(event).model_validate(document)
+
+    [error] = excinfo.value.errors()
+    assert (tuple(error["loc"]), error["type"], error["msg"]) == (path, "uuid_format", UUID_MESSAGE)
+    assert "ctx" not in error
+
+
+@pytest.mark.parametrize(
+    "value",
+    [uuid.UUID(UUID_TEXT).bytes, uuid.UUID(UUID_TEXT).int, 1.5, True, [], {}],
+    ids=["16-bytes", "int", "float", "bool", "list", "dict"],
+)
+def test_uuid_of_another_type_is_rejected(value: object) -> None:
+    document = wire(meter_values())
+    document["event_id"] = value
+
+    with pytest.raises(ValidationError) as excinfo:
+        MeterValues.model_validate(document)
+
+    [error] = excinfo.value.errors()
+    assert (tuple(error["loc"]), error["type"]) == (("event_id",), "uuid_format")
+
+
+def test_python_code_builds_events_from_uuid_and_datetime_objects() -> None:
+    """The gates are about text: the objects that Python code has at hand need no spelling."""
+    event_id = uuid.UUID(int=7)
+    moment = datetime(2026, 11, 3, 12, 15, 30, tzinfo=timezone(timedelta(hours=2)))
+    document = {**wire(meter_values()), "event_id": event_id, "event_time": moment}
+
+    event = MeterValues.model_validate(document)
+
+    assert event.event_id is event_id
+    assert event.event_time == moment
+    assert event.event_time.tzinfo is UTC
 
 
 # --- connector rules -------------------------------------------------------------------------
@@ -632,6 +858,18 @@ def test_decimal_rejects_values_that_are_neither_text_nor_decimal(value: object)
     assert failing_locations(PaymentReceipt, document) == [("payload", "energy_kwh")]
 
 
+def test_decimal_error_describes_the_wire_form_and_not_a_python_type() -> None:
+    """A producer that is not written in Python reads this message in the dead-letter queue."""
+    document = wire(payment_receipt())
+    document["payload"]["energy_kwh"] = 31.25
+
+    with pytest.raises(ValidationError) as excinfo:
+        PaymentReceipt.model_validate(document)
+
+    [error] = excinfo.value.errors()
+    assert error["msg"] == "Input should be a decimal string such as '19.44'"
+
+
 @pytest.mark.parametrize(
     "value",
     [Decimal("31.250"), Decimal("1E+2"), Decimal("0E+2"), Decimal("-0")],
@@ -847,13 +1085,19 @@ def test_validation_errors_do_not_echo_the_input() -> None:
     document = wire(session_started())
     document["payload"]["driver_pseudo_id"] = "not-a-pseudonym"
     document["payload"]["tariff_id"] = 12345
+    document["event_id"] = "not-an-id-7f3a"
+    document["event_time"] = "not-a-time-7f3a"
+    document["produced_at"] = "2026-13-45T25:61:61Z"
 
     with pytest.raises(ValidationError) as excinfo:
         SessionStarted.model_validate(document)
 
-    for rendered in (str(excinfo.value), repr(excinfo.value)):
+    messages = [error["msg"] for error in excinfo.value.errors()]
+    for rendered in (str(excinfo.value), repr(excinfo.value), *messages):
         assert "not-a-pseudonym" not in rendered
         assert "12345" not in rendered
+        assert "7f3a" not in rendered
+        assert "2026-13-45" not in rendered
 
 
 # --- identifiers -----------------------------------------------------------------------------
