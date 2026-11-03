@@ -84,7 +84,8 @@ _CHARGE_POINTS = st.builds(
 )
 _VERSIONS = st.integers(min_value=0, max_value=10**6).map("1.{}".format)
 _COUNTERS = st.integers(min_value=0, max_value=INT64_MAX)
-_TEXTS = st.text(max_size=60)
+_FIRMWARE_VERSIONS = st.text(min_size=1, max_size=50)
+_TARIFF_IDS = st.text(min_size=1, max_size=36)
 _CONNECTORS = st.integers(min_value=1, max_value=MAX_CONNECTORS)
 
 
@@ -154,11 +155,11 @@ _STATUS_PAYLOADS = st.builds(
     StatusNotificationPayload,
     status=st.sampled_from(ChargePointStatus),
     error_code=st.sampled_from(ChargePointErrorCode),
-    info=_optional(st.text(max_size=50)),
+    info=_optional(st.text(min_size=1, max_size=50)),
 )
 _HEARTBEAT_PAYLOADS = st.builds(
     HeartbeatPayload,
-    firmware_version=_TEXTS,
+    firmware_version=_FIRMWARE_VERSIONS,
     uptime_s=_COUNTERS,
     signal_dbm=_optional(st.integers(min_value=-120, max_value=0)),
 )
@@ -169,7 +170,7 @@ _SESSION_STARTED_PAYLOADS = st.builds(
     pepper_version=st.integers(min_value=1, max_value=INT64_MAX),
     id_tag_type=st.sampled_from(IdTagType),
     meter_start_wh=_COUNTERS,
-    tariff_id=_TEXTS,
+    tariff_id=_TARIFF_IDS,
 )
 
 
@@ -199,7 +200,7 @@ def _payment_receipt_events(draw: st.DrawFn) -> PaymentReceipt:
         session_id=_UUIDS,
         driver_pseudo_id=_PSEUDO_IDS,
         energy_kwh=_decimals(12, 3),
-        tariff_id=_TEXTS,
+        tariff_id=_TARIFF_IDS,
         price_energy=st.just(energy_price),
         price_time=st.just(time_price),
         price_total=st.just(total_price),

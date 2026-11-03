@@ -136,6 +136,12 @@ SchemaVersion = Annotated[str, Field(pattern=rf"^{SCHEMA_MAJOR}\.[0-9]+$")]
 ChargePointId = Annotated[str, Field(pattern=r"^CP-[A-Z]{2}-[A-Z]{3}-[0-9]{4}$")]
 #: The HMAC-SHA256 pseudonym of a driver: 64 lowercase hexadecimal digits.
 PseudoId = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+# Free text has its bounds from the start: tightening them later would reject messages that were
+# valid until then.
+#: Free text as long as an OCPP ``CiString50Type``, never empty: an empty text says nothing.
+ShortText = Annotated[str, Field(min_length=1, max_length=50)]
+#: The key that joins ``dim_tariff``: a code such as ``DC_FAST``, at most as long as a UUID in text.
+TariffId = Annotated[str, Field(min_length=1, max_length=36)]
 #: A connector of the charge point, 1 to 8.
 ConnectorId = Annotated[int, Field(ge=1, le=MAX_CONNECTORS)]
 #: Like ``ConnectorId``, plus 0 for the whole charge point.
@@ -228,13 +234,13 @@ class StatusNotificationPayload(BasePayload):
 
     status: ChargePointStatus
     error_code: ChargePointErrorCode
-    info: Annotated[str, Field(max_length=50)] | None = None
+    info: ShortText | None = None
 
 
 class HeartbeatPayload(BasePayload):
     """Liveness data of a charge point."""
 
-    firmware_version: str
+    firmware_version: ShortText
     uptime_s: NonNegativeInt64
     signal_dbm: Annotated[int, Field(ge=-120, le=0)] | None = None
 
@@ -247,7 +253,7 @@ class SessionStartedPayload(BasePayload):
     pepper_version: PositiveInt64
     id_tag_type: IdTagType
     meter_start_wh: NonNegativeInt64
-    tariff_id: str
+    tariff_id: TariffId
 
 
 class SessionEndedPayload(BasePayload):
@@ -270,7 +276,7 @@ class PaymentReceiptPayload(BasePayload):
     session_id: WireUuid
     driver_pseudo_id: PseudoId
     energy_kwh: EnergyKwh
-    tariff_id: str
+    tariff_id: TariffId
     price_energy: Euros
     price_time: Euros
     price_total: Euros

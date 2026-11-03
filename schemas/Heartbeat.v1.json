@@ -5,6 +5,8 @@
       "description": "Liveness data of a charge point.",
       "properties": {
         "firmware_version": {
+          "maxLength": 50,
+          "minLength": 1,
           "title": "Firmware Version",
           "type": "string"
         },

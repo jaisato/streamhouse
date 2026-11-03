@@ -41,6 +41,8 @@
           "type": "string"
         },
         "tariff_id": {
+          "maxLength": 36,
+          "minLength": 1,
           "title": "Tariff Id",
           "type": "string"
         }

@@ -311,6 +311,40 @@ def test_integers_carry_their_bounds(
     assert (prop["type"], prop["minimum"], prop["maximum"]) == ("integer", minimum, maximum)
 
 
+#: Free text: the event type, the name in its payload and the longest text it takes.
+BOUNDED_TEXTS = [
+    pytest.param(EventType.Heartbeat, "firmware_version", 50, id="firmware_version"),
+    pytest.param(EventType.SessionStarted, "tariff_id", 36, id="session-started-tariff_id"),
+    pytest.param(EventType.PaymentReceipt, "tariff_id", 36, id="payment-receipt-tariff_id"),
+    pytest.param(EventType.StatusNotification, "info", 50, id="info"),
+]
+
+
+@pytest.mark.parametrize(("event_type", "name", "longest"), BOUNDED_TEXTS)
+def test_free_text_carries_its_length_bounds(
+    schemas: Mapping[EventType, dict[str, Any]], event_type: EventType, name: str, longest: int
+) -> None:
+    prop = payload_property(schemas[event_type], name)
+    prop = without_null(prop) if "anyOf" in prop else prop
+
+    assert (prop["type"], prop["minLength"], prop["maxLength"]) == ("string", 1, longest)
+
+
+def test_every_free_text_has_a_length_bound(schemas: Mapping[EventType, dict[str, Any]]) -> None:
+    # A string that is not an enumeration, a constant or in a fixed form is free text. A new one
+    # without bounds would be tightened later at the cost of the readers, so it must not pass.
+    free_texts = [
+        node
+        for schema in schemas.values()
+        for node in walk(schema)
+        if node.get("type") == "string" and not {"pattern", "format", "enum", "const"} & set(node)
+    ]
+
+    assert len(free_texts) >= len(BOUNDED_TEXTS)
+    for node in free_texts:
+        assert 1 <= node.get("minLength", 0) <= node.get("maxLength", 0), f"unbounded: {node}"
+
+
 def test_every_integer_fits_a_bigint(schemas: Mapping[EventType, dict[str, Any]]) -> None:
     # A new unbounded ``int`` would make the Spark ``BIGINT`` column lossy: it must not pass.
     integers = [
@@ -523,6 +557,13 @@ INVALID_DOCUMENTS = [
     case(status_notification, "payload.status", "Bogus", "unknown-status"),
     case(status_notification, "payload.error_code", "NoSuchError", "unknown-error-code"),
     case(status_notification, "payload.info", "x" * 51, "too-long"),
+    case(status_notification, "payload.info", "", "empty"),
+    case(heartbeat, "payload.firmware_version", "", "empty"),
+    case(heartbeat, "payload.firmware_version", "x" * 51, "too-long"),
+    case(session_started, "payload.tariff_id", "", "empty"),
+    case(session_started, "payload.tariff_id", "x" * 37, "too-long"),
+    case(payment_receipt, "payload.tariff_id", "", "empty"),
+    case(payment_receipt, "payload.tariff_id", "x" * 37, "too-long"),
     case(session_started, "payload.id_tag_type", "NFC", "unknown-tag-type"),
     case(session_ended, "payload.stop_reason", "Boredom", "unknown-reason"),
     case(payment_receipt, "payload.currency", "USD", "other-currency"),
@@ -547,6 +588,27 @@ def test_invalid_wire_documents_are_rejected_by_schema_and_decoder(
     assert not validators[build().event_type].is_valid(document), "the schema accepts it"
     with pytest.raises(ContractError):
         decode_event(dumps(document))
+
+
+@pytest.mark.parametrize(("event_type", "name", "longest"), BOUNDED_TEXTS)
+def test_free_text_length_is_judged_alike_by_schema_and_decoder(
+    validators: Mapping[EventType, Draft202012Validator],
+    event_type: EventType,
+    name: str,
+    longest: int,
+) -> None:
+    lengths = [(0, False), (1, True), (longest, True), (longest + 1, False)]
+    for length, accepted in lengths:
+        document = wire(BUILDERS[event_type]())
+        set_path(document, ("payload", name), "x" * length)
+
+        assert validators[event_type].is_valid(document) is accepted, length
+        try:
+            decode_event(dumps(document))
+        except ContractError:
+            assert not accepted, length
+        else:
+            assert accepted, length
 
 
 #: Decimal texts and whether the contract accepts them; schema and decoder must say the same.

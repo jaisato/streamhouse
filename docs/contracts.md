@@ -54,13 +54,13 @@ Campos del `payload` de cada uno. Los que no llevan «opcional» son obligatorio
 |---|---|---|
 | `status` | texto | `ChargePointStatus` de OCPP 1.6: 9 valores, de `Available` a `Faulted`. |
 | `error_code` | texto | `ChargePointErrorCode` de OCPP 1.6: 16 valores; `NoError` si no hay fallo. |
-| `info` | texto | Opcional. Hasta 50 caracteres. |
+| `info` | texto | Opcional. De 1 a 50 caracteres. |
 
 **`Heartbeat`**
 
 | Campo | Tipo | Regla |
 |---|---|---|
-| `firmware_version` | texto | |
+| `firmware_version` | texto | De 1 a 50 caracteres (el `CiString50Type` de OCPP). |
 | `uptime_s` | entero | De 0 a 2^63 − 1. |
 | `signal_dbm` | entero | Opcional. De −120 a 0. |
 
@@ -73,7 +73,7 @@ Campos del `payload` de cada uno. Los que no llevan «opcional» son obligatorio
 | `pepper_version` | entero | De 1 a 2^63 − 1: qué versión del secreto *pepper* seudonimizó al conductor. |
 | `id_tag_type` | texto | `RFID`, `APP` o `PLUG_AND_CHARGE`. |
 | `meter_start_wh` | entero | De 0 a 2^63 − 1. |
-| `tariff_id` | texto | |
+| `tariff_id` | texto | De 1 a 36 caracteres: la clave de unión con `dim_tariff`. |
 
 **`SessionEnded`**
 
@@ -93,7 +93,7 @@ Campos del `payload` de cada uno. Los que no llevan «opcional» son obligatorio
 | `session_id` | UUID | |
 | `driver_pseudo_id` | texto | 64 dígitos hexadecimales en minúsculas. |
 | `energy_kwh` | decimal | Hasta 12 dígitos, 3 de ellos decimales. |
-| `tariff_id` | texto | |
+| `tariff_id` | texto | Igual que en `SessionStarted`. |
 | `price_energy` | decimal | En euros: hasta 12 dígitos, 2 de ellos decimales. |
 | `price_time` | decimal | Igual que `price_energy`. |
 | `price_total` | decimal | Igual que `price_energy`, y exactamente `price_energy + price_time`. |
@@ -132,6 +132,9 @@ El decodificador no convierte tipos: un texto no es un entero, un número no es 
 - **Los enteros caben en un `BIGINT`**: ninguno pasa de 2^63 − 1 (y cada campo tiene además el mínimo y el máximo de las
   tablas). Se escriben sin parte decimal ni exponente (`5`, no `5.0` ni `5e0`) y nunca como texto o booleano. Un campo
   `float` sí acepta un entero (`7360`).
+- **Los textos libres tienen una longitud mínima y una máxima**: `firmware_version` e `info` de 1 a 50 caracteres y
+  `tariff_id` de 1 a 36. Se cuentan caracteres y no bytes, igual que hacen `minLength` y `maxLength` en el esquema, y
+  un texto vacío no se acepta (`info` sí puede faltar o valer `null`).
 - **Las fechas tienen una sola forma**, la de RFC 3339: `2026-11-03T10:15:30.250Z` o `2026-11-03T12:15:30+02:00`, con la
   `T` y la `Z` en mayúsculas, segundos obligatorios, fracción opcional y una zona horaria obligatoria, que es `Z` o
   `±hh:mm`. Una fecha sin zona es ambigua y se rechaza, y también cualquier otra grafía que un analizador sí leería:
