@@ -9,6 +9,7 @@ the decoder against each other on the same documents.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterator, Mapping
 from datetime import datetime
 from decimal import Decimal
@@ -17,6 +18,7 @@ from typing import Any
 
 import pytest
 from jsonschema import Draft202012Validator, FormatChecker
+from pydantic import TypeAdapter, ValidationError
 
 from streamhouse.contracts import (
     EVENT_MODELS,
@@ -29,7 +31,13 @@ from streamhouse.contracts import (
     export_schemas,
     wire_json_schema,
 )
-from streamhouse.contracts.events import INT64_MAX, WIRE_DATETIME_REGEX, WIRE_UUID_REGEX
+from streamhouse.contracts.events import (
+    INT64_MAX,
+    WIRE_DATETIME_REGEX,
+    WIRE_DECIMAL_REGEX,
+    WIRE_UUID_REGEX,
+    UtcDatetime,
+)
 from tests.unit.contracts.factories import (
     ALL_EVENTS,
     BUILDERS,
@@ -271,6 +279,8 @@ def test_decimals_are_plain_text_with_their_bounds_in_the_description(
 
     assert prop["type"] == "string"
     assert prop["pattern"] == DECIMAL_PATTERN
+    # One definition, in ``events``, for the decoder and for the schema, like the UUID and the date.
+    assert prop["pattern"] == f"^{WIRE_DECIMAL_REGEX}$"
     assert not {"anyOf", "oneOf", "minimum", "maximum", "format"} & set(prop)
     assert f"at most {digits} digits, {places} of them after the point" in prop["description"]
     assert all(limit in prop["description"] for limit in limits)
@@ -376,7 +386,7 @@ def test_datetimes_are_date_time_strings_with_an_offset(
     assert prop["type"] == "string"
     assert prop["format"] == "date-time"
     # ``format`` is only an annotation for most validators: the pattern is what rejects naive times.
-    assert prop["pattern"].endswith("(Z|[+-][0-9]{2}:[0-9]{2})$")
+    assert prop["pattern"].endswith("(?:Z|[+-](?:(?:0[0-9]|1[0-7]):[0-5][0-9]|18:00))$")
 
 
 @pytest.mark.parametrize(
@@ -664,6 +674,13 @@ DATETIME_TEXTS = [
     ("2026-11-03T12:15:30+02:00", True),
     ("2026-11-03T05:45:30-04:30", True),
     ("2026-11-03T10:15:30-00:00", True),
+    # The offsets go up to 18:00, as in ``java.time`` and Spark (the real ones, -12:00 to +14:00).
+    ("2026-11-03T10:15:30+14:00", True),
+    ("2026-11-03T10:15:30-12:00", True),
+    ("2026-11-03T10:15:30+17:59", True),
+    ("2026-11-03T10:15:30-17:59", True),
+    ("2026-11-03T10:15:30+18:00", True),
+    ("2026-11-03T10:15:30-18:00", True),
     ("2026-11-03T10:15:30", False),
     ("2026-11-03T10:15:30.250", False),
     ("2026-11-03", False),
@@ -686,6 +703,17 @@ DATETIME_TEXTS = [
     ("2026-11-03T10:15:30,250Z", False),  # a comma for the point
     ("20261103T101530Z", False),  # the basic format of ISO 8601
     (f"202{ARABIC_INDIC_ONE}-11-03T10:15:30Z", False),  # not an ASCII digit
+    # An offset beyond 18:00, which Spark reads as NULL, or with 60 minutes or more, which Python
+    # reads as a carry into the hours (+02:60 is +03:00).
+    ("2026-11-03T10:15:30+18:01", False),
+    ("2026-11-03T10:15:30-18:01", False),
+    ("2026-11-03T10:15:30+19:00", False),
+    ("2026-11-03T10:15:30-23:59", False),
+    ("2026-11-03T10:15:30+23:59", False),
+    ("2026-11-03T10:15:30+24:00", False),
+    ("2026-11-03T10:15:30+02:60", False),
+    ("2026-11-03T10:15:30+02:99", False),
+    ("2026-11-03T10:15:30+99:99", False),
 ]
 
 
@@ -703,6 +731,32 @@ def test_datetime_text_is_judged_alike_by_schema_and_decoder(
         assert not accepted
     else:
         assert accepted
+
+
+def test_the_offset_goes_up_to_18_hours_and_no_further(
+    schemas: Mapping[EventType, dict[str, Any]],
+) -> None:
+    """Of all the offsets ``hh:mm``, the schema and the decoder take the ones that Spark takes.
+
+    Spark (``java.time``) reads a date with an offset beyond 18:00 as ``NULL``, and Python reads
+    +02:60 as +03:00. Both must stop at +-18:00 and refuse minutes of 60 or more.
+    """
+    pattern = re.compile(schemas[EventType.MeterValues]["properties"]["event_time"]["pattern"])
+    decoder = TypeAdapter(UtcDatetime)
+
+    for sign in "+-":
+        for hours in range(100):
+            for minutes in range(100):
+                text = f"2026-11-03T10:15:30{sign}{hours:02d}:{minutes:02d}"
+                expected = minutes < 60 and (hours, minutes) <= (18, 0)
+
+                assert bool(pattern.search(text)) is expected, f"the schema, {text}"
+                try:
+                    decoder.validate_python(text)
+                except ValidationError:
+                    assert not expected, f"the decoder, {text}"
+                else:
+                    assert expected, f"the decoder, {text}"
 
 
 @pytest.mark.parametrize(
@@ -807,9 +861,6 @@ def test_a_decoded_offset_is_the_same_instant_in_utc() -> None:
         case(meter_values, "event_time", "2026-11-03T24:00:00Z", "hour-24"),
         case(meter_values, "event_time", "2026-02-30T10:15:30Z", "february-30"),
         case(meter_values, "event_time", "2026-11-03T23:59:60Z", "leap-second"),
-        case(meter_values, "event_time", "2026-11-03T10:15:30+24:00", "offset-of-24-hours"),
-        # Python reads +02:60 as +03:00, but it is not an offset in RFC 3339 and Spark rejects it.
-        case(meter_values, "event_time", "2026-11-03T10:15:30+02:60", "offset-minutes-60"),
         case(meter_values, "event_time", "0001-01-01T00:00:00+02:00", "before-year-1-in-utc"),
         case(meter_values, "event_time", "9999-12-31T23:59:59-02:00", "after-year-9999-in-utc"),
         # Python's ``jsonschema`` reads ``$`` also before a final newline, so every ``pattern`` of

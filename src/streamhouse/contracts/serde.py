@@ -67,10 +67,10 @@ def decode_event(raw: bytes | str) -> Event:
        stands for a number is a decimal (energy, prices, VAT), which must be plain text such as
        ``"19.44"``; a JSON number is rejected there because it goes through a float first and would
        lose its scale and digits. A date and a UUID are text in one spelling each, the one that the
-       JSON Schema publishes (``2026-11-03T10:15:30Z`` and 8-4-4-4-12 with hyphens); the epoch in
-       seconds, a date with a space or without seconds, a UUID without hyphens and the like are
-       refused: the schema rejects them, and Spark reads some as ``NULL``. ``detail`` lists the
-       path and the problem of every failing field.
+       JSON Schema publishes (``2026-11-03T10:15:30Z``, with an offset of 18 hours at most, and
+       8-4-4-4-12 with hyphens); the epoch in seconds, a date with a space or without seconds, a
+       UUID without hyphens and the like are refused: the schema rejects them, and Spark reads some
+       as ``NULL``. ``detail`` lists the path and the problem of every failing field.
     """
     document = _parse_object(raw)
     _check_schema_major(document)

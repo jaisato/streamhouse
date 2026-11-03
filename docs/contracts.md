@@ -142,12 +142,15 @@ El decodificador no convierte tipos: un texto no es un entero, un número no es 
   un texto vacío no se acepta (`info` sí puede faltar o valer `null`).
 - **Las fechas tienen una sola forma**, la de RFC 3339: `2026-11-03T10:15:30.250Z` o `2026-11-03T12:15:30+02:00`, con la
   `T` y la `Z` en mayúsculas, segundos obligatorios, fracción opcional y una zona horaria obligatoria, que es `Z` o
-  `±hh:mm`. Una fecha sin zona es ambigua y se rechaza, y también cualquier otra grafía que un analizador sí leería:
-  los segundos desde la época (`1700000000`), un espacio en lugar de la `T`, sin segundos (`2026-11-03T10:15Z`),
-  `+0200` o una coma para la fracción. El esquema las rechaza (y Spark lee algunas, como la época o una fecha sin
-  segundos, como `NULL`), así que el decodificador las rechaza también. La fracción puede tener los dígitos que se
-  quiera, pero el lector conserva los microsegundos y trunca el resto, igual que Spark. `encode_event` las escribe en
-  UTC con `Z` y `decode_event` las normaliza a UTC.
+  `±hh:mm` hasta `±18:00`: el límite de `java.time` y de Spark, que lee como `NULL` un offset mayor (los reales van
+  de −12:00 a +14:00). Una fecha sin zona es ambigua y se rechaza, y también cualquier otra grafía que un analizador sí
+  leería: los segundos desde la época (`1700000000`), un espacio en lugar de la `T`, sin segundos
+  (`2026-11-03T10:15Z`), `+0200`, una coma para la fracción, un offset de más de 18 horas (`+23:59`) o de 60 minutos
+  o más (`+02:60`, que Python leería como `+03:00`). El esquema las rechaza (y Spark lee algunas, como la época, una
+  fecha sin segundos o un offset de más de 18 horas, como `NULL`), así que el decodificador las rechaza también. La
+  fracción puede tener los dígitos que se quiera, pero el lector conserva los microsegundos y trunca el resto, igual que
+  Spark. `encode_event` las escribe en UTC con `Z` y `decode_event` las normaliza a UTC; un objeto `datetime` de Python
+  puede llevar cualquier offset, porque se convierte a UTC al construir el evento.
 - **Los UUID** tienen una sola forma: 8-4-4-4-12 dígitos hexadecimales con guiones, en mayúsculas o minúsculas. Sin
   guiones, entre llaves o con el prefijo `urn:uuid:` no se aceptan.
 
@@ -239,9 +242,9 @@ la versión de Pydantic.
 - `price_total` es exactamente `price_energy + price_time`, y `started_at` no es posterior a `event_time`.
 - Cuántos dígitos tiene un decimal: el esquema da la sintaxis y su `description` los límites.
 - Que la fecha exista, si el validador no comprueba `format`: el mes 13, la hora 24 y el segundo intercalar `23:59:60`
-  tienen la forma de una fecha y el patrón los acepta. Tampoco dice que el offset sea válido (uno de 24 horas o más, o
-  con 60 minutos o más como `+02:60`, pasa el patrón) ni que el instante exista en UTC: `0001-01-01T00:00:00+02:00` cae
-  antes del año 1 al convertirlo. El decodificador rechaza todo eso.
+  tienen la forma de una fecha y el patrón los acepta. Tampoco dice que el instante exista en UTC:
+  `0001-01-01T00:00:00+02:00` cae antes del año 1 al convertirlo. El decodificador rechaza todo eso. (El offset sí lo
+  acota el patrón, hasta `±18:00` y con minutos por debajo de 60.)
 - Que un entero no se escriba como `5.0`: para JSON Schema `5.0` es un entero.
 - El límite de 64 bits en un validador que lee los números como `double` (JavaScript, por ejemplo): para él 2^63 y
   2^63 − 1 son el mismo número.
@@ -249,8 +252,7 @@ la versión de Pydantic.
 **Spark tampoco las comprueba.** `from_json` con el DDL solo comprueba tipos: un campo que no encaja da `NULL`, y
 ninguna de las reglas de arriba se aplica. La cuarentena de Silver debe, por tanto, aplicar las reglas del decodificador
 (la suma del recibo, `started_at`, los dígitos de los decimales y que las fechas existan) además de convertir los
-tipos. Y `try_to_timestamp` de Spark 4.1.4 devuelve `NULL` para un offset de más de ±18:00, que el patrón y el
-decodificador aceptan hasta ±23:59.
+tipos.
 
 No hay ninguna regla `produced_at ≥ event_time`, a propósito: los relojes de los puntos de carga se desvían, y esos
 desfases son válidos por contrato.

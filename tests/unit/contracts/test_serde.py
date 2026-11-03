@@ -344,6 +344,8 @@ def test_decode_datetime_outside_the_utc_range_is_a_field_error(value: str) -> N
         pytest.param(("produced_at",), "2026-11-03T10:15Z", id="no-seconds"),
         pytest.param(("payload", "started_at"), "2026-11-03T09:33:30+0200", id="offset-no-colon"),
         pytest.param(("event_time",), "2026-11-03T10:15:30,250Z", id="comma-fraction"),
+        pytest.param(("event_time",), "2026-11-03T10:15:30+19:00", id="offset-beyond-18-hours"),
+        pytest.param(("produced_at",), "2026-11-03T10:15:30+02:60", id="offset-minutes-60"),
         pytest.param(("event_id",), "0198a1f27b3c7d4e8a5f1c2d3e4f5a6b", id="uuid-no-hyphens"),
         pytest.param(("payload", "session_id"), f"urn:uuid:{SESSION_ID}", id="uuid-urn"),
         pytest.param(("payload", "session_id"), f"{{{SESSION_ID}}}", id="uuid-braces"),
@@ -384,7 +386,7 @@ def test_decode_says_which_spelling_a_date_and_a_uuid_must_have() -> None:
         "2026-13-45T25:61:61Z",
         "2026-11-03T23:59:60Z",
         "2026-02-30T10:15:30Z",
-        "2026-11-03T10:15:30+02:60",
+        "2026-04-31T10:15:30Z",
     ],
 )
 def test_decode_never_quotes_a_date_with_the_right_shape_and_an_impossible_value(text: str) -> None:
@@ -720,6 +722,7 @@ HOSTILE_VALUES = {
     ],
     "datetime": [
         *["0001-01-01T00:00:00+23:59", "9999-12-31T23:59:59-23:59", "0000-01-01T00:00:00Z"],
+        *["0001-01-01T00:00:00+18:00", "9999-12-31T23:59:59-18:00"],
         *["2026-13-45T25:61:61Z", "2026-11-03T10:15:30+25:00", "20261103T101530Z", "2026-11-03"],
         *["2026-11-03T10:15:30.123456789Z", "", 0, -1, 10**400, None, [], {}],
     ],

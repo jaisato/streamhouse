@@ -13,6 +13,7 @@ does.
 from __future__ import annotations
 
 import json
+import re
 import string
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta, timezone
@@ -55,7 +56,7 @@ from streamhouse.contracts import (
     encode_event,
     wire_json_schema,
 )
-from streamhouse.contracts.events import INT64_MAX, MAX_CONNECTORS, UtcDatetime
+from streamhouse.contracts.events import INT64_MAX, MAX_CONNECTORS, WIRE_DATETIME_REGEX, UtcDatetime
 from tests.unit.contracts.factories import meter_values, set_path, wire
 
 #: Enough examples to find what a table of cases misses, few enough to keep ``make ci`` quick. The
@@ -397,7 +398,7 @@ def _two_digits(low: int, high: int) -> st.SearchStrategy[int]:
 
 @st.composite
 def _date_time_texts(draw: st.DrawFn) -> str:
-    """Text in the shape of the wire, with values that may not exist (month 13, +02:60)."""
+    """Text in or near the shape of the wire, with values that may not exist (month 13...)."""
     year = draw(st.integers(min_value=0, max_value=9999))
     month, day = draw(_two_digits(1, 12)), draw(_two_digits(1, 28))
     hour, minute, second = (
@@ -406,11 +407,14 @@ def _date_time_texts(draw: st.DrawFn) -> str:
         draw(_two_digits(0, 59)),
     )
     digits = draw(st.text(string.digits, max_size=12))
-    # An offset has minutes beyond 59 half of the time: it is where Python and pydantic differ.
+    # An offset is mostly inside the limit of the wire (18:00), and often beyond it or with minutes
+    # of 60 or more: that is where Python and pydantic read what the wire does not allow.
+    hours = _two_digits(0, 17) | st.just(18) | st.integers(min_value=0, max_value=99)
     minutes = st.integers(min_value=0, max_value=59) | st.integers(min_value=60, max_value=99)
     offset = draw(
         st.just("Z")
-        | st.builds("{}{:02d}:{:02d}".format, st.sampled_from("+-"), _two_digits(0, 23), minutes)
+        | st.builds("{}{:02d}:{:02d}".format, st.sampled_from("+-"), hours, minutes)
+        | st.sampled_from(["+18:00", "-18:00", "+18:01", "-18:01", "+17:59", "+19:00", "+23:59"])
     )
     fraction = f".{digits}" if digits else ""
     return (
@@ -434,13 +438,20 @@ def _utc_as_pydantic_reads_it(text: str) -> datetime | None:
 @FUZZ
 @given(text=_date_time_texts())
 def test_the_date_gate_reads_in_the_shape_of_the_wire_what_pydantic_reads(text: str) -> None:
-    """``datetime.fromisoformat`` is not pydantic's parser: it reads the offset +02:60 as +03:00."""
+    """Inside the shape of the wire the gate reads what pydantic reads, and outside it nothing.
+
+    ``datetime.fromisoformat`` is not pydantic's parser: it reads the offset +02:60 as +03:00, so
+    the shape has to exclude it (and the offsets past 18:00, which Spark reads as ``NULL``).
+    """
     try:
         read: datetime | None = _GATED_DATETIME.validate_python(text)
     except ValidationError:
         read = None
 
-    assert read == _utc_as_pydantic_reads_it(text)
+    if re.fullmatch(WIRE_DATETIME_REGEX, text):
+        assert read == _utc_as_pydantic_reads_it(text)
+    else:
+        assert read is None
 
 
 _SPELLING_CHARACTERS = list("0123456789abcdefABCDEF-:.,+TtZz _{}")

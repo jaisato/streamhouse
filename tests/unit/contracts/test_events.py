@@ -245,9 +245,10 @@ def test_datetime_outside_the_utc_range_rejected(value: str) -> None:
 
 
 # The text of a date-time has one form on the wire, the one the JSON Schema publishes as a
-# ``pattern``: ``T`` and ``Z`` in capitals, seconds, an optional fraction and an offset (``Z`` or
-# ``+hh:mm``). Pydantic's own parser would also read the epoch, a space, no seconds or ``+0200``;
-# the schema rejects them, and Spark turns some of them into ``NULL``.
+# ``pattern``: ``T`` and ``Z`` in capitals, seconds, an optional fraction and an offset (``Z``, or
+# a sign and ``hh:mm`` up to 18:00, where ``java.time`` and Spark stop). Pydantic's own parser would
+# also read the epoch, a space, no seconds, ``+0200`` or +23:59; the schema rejects them, and Spark
+# turns some of them into ``NULL``.
 
 DATETIME_MESSAGE = (
     "Input should be an RFC 3339 date-time with seconds and an offset, "
@@ -260,11 +261,10 @@ CANONICAL_DATETIMES = [
     pytest.param("2026-11-03T10:15:30-00:00", UTC_INSTANT, id="minus-zero-offset"),
     pytest.param("2026-11-03T12:15:30+02:00", UTC_INSTANT, id="plus-02:00"),
     pytest.param("2026-11-03T13:14:30+02:59", UTC_INSTANT, id="plus-02:59"),
+    pytest.param("2026-11-03T10:15:30+18:00", UTC_INSTANT - timedelta(hours=18), id="max"),
+    pytest.param("2026-11-03T10:15:30-18:00", UTC_INSTANT + timedelta(hours=18), id="min"),
     pytest.param(
-        "2026-11-03T10:15:30+23:59", UTC_INSTANT - timedelta(hours=23, minutes=59), id="max"
-    ),
-    pytest.param(
-        "2026-11-03T10:15:30-23:59", UTC_INSTANT + timedelta(hours=23, minutes=59), id="min"
+        "2026-11-03T10:15:30+17:59", UTC_INSTANT - timedelta(hours=17, minutes=59), id="below-max"
     ),
     pytest.param("2026-11-03T10:15:30.1Z", UTC_INSTANT.replace(microsecond=100_000), id="1-digit"),
     pytest.param(
@@ -305,8 +305,14 @@ NON_CANONICAL_DATETIMES = [
     pytest.param("2026-11-03T24:00:00Z", id="hour-24"),
     pytest.param("2026-11-03T10:60:00Z", id="minute-60"),
     pytest.param("2026-11-03T23:59:60Z", id="leap-second"),
+    # An offset beyond 18:00, which Spark reads as NULL, or with minutes of 60 or more: Python
+    # reads +02:60 as +03:00, and neither pydantic's parser nor Spark does.
+    pytest.param("2026-11-03T10:15:30+18:01", id="offset-18:01"),
+    pytest.param("2026-11-03T10:15:30-18:01", id="offset-minus-18:01"),
+    pytest.param("2026-11-03T10:15:30+19:00", id="offset-19:00"),
+    pytest.param("2026-11-03T10:15:30+23:59", id="offset-23:59"),
+    pytest.param("2026-11-03T10:15:30-23:59", id="offset-minus-23:59"),
     pytest.param("2026-11-03T10:15:30+24:00", id="offset-of-24-hours"),
-    # Python reads +02:60 as +03:00; it is not an offset in RFC 3339 and Spark rejects it.
     pytest.param("2026-11-03T10:15:30+02:60", id="offset-minutes-60"),
     pytest.param("2026-11-03T10:15:30-02:99", id="offset-minutes-99"),
 ]
@@ -449,6 +455,18 @@ def test_uuid_of_another_type_is_rejected(value: object) -> None:
 
     [error] = excinfo.value.errors()
     assert (tuple(error["loc"]), error["type"]) == (("event_id",), "uuid_format")
+
+
+def test_a_datetime_object_may_have_any_offset_because_it_is_written_in_utc() -> None:
+    """The limit of 18 hours is about the text of the wire: an object is converted to UTC."""
+    moment = datetime(2026, 11, 3, 23, 59, 30, tzinfo=timezone(timedelta(hours=23, minutes=59)))
+    document = {**wire(meter_values()), "event_time": moment}
+
+    event = MeterValues.model_validate(document)
+
+    assert event.event_time == moment
+    assert event.event_time.tzinfo is UTC
+    assert event.model_dump(mode="json")["event_time"] == "2026-11-03T00:00:30Z"
 
 
 def test_python_code_builds_events_from_uuid_and_datetime_objects() -> None:

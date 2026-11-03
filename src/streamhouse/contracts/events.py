@@ -7,8 +7,8 @@ Schema and the Spark DDL are derived from them.
 Every model is immutable and ignores fields it does not know, so a later *minor* schema version
 (which only adds optional fields) is still read by this code. Integers are bounded to 64 bits
 (the next layer stores them as ``BIGINT``), and energy, prices and VAT are decimals with a fixed
-number of digits that travel as plain text such as ``"19.44"``. Dates and UUIDs travel as text in
-one spelling each (see ``WIRE_DATETIME_REGEX`` and ``WIRE_UUID_REGEX``).
+number of digits. Decimals, dates and UUIDs travel as text in one spelling each, such as ``"19.44"``
+(see ``WIRE_DECIMAL_REGEX``, ``WIRE_DATETIME_REGEX`` and ``WIRE_UUID_REGEX``).
 """
 
 from __future__ import annotations
@@ -66,21 +66,27 @@ def _to_utc(value: datetime) -> datetime:
         ) from None
 
 
-# A UUID and a date-time have one spelling each on the wire. The JSON Schema publishes these
-# expressions, between ``^`` and ``$``, as the ``pattern`` of every such field, and the gates below
-# read nothing else, so the decoder and the schema cannot disagree about what a producer may send.
-# Pydantic's own parsers are laxer (they read the epoch in seconds, a date with a space or without
-# seconds, a UUID without hyphens...): the schema rejects those spellings and Spark reads some of
-# them as ``NULL``.
+# A decimal, a UUID and a date-time have one spelling each on the wire. The JSON Schema publishes
+# these expressions, between ``^`` and ``$``, as the ``pattern`` of every such field, and the gates
+# below read nothing else, so the decoder and the schema cannot disagree about what a producer may
+# send. Pydantic's own parsers are laxer (they read a decimal with a sign or an exponent, the epoch
+# in seconds, a date with a space, without seconds or with an offset of 23:59, a UUID without
+# hyphens...): the schema rejects those spellings and Spark reads some of them as ``NULL``.
 
+#: A decimal: digits with an optional fraction, with no sign, exponent or spaces.
+WIRE_DECIMAL_REGEX = r"[0-9]+(\.[0-9]+)?"
 #: A UUID: 8-4-4-4-12 hexadecimal digits with hyphens, in lower or upper case.
 WIRE_UUID_REGEX = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 #: A date-time of RFC 3339: capital ``T`` and ``Z``, seconds, an optional fraction and an offset
-#: (``Z``, or a sign and ``hh:mm``). It gives the shape only: that the month exists, or that the
-#: hour is below 24, is checked when the text is read.
+#: (``Z``, or a sign and ``hh:mm`` up to 18:00, the limit of ``java.time`` and so of Spark, which
+#: reads a later offset as ``NULL``). That the month exists, or that the hour is below 24, is not in
+#: the shape: it is checked when the text is read.
 WIRE_DATETIME_REGEX = (
-    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})"
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?"
+    # The offset: Z, or a sign and 00:00 to 17:59, or a sign and 18:00 exactly (minutes below 60).
+    r"(?:Z|[+-](?:(?:0[0-9]|1[0-7]):[0-5][0-9]|18:00))"
 )
+_WIRE_DECIMAL = re.compile(WIRE_DECIMAL_REGEX)
 _WIRE_UUID = re.compile(WIRE_UUID_REGEX)
 _WIRE_DATETIME = re.compile(WIRE_DATETIME_REGEX)
 
@@ -108,18 +114,16 @@ def _wire_datetime(value: object) -> object:
     It runs before pydantic's own validation, which would also read the epoch in seconds, a space
     for the ``T``, no seconds, an offset such as ``+0200`` or a comma for the point. Like
     :func:`_wire_uuid` it returns the ``datetime`` and not the text. Text in the right shape whose
-    value does not exist (month 13, hour 24, a leap second) is rejected too. A fraction longer than
-    six digits is cut to microseconds, as Spark does.
+    value does not exist (month 13, hour 24, a leap second) is rejected too. The shape stops the
+    offsets that ``fromisoformat`` would read and Spark would not: past 18:00, or +02:60, which it
+    takes for +03:00. A fraction longer than six digits is cut to microseconds, as Spark does.
     """
     if isinstance(value, datetime):
         return value
     if isinstance(value, str) and _WIRE_DATETIME.fullmatch(value):
-        # ``fromisoformat`` reads the offset +02:60 as +03:00; pydantic and Spark reject it.
-        offset_minutes = 0 if value.endswith("Z") else int(value[-2:])
-        if offset_minutes < 60:
-            # A value that does not exist (month 13...) raises a ValueError that quotes the text.
-            with contextlib.suppress(ValueError):
-                return datetime.fromisoformat(value)
+        # A value that does not exist (month 13...) raises a ValueError that quotes the text.
+        with contextlib.suppress(ValueError):
+            return datetime.fromisoformat(value)
     raise PydanticCustomError(
         "datetime_format",
         "Input should be an RFC 3339 date-time with seconds and an offset, "
@@ -152,8 +156,7 @@ PositiveInt64 = Annotated[int, Field(ge=1, le=INT64_MAX)]
 # A decimal is read from, and written as, plain text such as "19.44". A JSON number would first go
 # through a float, which loses the scale and the digits of the text it came from (31.250 becomes
 # 31.25, 123456789012345678.123456789 becomes 123456789012345680), so a field takes only a
-# ``Decimal`` or canonical text: digits with an optional fraction, no sign, exponent or spaces.
-_CANONICAL_DECIMAL = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+# ``Decimal`` or canonical text (``WIRE_DECIMAL_REGEX``).
 
 
 def _canonical_decimal(value: object) -> Decimal:
@@ -164,7 +167,7 @@ def _canonical_decimal(value: object) -> Decimal:
     """
     if isinstance(value, Decimal):
         return value
-    if isinstance(value, str) and _CANONICAL_DECIMAL.fullmatch(value):
+    if isinstance(value, str) and _WIRE_DECIMAL.fullmatch(value):
         return Decimal(value)
     raise PydanticCustomError("decimal_format", "Input should be a decimal string such as '19.44'")
 

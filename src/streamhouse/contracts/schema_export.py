@@ -26,6 +26,7 @@ from streamhouse.contracts.events import (
     EVENT_MODELS,
     SCHEMA_MAJOR,
     WIRE_DATETIME_REGEX,
+    WIRE_DECIMAL_REGEX,
     WIRE_UUID_REGEX,
     BaseEvent,
 )
@@ -35,14 +36,13 @@ from streamhouse.contracts.events import (
 # classes: in JSON Schema (ECMA 262) ``\d`` is ASCII-only, but a Python validator reads it as any
 # Unicode digit.
 
-#: A decimal travels as plain text: digits with an optional fraction, no sign, exponent or spaces.
-_DECIMAL_PATTERN = r"^[0-9]+(\.[0-9]+)?$"
-#: The patterns of a UUID and of a date-time are the expressions that the decoder reads, and nothing
-#: else (they live in ``events``, which this module imports), so a producer that follows the schema
-#: is never refused for the spelling of one. A date-time needs an offset because a time without one
-#: is ambiguous. That the month exists or the hour is below 24 is left to ``format`` and to the
-#: decoder.
+#: The patterns of a decimal, a UUID and a date-time are the expressions that the decoder reads, and
+#: nothing else (they live in ``events``, which this module imports), so a producer that follows the
+#: schema is never refused for the spelling of one.
+_DECIMAL_PATTERN = f"^{WIRE_DECIMAL_REGEX}$"
 _UUID_PATTERN = f"^{WIRE_UUID_REGEX}$"
+#: A date-time needs an offset because a time without one is ambiguous. That the month exists or
+#: the hour is below 24 is left to ``format`` and to the decoder.
 _DATETIME_PATTERN = f"^{WIRE_DATETIME_REGEX}$"
 
 #: A reader of a schema file should know that it is not the place to change the contract.

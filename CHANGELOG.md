@@ -14,9 +14,10 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   `decode_event`. Los enteros caben en un `BIGINT`; la energía, los importes y el IVA son decimales de dígitos acotados
   que viajan como texto (`"19.44"`) y no se aceptan como números JSON, que pasarían antes por un `float`; y los textos
   libres (`firmware_version`, `tariff_id` e `info`) tienen longitud mínima y máxima. `decode_event` no convierte tipos
-  (`"7"` no vale como entero) y solo admite las fechas (RFC 3339 con zona) y los UUID (8-4-4-4-12 con guiones) en su
-  forma canónica, la misma que publica el esquema. Ante un mensaje que no cumple el contrato lanza `ContractError` con
-  un motivo tipificado y un detalle que nombra los campos sin repetir nunca los valores recibidos.
+  (`"7"` no vale como entero) y solo admite las fechas (RFC 3339 con zona de hasta ±18:00, el límite de Spark) y los
+  UUID (8-4-4-4-12 con guiones) en su forma canónica, la misma que publica el esquema. Ante un mensaje que no cumple el
+  contrato lanza `ContractError` con un motivo tipificado y un detalle que nombra los campos sin repetir nunca los
+  valores recibidos.
 - Contratos de eventos, topics, claves y cabeceras: el registro de topics (`TOPICS`, `DLQ_TOPIC` y `ALL_TOPICS`, con
   particiones y retención), `topic_for`, `key_for` (clave de partición: el punto de carga, o la sesión en
   `PaymentReceipt`) y `build_headers` (`schema_version`, `event_type`, `content_type`, `producer_id` y `trace_id` si se
