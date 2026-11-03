@@ -19,6 +19,18 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   particiones y retención), `topic_for`, `key_for` (clave de partición: el punto de carga, o la sesión en
   `PaymentReceipt`) y `build_headers` (`schema_version`, `event_type`, `content_type`, `producer_id` y `trace_id` si se
   da, todas con valores en bytes UTF-8).
+  El contrato se publica además para quien no use Python. `schemas/<Evento>.v1.json` es el esquema JSON (Draft 2020-12)
+  de cada uno de los seis eventos y describe el cable, no lo que Pydantic admitiría en Python: los decimales son texto
+  canónico, los enteros llevan sus límites de 64 bits y las fechas exigen zona horaria; las fechas y los UUID llevan
+  además un `pattern`, porque la mayoría de los validadores no comprueban `format`. Se generan desde los modelos con
+  `make schemas` (`streamhouse contracts export-schemas --out schemas`) y un test los compara byte a byte con lo que
+  producen, para que no se desvíen. `wire_ddl` da el DDL de Spark con el que `from_json` lee cada evento (UUID, fechas,
+  decimales y enumeraciones como `STRING`, enteros como `BIGINT`, medidas como `DOUBLE` y `payload` como `STRUCT`); se
+  comprobó con PySpark 4.1.4. Los tests de propiedades (Hypothesis) exigen que cualquier evento válido haga el viaje de
+  ida y vuelta y valide contra su esquema, y que ningún mensaje, por aleatorio o corrupto que sea, haga saltar algo que
+  no sea `ContractError`; `jsonschema` entra como dependencia de desarrollo. Los campos, el versionado (un menor solo
+  añade y se tolera; otro mayor, también `01.0`, es `UNSUPPORTED_SCHEMA_VERSION`), los topics, la DLQ y el orden, que
+  solo se garantiza dentro de una partición, están en [docs/contracts.md](docs/contracts.md).
 - Prueba de concepto de compatibilidad S3 (`make s3-compat`, `scripts/poc/s3_compat_check.py`): contra el almacén de
   `.env`, Spark 4.1.4 en modo local crea por S3A (hadoop-aws 3.4.2) una tabla Delta 4.4.1 particionada, sin deletion
   vectors, column mapping ni checkpoints v2, y hace 12 appends, lo que fuerza un checkpoint en la versión 10; DuckDB

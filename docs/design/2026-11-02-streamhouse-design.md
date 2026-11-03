@@ -96,6 +96,9 @@ Sobre común: `event_id` (UUIDv7), `event_type`, `schema_version` (mayor 1), `ev
 Los mensajes que no cumplen el contrato van a `ev.dlq` (3, 14 d) y a una tabla de cuarentena. El identificador del
 conductor es un HMAC-SHA256 con un *pepper* secreto y versionado.
 
+Los campos de cada payload, las reglas de versionado, los esquemas JSON (`schemas/`) y el DDL de Spark están en
+[docs/contracts.md](../contracts.md).
+
 ## 6. Capas del lakehouse
 
 - **Bronze** `bronze.events`: valor crudo y metadatos de Kafka, solo inserción, particionado por fecha de ingesta y

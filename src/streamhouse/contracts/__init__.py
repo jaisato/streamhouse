@@ -30,12 +30,14 @@ from streamhouse.contracts.events import (
     new_event_id,
 )
 from streamhouse.contracts.headers import build_headers
+from streamhouse.contracts.schema_export import export_schemas, wire_json_schema
 from streamhouse.contracts.serde import (
     ContractError,
     ContractErrorReason,
     decode_event,
     encode_event,
 )
+from streamhouse.contracts.spark_ddl import wire_ddl
 from streamhouse.contracts.topics import (
     ALL_TOPICS,
     DLQ_TOPIC,
@@ -79,7 +81,10 @@ __all__ = [
     "build_headers",
     "decode_event",
     "encode_event",
+    "export_schemas",
     "key_for",
     "new_event_id",
     "topic_for",
+    "wire_ddl",
+    "wire_json_schema",
 ]

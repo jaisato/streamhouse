@@ -1,0 +1,132 @@
+{
+  "$comment": "Generated from streamhouse.contracts by `make schemas`; do not edit by hand.",
+  "$defs": {
+    "ChargePointErrorCode": {
+      "description": "OCPP 1.6 ``ChargePointErrorCode``; ``NoError`` accompanies a status without a fault.",
+      "enum": [
+        "ConnectorLockFailure",
+        "EVCommunicationError",
+        "GroundFailure",
+        "HighTemperature",
+        "InternalError",
+        "LocalListConflict",
+        "NoError",
+        "OtherError",
+        "OverCurrentFailure",
+        "PowerMeterFailure",
+        "PowerSwitchFailure",
+        "ReaderFailure",
+        "ResetFailure",
+        "UnderVoltage",
+        "OverVoltage",
+        "WeakSignal"
+      ],
+      "title": "ChargePointErrorCode",
+      "type": "string"
+    },
+    "ChargePointStatus": {
+      "description": "OCPP 1.6 ``ChargePointStatus``: the state of a connector (or of the whole charge point).",
+      "enum": [
+        "Available",
+        "Preparing",
+        "Charging",
+        "SuspendedEVSE",
+        "SuspendedEV",
+        "Finishing",
+        "Reserved",
+        "Unavailable",
+        "Faulted"
+      ],
+      "title": "ChargePointStatus",
+      "type": "string"
+    },
+    "StatusNotificationPayload": {
+      "description": "Status and error code reported by a connector.",
+      "properties": {
+        "error_code": {
+          "$ref": "#/$defs/ChargePointErrorCode"
+        },
+        "info": {
+          "anyOf": [
+            {
+              "maxLength": 50,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Info"
+        },
+        "status": {
+          "$ref": "#/$defs/ChargePointStatus"
+        }
+      },
+      "required": [
+        "status",
+        "error_code"
+      ],
+      "title": "StatusNotificationPayload",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Status of a connector, or of the whole charge point when ``connector_id`` is 0.",
+  "properties": {
+    "charge_point_id": {
+      "pattern": "^CP-[A-Z]{2}-[A-Z]{3}-[0-9]{4}$",
+      "title": "Charge Point Id",
+      "type": "string"
+    },
+    "connector_id": {
+      "maximum": 8,
+      "minimum": 0,
+      "title": "Connector Id",
+      "type": "integer"
+    },
+    "event_id": {
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+      "title": "Event Id",
+      "type": "string"
+    },
+    "event_time": {
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$",
+      "title": "Event Time",
+      "type": "string"
+    },
+    "event_type": {
+      "const": "StatusNotification",
+      "title": "Event Type",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/StatusNotificationPayload"
+    },
+    "produced_at": {
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$",
+      "title": "Produced At",
+      "type": "string"
+    },
+    "schema_version": {
+      "pattern": "^1\\.[0-9]+$",
+      "title": "Schema Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "event_id",
+    "event_type",
+    "schema_version",
+    "event_time",
+    "produced_at",
+    "charge_point_id",
+    "connector_id",
+    "payload"
+  ],
+  "title": "StatusNotification",
+  "type": "object"
+}

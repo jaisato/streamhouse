@@ -197,7 +197,10 @@ class SessionEndedPayload(BasePayload):
 
 
 class PaymentReceiptPayload(BasePayload):
-    """What a session cost, with the VAT rate applied and how it was paid."""
+    """What a session cost, with the VAT rate applied and how it was paid.
+
+    ``price_total`` is exactly ``price_energy`` plus ``price_time``.
+    """
 
     receipt_id: UUID
     session_id: UUID

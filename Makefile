@@ -9,7 +9,7 @@ COMPOSE ?= docker compose
 COMPOSE_DUMMY_ENV := POSTGRES_PASSWORD=x STREAMHOUSE_DB_PASSWORD=x AIRFLOW_DB_PASSWORD=x \
 	STREAMHOUSE_S3_ACCESS_KEY=x STREAMHOUSE_S3_SECRET_KEY=x
 
-.PHONY: help install lock lint format typecheck test test-integration audit repo-checks ci clean env up down down-volumes ps logs smoke s3-compat
+.PHONY: help install lock lint format typecheck test test-integration audit repo-checks ci clean env up down down-volumes ps logs smoke s3-compat schemas
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -32,6 +32,9 @@ format: ## Aplica los arreglos automáticos de ruff y el formateo
 
 typecheck: ## mypy estricto sobre src/
 	$(UV) run mypy
+
+schemas: ## Regenera schemas/*.v1.json desde los modelos de eventos (tras cambiar un modelo o actualizar pydantic)
+	$(UV) run streamhouse contracts export-schemas --out schemas
 
 test: ## Tests unitarios con cobertura (mínimo 85 %)
 	$(UV) run pytest --cov --cov-report=term-missing
