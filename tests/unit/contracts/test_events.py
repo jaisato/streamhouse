@@ -1,0 +1,653 @@
+"""Validation rules of the event models: patterns, ranges, connector rules and cross-field rules."""
+
+from __future__ import annotations
+
+import functools
+import time
+import uuid
+from datetime import UTC, datetime, timedelta, timezone
+from enum import StrEnum
+from typing import Any, Literal, get_args
+
+import pytest
+from pydantic import ValidationError
+
+import streamhouse.contracts as contracts
+from streamhouse.contracts import (
+    EVENT_MODELS,
+    ChargePointErrorCode,
+    ChargePointStatus,
+    Event,
+    EventType,
+    IdTagType,
+    MeterValues,
+    PaymentMethod,
+    PaymentStatus,
+    SessionEnded,
+    SessionStarted,
+    StopReason,
+    new_event_id,
+)
+from tests.unit.contracts.factories import (
+    ALL_EVENTS,
+    BUILDERS,
+    EVENT_TIME,
+    case,
+    drop_path,
+    heartbeat,
+    meter_values,
+    payment_receipt,
+    session_ended,
+    session_started,
+    set_path,
+    status_notification,
+    wire,
+)
+
+type FieldPath = tuple[str, ...]
+
+#: Digits that a bare ``\d`` matches in pydantic but that a JSON Schema validator rejects.
+ARABIC_INDIC_DIGITS = "".join(chr(0x660 + digit) for digit in (0, 0, 0, 1))
+
+
+def failing_locations(model: type[Any], document: dict[str, Any]) -> list[FieldPath]:
+    """Validate ``document`` against ``model``, expect it to fail and return where it failed."""
+    with pytest.raises(ValidationError) as excinfo:
+        model.model_validate(document)
+    return [tuple(error["loc"]) for error in excinfo.value.errors()]
+
+
+def type_name(event: Any) -> str:
+    return str(event.event_type.value)
+
+
+# --- enums -----------------------------------------------------------------------------------
+
+ENUM_VALUES: dict[type[StrEnum], list[str]] = {
+    EventType: [
+        "MeterValues",
+        "StatusNotification",
+        "Heartbeat",
+        "SessionStarted",
+        "SessionEnded",
+        "PaymentReceipt",
+    ],
+    # OCPP 1.6 ChargePointStatus.
+    ChargePointStatus: [
+        "Available",
+        "Preparing",
+        "Charging",
+        "SuspendedEVSE",
+        "SuspendedEV",
+        "Finishing",
+        "Reserved",
+        "Unavailable",
+        "Faulted",
+    ],
+    # OCPP 1.6 ChargePointErrorCode, including NoError.
+    ChargePointErrorCode: [
+        "ConnectorLockFailure",
+        "EVCommunicationError",
+        "GroundFailure",
+        "HighTemperature",
+        "InternalError",
+        "LocalListConflict",
+        "NoError",
+        "OtherError",
+        "OverCurrentFailure",
+        "PowerMeterFailure",
+        "PowerSwitchFailure",
+        "ReaderFailure",
+        "ResetFailure",
+        "UnderVoltage",
+        "OverVoltage",
+        "WeakSignal",
+    ],
+    IdTagType: ["RFID", "APP", "PLUG_AND_CHARGE"],
+    # OCPP 1.6 Reason of StopTransaction.
+    StopReason: [
+        "EmergencyStop",
+        "EVDisconnected",
+        "HardReset",
+        "Local",
+        "Other",
+        "PowerLoss",
+        "Reboot",
+        "Remote",
+        "SoftReset",
+        "UnlockCommand",
+        "DeAuthorized",
+    ],
+    PaymentMethod: ["CARD", "APP_WALLET", "RFID_CONTRACT"],
+    PaymentStatus: ["CAPTURED", "FAILED", "REFUNDED"],
+}
+
+
+@pytest.mark.parametrize("enum", ENUM_VALUES, ids=lambda enum: enum.__name__)
+def test_enum_values_are_the_wire_values(enum: type[StrEnum]) -> None:
+    assert [member.value for member in enum] == ENUM_VALUES[enum]
+    # Each member is named exactly as its wire value, so it can be checked against OCPP verbatim.
+    assert all(member.name == member.value for member in enum)
+
+
+def test_ocpp_enums_have_the_sizes_of_the_specification() -> None:
+    assert len(ChargePointStatus) == 9
+    assert len(ChargePointErrorCode) == 16
+    assert len(StopReason) == 11
+
+
+def test_contracts_package_exports_the_public_api() -> None:
+    expected = {
+        "EventType",
+        "ChargePointStatus",
+        "ChargePointErrorCode",
+        "IdTagType",
+        "StopReason",
+        "PaymentMethod",
+        "PaymentStatus",
+        "SCHEMA_VERSION",
+        "BaseEvent",
+        "MeterValues",
+        "StatusNotification",
+        "Heartbeat",
+        "SessionStarted",
+        "SessionEnded",
+        "PaymentReceipt",
+        "Event",
+        "EVENT_MODELS",
+        "new_event_id",
+        "ContractErrorReason",
+        "ContractError",
+        "encode_event",
+        "decode_event",
+    }
+
+    assert expected <= set(contracts.__all__)
+    assert all(hasattr(contracts, name) for name in contracts.__all__)
+
+
+# --- datetimes -------------------------------------------------------------------------------
+
+DATETIME_FIELDS = [
+    pytest.param(meter_values, ("event_time",), id="event_time"),
+    pytest.param(meter_values, ("produced_at",), id="produced_at"),
+    pytest.param(session_ended, ("payload", "started_at"), id="started_at"),
+]
+
+
+@pytest.mark.parametrize(("build", "path"), DATETIME_FIELDS)
+@pytest.mark.parametrize(
+    "naive",
+    ["2026-11-03T10:15:30", datetime(2026, 11, 3, 10, 15, 30)],
+    ids=["iso-string", "datetime-object"],
+)
+def test_naive_datetime_rejected(build: Any, path: FieldPath, naive: object) -> None:
+    event = build()
+    document = wire(event)
+    set_path(document, path, naive)
+
+    with pytest.raises(ValidationError) as excinfo:
+        type(event).model_validate(document)
+
+    [error] = excinfo.value.errors()
+    assert tuple(error["loc"]) == path
+    assert error["type"] == "timezone_aware"
+
+
+UTC_INSTANT = datetime(2026, 11, 3, 10, 15, 30, tzinfo=UTC)
+OFFSET_INPUTS = [
+    pytest.param("2026-11-03T12:15:30+02:00", id="iso-plus-02:00"),
+    pytest.param("2026-11-03T10:15:30Z", id="iso-zulu"),
+    pytest.param("2026-11-03T05:45:30-04:30", id="iso-minus-04:30"),
+    pytest.param(
+        datetime(2026, 11, 3, 5, 15, 30, tzinfo=timezone(timedelta(hours=-5))),
+        id="datetime-minus-05:00",
+    ),
+]
+
+
+@pytest.mark.parametrize(("build", "path"), DATETIME_FIELDS)
+@pytest.mark.parametrize("value", OFFSET_INPUTS)
+def test_event_time_normalized_to_utc(build: Any, path: FieldPath, value: object) -> None:
+    event = build()
+    document = wire(event)
+    set_path(document, path, value)
+
+    parsed = functools.reduce(getattr, path, type(event).model_validate(document))
+
+    assert parsed == UTC_INSTANT
+    assert parsed.tzinfo is UTC
+    assert parsed.utcoffset() == timedelta(0)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["0001-01-01T00:00:00+02:00", "9999-12-31T23:59:59-02:00"],
+    ids=["before-year-1-in-utc", "after-year-9999-in-utc"],
+)
+def test_datetime_outside_the_utc_range_rejected(value: str) -> None:
+    """Normalising these to UTC overflows ``datetime``; that must be a field error, not a crash."""
+    document = wire(meter_values())
+    document["event_time"] = value
+
+    assert failing_locations(MeterValues, document) == [("event_time",)]
+
+
+# --- connector rules -------------------------------------------------------------------------
+
+CONNECTOR_CASES = [
+    # A heartbeat belongs to the charge point, so it has no connector at all.
+    (heartbeat, None, True),
+    (heartbeat, 0, False),
+    (heartbeat, 1, False),
+    # A status notification may address the whole charge point (0) or one of its 8 connectors.
+    (status_notification, 0, True),
+    (status_notification, 1, True),
+    (status_notification, 8, True),
+    (status_notification, 9, False),
+    (status_notification, -1, False),
+    (status_notification, None, False),
+    # Everything else belongs to one connector, 1 to 8.
+    *[
+        (build, connector_id, accepted)
+        for build in (meter_values, session_started, session_ended, payment_receipt)
+        for connector_id, accepted in (
+            (None, False),
+            (0, False),
+            (1, True),
+            (8, True),
+            (9, False),
+        )
+    ],
+]
+
+
+@pytest.mark.parametrize(
+    ("build", "connector_id", "accepted"),
+    CONNECTOR_CASES,
+    ids=[f"{build.__name__}-{connector_id}" for build, connector_id, _ in CONNECTOR_CASES],
+)
+def test_connector_rules(build: Any, connector_id: int | None, accepted: bool) -> None:
+    event = build()
+    document = wire(event)
+    document["connector_id"] = connector_id
+
+    if accepted:
+        assert type(event).model_validate(document).connector_id == connector_id
+    else:
+        assert failing_locations(type(event), document) == [("connector_id",)]
+
+
+# --- cross-field rules -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("price_energy", "price_time", "price_total", "accepted"),
+    [
+        ("18.44", "1.00", "19.44", True),
+        ("18.44", "1.00", "19.440", True),  # trailing zeros are not a different amount
+        ("0.1", "0.2", "0.3", True),  # exact decimal arithmetic, unlike floats
+        ("18.44", "0", "18.44", True),
+        ("0", "0", "0", True),
+        ("18.44", "1.00", "19.45", False),
+        ("18.44", "1.00", "19.43", False),
+        ("18.44", "1.00", "18.44", False),  # the time part is missing from the total
+    ],
+)
+def test_payment_total_must_match_parts(
+    price_energy: str, price_time: str, price_total: str, accepted: bool
+) -> None:
+    document = wire(payment_receipt())
+    document["payload"].update(
+        price_energy=price_energy, price_time=price_time, price_total=price_total
+    )
+
+    if accepted:
+        assert type(payment_receipt()).model_validate(document)
+        return
+    with pytest.raises(ValidationError) as excinfo:
+        type(payment_receipt()).model_validate(document)
+    [error] = excinfo.value.errors()
+    assert tuple(error["loc"]) == ("payload",)
+    assert "price_total" in error["msg"]
+    assert "price_energy + price_time" in error["msg"]
+
+
+@pytest.mark.parametrize(
+    ("started_at_shift", "accepted"),
+    [
+        (timedelta(microseconds=1), False),  # started one microsecond after the event time
+        (timedelta(0), True),  # an instantaneous session is still a session
+        (-timedelta(minutes=42), True),
+    ],
+    ids=["after-event-time", "at-event-time", "before-event-time"],
+)
+def test_session_end_before_start_rejected(started_at_shift: timedelta, accepted: bool) -> None:
+    document = wire(session_ended())
+    document["payload"]["started_at"] = (EVENT_TIME + started_at_shift).isoformat()
+
+    if accepted:
+        assert SessionEnded.model_validate(document)
+        return
+    with pytest.raises(ValidationError) as excinfo:
+        SessionEnded.model_validate(document)
+    [error] = excinfo.value.errors()
+    assert tuple(error["loc"]) == ()
+    assert "started_at" in error["msg"]
+    assert "event_time" in error["msg"]
+
+
+# --- ranges and patterns ---------------------------------------------------------------------
+
+
+#: Each of these is rejected, and only the named field is reported.
+INVALID_VALUES = [
+    case(meter_values, "payload.meter_wh", -1, "negative"),
+    case(meter_values, "payload.power_w", -0.1, "below-min"),
+    case(meter_values, "payload.power_w", 400_000.1, "above-max"),
+    case(meter_values, "payload.voltage_v", -0.1, "below-min"),
+    case(meter_values, "payload.voltage_v", 1_000.1, "above-max"),
+    case(meter_values, "payload.current_a", -0.1, "below-min"),
+    case(meter_values, "payload.current_a", 600.1, "above-max"),
+    case(meter_values, "payload.soc_pct", -0.1, "below-min"),
+    case(meter_values, "payload.soc_pct", 100.1, "above-max"),
+    case(meter_values, "payload.temperature_c", float("nan"), "nan"),
+    case(meter_values, "payload.temperature_c", float("inf"), "infinity"),
+    case(meter_values, "payload.session_id", "not-a-uuid", "not-a-uuid"),
+    case(meter_values, "payload.driver_pseudo_id", "a" * 63, "too-short"),
+    case(meter_values, "payload.driver_pseudo_id", "a" * 65, "too-long"),
+    case(status_notification, "payload.status", "Sleeping", "unknown"),
+    case(status_notification, "payload.status", "available", "wrong-case"),
+    case(status_notification, "payload.error_code", "Melted", "unknown"),
+    case(status_notification, "payload.info", "x" * 51, "above-50-chars"),
+    case(heartbeat, "payload.uptime_s", -1, "negative"),
+    case(heartbeat, "payload.signal_dbm", -121, "below-min"),
+    case(heartbeat, "payload.signal_dbm", 1, "above-max"),
+    case(session_started, "payload.pepper_version", 0, "zero"),
+    case(session_started, "payload.meter_start_wh", -1, "negative"),
+    case(session_started, "payload.id_tag_type", "NFC", "unknown"),
+    case(session_started, "payload.session_id", None, "null"),
+    case(session_started, "payload.driver_pseudo_id", None, "null"),
+    case(session_ended, "payload.meter_stop_wh", -1, "negative"),
+    case(session_ended, "payload.stop_reason", "Boredom", "unknown"),
+    case(session_ended, "payload.session_id", None, "null"),
+    case(payment_receipt, "payload.energy_kwh", "-0.001", "negative"),
+    case(payment_receipt, "payload.energy_kwh", "NaN", "nan"),
+    case(payment_receipt, "payload.price_energy", "-0.01", "negative"),
+    case(payment_receipt, "payload.price_time", "-0.01", "negative"),
+    case(payment_receipt, "payload.price_total", "-0.01", "negative"),
+    case(payment_receipt, "payload.price_total", "Infinity", "infinity"),
+    case(payment_receipt, "payload.vat_rate", "-0.01", "below-min"),
+    case(payment_receipt, "payload.vat_rate", "1.01", "above-max"),
+    case(payment_receipt, "payload.currency", "USD", "not-eur"),
+    case(payment_receipt, "payload.payment_method", "CASH", "unknown"),
+    case(payment_receipt, "payload.status", "PENDING", "unknown"),
+    case(payment_receipt, "payload.receipt_id", "R-1", "not-a-uuid"),
+    case(payment_receipt, "payload.session_id", None, "null"),
+    case(meter_values, "event_id", "not-a-uuid", "not-a-uuid"),
+    case(meter_values, "charge_point_id", None, "null"),
+]
+
+
+@pytest.mark.parametrize(("build", "path", "value"), INVALID_VALUES)
+def test_invalid_value_rejected(build: Any, path: FieldPath, value: object) -> None:
+    event = build()
+    document = wire(event)
+    set_path(document, path, value)
+
+    assert failing_locations(type(event), document) == [path]
+
+
+#: The edges of every range, all accepted.
+BOUNDARY_VALUES = [
+    case(meter_values, "payload.meter_wh", 0, "zero"),
+    case(meter_values, "payload.power_w", 0, "min"),
+    case(meter_values, "payload.power_w", 400_000, "max"),
+    case(meter_values, "payload.voltage_v", 0, "min"),
+    case(meter_values, "payload.voltage_v", 1_000, "max"),
+    case(meter_values, "payload.current_a", 0, "min"),
+    case(meter_values, "payload.current_a", 600, "max"),
+    case(meter_values, "payload.soc_pct", 0, "min"),
+    case(meter_values, "payload.soc_pct", 100, "max"),
+    case(meter_values, "payload.soc_pct", None, "null"),
+    case(meter_values, "payload.temperature_c", -45.5, "below-zero"),
+    case(meter_values, "payload.temperature_c", None, "null"),
+    case(meter_values, "payload.session_id", None, "null"),
+    case(meter_values, "payload.driver_pseudo_id", None, "null"),
+    case(status_notification, "payload.info", "x" * 50, "50-chars"),
+    case(status_notification, "payload.info", None, "null"),
+    case(heartbeat, "payload.uptime_s", 0, "zero"),
+    case(heartbeat, "payload.signal_dbm", -120, "min"),
+    case(heartbeat, "payload.signal_dbm", 0, "max"),
+    case(heartbeat, "payload.signal_dbm", None, "null"),
+    case(session_started, "payload.pepper_version", 1, "min"),
+    case(session_started, "payload.meter_start_wh", 0, "zero"),
+    case(session_ended, "payload.meter_stop_wh", 0, "zero"),
+    case(payment_receipt, "payload.energy_kwh", "0", "zero"),
+    case(payment_receipt, "payload.vat_rate", "0", "min"),
+    case(payment_receipt, "payload.vat_rate", "1", "max"),
+]
+
+
+@pytest.mark.parametrize(("build", "path", "value"), BOUNDARY_VALUES)
+def test_boundary_value_accepted(build: Any, path: FieldPath, value: object) -> None:
+    event = build()
+    document = wire(event)
+    set_path(document, path, value)
+
+    assert type(event).model_validate(document)
+
+
+@pytest.mark.parametrize("value", ["CP-ES-MAD-0001", "CP-FR-PAR-9999", "CP-DE-BER-0000"])
+def test_charge_point_id_accepts_the_contract_format(value: str) -> None:
+    document = wire(meter_values())
+    document["charge_point_id"] = value
+
+    assert MeterValues.model_validate(document).charge_point_id == value
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "cp-es-mad-0001",
+        "CP-es-MAD-0001",
+        "CP-ES-MAD-001",
+        "CP-ES-MAD-00001",
+        "CP-E-MAD-0001",
+        "CP-ESP-MAD-0001",
+        "CP-ES-MA-0001",
+        "CP-ES-MADR-0001",
+        "CP-ES-MAD-000a",
+        f"CP-ES-MAD-{ARABIC_INDIC_DIGITS}",
+        "CP-ES-MAD-0001\n",
+        " CP-ES-MAD-0001",
+        "XX-ES-MAD-0001",
+        "CP-ES-MAD_0001",
+    ],
+)
+def test_charge_point_id_rejects_other_formats(value: str) -> None:
+    document = wire(meter_values())
+    document["charge_point_id"] = value
+
+    assert failing_locations(MeterValues, document) == [("charge_point_id",)]
+
+
+@pytest.mark.parametrize("value", ["1.0", "1.1", "1.25", "1.0000"])
+def test_schema_version_accepts_major_1(value: str) -> None:
+    document = wire(meter_values())
+    document["schema_version"] = value
+
+    assert MeterValues.model_validate(document).schema_version == value
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "2.0",
+        "0.9",
+        "1",
+        "1.",
+        "1.x",
+        "1.0.0",
+        "v1.0",
+        " 1.0",
+        "1.0\n",
+        f"1.{ARABIC_INDIC_DIGITS}",
+        "01.0",
+        "10.0",
+    ],
+)
+def test_schema_version_rejects_other_majors_and_formats(value: str) -> None:
+    document = wire(meter_values())
+    document["schema_version"] = value
+
+    assert failing_locations(MeterValues, document) == [("schema_version",)]
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["A" * 64, "a" * 63 + "g", "0123456789abcdef" * 4 + " ", "", "0x" + "a" * 62],
+    ids=["uppercase", "non-hex", "trailing-space", "empty", "prefixed"],
+)
+def test_driver_pseudo_id_must_be_64_lowercase_hex(value: str) -> None:
+    document = wire(session_started())
+    document["payload"]["driver_pseudo_id"] = value
+
+    assert failing_locations(SessionStarted, document) == [("payload", "driver_pseudo_id")]
+
+
+# --- structure of the models -----------------------------------------------------------------
+
+ALL_PATHS = [
+    pytest.param(event, path, id=f"{type_name(event)}-{'.'.join(path)}")
+    for event in ALL_EVENTS
+    for path in [
+        *((key,) for key in wire(event)),
+        *(("payload", key) for key in wire(event)["payload"]),
+    ]
+]
+
+#: Fields a producer may leave out; every other field of every event is required.
+OPTIONAL_PATHS = {
+    (EventType.MeterValues, ("payload", "session_id")),
+    (EventType.MeterValues, ("payload", "driver_pseudo_id")),
+    (EventType.MeterValues, ("payload", "soc_pct")),
+    (EventType.MeterValues, ("payload", "temperature_c")),
+    (EventType.StatusNotification, ("payload", "info")),
+    (EventType.Heartbeat, ("connector_id",)),
+    (EventType.Heartbeat, ("payload", "signal_dbm")),
+}
+
+
+@pytest.mark.parametrize(("event", "path"), ALL_PATHS)
+def test_only_the_optional_fields_may_be_left_out(event: Any, path: FieldPath) -> None:
+    document = wire(event)
+    drop_path(document, path)
+
+    if (event.event_type, path) in OPTIONAL_PATHS:
+        parsed = type(event).model_validate(document)
+        assert functools.reduce(getattr, path, parsed) is None
+    else:
+        assert failing_locations(type(event), document) == [path]
+
+
+@pytest.mark.parametrize(
+    ("build", "other"),
+    [
+        (build, other)
+        for event_type, build in BUILDERS.items()
+        for other in EventType
+        if other is not event_type
+    ],
+    ids=lambda value: getattr(value, "__name__", str(value)),
+)
+def test_event_type_must_match_the_model(build: Any, other: EventType) -> None:
+    event = build()
+    document = wire(event)
+    document["event_type"] = other.value
+
+    assert failing_locations(type(event), document) == [("event_type",)]
+
+
+@pytest.mark.parametrize("event", ALL_EVENTS, ids=type_name)
+def test_models_are_frozen_and_hashable(event: Any) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        event.connector_id = 3
+    assert excinfo.value.errors()[0]["type"] == "frozen_instance"
+
+    payload_field = next(iter(type(event.payload).model_fields))
+    with pytest.raises(ValidationError) as payload_excinfo:
+        setattr(event.payload, payload_field, None)
+    assert payload_excinfo.value.errors()[0]["type"] == "frozen_instance"
+
+    assert hash(event) == hash(type(event).model_validate(wire(event)))
+
+
+@pytest.mark.parametrize("event", ALL_EVENTS, ids=type_name)
+def test_unknown_fields_are_ignored(event: Any) -> None:
+    document = wire(event)
+    document["added_in_a_minor_version"] = "x"
+    document["payload"]["also_added"] = {"nested": [1, 2]}
+
+    parsed = type(event).model_validate(document)
+
+    assert parsed == event
+    assert not hasattr(parsed, "added_in_a_minor_version")
+    assert "also_added" not in parsed.payload.model_dump()
+
+
+def test_event_models_cover_every_event_type() -> None:
+    assert set(EVENT_MODELS) == set(EventType)
+    for event_type, model in EVENT_MODELS.items():
+        assert model.__name__ == event_type.value
+        assert model.model_fields["event_type"].annotation == Literal[event_type]
+
+    with pytest.raises(TypeError):
+        EVENT_MODELS[EventType.Heartbeat] = EVENT_MODELS[EventType.MeterValues]
+
+
+def test_event_is_a_union_discriminated_by_event_type() -> None:
+    union, discriminator = get_args(Event)
+
+    assert set(get_args(union)) == set(EVENT_MODELS.values())
+    assert discriminator.discriminator == "event_type"
+
+
+def test_validation_errors_do_not_echo_the_input() -> None:
+    """The events carry pseudonymised personal data; even a logged ``ValidationError`` hides it."""
+    document = wire(session_started())
+    document["payload"]["driver_pseudo_id"] = "not-a-pseudonym"
+    document["payload"]["tariff_id"] = 12345
+
+    with pytest.raises(ValidationError) as excinfo:
+        SessionStarted.model_validate(document)
+
+    for rendered in (str(excinfo.value), repr(excinfo.value)):
+        assert "not-a-pseudonym" not in rendered
+        assert "12345" not in rendered
+
+
+# --- identifiers -----------------------------------------------------------------------------
+
+
+def test_new_event_id_is_a_standard_library_uuid7() -> None:
+    event_id = new_event_id()
+
+    assert type(event_id) is uuid.UUID
+    assert event_id.version == 7
+    assert event_id.variant == uuid.RFC_4122
+
+
+def test_new_event_id_embeds_the_current_time() -> None:
+    before = time.time()
+    event_id = new_event_id()
+    after = time.time()
+
+    embedded_seconds = (event_id.int >> 80) / 1000  # the 48 most significant bits are Unix ms
+    assert before - 1 <= embedded_seconds <= after + 1
+
+
+def test_new_event_ids_are_unique() -> None:
+    assert len({new_event_id() for _ in range(1_000)}) == 1_000

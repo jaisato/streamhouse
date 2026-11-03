@@ -16,6 +16,7 @@ dependencies = [
   "pydantic-settings>=2.16,<3",
   "structlog>=26,<27",
   "typer>=0.27,<1",
+  "uuid-utils>=1.2",
 ]
 
 [project.scripts]
