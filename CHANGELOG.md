@@ -15,6 +15,10 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   acotados que viajan como texto (`"19.44"`) y no se aceptan como números JSON, que pasarían antes por un `float`.
   `decode_event` no convierte tipos (`"7"` no vale como entero) y ante un mensaje que no cumple el contrato lanza
   `ContractError` con un motivo tipificado y un detalle que nombra los campos sin repetir nunca los valores recibidos.
+  El paquete fija además adónde va cada evento: el registro de topics (`TOPICS`, `DLQ_TOPIC` y `ALL_TOPICS`, con
+  particiones y retención), `topic_for`, `key_for` (clave de partición: el punto de carga, o la sesión en
+  `PaymentReceipt`) y `build_headers` (`schema_version`, `event_type`, `content_type`, `producer_id` y `trace_id` si se
+  da, todas con valores en bytes UTF-8).
 - Prueba de concepto de compatibilidad S3 (`make s3-compat`, `scripts/poc/s3_compat_check.py`): contra el almacén de
   `.env`, Spark 4.1.4 en modo local crea por S3A (hadoop-aws 3.4.2) una tabla Delta 4.4.1 particionada, sin deletion
   vectors, column mapping ni checkpoints v2, y hace 12 appends, lo que fuerza un checkpoint en la versión 10; DuckDB

@@ -29,16 +29,28 @@ from streamhouse.contracts.events import (
     StatusNotificationPayload,
     new_event_id,
 )
+from streamhouse.contracts.headers import build_headers
 from streamhouse.contracts.serde import (
     ContractError,
     ContractErrorReason,
     decode_event,
     encode_event,
 )
+from streamhouse.contracts.topics import (
+    ALL_TOPICS,
+    DLQ_TOPIC,
+    TOPICS,
+    TopicSpec,
+    key_for,
+    topic_for,
+)
 
 __all__ = [
+    "ALL_TOPICS",
+    "DLQ_TOPIC",
     "EVENT_MODELS",
     "SCHEMA_VERSION",
+    "TOPICS",
     "BaseEvent",
     "BasePayload",
     "ChargePointErrorCode",
@@ -63,7 +75,11 @@ __all__ = [
     "StatusNotification",
     "StatusNotificationPayload",
     "StopReason",
+    "TopicSpec",
+    "build_headers",
     "decode_event",
     "encode_event",
+    "key_for",
     "new_event_id",
+    "topic_for",
 ]
