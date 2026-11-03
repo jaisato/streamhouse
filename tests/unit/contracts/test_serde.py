@@ -8,6 +8,7 @@ import json
 import random
 import re
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -16,6 +17,7 @@ from streamhouse.contracts import (
     ContractError,
     ContractErrorReason,
     EventType,
+    PaymentReceipt,
     SessionEnded,
     StatusNotification,
     decode_event,
@@ -344,6 +346,11 @@ WRONG_JSON_TYPES = [
     case(heartbeat, "payload.uptime_s", "864000", "string-for-integer"),
     case(payment_receipt, "payload.currency", ["EUR"], "list-for-string"),
     case(payment_receipt, "payload.receipt_id", 12345, "number-for-uuid"),
+    case(payment_receipt, "payload.energy_kwh", 31.25, "number-for-decimal"),
+    case(payment_receipt, "payload.price_total", 19, "integer-for-decimal"),
+    case(payment_receipt, "payload.vat_rate", 0.21, "number-for-vat-rate"),
+    case(payment_receipt, "payload.price_energy", True, "boolean-for-decimal"),
+    case(payment_receipt, "payload.price_time", None, "null-for-decimal"),
 ]
 
 
@@ -367,6 +374,118 @@ def test_decode_accepts_an_integer_where_a_float_is_expected() -> None:
     decoded = decode_event(dumps(document))
 
     assert decoded.payload.power_w == 7000.0
+
+
+@pytest.mark.parametrize(
+    ("field", "text", "number"),
+    [
+        ("energy_kwh", "31.250", "31.250"),
+        ("energy_kwh", "31.250", "123456789012345678.123456789"),
+        ("price_energy", "18.44", "18"),
+        ("price_total", "19.44", "19.44"),
+        ("vat_rate", "0.21", "0.21"),
+    ],
+)
+def test_decode_rejects_a_decimal_sent_as_a_json_number(field: str, text: str, number: str) -> None:
+    """A JSON number goes through a float first, so ``31.250`` would arrive as ``31.25``."""
+    raw = dumps(wire(payment_receipt()))
+    quoted = f'"{field}": "{text}"'.encode()
+    assert quoted in raw
+
+    error = contract_error(raw.replace(quoted, f'"{field}": {number}'.encode()))
+
+    assert error.reason is REASONS.VALIDATION_FAILED
+    assert error.detail.startswith(f"payload.{field}: ")
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["+31.25", " 31.25", "3_1.25", "1E+3", "-0", "".join(chr(0x660 + digit) for digit in (3, 1))],
+    ids=["plus-sign", "leading-space", "underscore", "exponent", "negative-zero", "arabic-digits"],
+)
+def test_decode_rejects_decimal_text_that_is_not_plain_canonical(text: str) -> None:
+    document = wire(payment_receipt())
+    document["payload"]["energy_kwh"] = text
+
+    error = contract_error(dumps(document))
+
+    assert error.reason is REASONS.VALIDATION_FAILED
+    assert error.detail.startswith("payload.energy_kwh: ")
+
+
+#: Amounts whose exponent used to escape as ``decimal.Overflow`` when the two prices were added.
+EXTREME_DECIMALS = [
+    pytest.param({"price_energy": "1E+1000000"}, ["price_energy"], id="price-energy"),
+    pytest.param({"price_time": "1E+1000000"}, ["price_time"], id="price-time"),
+    pytest.param(
+        {"price_energy": "1E+999999", "price_time": "9E+999999"},
+        ["price_energy", "price_time"],
+        id="prices-that-overflow-together",
+    ),
+    pytest.param({"price_total": "1E+1000000"}, ["price_total"], id="price-total"),
+    pytest.param({"energy_kwh": "1E-1000000"}, ["energy_kwh"], id="tiny-energy"),
+    pytest.param({"vat_rate": "9E+999999"}, ["vat_rate"], id="vat-rate"),
+]
+
+
+@pytest.mark.parametrize(("changes", "reported"), EXTREME_DECIMALS)
+def test_decode_extreme_decimal_exponents_are_field_errors(
+    changes: dict[str, str], reported: list[str]
+) -> None:
+    document = wire(payment_receipt())
+    document["payload"].update(changes)
+
+    error = contract_error(dumps(document))
+
+    assert error.reason is REASONS.VALIDATION_FAILED
+    paths = [part.split(": ")[0] for part in error.detail.split("; ")]
+    assert paths == [f"payload.{name}" for name in reported]
+
+
+@pytest.mark.parametrize(
+    ("value", "accepted"), [(2**63 - 1, True), (2**63, False)], ids=["int64-max", "above-int64"]
+)
+def test_decode_integers_must_fit_a_bigint(value: int, accepted: bool) -> None:
+    document = wire(meter_values())
+    document["payload"]["meter_wh"] = value
+
+    if accepted:
+        assert decode_event(dumps(document)).payload.meter_wh == value
+        return
+    error = contract_error(dumps(document))
+    assert error.reason is REASONS.VALIDATION_FAILED
+    assert error.detail.startswith("payload.meter_wh: ")
+
+
+@pytest.mark.parametrize(
+    "amount",
+    [Decimal("1E+2"), Decimal("0E+2"), Decimal("-0"), Decimal("-0.00"), Decimal("1.50")],
+    ids=[
+        "positive-exponent",
+        "zero-with-exponent",
+        "negative-zero",
+        "negative-zero-scale",
+        "scale",
+    ],
+)
+def test_decimals_round_trip_as_plain_canonical_text(amount: Decimal) -> None:
+    """Whatever the model accepts is written as text that the decoder accepts again."""
+    document = wire(payment_receipt())
+    document["payload"].update(
+        energy_kwh=amount,
+        price_energy=amount,
+        price_time=Decimal(0),
+        price_total=amount,
+        vat_rate=amount if amount <= 1 else Decimal(1),
+    )
+    event = PaymentReceipt.model_validate(document)
+
+    encoded = encode_event(event)
+
+    payload = json.loads(encoded)["payload"]
+    for name in ("energy_kwh", "price_energy", "price_time", "price_total", "vat_rate"):
+        assert re.fullmatch(r"[0-9]+(\.[0-9]+)?", payload[name]), f"{name}: {payload[name]}"
+    assert decode_event(encoded) == event
 
 
 # --- decoding: nothing from the input is ever echoed -----------------------------------------
@@ -511,6 +630,65 @@ def test_decode_only_ever_raises_contract_error() -> None:
 
     assert outcomes["rejected"] > 0
     assert outcomes["decoded"] > 0
+
+
+HOSTILE_VALUES = {
+    "integer": [2**63, 10**20, 10**400, -(10**400), 0.5, 1e400, True, None, [], {}, "x"],
+    "float": [10**400, -(10**400), 1e400, -1e400, 1e-400, True, None, [], {}, "x"],
+    "decimal": [
+        *["1E+1000000", "1E-1000000", "9E+999999", "9" * 5000, "0." + "0" * 5000 + "1"],
+        *["NaN", "sNaN", "Infinity", "-0", 1, 1.5, 10**400, True, None, [], {}],
+    ],
+    "datetime": [
+        *["0001-01-01T00:00:00+23:59", "9999-12-31T23:59:59-23:59", "0000-01-01T00:00:00Z"],
+        *["2026-13-45T25:61:61Z", "2026-11-03T10:15:30+25:00", "20261103T101530Z", "2026-11-03"],
+        *["2026-11-03T10:15:30.123456789Z", "", 0, -1, 10**400, None, [], {}],
+    ],
+    "uuid": ["", "x" * 10_000, 5, None, [], {}],
+    "string": ["x" * 100_000, chr(0), 5, None, [], {}],
+}
+FIELDS_BY_KIND = {
+    "integer": (
+        *("meter_wh", "uptime_s", "pepper_version", "meter_start_wh", "meter_stop_wh"),
+        *("signal_dbm", "connector_id"),
+    ),
+    "float": ("power_w", "voltage_v", "current_a", "soc_pct", "temperature_c"),
+    "decimal": ("energy_kwh", "price_energy", "price_time", "price_total", "vat_rate"),
+    "datetime": ("event_time", "produced_at", "started_at"),
+    "uuid": ("event_id", "session_id", "receipt_id"),
+    "string": ("firmware_version", "tariff_id", "info"),
+}
+
+
+def field_path(document: dict[str, Any], name: str) -> tuple[str, ...] | None:
+    """Where ``name`` sits in ``document``: in the envelope, in the payload, or nowhere."""
+    if name in document:
+        return (name,)
+    if name in document["payload"]:
+        return ("payload", name)
+    return None
+
+
+def test_decode_survives_hostile_values_in_every_typed_field() -> None:
+    """Extreme numbers, dates and ids are rejected with a ``ContractError``, never another error."""
+    escaped = []
+    for event in ALL_EVENTS:
+        base = wire(event)
+        for kind, names in FIELDS_BY_KIND.items():
+            for name in names:
+                if (path := field_path(base, name)) is None:
+                    continue  # this event type does not have the field
+                for value in HOSTILE_VALUES[kind]:
+                    document = json.loads(json.dumps(base))
+                    set_path(document, path, value)
+                    try:
+                        decode_event(json.dumps(document).encode())
+                    except ContractError:
+                        pass
+                    except Exception as error:
+                        escaped.append(f"{type(error).__name__} at {event.event_type}.{name}")
+
+    assert not escaped, sorted(set(escaped))
 
 
 # --- ContractError ---------------------------------------------------------------------------

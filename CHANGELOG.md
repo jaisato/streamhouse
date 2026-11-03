@@ -11,8 +11,10 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 - Contratos de eventos (`streamhouse.contracts`): los enums de OCPP 1.6 y un modelo Pydantic v2 inmutable por cada uno
   de los seis eventos (sobre común con `event_id` UUIDv7, `schema_version` de mayor 1, fechas con zona horaria
   normalizadas a UTC y `payload` tipado, con las reglas de conector y de importes), más `encode_event` y
-  `decode_event`, que ante un mensaje que no cumple el contrato lanza `ContractError` con un motivo tipificado y un
-  detalle que nombra los campos sin repetir nunca los valores recibidos.
+  `decode_event`. Los enteros caben en un `BIGINT`; la energía, los importes y el IVA son decimales de dígitos
+  acotados que viajan como texto (`"19.44"`) y no se aceptan como números JSON, que pasarían antes por un `float`.
+  `decode_event` no convierte tipos (`"7"` no vale como entero) y ante un mensaje que no cumple el contrato lanza
+  `ContractError` con un motivo tipificado y un detalle que nombra los campos sin repetir nunca los valores recibidos.
 - Prueba de concepto de compatibilidad S3 (`make s3-compat`, `scripts/poc/s3_compat_check.py`): contra el almacén de
   `.env`, Spark 4.1.4 en modo local crea por S3A (hadoop-aws 3.4.2) una tabla Delta 4.4.1 particionada, sin deletion
   vectors, column mapping ni checkpoints v2, y hace 12 appends, lo que fuerza un checkpoint en la versión 10; DuckDB

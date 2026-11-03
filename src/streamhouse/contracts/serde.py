@@ -65,9 +65,12 @@ def decode_event(raw: bytes | str) -> Event:
        reads. It goes before everything else because a newer major may rename fields and add event
        types, so no other finding about such a message would be meaningful.
     3. ``UNKNOWN_EVENT_TYPE``: ``event_type`` is missing or not one of :class:`EventType`.
-    4. ``VALIDATION_FAILED``: a field is missing, has the wrong type or breaks a rule. Types are
-       not coerced (a number is not accepted as a string, nor a string as a number), and ``detail``
-       lists the path and the problem of every failing field.
+    4. ``VALIDATION_FAILED``: a field is missing, has the wrong type or breaks a rule. JSON types
+       are not coerced: a string is not an integer or a float, a number is not a string, a boolean
+       or a date, and ``5.0`` is not an integer (an integer is a valid float). The one string that
+       stands for a number is a decimal (energy, prices, VAT), which must be plain text such as
+       ``"19.44"``; a JSON number is rejected there because it goes through a float first and would
+       lose its scale and digits. ``detail`` lists the path and the problem of every failing field.
     """
     document = _parse_object(raw)
     _check_schema_major(document)

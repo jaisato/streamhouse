@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import decimal
 import functools
 import time
 import uuid
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta, timezone
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Literal, get_args
 
@@ -22,6 +26,7 @@ from streamhouse.contracts import (
     IdTagType,
     MeterValues,
     PaymentMethod,
+    PaymentReceipt,
     PaymentStatus,
     SessionEnded,
     SessionStarted,
@@ -313,6 +318,110 @@ def test_payment_total_must_match_parts(
     assert "price_energy + price_time" in error["msg"]
 
 
+@contextlib.contextmanager
+def ambient_decimal_context(
+    *,
+    prec: int | None = None,
+    emax: int | None = None,
+    traps: tuple[type[decimal.DecimalException], ...] = (),
+) -> Iterator[None]:
+    """Run with the thread's decimal context changed, as any other code in the process may do."""
+    with decimal.localcontext() as context:
+        if prec is not None:
+            context.prec = prec
+        if emax is not None:
+            context.Emax = emax
+        for signal in traps:
+            context.traps[signal] = True
+        yield
+
+
+AMBIENT_CONTEXTS = [
+    pytest.param({"prec": 1}, id="precision-1"),
+    pytest.param({"prec": 3}, id="precision-3"),
+    pytest.param({"prec": 6}, id="precision-6"),
+    pytest.param({"emax": 3}, id="exponent-limit-3"),
+    pytest.param({"traps": (decimal.Inexact, decimal.Rounded)}, id="trap-rounding"),
+]
+SMALL_PRICES = {"price_energy": "12345.67", "price_time": "0.01", "price_total": "12345.68"}
+
+
+@pytest.mark.parametrize("ambient", AMBIENT_CONTEXTS)
+def test_payment_total_does_not_depend_on_the_decimal_context(ambient: dict[str, Any]) -> None:
+    """Whatever precision, exponent limit or traps other code set, 12345.67 + 0.01 is 12345.68."""
+    document = wire(payment_receipt())
+    document["payload"].update(SMALL_PRICES)
+
+    with ambient_decimal_context(**ambient):
+        assert PaymentReceipt.model_validate(document)
+
+
+def test_payment_total_mismatch_is_not_hidden_by_a_coarse_decimal_context() -> None:
+    """At precision 3 the sum rounds to 1.23E+4, which must not make a total of 12300.00 pass."""
+    document = wire(payment_receipt())
+    document["payload"].update(SMALL_PRICES, price_total="12300.00")
+
+    with ambient_decimal_context(prec=3):
+        assert failing_locations(PaymentReceipt, document) == [("payload",)]
+
+
+#: (price_energy, price_time, price_total, fields reported; none when the receipt is valid).
+PRICE_CASES = [
+    pytest.param("9999999999.99", "0", "9999999999.99", [], id="largest-amount"),
+    pytest.param("0.01", "0.01", "0.02", [], id="smallest-amounts"),
+    pytest.param("0", "0", "0.00", [], id="zero"),
+    pytest.param(
+        "10000000000.00",
+        "0",
+        "10000000000.00",
+        ["price_energy", "price_total"],
+        id="eleven-whole-digits",
+    ),
+    pytest.param(
+        "9999999999.99",
+        "0.01",
+        "10000000000.00",
+        ["price_total"],
+        id="total-above-the-bound",
+    ),
+    pytest.param("1.234", "0", "1.234", ["price_energy", "price_total"], id="three-decimals"),
+    pytest.param("0", "0.001", "0.001", ["price_time", "price_total"], id="three-decimals-time"),
+    pytest.param(
+        "1.0000000000000000000000000001",
+        "0",
+        "1.0000000000000000000000000001",
+        ["price_energy", "price_total"],
+        id="28-decimals",
+    ),
+    pytest.param("1E+1000000", "0", "0", ["price_energy"], id="huge-exponent-energy"),
+    pytest.param("0", "1E+1000000", "0", ["price_time"], id="huge-exponent-time"),
+    pytest.param("0", "0", "1E+1000000", ["price_total"], id="huge-exponent-total"),
+    pytest.param(
+        "1E+999999",
+        "9E+999999",
+        "0",
+        ["price_energy", "price_time"],
+        id="exponents-that-overflow-when-added",
+    ),
+]
+
+
+@pytest.mark.parametrize(("price_energy", "price_time", "price_total", "reported"), PRICE_CASES)
+def test_prices_are_bounded_to_cents(
+    price_energy: str, price_time: str, price_total: str, reported: list[str]
+) -> None:
+    """Amounts have at most 12 digits and 2 decimals, so no price can break the arithmetic."""
+    document = wire(payment_receipt())
+    document["payload"].update(
+        price_energy=price_energy, price_time=price_time, price_total=price_total
+    )
+
+    if not reported:
+        assert PaymentReceipt.model_validate(document)
+        return
+    assert failing_locations(PaymentReceipt, document) == [("payload", name) for name in reported]
+
+
 @pytest.mark.parametrize(
     ("started_at_shift", "accepted"),
     [
@@ -371,14 +480,31 @@ INVALID_VALUES = [
     case(session_ended, "payload.meter_stop_wh", -1, "negative"),
     case(session_ended, "payload.stop_reason", "Boredom", "unknown"),
     case(session_ended, "payload.session_id", None, "null"),
-    case(payment_receipt, "payload.energy_kwh", "-0.001", "negative"),
-    case(payment_receipt, "payload.energy_kwh", "NaN", "nan"),
-    case(payment_receipt, "payload.price_energy", "-0.01", "negative"),
-    case(payment_receipt, "payload.price_time", "-0.01", "negative"),
-    case(payment_receipt, "payload.price_total", "-0.01", "negative"),
-    case(payment_receipt, "payload.price_total", "Infinity", "infinity"),
-    case(payment_receipt, "payload.vat_rate", "-0.01", "below-min"),
-    case(payment_receipt, "payload.vat_rate", "1.01", "above-max"),
+    case(meter_values, "payload.meter_wh", 2**63, "above-int64"),
+    case(heartbeat, "payload.uptime_s", 2**63, "above-int64"),
+    case(session_started, "payload.pepper_version", 2**63, "above-int64"),
+    case(session_started, "payload.meter_start_wh", 2**63, "above-int64"),
+    case(session_ended, "payload.meter_stop_wh", 2**63, "above-int64"),
+    case(payment_receipt, "payload.energy_kwh", Decimal("-0.001"), "negative"),
+    case(payment_receipt, "payload.energy_kwh", Decimal("NaN"), "nan"),
+    case(payment_receipt, "payload.energy_kwh", Decimal("sNaN"), "signalling-nan"),
+    case(payment_receipt, "payload.energy_kwh", "1000000000", "ten-whole-digits"),
+    case(payment_receipt, "payload.energy_kwh", "1.2345", "four-decimals"),
+    case(payment_receipt, "payload.price_energy", Decimal("-0.01"), "negative"),
+    case(payment_receipt, "payload.price_time", Decimal("-0.01"), "negative"),
+    case(payment_receipt, "payload.price_total", Decimal("-0.01"), "negative"),
+    case(payment_receipt, "payload.price_total", Decimal("Infinity"), "infinity"),
+    case(payment_receipt, "payload.vat_rate", Decimal("-0.01"), "below-min"),
+    case(payment_receipt, "payload.vat_rate", Decimal("1.01"), "above-max"),
+    case(payment_receipt, "payload.vat_rate", "1.0001", "just-above-max"),
+    case(payment_receipt, "payload.vat_rate", "10", "two-whole-digits"),
+    case(payment_receipt, "payload.vat_rate", "0.12345", "five-decimals"),
+    # An exponent like these used to escape as decimal.Overflow when the prices were added.
+    *[
+        case(payment_receipt, f"payload.{name}", Decimal(text), label)
+        for name in ("energy_kwh", "price_energy", "price_time", "price_total", "vat_rate")
+        for text, label in (("1E+1000000", "huge-exponent"), ("1E-1000000", "tiny-exponent"))
+    ],
     case(payment_receipt, "payload.currency", "USD", "not-eur"),
     case(payment_receipt, "payload.payment_method", "CASH", "unknown"),
     case(payment_receipt, "payload.status", "PENDING", "unknown"),
@@ -423,9 +549,18 @@ BOUNDARY_VALUES = [
     case(session_started, "payload.pepper_version", 1, "min"),
     case(session_started, "payload.meter_start_wh", 0, "zero"),
     case(session_ended, "payload.meter_stop_wh", 0, "zero"),
+    case(meter_values, "payload.meter_wh", 2**63 - 1, "int64-max"),
+    case(heartbeat, "payload.uptime_s", 2**63 - 1, "int64-max"),
+    case(session_started, "payload.pepper_version", 2**63 - 1, "int64-max"),
+    case(session_started, "payload.meter_start_wh", 2**63 - 1, "int64-max"),
+    case(session_ended, "payload.meter_stop_wh", 2**63 - 1, "int64-max"),
     case(payment_receipt, "payload.energy_kwh", "0", "zero"),
+    case(payment_receipt, "payload.energy_kwh", "999999999.999", "12-digits"),
     case(payment_receipt, "payload.vat_rate", "0", "min"),
     case(payment_receipt, "payload.vat_rate", "1", "max"),
+    case(payment_receipt, "payload.vat_rate", "0.0001", "smallest-rate"),
+    case(payment_receipt, "payload.vat_rate", "1.0000", "one-with-zeros"),
+    case(payment_receipt, "payload.vat_rate", "0.2100", "four-decimals"),
 ]
 
 
@@ -436,6 +571,98 @@ def test_boundary_value_accepted(build: Any, path: FieldPath, value: object) -> 
     set_path(document, path, value)
 
     assert type(event).model_validate(document)
+
+
+# --- decimals --------------------------------------------------------------------------------
+# A decimal field takes a ``Decimal`` or plain canonical text (digits, then an optional fraction).
+# Anything else would first go through a float, which loses the scale and the digits of the text.
+
+CANONICAL_DECIMALS = ["0", "7", "19.44", "31.250", "007.50", "999999999.999"]
+
+NON_CANONICAL_DECIMALS = [
+    pytest.param("", id="empty"),
+    pytest.param(" ", id="space"),
+    pytest.param("+31.25", id="plus-sign"),
+    pytest.param("-31.25", id="minus-sign"),
+    pytest.param("-0", id="negative-zero"),
+    pytest.param(" 31.25", id="leading-space"),
+    pytest.param("31.25 ", id="trailing-space"),
+    pytest.param("31.25\n", id="trailing-newline"),
+    pytest.param("3_1.25", id="underscore"),
+    pytest.param("1,5", id="comma"),
+    pytest.param("1E+3", id="exponent"),
+    pytest.param("1e3", id="lowercase-exponent"),
+    pytest.param(".5", id="no-integer-part"),
+    pytest.param("5.", id="no-fraction-digits"),
+    pytest.param("0x10", id="hexadecimal"),
+    pytest.param("NaN", id="nan"),
+    pytest.param("Infinity", id="infinity"),
+    pytest.param(ARABIC_INDIC_DIGITS, id="arabic-indic-digits"),
+    pytest.param("".join(chr(0xFF10 + digit) for digit in (3, 1)), id="fullwidth-digits"),
+]
+
+
+@pytest.mark.parametrize("text", CANONICAL_DECIMALS)
+def test_decimal_accepts_plain_canonical_text(text: str) -> None:
+    document = wire(payment_receipt())
+    document["payload"]["energy_kwh"] = text
+
+    parsed = PaymentReceipt.model_validate(document).payload.energy_kwh
+
+    assert parsed.as_tuple() == Decimal(text).as_tuple()  # same digits and same scale
+
+
+@pytest.mark.parametrize("text", NON_CANONICAL_DECIMALS)
+def test_decimal_rejects_text_that_is_not_plain_canonical(text: str) -> None:
+    document = wire(payment_receipt())
+    document["payload"]["energy_kwh"] = text
+
+    assert failing_locations(PaymentReceipt, document) == [("payload", "energy_kwh")]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [31.25, 31, True, None, [], {"a": 1}, b"31.25"],
+    ids=["float", "int", "bool", "null", "list", "dict", "bytes"],
+)
+def test_decimal_rejects_values_that_are_neither_text_nor_decimal(value: object) -> None:
+    document = wire(payment_receipt())
+    document["payload"]["energy_kwh"] = value
+
+    assert failing_locations(PaymentReceipt, document) == [("payload", "energy_kwh")]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [Decimal("31.250"), Decimal("1E+2"), Decimal("0E+2"), Decimal("-0")],
+    ids=["trailing-zero", "positive-exponent", "zero-with-exponent", "negative-zero"],
+)
+def test_decimal_accepts_decimal_instances(value: Decimal) -> None:
+    document = wire(payment_receipt())
+    document["payload"]["energy_kwh"] = value
+
+    assert PaymentReceipt.model_validate(document).payload.energy_kwh == value
+
+
+@pytest.mark.parametrize("ambient", AMBIENT_CONTEXTS)
+def test_decimals_are_parsed_and_bounded_exactly_whatever_the_decimal_context(
+    ambient: dict[str, Any],
+) -> None:
+    document = wire(payment_receipt())
+    # Zero prices keep the total check out of the way: this is about parsing and bounds only.
+    document["payload"].update(
+        energy_kwh="999999999.999",
+        vat_rate="0.0001",
+        price_energy="0",
+        price_time="0",
+        price_total="0",
+    )
+
+    with ambient_decimal_context(**ambient):
+        payload = PaymentReceipt.model_validate(document).payload
+
+    assert payload.energy_kwh.as_tuple() == Decimal("999999999.999").as_tuple()
+    assert payload.vat_rate.as_tuple() == Decimal("0.0001").as_tuple()
 
 
 @pytest.mark.parametrize("value", ["CP-ES-MAD-0001", "CP-FR-PAR-9999", "CP-DE-BER-0000"])
