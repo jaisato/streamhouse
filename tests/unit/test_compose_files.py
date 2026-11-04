@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import typer.main
 import yaml
-from typer.testing import CliRunner
 
 from streamhouse.cli import app
 from streamhouse.config import S3Settings
@@ -308,13 +308,15 @@ def test_the_services_of_the_app_image_are_hardened(name: str) -> None:
 
 def test_producer_command_uses_options_the_cli_has() -> None:
     command = _load("compose.yaml")["services"]["producer"]["command"]
-    help_text = CliRunner().invoke(app, ["produce", "--help"], terminal_width=200).output
+    # Read the options from the command object: the rendered help is colour-dependent.
+    produce = typer.main.get_command(app).commands["produce"]  # type: ignore[attr-defined]
+    cli_options = {opt for param in produce.params for opt in param.opts}
 
     options = [token for token in command if token.startswith("--")]
     assert command[0] == "produce"
     assert {"--rate", "--faults", "--manifest"} <= set(options)
     for option in options:
-        assert option in help_text, f"streamhouse produce no tiene {option}"
+        assert option in cli_options, f"streamhouse produce no tiene {option}"
     # The manifest goes to the object store, so that it outlives the container, and to the
     # lakehouse bucket the clients are configured with.
     assert command[command.index("--manifest") + 1] == (

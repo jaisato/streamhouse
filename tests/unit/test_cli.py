@@ -35,6 +35,13 @@ runner = CliRunner()
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_FILES = [f"{event_type.value}.v1.json" for event_type in EventType]
 
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def _plain(text: str) -> str:
+    """Drop ANSI escapes: on GitHub Actions Typer forces colour and rich styles option names."""
+    return _ANSI.sub("", text)
+
 
 def test_package_version_comes_from_installed_metadata() -> None:
     assert streamhouse.__version__ == version("streamhouse")
@@ -272,7 +279,7 @@ def test_produce_reports_a_missing_faults_file(produce_env: RunSpy, tmp_path: Pa
     result = runner.invoke(app, ["produce", "--faults", str(tmp_path / "no-existe.yaml")])
 
     assert result.exit_code == 2  # rejected by the option itself
-    assert "--faults" in result.output
+    assert "--faults" in _plain(result.output)
     assert produce_env.calls == []
 
 
@@ -346,7 +353,7 @@ def test_produce_rejects_invalid_arguments_before_running(
     result = runner.invoke(app, ["produce", *args])
 
     assert result.exit_code == 1
-    assert message in result.output
+    assert message in _plain(result.output)
     assert produce_env.calls == []
 
 
