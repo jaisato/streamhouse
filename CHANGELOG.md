@@ -8,6 +8,46 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
+- Simulador de la red de carga, red, tarifas y seudonimización (`streamhouse.producer`): una red reproducible de
+  emplazamientos y puntos de carga (`build_network`, con la misma semilla sale la misma red), las tarifas con su IVA y
+  la seudonimización de los conductores, un HMAC-SHA256 con un *pepper* secreto que se lee de
+  `STREAMHOUSE_PRODUCER_PEPPER` y nunca sale en logs ni en mensajes. **Variable nueva y obligatoria:
+  `STREAMHOUSE_PRODUCER_PEPPER`.** `make env` la genera en los `.env` nuevos; un `.env` anterior tiene que añadirla a
+  mano (`openssl rand -hex 24`) o `make up` con el perfil `streaming` se niega a arrancar. Cambiarla cambia todos los
+  seudónimos: el mismo conductor pasa a ser otro en los datos nuevos.
+- Simulador determinista con arranque caliente: `FleetSimulator` genera sesiones de carga, telemetría, estados, latidos
+  y recibos de pago de la flota a partir de una semilla, y la flota empieza en su régimen estacionario
+  (`warm_start=True`), de modo que la tasa es la nominal desde el primer minuto y no hay rampa de arranque.
+  `size_network_for_rate` dimensiona la red para los eventos por segundo pedidos.
+- Inyección de defectos configurable (`FaultInjector`, `config/faults.yaml`, [ADR-0004](docs/adr/0004-defectos-por-defecto-del-simulador.md)):
+  eventos tardíos y muy tardíos, fuera de orden, duplicados, mal formados (JSON truncado, campo ausente, tipo erróneo o
+  `schema_version` 9.0), desfase del reloj del dispositivo, picos de potencia y `soc` nulo. Cada evento recibe como
+  mucho un defecto, con una precedencia fija, y los valores por defecto son los del ADR; `BurstSchedule` añade las
+  tormentas de reconexión periódicas (los dispositivos retienen y luego envían de golpe, sin cambiar la tasa media).
+- Productor Kafka idempotente y manifiesto Parquet: `KafkaSink` (`acks=all`, idempotencia, zstd) informa de la suerte
+  de cada registro, y `ManifestWriter` escribe en Parquet (`<base>/<run_id>/part-NNNNN.parquet`, en un directorio, un
+  URI o `s3://bucket/ruta`) lo que se emitió y si el broker lo confirmó, para que un reconciliador demuestre cero
+  pérdidas y cero duplicados contra el lakehouse.
+- Ejecución en tiempo real y backfill, `topics init` y `produce`: `run` emite hasta `--duration` o hasta SIGTERM (vacía
+  el productor y cierra el manifiesto, hasta 60 s) o, con `--backfill-from` y `--backfill-to`, un intervalo pasado tan
+  deprisa como Kafka lo acepta. `streamhouse topics init` crea los seis topics (el de cartas muertas incluido) y se
+  puede repetir; `streamhouse produce` imprime los totales en JSON y sale con 1 si algún registro no se entregó.
+  `ProducerSettings` lee `STREAMHOUSE_PRODUCER_PEPPER` y `STREAMHOUSE_PRODUCER_PRODUCER_ID`. El servicio en tiempo real
+  escribe un latido en `/tmp/heartbeat` cada 10 s.
+- Imagen de la aplicación y servicios de compose: `Dockerfile` en dos etapas (uv 0.13.7 fijado, dependencias de
+  `uv.lock` con `--locked`, sin JVM ni uv en la imagen final, usuario sin shell con uid 10001, etiquetas OCI,
+  `ENTRYPOINT ["streamhouse"]`) y un `.dockerignore` que cierra el contexto salvo lo que la imagen usa. `compose.yaml`
+  suma `topics-init` (perfil `core`, trabajo de un solo uso) y `producer` (perfil `streaming`: sistema de ficheros de
+  solo lectura, `tmpfs` en `/tmp`, `no-new-privileges`, healthcheck sobre el latido y 70 s de plazo para parar);
+  `compose.override.yaml` monta `config/faults.yaml` para que los cambios locales valgan al reiniciar. Objetivos nuevos
+  de `make`: `docker-build`, `hadolint`, `topics` y `produce`. hadolint (imagen fijada por digest, `.hadolint.yaml` sin
+  reglas silenciadas) corre en `make repo-checks` y en el job «Repositorio» del CI; `integration.yml` construye la
+  imagen y ejecuta `--version` al fusionar en `main`, y vigila ahora `Dockerfile`, `.dockerignore` y `config/**`.
+  `PRODUCER_RATE` (opcional, 50 por defecto) fija los eventos por segundo del servicio.
+- Test de integración del productor (`tests/integration/test_producer_kafka.py`): un backfill de más de 2 000 registros
+  contra Kafka real; lo leído de los seis topics coincide con lo que el manifiesto da por entregado (mismos
+  `event_id`, copias incluidas), las claves y cabeceras son las del contrato y los mal formados son exactamente los que
+  el decodificador rechaza.
 - Contratos de eventos (`streamhouse.contracts`), modelos y serde: los enums de OCPP 1.6 y un modelo Pydantic v2
   inmutable por cada uno de los seis eventos (sobre común con `event_id` UUIDv7, `schema_version` de mayor 1, fechas con
   zona horaria normalizadas a UTC y `payload` tipado, con las reglas de conector y de importes), más `encode_event` y

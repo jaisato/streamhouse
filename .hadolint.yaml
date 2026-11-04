@@ -1,0 +1,3 @@
+# Reglas de hadolint para el Dockerfile (make hadolint y el job «Repositorio» del CI). Sin reglas
+# silenciadas: si alguna tuviera que ignorarse, va aquí con un comentario que justifique cada una.
+ignored: []

@@ -1,7 +1,7 @@
 # Tests de integración contra Kafka, SeaweedFS y Postgres reales (Testcontainers). Solo corre en
 # main, cuando cambia algo que puede afectarles (también este fichero), y a mano: en un repositorio
 # privado cada minuto de Actions se paga, así que las PR no lo ejecutan (ADR-0002). Ejecuta lo mismo
-# que `make test-integration`.
+# que `make test-integration` y construye la imagen de la aplicación (lo que `make docker-build`).
 name: Integración
 
 on:
@@ -14,6 +14,9 @@ on:
       - "uv.lock"
       - "compose*.yaml"
       - "deploy/**"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "config/**"
       - ".github/workflows/integration.yml"
   workflow_dispatch:
 
@@ -59,3 +62,10 @@ jobs:
 
       - name: Tests de integración (Kafka, SeaweedFS y Postgres en contenedores)
         run: uv run pytest -m integration tests/integration
+
+      # Único sitio donde el CI construye la imagen: comprueba que el Dockerfile sigue construyendo y
+      # que el binario arranca (--version no necesita Kafka ni secretos).
+      - name: Imagen de la aplicación (construir y arrancar)
+        run: |
+          docker build -t streamhouse-app:ci .
+          docker run --rm streamhouse-app:ci --version

@@ -28,6 +28,10 @@ make env        # crea .env con secretos aleatorios (no se versiona)
 make up         # Kafka, SeaweedFS (almacén S3) y Postgres en local, y espera a que estén listos
 make smoke      # comprueba que los tres responden
 make down       # los para y conserva los datos
+
+COMPOSE_PROFILES=core,streaming make up   # además, el simulador de la red de carga publicando en Kafka
+make docker-build                         # construye la imagen de la aplicación (streamhouse-app:local)
+make produce                              # el simulador desde el host (RATE=<eventos/s>), manifiesto en ./manifests
 ```
 
 Puertos, perfiles, credenciales y solución de problemas de la plataforma local: [docs/local-dev.md](docs/local-dev.md).
