@@ -1,0 +1,196 @@
+"""``streamhouse topics init`` and ``streamhouse produce``.
+
+This module only parses options, loads settings and wires objects; the work is in
+:mod:`streamhouse.ops.topics` and :mod:`streamhouse.producer.runner`. Both commands import the
+Kafka, Parquet and YAML libraries (the ``producer`` extra) inside the function, so that importing
+the CLI works without them.
+"""
+
+from __future__ import annotations
+
+import json
+import signal
+import threading
+from collections.abc import Callable
+from dataclasses import asdict
+from datetime import UTC, datetime
+from pathlib import Path
+from types import FrameType
+from typing import Annotated
+from urllib.parse import urlsplit
+
+import typer
+
+from streamhouse.config import KafkaSettings, ProducerSettings, S3Settings, load_settings
+from streamhouse.contracts.topics import ALL_TOPICS
+
+topics_app = typer.Typer(help="Manage the Kafka topics.", no_args_is_help=True)
+
+
+def _fail(lines: list[str]) -> typer.Exit:
+    """Print ``lines`` to stderr and return the exit that ends the command with code 1."""
+    for line in lines:
+        typer.echo(line, err=True)
+    return typer.Exit(code=1)
+
+
+@topics_app.command("init")
+def topics_init() -> None:
+    """Create the platform's Kafka topics (the dead-letter topic included); safe to repeat."""
+    from streamhouse.ops.topics import TopicProvisioningError, ensure_topics
+
+    kafka = KafkaSettings()
+    try:
+        created = ensure_topics(kafka.bootstrap_servers, ALL_TOPICS)
+    except TopicProvisioningError as error:
+        raise _fail([str(error)]) from None
+    for spec in ALL_TOPICS:
+        typer.echo(f"{'creado' if spec.name in created else 'ya existía'} {spec.name}")
+
+
+def _parse_instant(option: str, text: str) -> datetime:
+    """Parse an ISO-8601 instant with a UTC offset (``Z`` allowed), or fail with a clear line."""
+    try:
+        value = datetime.fromisoformat(text)
+    except ValueError:
+        raise _fail([f"{option}: «{text}» no es una fecha ISO-8601"]) from None
+    if value.utcoffset() is None:
+        raise _fail([f"{option}: «{text}» no tiene zona horaria; añade Z o un desfase como +02:00"])
+    return value
+
+
+def _manifest_target(location: str) -> tuple[str, bool]:
+    """Return the base URI for the manifest writer and whether it lives on S3.
+
+    ``s3://bucket/prefix`` becomes ``bucket/prefix`` (the form pyarrow's S3 filesystem takes), a
+    URI of another scheme is kept, and a plain path is made absolute because pyarrow rejects
+    relative ones.
+    """
+    if location.startswith("s3://"):
+        parts = urlsplit(location)
+        return "/".join(part for part in (parts.netloc, parts.path.strip("/")) if part), True
+    if "://" in location:
+        return location, False
+    return str(Path(location).resolve()), False
+
+
+def _stop_on_signals(stop: threading.Event) -> Callable[[], None]:
+    """Make SIGTERM and SIGINT set ``stop``; return the function that restores the old handlers."""
+
+    def handler(_number: int, _frame: FrameType | None) -> None:
+        stop.set()
+
+    previous = {
+        number: signal.signal(number, handler) for number in (signal.SIGTERM, signal.SIGINT)
+    }
+
+    def restore() -> None:
+        for number, old in previous.items():
+            signal.signal(number, old)
+
+    return restore
+
+
+def produce(
+    rate: Annotated[
+        float, typer.Option("--rate", help="Target events per second the fleet is sized for.")
+    ] = 50,
+    duration: Annotated[
+        float | None, typer.Option("--duration", help="Seconds to run; omit to run until stopped.")
+    ] = None,
+    seed: Annotated[int, typer.Option("--seed", help="Seed of the fleet and of the faults.")] = 42,
+    faults: Annotated[
+        Path | None,
+        typer.Option(
+            "--faults",
+            exists=True,
+            dir_okay=False,
+            help="YAML with fault rates and the burst schedule; omit for the documented defaults.",
+        ),
+    ] = None,
+    manifest: Annotated[
+        str,
+        typer.Option(
+            "--manifest",
+            help="Where to write the manifest: a directory, a URI or s3://bucket/path.",
+        ),
+    ] = "manifests",
+    run_id: Annotated[
+        str | None, typer.Option("--run-id", help="Run identifier; default: the UTC start time.")
+    ] = None,
+    backfill_from: Annotated[
+        str | None,
+        typer.Option("--backfill-from", help="Start of a backfill (ISO-8601 with time zone)."),
+    ] = None,
+    backfill_to: Annotated[
+        str | None,
+        typer.Option("--backfill-to", help="End of a backfill (ISO-8601 with time zone)."),
+    ] = None,
+) -> None:
+    """Simulate the charging network and publish its events to Kafka; print the totals as JSON.
+
+    Real time by default, until --duration or SIGTERM/SIGINT; with --backfill-from and
+    --backfill-to, that interval as fast as Kafka accepts it. Exit code 1 if any record was not
+    delivered.
+    """
+    import yaml
+
+    from streamhouse.producer.faults import FaultConfig
+    from streamhouse.producer.manifest import ManifestWriter, s3_filesystem
+    from streamhouse.producer.runner import RunConfig, SystemClock, run
+    from streamhouse.producer.sinks import (
+        DeliveryCallback,
+        EventSink,
+        KafkaSink,
+        kafka_producer_config,
+    )
+
+    if (backfill_from is None) != (backfill_to is None):
+        raise _fail(["--backfill-from y --backfill-to deben darse juntas o ninguna"])
+    start = None if backfill_from is None else _parse_instant("--backfill-from", backfill_from)
+    end = None if backfill_to is None else _parse_instant("--backfill-to", backfill_to)
+
+    try:
+        fault_config = FaultConfig() if faults is None else FaultConfig.from_yaml(faults)
+    except (ValueError, yaml.YAMLError) as error:
+        raise _fail([f"{faults}: {error}"]) from None
+
+    base_uri, on_s3 = _manifest_target(manifest)
+    errors: list[str] = []
+    kafka = load_settings(KafkaSettings, errors)
+    producer = load_settings(ProducerSettings, errors)
+    s3 = load_settings(S3Settings, errors) if on_s3 else None
+    if kafka is None or producer is None or (on_s3 and s3 is None):
+        raise _fail(errors)
+
+    run_id = run_id or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    try:
+        config = RunConfig(
+            target_eps=rate,
+            duration_s=duration,
+            seed=seed,
+            faults=fault_config,
+            burst=fault_config.burst,
+            backfill_from=start,
+            backfill_to=end,
+            run_id=run_id,
+            producer_id=producer.producer_id,
+            pepper=producer.pepper.get_secret_value().encode(),
+        )
+    except ValueError as error:
+        raise _fail([str(error)]) from None
+
+    def sink_factory(on_delivery: DeliveryCallback) -> EventSink:
+        client = kafka_producer_config(kafka.bootstrap_servers, producer.producer_id)
+        return KafkaSink(client, on_delivery)
+
+    writer = ManifestWriter(run_id, base_uri, None if s3 is None else s3_filesystem(s3))
+    stop = threading.Event()
+    restore = _stop_on_signals(stop)
+    try:
+        stats = run(config, sink_factory, writer, SystemClock(), stop)
+    finally:
+        restore()
+    typer.echo(json.dumps(asdict(stats)))
+    if stats.failed > 0:
+        raise typer.Exit(code=1)

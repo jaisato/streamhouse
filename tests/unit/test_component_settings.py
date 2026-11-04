@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from streamhouse.config import (
     DatabaseSettings,
     KafkaSettings,
+    ProducerSettings,
     S3Settings,
     describe_settings_error,
 )
@@ -302,3 +303,35 @@ def test_a_process_without_database_secret_can_still_use_kafka_and_s3(
     assert S3Settings().buckets
     with pytest.raises(ValidationError):
         DatabaseSettings()
+
+
+# --- producer ---------------------------------------------------------------------------------
+
+
+def test_producer_settings_require_the_pepper_and_name_its_variable() -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        ProducerSettings()
+
+    assert describe_settings_error(excinfo.value, ProducerSettings) == [
+        "Falta la variable STREAMHOUSE_PRODUCER_PEPPER"
+    ]
+
+
+def test_producer_settings_read_the_pepper_and_default_the_producer_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pepper = "-".join(["pimienta", "de", "prueba"])
+    monkeypatch.setenv("STREAMHOUSE_PRODUCER_PEPPER", pepper)
+
+    settings = ProducerSettings()
+
+    assert settings.pepper.get_secret_value() == pepper
+    assert settings.producer_id == "streamhouse-simulator"
+    assert pepper not in repr(settings)
+
+
+def test_producer_settings_read_the_producer_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_PRODUCER_PEPPER", "x")
+    monkeypatch.setenv("STREAMHOUSE_PRODUCER_PRODUCER_ID", "simulador-2")
+
+    assert ProducerSettings().producer_id == "simulador-2"

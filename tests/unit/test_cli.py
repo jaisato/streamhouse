@@ -1,14 +1,34 @@
+from __future__ import annotations
+
+import json
+import re
 import shutil
+import signal
 import subprocess
+import sys
+import threading
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
+from typing import Any, ClassVar
 
 import pytest
 from typer.testing import CliRunner
 
 import streamhouse
 from streamhouse.cli import app
+from streamhouse.config import S3Settings
 from streamhouse.contracts import EventType
+from streamhouse.contracts.topics import ALL_TOPICS, TopicSpec
+from streamhouse.ops import topics as topics_module
+from streamhouse.ops.topics import TopicProvisioningError
+from streamhouse.producer import manifest as manifest_module
+from streamhouse.producer import runner as runner_module
+from streamhouse.producer import sinks as sinks_module
+from streamhouse.producer.faults import FaultConfig, OutgoingRecord
+from streamhouse.producer.runner import RunConfig, RunStats, SinkFactory, SystemClock
+from streamhouse.producer.sinks import DeliveryCallback, MemorySink
 
 runner = CliRunner()
 
@@ -71,3 +91,380 @@ def test_make_schemas_runs_the_export_into_the_schemas_directory() -> None:
 
     assert result.returncode == 0, result.stderr
     assert "streamhouse contracts export-schemas --out schemas" in result.stdout
+
+
+# --- topics init and produce ---------------------------------------------------------------------
+
+
+def test_importing_the_cli_loads_none_of_the_producer_extras() -> None:
+    # `streamhouse --help` and `config show` must work with only the core dependencies installed.
+    code = (
+        "import sys, streamhouse.cli\n"
+        "loaded = {'confluent_kafka', 'pyarrow', 'yaml'} & set(sys.modules)\n"
+        "assert not loaded, loaded\n"
+    )
+
+    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
+
+
+def test_help_lists_the_topics_and_produce_commands() -> None:
+    root = runner.invoke(app, ["--help"])
+    topics = runner.invoke(app, ["topics"])
+
+    assert "produce" in root.output
+    assert "topics" in root.output
+    assert "init" in topics.output
+
+
+def test_topics_init_creates_the_topics_and_says_which_existed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, tuple[TopicSpec, ...]]] = []
+
+    def fake_ensure(bootstrap: str, specs: Sequence[TopicSpec]) -> list[str]:
+        calls.append((bootstrap, tuple(specs)))
+        return ["ev.dlq", "ev.telemetry.status"]
+
+    monkeypatch.setenv("STREAMHOUSE_KAFKA_BOOTSTRAP_SERVERS", "kafka:19092")
+    monkeypatch.setattr(topics_module, "ensure_topics", fake_ensure)
+
+    result = runner.invoke(app, ["topics", "init"])
+
+    assert result.exit_code == 0, result.output
+    assert calls == [("kafka:19092", ALL_TOPICS)]
+    lines = result.output.splitlines()
+    assert "creado ev.dlq" in lines
+    assert "creado ev.telemetry.status" in lines
+    assert "ya existía ev.telemetry.meter_values" in lines
+    assert not any(line.startswith("creado ev.telemetry.meter_values") for line in lines)
+
+
+def test_topics_init_exits_1_with_the_message_of_the_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(bootstrap: str, specs: Sequence[TopicSpec]) -> list[str]:
+        raise TopicProvisioningError("no se pudieron crear los topics en Kafka (kafka:19092)")
+
+    monkeypatch.setattr(topics_module, "ensure_topics", broken)
+
+    result = runner.invoke(app, ["topics", "init"])
+
+    assert result.exit_code == 1
+    assert "Kafka (kafka:19092)" in result.output
+    assert "Traceback" not in result.output
+
+
+PEPPER = "-".join(["pimienta", "de", "prueba"])
+
+
+class RunSpy:
+    """Stands in for ``runner.run``: records what the command passes and returns canned stats."""
+
+    def __init__(self, stats: RunStats | None = None) -> None:
+        self.stats = stats or RunStats(produced=10, delivered=10, failed=0, by_fault={"NONE": 10})
+        self.calls: list[tuple[RunConfig, SinkFactory, Any, threading.Event]] = []
+
+    def __call__(
+        self,
+        config: RunConfig,
+        sink_factory: SinkFactory,
+        manifest: Any,
+        clock: Any,
+        stop: threading.Event,
+    ) -> RunStats:
+        assert isinstance(clock, SystemClock)
+        self.calls.append((config, sink_factory, manifest, stop))
+        return self.stats
+
+
+class ManifestSpy:
+    """Stands in for ``ManifestWriter``: remembers its arguments."""
+
+    instances: ClassVar[list[ManifestSpy]] = []
+
+    def __init__(self, run_id: str, base_uri: str, filesystem: object = None) -> None:
+        self.run_id, self.base_uri, self.filesystem = run_id, base_uri, filesystem
+        self.instances.append(self)
+
+
+@pytest.fixture
+def produce_env(monkeypatch: pytest.MonkeyPatch) -> RunSpy:
+    monkeypatch.setenv("STREAMHOUSE_PRODUCER_PEPPER", PEPPER)
+    spy = RunSpy()
+    ManifestSpy.instances = []
+    monkeypatch.setattr(runner_module, "run", spy)
+    monkeypatch.setattr(manifest_module, "ManifestWriter", ManifestSpy)
+    return spy
+
+
+def test_produce_runs_with_the_documented_defaults(produce_env: RunSpy, tmp_path: Path) -> None:
+    result = runner.invoke(app, ["produce"])
+
+    assert result.exit_code == 0, result.output
+    [(config, _factory, _manifest, stop)] = produce_env.calls
+    assert config.target_eps == 50
+    assert config.duration_s is None
+    assert config.seed == 42
+    assert config.faults == FaultConfig()
+    assert config.burst == FaultConfig().burst
+    assert config.backfill_from is None
+    assert config.backfill_to is None
+    assert config.producer_id == "streamhouse-simulator"
+    assert config.pepper == PEPPER.encode()
+    assert re.fullmatch(r"\d{8}T\d{6}Z", config.run_id)
+    assert not stop.is_set()
+    [manifest] = ManifestSpy.instances
+    assert manifest.run_id == config.run_id
+    assert manifest.base_uri == str(tmp_path / "manifests")  # relative paths are made absolute
+    assert manifest.filesystem is None
+
+
+def test_produce_prints_the_stats_as_one_json_line(produce_env: RunSpy) -> None:
+    result = runner.invoke(app, ["produce", "--rate", "5", "--duration", "2.5", "--seed", "7"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "produced": 10,
+        "delivered": 10,
+        "failed": 0,
+        "by_fault": {"NONE": 10},
+    }
+    assert len(result.stdout.strip().splitlines()) == 1
+    [(config, *_)] = produce_env.calls
+    assert (config.target_eps, config.duration_s, config.seed) == (5, 2.5, 7)
+
+
+def test_produce_exits_1_when_some_deliveries_failed(produce_env: RunSpy) -> None:
+    produce_env.stats = RunStats(produced=10, delivered=9, failed=1, by_fault={"NONE": 10})
+
+    result = runner.invoke(app, ["produce"])
+
+    assert result.exit_code == 1
+    assert json.loads(result.stdout)["failed"] == 1
+
+
+def test_produce_uses_the_given_run_id_and_manifest_location(produce_env: RunSpy) -> None:
+    result = runner.invoke(
+        app, ["produce", "--run-id", "corrida-1", "--manifest", "file:///tmp/mani"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert produce_env.calls[0][0].run_id == "corrida-1"
+    [manifest] = ManifestSpy.instances
+    assert (manifest.run_id, manifest.base_uri) == ("corrida-1", "file:///tmp/mani")
+
+
+def test_produce_reads_the_fault_settings_from_the_yaml(
+    produce_env: RunSpy, tmp_path: Path
+) -> None:
+    faults = tmp_path / "faults.yaml"
+    faults.write_text("duplicate_rate: 0.2\nburst:\n  enabled: false\n", encoding="utf-8")
+
+    result = runner.invoke(app, ["produce", "--faults", str(faults)])
+
+    assert result.exit_code == 0, result.output
+    [(config, *_)] = produce_env.calls
+    assert config.faults.duplicate_rate == 0.2
+    assert config.burst is None  # the burst comes from the faults file
+
+
+def test_produce_reports_a_missing_faults_file(produce_env: RunSpy, tmp_path: Path) -> None:
+    result = runner.invoke(app, ["produce", "--faults", str(tmp_path / "no-existe.yaml")])
+
+    assert result.exit_code == 2  # rejected by the option itself
+    assert "--faults" in result.output
+    assert produce_env.calls == []
+
+
+def test_produce_reports_an_invalid_faults_file_without_a_traceback(
+    produce_env: RunSpy, tmp_path: Path
+) -> None:
+    faults = tmp_path / "faults.yaml"
+    faults.write_text("tasa_inventada: 1\n", encoding="utf-8")
+
+    result = runner.invoke(app, ["produce", "--faults", str(faults)])
+
+    assert result.exit_code == 1
+    assert "tasa_inventada" in result.output
+    assert "Traceback" not in result.output
+    assert produce_env.calls == []
+
+
+def test_produce_reports_a_faults_file_that_is_not_yaml(
+    produce_env: RunSpy, tmp_path: Path
+) -> None:
+    faults = tmp_path / "faults.yaml"
+    faults.write_text("a: [unclosed\n", encoding="utf-8")
+
+    result = runner.invoke(app, ["produce", "--faults", str(faults)])
+
+    assert result.exit_code == 1
+    assert "faults.yaml" in result.output
+    assert produce_env.calls == []
+
+
+def test_produce_without_the_pepper_names_the_variable_and_runs_nothing(
+    produce_env: RunSpy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("STREAMHOUSE_PRODUCER_PEPPER")
+
+    result = runner.invoke(app, ["produce"])
+
+    assert result.exit_code == 1
+    assert "Falta la variable STREAMHOUSE_PRODUCER_PEPPER" in result.output
+    assert produce_env.calls == []
+
+
+def test_the_pepper_is_never_printed(produce_env: RunSpy) -> None:
+    result = runner.invoke(app, ["produce"])
+
+    assert PEPPER not in result.output
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--backfill-from", "2026-01-01T00:00:00Z"], "--backfill-from y --backfill-to"),
+        (["--backfill-to", "2026-01-01T00:00:00Z"], "--backfill-from y --backfill-to"),
+        (
+            ["--backfill-from", "2026-01-01T00:00:00", "--backfill-to", "2026-01-02T00:00:00Z"],
+            "zona horaria",
+        ),
+        (["--backfill-from", "ayer", "--backfill-to", "2026-01-02T00:00:00Z"], "ayer"),
+        (
+            ["--backfill-from", "2026-01-02T00:00:00Z", "--backfill-to", "2026-01-01T00:00:00Z"],
+            "backfill_to",
+        ),
+        (["--rate", "0"], "target_eps"),
+        (["--duration", "-1"], "duration_s"),
+    ],
+    ids=["only_from", "only_to", "naive", "not_a_date", "reversed", "zero_rate", "negative"],
+)
+def test_produce_rejects_invalid_arguments_before_running(
+    produce_env: RunSpy, args: list[str], message: str
+) -> None:
+    result = runner.invoke(app, ["produce", *args])
+
+    assert result.exit_code == 1
+    assert message in result.output
+    assert produce_env.calls == []
+
+
+def test_produce_passes_an_aware_backfill_interval_to_the_runner(produce_env: RunSpy) -> None:
+    result = runner.invoke(
+        app,
+        [
+            "produce",
+            "--backfill-from",
+            "2026-01-01T00:00:00Z",
+            "--backfill-to",
+            "2026-01-01T02:00:00+02:00",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    [(config, *_)] = produce_env.calls
+    assert config.backfill_from == datetime(2026, 1, 1, tzinfo=UTC)
+    assert config.backfill_to == datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def test_produce_builds_the_kafka_sink_with_the_callback_of_the_run(
+    produce_env: RunSpy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_KAFKA_BOOTSTRAP_SERVERS", "kafka:19092")
+    monkeypatch.setenv("STREAMHOUSE_PRODUCER_PRODUCER_ID", "simulador-2")
+    built: list[tuple[dict[str, Any], DeliveryCallback]] = []
+
+    def fake_sink(config: dict[str, Any], on_delivery: DeliveryCallback) -> MemorySink:
+        built.append((config, on_delivery))
+        return MemorySink(on_delivery)
+
+    monkeypatch.setattr(sinks_module, "KafkaSink", fake_sink)
+    assert runner.invoke(app, ["produce"]).exit_code == 0
+    [(config, factory, *_)] = produce_env.calls
+
+    def callback(record: OutgoingRecord, ok: bool) -> None:
+        raise AssertionError("not called")
+
+    sink = factory(callback)
+
+    assert isinstance(sink, MemorySink)
+    [(kafka_config, on_delivery)] = built
+    assert on_delivery is callback
+    assert kafka_config["bootstrap.servers"] == "kafka:19092"
+    assert kafka_config["client.id"] == "simulador-2"
+    assert config.producer_id == "simulador-2"
+
+
+def test_sigterm_and_sigint_set_the_stop_event_and_the_handlers_are_restored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_PRODUCER_PEPPER", PEPPER)
+    before = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
+    seen: list[bool] = []
+
+    def fake_run(
+        config: RunConfig,
+        sink_factory: SinkFactory,
+        manifest: Any,
+        clock: Any,
+        stop: threading.Event,
+    ) -> RunStats:
+        for number in (signal.SIGTERM, signal.SIGINT):
+            stop.clear()
+            handler = signal.getsignal(number)
+            assert callable(handler)
+            handler(number, None)
+            seen.append(stop.is_set())
+        return RunStats(produced=0, delivered=0, failed=0, by_fault={})
+
+    monkeypatch.setattr(runner_module, "run", fake_run)
+    monkeypatch.setattr(manifest_module, "ManifestWriter", ManifestSpy)
+
+    result = runner.invoke(app, ["produce"])
+
+    assert result.exit_code == 0, result.output
+    assert seen == [True, True]
+    assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == before
+
+
+def test_produce_with_an_s3_manifest_uses_the_s3_filesystem_and_bucket_path(
+    produce_env: RunSpy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "clave-de-acceso")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "clave-secreta")
+    filesystems: list[S3Settings] = []
+    sentinel = object()
+
+    def fake_s3_filesystem(settings: S3Settings) -> object:
+        filesystems.append(settings)
+        return sentinel
+
+    monkeypatch.setattr(manifest_module, "s3_filesystem", fake_s3_filesystem)
+
+    result = runner.invoke(app, ["produce", "--manifest", "s3://quality/manifests/prod/"])
+
+    assert result.exit_code == 0, result.output
+    [manifest] = ManifestSpy.instances
+    assert manifest.base_uri == "quality/manifests/prod"
+    assert manifest.filesystem is sentinel
+    assert filesystems[0].access_key.get_secret_value() == "clave-de-acceso"
+
+    ManifestSpy.instances.clear()
+    assert runner.invoke(app, ["produce", "--manifest", "s3://quality"]).exit_code == 0
+    assert ManifestSpy.instances[0].base_uri == "quality"
+
+
+def test_produce_with_an_s3_manifest_and_no_s3_settings_names_the_variables(
+    produce_env: RunSpy,
+) -> None:
+    result = runner.invoke(app, ["produce", "--manifest", "s3://quality/manifests"])
+
+    assert result.exit_code == 1
+    assert "STREAMHOUSE_S3_ACCESS_KEY" in result.output
+    assert "STREAMHOUSE_S3_SECRET_KEY" in result.output
+    assert produce_env.calls == []
+
+
+def test_a_local_manifest_does_not_need_the_s3_settings(produce_env: RunSpy) -> None:
+    assert runner.invoke(app, ["produce"]).exit_code == 0

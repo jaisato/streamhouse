@@ -8,7 +8,6 @@ from typing import Annotated
 
 import typer
 from pydantic import ValidationError
-from pydantic_settings import BaseSettings
 
 from streamhouse import __version__
 from streamhouse.config import (
@@ -18,9 +17,11 @@ from streamhouse.config import (
     Settings,
     describe_settings_error,
     get_settings,
+    load_settings,
 )
 from streamhouse.contracts import export_schemas
 from streamhouse.logging import configure_logging
+from streamhouse.producer.cli import produce, topics_app
 
 app = typer.Typer(
     name="streamhouse",
@@ -36,6 +37,8 @@ ops_app = typer.Typer(
 app.add_typer(ops_app, name="ops")
 contracts_app = typer.Typer(help="Work with the event contracts.", no_args_is_help=True)
 app.add_typer(contracts_app, name="contracts")
+app.add_typer(topics_app, name="topics")
+app.command("produce")(produce)
 
 
 def _print_version(value: bool) -> None:
@@ -72,22 +75,13 @@ def config_show() -> None:
     typer.echo(json.dumps(get_settings().redacted(), indent=2, sort_keys=True))
 
 
-def _load_settings[T: BaseSettings](model: type[T], errors: list[str]) -> T | None:
-    """Build ``model`` from the environment; on failure add one line per variable to ``errors``."""
-    try:
-        return model()
-    except ValidationError as error:
-        errors.extend(describe_settings_error(error, model))
-        return None
-
-
 @ops_app.command("smoke")
 def ops_smoke() -> None:
     """Check Kafka, the S3 object store and Postgres; exit 1 if any of them fails."""
     errors: list[str] = []
-    kafka = _load_settings(KafkaSettings, errors)
-    s3 = _load_settings(S3Settings, errors)
-    database = _load_settings(DatabaseSettings, errors)
+    kafka = load_settings(KafkaSettings, errors)
+    s3 = load_settings(S3Settings, errors)
+    database = load_settings(DatabaseSettings, errors)
     if kafka is None or s3 is None or database is None:
         for line in errors:
             typer.echo(line, err=True)

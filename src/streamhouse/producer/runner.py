@@ -1,0 +1,318 @@
+"""Run the simulator: in real time at a target rate, or as a fast backfill of a past interval.
+
+:func:`run` wires the pieces of the producer package together (network, fleet simulation, fault
+injection, emission queue) and hands every record to an
+:class:`~streamhouse.producer.sinks.EventSink`. It also keeps the books: each record is counted
+when it is handed to the sink and again when the sink reports its fate, and the manifest
+receives one entry per record, so that ``produced == delivered + failed`` always holds, whatever
+the sink does or fails to do.
+
+Real time. The fleet is simulated up to the current instant on every tick; the records that fell
+due are sent. A burst schedule (``RunConfig.burst``) holds records back (multiplier 0) and then
+releases them at ``target_eps x multiplier`` with a token bucket. The fleet starts cold, so the
+rate ramps up to the target over about one session length (45 minutes with the default
+:class:`~streamhouse.producer.simulator.SimulationConfig`).
+
+Backfill. The interval ``[backfill_from, backfill_to]`` is simulated in chunks of virtual time and
+sent as fast as the sink accepts it; the clock is never slept on. The burst is ignored: it shapes
+the pace against a real clock, and a backfill has none to hold.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+import threading
+import time
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Protocol
+
+from streamhouse.producer.faults import (
+    BurstSchedule,
+    EmissionQueue,
+    FaultConfig,
+    FaultInjector,
+    OutgoingRecord,
+)
+from streamhouse.producer.manifest import ManifestEntry, ManifestWriter
+from streamhouse.producer.network import build_network
+from streamhouse.producer.simulator import FleetSimulator, SimulationConfig, size_network_for_rate
+from streamhouse.producer.sinks import DeliveryCallback, EventSink
+
+#: Longest pause of the real-time loop: how long a ``stop`` can go unnoticed.
+_TICK_S = 0.25
+#: Shortest pause, so that records due microseconds apart do not turn the loop into a spin.
+_MIN_PAUSE_S = 0.001
+#: Bound of the final flush of the sink.
+_FLUSH_TIMEOUT_S = 30.0
+#: Virtual time simulated per step of a backfill.
+_BACKFILL_CHUNK = timedelta(seconds=60)
+_FAR_FUTURE = datetime.max.replace(tzinfo=UTC)
+_CPS_PER_SITE = 4
+
+SinkFactory = Callable[[DeliveryCallback], EventSink]
+
+
+class Clock(Protocol):
+    """The source of time of the real-time loop; tests replace it with a fake."""
+
+    def now(self) -> datetime:
+        """Return the current instant as an aware UTC datetime."""
+
+    def sleep(self, seconds: float) -> None:
+        """Wait for ``seconds``."""
+
+
+class SystemClock:
+    """The real clock: ``datetime.now(UTC)`` and ``time.sleep``."""
+
+    def now(self) -> datetime:
+        """Return the current instant as an aware UTC datetime."""
+        return datetime.now(UTC)
+
+    def sleep(self, seconds: float) -> None:
+        """Wait for ``seconds``."""
+        time.sleep(seconds)
+
+
+@dataclass(frozen=True)
+class RunConfig:
+    """What to simulate and how.
+
+    ``target_eps`` is the events per second the fleet is sized for (and the pace of a burst);
+    ``duration_s`` ends a real-time run (``None``: until stopped). Setting both ``backfill_from``
+    and ``backfill_to`` (aware datetimes) selects the backfill, and ``duration_s`` and ``burst``
+    are then ignored. ``pepper`` pseudonymises the drivers (UTF-8 bytes of the secret).
+    ``heartbeat_path`` is touched every ``heartbeat_every_s`` seconds of a real-time run, with the
+    current ISO time (``None`` disables it); the container healthcheck reads it. ``producer_id``
+    is the origin the events carry. ``sim`` is the pace of the simulation.
+    """
+
+    target_eps: float
+    duration_s: float | None
+    seed: int
+    faults: FaultConfig
+    burst: BurstSchedule | None
+    backfill_from: datetime | None
+    backfill_to: datetime | None
+    run_id: str
+    producer_id: str
+    pepper: bytes
+    sim: SimulationConfig = field(default_factory=SimulationConfig)
+    heartbeat_path: Path | None = Path("/tmp/heartbeat")  # noqa: S108 - the container's tmpfs
+    heartbeat_every_s: float = 10
+
+    def __post_init__(self) -> None:
+        if self.target_eps <= 0:
+            raise ValueError(f"target_eps must be positive, got {self.target_eps}")
+        if self.duration_s is not None and self.duration_s < 0:
+            raise ValueError(f"duration_s must not be negative, got {self.duration_s}")
+        if self.heartbeat_every_s <= 0:
+            raise ValueError(f"heartbeat_every_s must be positive, got {self.heartbeat_every_s}")
+        if (self.backfill_from is None) != (self.backfill_to is None):
+            raise ValueError("backfill_from and backfill_to must be given together")
+        if self.backfill_from is not None and self.backfill_to is not None:
+            for name, value in (("from", self.backfill_from), ("to", self.backfill_to)):
+                if value.utcoffset() is None:
+                    raise ValueError(f"backfill_{name} must be an aware datetime")
+            if self.backfill_to < self.backfill_from:
+                raise ValueError("backfill_to must not be before backfill_from")
+
+
+@dataclass(frozen=True, slots=True)
+class RunStats:
+    """What a run did: records handed to the sink, and how each one ended."""
+
+    produced: int
+    delivered: int
+    failed: int
+    by_fault: dict[str, int] = field(default_factory=dict)
+
+
+class _Ledger:
+    """Counts the records and writes the manifest; ``produced == delivered + failed`` at the end.
+
+    The sink calls :meth:`on_delivery` from the thread that calls ``send``, ``flush`` or
+    ``close`` (confluent-kafka serves delivery callbacks from ``poll`` and ``flush``), so no
+    locking is needed.
+    """
+
+    def __init__(self, run_id: str, manifest: ManifestWriter) -> None:
+        self._run_id = run_id
+        self._manifest = manifest
+        self._in_flight: dict[int, OutgoingRecord] = {}
+        self.produced = 0
+        self.delivered = 0
+        self.failed = 0
+        self.by_fault: dict[str, int] = {}
+
+    def sending(self, record: OutgoingRecord) -> None:
+        """Count ``record`` as produced and in flight, before it is given to the sink."""
+        self.produced += 1
+        self.by_fault[record.fault.value] = self.by_fault.get(record.fault.value, 0) + 1
+        self._in_flight[id(record)] = record
+
+    def on_delivery(self, record: OutgoingRecord, ok: bool) -> None:
+        """Settle ``record``; a second report for the same record is ignored."""
+        if self._in_flight.pop(id(record), None) is None:
+            return
+        self._write(record, ok)
+        if ok:
+            self.delivered += 1
+        else:
+            self.failed += 1
+
+    def abandon_in_flight(self) -> None:
+        """Settle every record whose fate the sink never reported as not delivered."""
+        for record in list(self._in_flight.values()):
+            self.on_delivery(record, False)
+
+    def stats(self) -> RunStats:
+        return RunStats(self.produced, self.delivered, self.failed, dict(self.by_fault))
+
+    def _write(self, record: OutgoingRecord, ok: bool) -> None:
+        self._manifest.record(
+            ManifestEntry(
+                self._run_id,
+                record.event_id,
+                record.event_type,
+                record.topic,
+                record.fault,
+                ok,
+                record.emit_at,
+            )
+        )
+
+
+class _Source:
+    """The fleet, the fault injector and the emission queue of one run."""
+
+    def __init__(self, config: RunConfig, start: datetime) -> None:
+        cps = size_network_for_rate(config.target_eps, config.sim)
+        network = build_network(
+            config.seed,
+            math.ceil(cps / _CPS_PER_SITE),
+            _CPS_PER_SITE,
+            max(500, 10 * cps),
+        )
+        # Two generators: changing the fault settings never changes the fleet.
+        self._fleet = FleetSimulator(
+            network, config.sim, random.Random(config.seed), start, config.pepper
+        )
+        self._injector = FaultInjector(
+            config.faults, random.Random(config.seed * 1_000_003 + 1), config.producer_id
+        )
+        self.queue = EmissionQueue()
+
+    def advance(self, until: datetime) -> None:
+        """Simulate up to ``until`` and queue the records of the events."""
+        self.queue.push(self._injector.apply(self._fleet.advance(until)))
+
+
+def _emit(
+    records: Iterable[OutgoingRecord], sink: EventSink, ledger: _Ledger, stop: threading.Event
+) -> None:
+    """Give ``records`` to the sink, counting each one first; stop at once when asked to."""
+    for record in records:
+        if stop.is_set():
+            return
+        ledger.sending(record)
+        sink.send(record)
+
+
+def _run_real_time(
+    config: RunConfig, sink: EventSink, ledger: _Ledger, clock: Clock, stop: threading.Event
+) -> None:
+    start = clock.now()
+    source = _Source(config, start)
+    deadline = None if config.duration_s is None else start + timedelta(seconds=config.duration_s)
+    next_beat = start
+    last = start
+    tokens = 0.0
+    while not stop.is_set():
+        now = clock.now()
+        if deadline is not None and now >= deadline:
+            break
+        if config.heartbeat_path is not None and now >= next_beat:
+            config.heartbeat_path.write_text(now.isoformat(), encoding="utf-8")
+            next_beat += timedelta(seconds=config.heartbeat_every_s)
+        source.advance(now)
+
+        multiplier = 1.0 if config.burst is None else config.burst.multiplier_at(now)
+        elapsed_s = (now - last).total_seconds()
+        last = now
+        if multiplier == 0.0:
+            tokens = 0.0  # devices offline: the queue retains everything
+            due: list[OutgoingRecord] = []
+        elif multiplier == 1.0:
+            tokens = 0.0
+            due = source.queue.pop_due(now)
+        else:
+            # Token bucket at the scaled rate; it never holds more than one second's worth.
+            rate = config.target_eps * multiplier
+            tokens = min(tokens + rate * elapsed_s, rate)
+            due = source.queue.pop_due(now, limit=int(tokens))
+            tokens -= len(due)
+        _emit(due, sink, ledger, stop)
+
+        pause = _TICK_S
+        next_due = source.queue.next_due()
+        if multiplier != 0.0 and next_due is not None and next_due > now:
+            pause = min(pause, (next_due - now).total_seconds())
+        pause = max(pause, _MIN_PAUSE_S)
+        if deadline is not None:
+            pause = min(pause, (deadline - now).total_seconds())
+        clock.sleep(pause)
+
+
+def _run_backfill(
+    config: RunConfig, sink: EventSink, ledger: _Ledger, stop: threading.Event
+) -> None:
+    assert config.backfill_from is not None  # noqa: S101
+    assert config.backfill_to is not None  # noqa: S101
+    source = _Source(config, config.backfill_from)
+    t = config.backfill_from
+    while t < config.backfill_to and not stop.is_set():
+        t = min(t + _BACKFILL_CHUNK, config.backfill_to)
+        source.advance(t)
+        _emit(source.queue.pop_due(t), sink, ledger, stop)
+    # What is left (late records, due after the interval) goes out in emission order.
+    _emit(source.queue.pop_due(_FAR_FUTURE), sink, ledger, stop)
+
+
+def run(
+    config: RunConfig,
+    sink_factory: SinkFactory,
+    manifest: ManifestWriter,
+    clock: Clock,
+    stop: threading.Event,
+) -> RunStats:
+    """Run the simulator until the duration elapses, the backfill ends or ``stop`` is set.
+
+    The sink is built by ``sink_factory`` from the delivery callback of this run, because the
+    callback is what keeps the books and writes the manifest: the sink reports each record's fate
+    to it. ``stop`` is honoured within one tick; records still queued at that moment are dropped
+    (they were never produced).
+
+    Shutdown always runs, also when the loop or the sink raises: the sink is flushed (bounded to
+    30 s) and closed, every record whose delivery was never reported is counted as failed and
+    written to the manifest as not delivered, and the manifest is closed last.
+    """
+    ledger = _Ledger(config.run_id, manifest)
+    sink = sink_factory(ledger.on_delivery)
+    try:
+        if config.backfill_from is None:
+            _run_real_time(config, sink, ledger, clock, stop)
+        else:
+            _run_backfill(config, sink, ledger, stop)
+    finally:
+        try:
+            sink.flush(_FLUSH_TIMEOUT_S)
+            sink.close()
+        finally:
+            ledger.abandon_in_flight()
+            manifest.close()
+    return ledger.stats()

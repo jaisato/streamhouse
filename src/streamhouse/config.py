@@ -61,6 +61,20 @@ class KafkaSettings(BaseSettings):
     bootstrap_servers: str = "localhost:9092"
 
 
+class ProducerSettings(BaseSettings):
+    """The event simulator (``STREAMHOUSE_PRODUCER_*``).
+
+    ``pepper`` is the secret of the HMAC that pseudonymises the drivers' identifiers; it has no
+    default, and changing it changes every pseudonym the simulator produces. ``producer_id`` is the
+    Kafka ``client.id`` and the origin the events carry (default ``streamhouse-simulator``).
+    """
+
+    model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_PRODUCER_")
+
+    pepper: SecretStr
+    producer_id: str = "streamhouse-simulator"
+
+
 _ENDPOINT_FORMAT = "debe ser una URL http:// o https:// con host, por ejemplo http://localhost:8333"
 
 
@@ -144,6 +158,15 @@ def describe_settings_error(error: ValidationError, model: type[BaseSettings]) -
         else:
             lines.append(f"Valor no válido en {variable}: {item['msg']}")
     return lines
+
+
+def load_settings[T: BaseSettings](model: type[T], errors: list[str]) -> T | None:
+    """Build ``model`` from the environment; on failure add one line per variable to ``errors``."""
+    try:
+        return model()
+    except ValidationError as error:
+        errors.extend(describe_settings_error(error, model))
+        return None
 
 
 @lru_cache(maxsize=1)
