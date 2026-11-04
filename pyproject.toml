@@ -25,6 +25,7 @@ streamhouse = "streamhouse.cli:app"
 [project.optional-dependencies]
 producer = [
   "confluent-kafka>=2.16,<3",
+  "pyyaml>=6.0.3",
 ]
 serving = [
   "boto3>=1.43,<2",

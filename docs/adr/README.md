@@ -8,6 +8,7 @@ decisión cambia, se escribe uno nuevo que lo sustituye y el antiguo pasa a «su
 | [0001](0001-stack-y-alcance.md) | Stack y alcance | Aceptado |
 | [0002](0002-ci-en-un-solo-job-con-uv.md) | CI en un único job con uv | Aceptado |
 | [0003](0003-seaweedfs-como-almacen-s3.md) | SeaweedFS como almacén S3 | Aceptado |
+| [0004](0004-defectos-por-defecto-del-simulador.md) | Defectos por defecto del simulador | Aceptado |
 
 ## Plantilla
 
