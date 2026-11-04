@@ -9,9 +9,8 @@ the sink does or fails to do.
 
 Real time. The fleet is simulated up to the current instant on every tick; the records that fell
 due are sent. A burst schedule (``RunConfig.burst``) holds records back (multiplier 0) and then
-releases them at ``target_eps x multiplier`` with a token bucket. The fleet starts cold, so the
-rate ramps up to the target over about one session length (45 minutes with the default
-:class:`~streamhouse.producer.simulator.SimulationConfig`).
+releases them at ``target_eps x multiplier`` with a token bucket. The fleet starts warm (see
+``SimulationConfig.warm_start``), so the rate is nominal from the first minute.
 
 Backfill. The interval ``[backfill_from, backfill_to]`` is simulated in chunks of virtual time and
 sent as fast as the sink accepts it; the clock is never slept on. The burst is ignored: it shapes

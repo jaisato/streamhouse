@@ -16,20 +16,11 @@ import pytest
 from streamhouse.producer.faults import BurstSchedule, FaultConfig, FaultKind, OutgoingRecord
 from streamhouse.producer.manifest import ManifestWriter
 from streamhouse.producer.runner import Clock, RunConfig, RunStats, SystemClock, run
-from streamhouse.producer.simulator import SimulationConfig
 from streamhouse.producer.sinks import DeliveryCallback, EventSink, MemorySink
 
 # 2026-01-01T00:00:00Z is a multiple of every burst cycle used below (100 s).
 START = datetime(2026, 1, 1, tzinfo=UTC)
 PEPPER = bytes(range(32))
-# A fleet that reaches its steady state within about a minute (the default one needs an hour of
-# simulated time, because sessions last 45 minutes): sized for 100 ev/s it yields about 98 ev/s.
-FAST_FLEET = SimulationConfig(
-    meter_interval_s=10,
-    heartbeat_interval_s=20,
-    arrivals_per_connector_hour=360,
-    mean_session_min=1,
-)
 
 
 class FakeClock:
@@ -80,7 +71,6 @@ def _config(**overrides: object) -> RunConfig:
         "run_id": "run-1",
         "producer_id": "test-simulator",
         "pepper": PEPPER,
-        "sim": FAST_FLEET,
         "heartbeat_path": None,
     }
     values.update(overrides)
@@ -128,18 +118,13 @@ def _assert_consistent(stats: RunStats, sink: MemorySink, tmp_path: Path) -> Non
 # --- real time ---------------------------------------------------------------------------------
 
 
-def test_a_warm_fleet_sized_for_100_events_per_second_produces_about_6000_in_a_minute(
+def test_a_fleet_sized_for_100_events_per_second_produces_about_6000_in_a_minute(
     tmp_path: Path,
 ) -> None:
-    stats, sink, _ = _go(tmp_path, _config(duration_s=120))
+    stats, sink, _ = _go(tmp_path, _config(duration_s=60))
 
-    # The first minute is the fleet's cold start (sessions still ramping up); measure the second.
-    window = [
-        t
-        for t in sink.sent_at
-        if START + timedelta(seconds=60) <= t < START + timedelta(seconds=120)
-    ]
-    assert 5400 <= len(window) <= 6600, len(window)
+    # The fleet starts warm (steady state), so the first minute is already at the nominal rate.
+    assert 5400 <= stats.produced <= 6600, stats.produced
     _assert_consistent(stats, sink, tmp_path)
     assert stats.failed == 0
 
