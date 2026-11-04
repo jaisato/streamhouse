@@ -61,11 +61,16 @@ class KafkaSettings(BaseSettings):
     bootstrap_servers: str = "localhost:9092"
 
 
+#: Shortest pepper accepted: 16 characters; ``make env`` generates 48 hex digits.
+_MIN_PEPPER_LENGTH = 16
+
+
 class ProducerSettings(BaseSettings):
     """The event simulator (``STREAMHOUSE_PRODUCER_*``).
 
     ``pepper`` is the secret of the HMAC that pseudonymises the drivers' identifiers; it has no
-    default, and changing it changes every pseudonym the simulator produces. ``producer_id`` is the
+    default, must have at least 16 characters, and changing it changes every pseudonym the
+    simulator produces. ``producer_id`` is the
     Kafka ``client.id`` and the origin the events carry (default ``streamhouse-simulator``).
     """
 
@@ -73,6 +78,20 @@ class ProducerSettings(BaseSettings):
 
     pepper: SecretStr
     producer_id: str = "streamhouse-simulator"
+
+    @field_validator("pepper")
+    @classmethod
+    def _require_a_long_pepper(cls, value: SecretStr) -> SecretStr:
+        """Reject a pepper shorter than 16 characters (an empty one keys the HMAC with nothing).
+
+        The message is fixed text: it never repeats the value nor its length.
+        """
+        if len(value.get_secret_value()) < _MIN_PEPPER_LENGTH:
+            raise PydanticCustomError(
+                "pepper_too_short",
+                "debe tener al menos 16 caracteres; make env genera 48 con openssl rand -hex 24",
+            )
+        return value
 
 
 _ENDPOINT_FORMAT = "debe ser una URL http:// o https:// con host, por ejemplo http://localhost:8333"
