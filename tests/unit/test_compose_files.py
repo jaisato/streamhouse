@@ -280,8 +280,8 @@ def test_producer_is_a_streaming_service_that_starts_after_the_topics_and_the_bu
         "topics-init": {"condition": "service_completed_successfully"},
         "objectstore-init": {"condition": "service_completed_successfully"},
     }
-    # The fleet needs a while to be built, and a shutdown can take up to 60 s today.
-    assert service["stop_grace_period"] == "70s"
+    # A shutdown flushes Kafka once (up to 30 s) and then closes the manifest: 45 s cover both.
+    assert service["stop_grace_period"] == "45s"
 
 
 def test_producer_reaches_kafka_and_the_object_store_through_the_compose_network() -> None:
@@ -297,8 +297,9 @@ def test_producer_reaches_kafka_and_the_object_store_through_the_compose_network
         assert environment[secret].startswith(f"${{{secret}:?"), f"{secret} debe ser obligatorio"
 
 
-def test_producer_is_hardened() -> None:
-    service = _load("compose.yaml")["services"]["producer"]
+@pytest.mark.parametrize("name", ["producer", "topics-init"])
+def test_the_services_of_the_app_image_are_hardened(name: str) -> None:
+    service = _load("compose.yaml")["services"][name]
 
     assert service["read_only"] is True
     assert service["tmpfs"] == ["/tmp"]  # noqa: S108 - where the heartbeat lives
@@ -314,8 +315,11 @@ def test_producer_command_uses_options_the_cli_has() -> None:
     assert {"--rate", "--faults", "--manifest"} <= set(options)
     for option in options:
         assert option in help_text, f"streamhouse produce no tiene {option}"
-    # The manifest goes to the object store, so that it outlives the container.
-    assert command[command.index("--manifest") + 1] == "s3://lakehouse/manifests"
+    # The manifest goes to the object store, so that it outlives the container, and to the
+    # lakehouse bucket the clients are configured with.
+    assert command[command.index("--manifest") + 1] == (
+        "s3://${STREAMHOUSE_S3_LAKEHOUSE_BUCKET:-lakehouse}/manifests"
+    )
 
 
 HEARTBEAT = "/tmp/heartbeat"  # noqa: S108 - the path inside the container's tmpfs

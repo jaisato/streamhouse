@@ -105,9 +105,13 @@ services:
       kafka:
         condition: service_healthy
     restart: "no"
+    read_only: true
+    tmpfs: ["/tmp"]
+    security_opt: ["no-new-privileges:true"]
 
   # Simulador de la red de carga en tiempo real. Escribe el manifiesto de lo emitido en el bucket
-  # lakehouse al pararse (SIGTERM: vacía el productor y cierra el manifiesto, hasta 60 s).
+  # lakehouse al pararse (SIGTERM: vacía el productor una vez, hasta 30 s, y cierra el manifiesto;
+  # stop_grace_period le deja 45 s). Cada 10 s registra una línea de progreso con los contadores.
   # Un backfill no es un servicio sino una ejecución puntual (`streamhouse produce --backfill-from …
   # --backfill-to …`, ver docs/local-dev.md) y no escribe latido: el healthcheck vale solo para el
   # servicio en tiempo real.
@@ -125,7 +129,7 @@ services:
       - --faults
       - /app/config/faults.yaml
       - --manifest
-      - s3://lakehouse/manifests
+      - s3://${STREAMHOUSE_S3_LAKEHOUSE_BUCKET:-lakehouse}/manifests
     environment:
       STREAMHOUSE_KAFKA_BOOTSTRAP_SERVERS: kafka:19092
       # Cambiarlo cambia todos los seudónimos de conductor: ver docs/local-dev.md.
@@ -139,13 +143,15 @@ services:
         condition: service_completed_successfully
       objectstore-init:
         condition: service_completed_successfully
-    stop_grace_period: 70s
+    stop_grace_period: 45s
     read_only: true
     tmpfs: ["/tmp"]
     security_opt: ["no-new-privileges:true"]
     healthcheck:
-      # El runner toca /tmp/heartbeat cada 10 s; sano si el último latido tiene menos de 30 s (tres
-      # latidos). start_period amplio: la primera vez construye una flota grande antes del primero.
+      # El runner escribe /tmp/heartbeat cada 10 s, pero solo si desde el latido anterior Kafka confirmó
+      # alguna entrega o no se envió nada (la retención de una ráfaga es sana); si envía y no se
+      # confirma ninguna, el latido envejece. Sano si tiene menos de 30 s (tres latidos): sin Kafka,
+      # unhealthy en unos 30 s. start_period amplio: la primera vez construye la flota antes del primero.
       test: ["CMD-SHELL", "test $(( $(date +%s) - $(stat -c %Y /tmp/heartbeat) )) -lt 30"]
       interval: 15s
       timeout: 5s
