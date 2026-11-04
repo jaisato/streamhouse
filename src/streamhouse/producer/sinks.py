@@ -31,7 +31,7 @@ class EventSink(Protocol):
         """Wait up to ``timeout_s`` for pending deliveries and return how many are still pending."""
 
     def close(self) -> None:
-        """Flush with a bounded wait and release the sink."""
+        """Flush once with a bounded wait and release the sink; the runner calls only this."""
 
 
 def kafka_producer_config(bootstrap: str, client_id: str) -> dict[str, str | int | bool]:
@@ -98,7 +98,12 @@ class KafkaSink:
         return self._producer.flush(timeout_s)
 
     def close(self) -> None:
-        """Flush with a bounded wait (30 s); whatever stays undelivered is reported as failed."""
+        """Flush once, waiting at most 30 s, and release the producer.
+
+        Messages still undelivered after that wait are abandoned: their delivery callbacks never
+        fire, and the runner, which counts them as in flight, reports them as failed and writes
+        them to the manifest as not delivered.
+        """
         self._producer.flush(_CLOSE_FLUSH_TIMEOUT_S)
 
 

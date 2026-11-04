@@ -10,11 +10,23 @@ the sink does or fails to do.
 Real time. The fleet is simulated up to the current instant on every tick; the records that fell
 due are sent. A burst schedule (``RunConfig.burst``) holds records back (multiplier 0) and then
 releases them at ``target_eps x multiplier`` with a token bucket. The fleet starts warm (see
-``SimulationConfig.warm_start``), so the rate is nominal from the first minute.
+``SimulationConfig.warm_start``), in its steady state: the rate is around the nominal one (within
+about 5 %) from the first minutes. On reaching the deadline the fleet is advanced to it and what
+fell due is sent, so a run of ``duration_s`` sends exactly the records due by its end.
+
+Health. Every ``heartbeat_every_s`` the runner logs one progress line (counters only) and touches
+``heartbeat_path``, but only if, since the previous beat, at least one delivery succeeded or nothing
+was sent: an idle interval (a burst's hold window) is healthy, while sending for a whole interval
+without a single confirmed delivery (Kafka gone) leaves the file stale, so the container healthcheck
+turns unhealthy.
 
 Backfill. The interval ``[backfill_from, backfill_to]`` is simulated in chunks of virtual time and
 sent as fast as the sink accepts it; the clock is never slept on. The burst is ignored: it shapes
-the pace against a real clock, and a backfill has none to hold.
+the pace against a real clock, and a backfill has none to hold. The progress line is logged every
+``_BACKFILL_LOG_EVERY`` records (checked at the end of each chunk); there is no heartbeat file.
+
+Nothing the runner logs carries a payload, a key or the pepper: counters, the mode, the rate, the
+fleet size, ``run_id`` and ``producer_id``.
 """
 
 from __future__ import annotations
@@ -29,6 +41,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
+from streamhouse.logging import get_logger
 from streamhouse.producer.faults import (
     BurstSchedule,
     EmissionQueue,
@@ -37,7 +50,12 @@ from streamhouse.producer.faults import (
     OutgoingRecord,
 )
 from streamhouse.producer.manifest import ManifestEntry, ManifestWriter
-from streamhouse.producer.network import build_network
+from streamhouse.producer.network import (
+    MAX_CHARGE_POINTS_PER_REGION,
+    Region,
+    build_network,
+    charge_points_per_region,
+)
 from streamhouse.producer.simulator import FleetSimulator, SimulationConfig, size_network_for_rate
 from streamhouse.producer.sinks import DeliveryCallback, EventSink
 
@@ -45,14 +63,16 @@ from streamhouse.producer.sinks import DeliveryCallback, EventSink
 _TICK_S = 0.25
 #: Shortest pause, so that records due microseconds apart do not turn the loop into a spin.
 _MIN_PAUSE_S = 0.001
-#: Bound of the final flush of the sink.
-_FLUSH_TIMEOUT_S = 30.0
 #: Virtual time simulated per step of a backfill.
 _BACKFILL_CHUNK = timedelta(seconds=60)
+#: Records between two progress lines of a backfill.
+_BACKFILL_LOG_EVERY = 50_000
 _FAR_FUTURE = datetime.max.replace(tzinfo=UTC)
 _CPS_PER_SITE = 4
 
 SinkFactory = Callable[[DeliveryCallback], EventSink]
+
+_log = get_logger(__name__)
 
 
 class Clock(Protocol):
@@ -84,10 +104,12 @@ class RunConfig:
     ``target_eps`` is the events per second the fleet is sized for (and the pace of a burst);
     ``duration_s`` ends a real-time run (``None``: until stopped). Setting both ``backfill_from``
     and ``backfill_to`` (aware datetimes) selects the backfill, and ``duration_s`` and ``burst``
-    are then ignored. ``pepper`` pseudonymises the drivers (UTF-8 bytes of the secret).
-    ``heartbeat_path`` is touched every ``heartbeat_every_s`` seconds of a real-time run, with the
-    current ISO time (``None`` disables it); the container healthcheck reads it. ``producer_id``
-    is the origin the events carry. ``sim`` is the pace of the simulation.
+    are then ignored. ``pepper`` pseudonymises the drivers (UTF-8 bytes of the secret; kept out
+    of the ``repr``). ``heartbeat_path`` is written with the current ISO time every
+    ``heartbeat_every_s`` seconds of a real-time run (``None`` disables it), but only when, since
+    the previous beat, a delivery succeeded or nothing was sent; the container healthcheck reads
+    it, so a producer that sends and never gets a delivery confirmed goes unhealthy.
+    ``producer_id`` is the origin the events carry. ``sim`` is the pace of the simulation.
     """
 
     target_eps: float
@@ -99,7 +121,7 @@ class RunConfig:
     backfill_to: datetime | None
     run_id: str
     producer_id: str
-    pepper: bytes
+    pepper: bytes = field(repr=False)
     sim: SimulationConfig = field(default_factory=SimulationConfig)
     heartbeat_path: Path | None = Path("/tmp/heartbeat")  # noqa: S108 - the container's tmpfs
     heartbeat_every_s: float = 10
@@ -169,8 +191,23 @@ class _Ledger:
         for record in list(self._in_flight.values()):
             self.on_delivery(record, False)
 
+    @property
+    def in_flight(self) -> int:
+        """Records handed to the sink whose fate it has not reported yet."""
+        return len(self._in_flight)
+
     def stats(self) -> RunStats:
         return RunStats(self.produced, self.delivered, self.failed, dict(self.by_fault))
+
+    def counters(self) -> dict[str, object]:
+        """The counters of the progress line: never a payload, a key or a secret."""
+        return {
+            "produced": self.produced,
+            "delivered": self.delivered,
+            "failed": self.failed,
+            "in_flight": self.in_flight,
+            "by_fault": dict(self.by_fault),
+        }
 
     def _write(self, record: OutgoingRecord, ok: bool) -> None:
         self._manifest.record(
@@ -186,17 +223,37 @@ class _Ledger:
         )
 
 
-class _Source:
-    """The fleet, the fault injector and the emission queue of one run."""
+def _fleet_shape(config: RunConfig) -> tuple[int, int]:
+    """Return the sites and the charge points of the fleet sized for ``config``."""
+    cps = size_network_for_rate(config.target_eps, config.sim)
+    sites = math.ceil(cps / _CPS_PER_SITE)
+    return sites, sites * _CPS_PER_SITE
+
+
+def charge_points_in_busiest_region(config: RunConfig) -> int:
+    """Return how many charge points the fleet of ``config`` puts in its most populated region.
+
+    Above :data:`~streamhouse.producer.network.MAX_CHARGE_POINTS_PER_REGION` the network cannot
+    be built, so callers check this before running. When the fleet is so large that some region
+    exceeds the maximum whatever the draw, the even share (a lower bound) is returned instead of
+    drawing every site.
+    """
+    sites, cps = _fleet_shape(config)
+    if cps > len(Region) * MAX_CHARGE_POINTS_PER_REGION:
+        return math.ceil(cps / len(Region))
+    return max(charge_points_per_region(config.seed, sites, _CPS_PER_SITE).values())
+
+
+class RunSource:
+    """The fleet, the fault injector and the emission queue of one run.
+
+    :func:`build_source` makes the one :func:`run` uses, so a test can replay what a run sends.
+    """
 
     def __init__(self, config: RunConfig, start: datetime) -> None:
-        cps = size_network_for_rate(config.target_eps, config.sim)
-        network = build_network(
-            config.seed,
-            math.ceil(cps / _CPS_PER_SITE),
-            _CPS_PER_SITE,
-            max(500, 10 * cps),
-        )
+        sites, cps = _fleet_shape(config)
+        network = build_network(config.seed, sites, _CPS_PER_SITE, max(500, 10 * cps))
+        self.charge_points = len(network.charge_points)
         # Two generators: changing the fault settings never changes the fleet.
         self._fleet = FleetSimulator(
             network, config.sim, random.Random(config.seed), start, config.pepper
@@ -211,6 +268,40 @@ class _Source:
         self.queue.push(self._injector.apply(self._fleet.advance(until)))
 
 
+def build_source(config: RunConfig, start: datetime) -> RunSource:
+    """Return the fleet, injector and queue that :func:`run` builds for ``config`` at ``start``."""
+    return RunSource(config, start)
+
+
+class _Beat:
+    """The heartbeat file and the progress line of a real-time run, every ``heartbeat_every_s``.
+
+    The file is written only when, since the previous beat, a delivery succeeded or nothing was
+    sent; the first beat (nothing sent yet) always writes it.
+    """
+
+    def __init__(self, config: RunConfig, ledger: _Ledger, start: datetime) -> None:
+        self._path = config.heartbeat_path
+        self._every = timedelta(seconds=config.heartbeat_every_s)
+        self._ledger = ledger
+        self._next = start
+        self._produced = ledger.produced
+        self._delivered = ledger.delivered
+
+    def maybe(self, now: datetime, queued: int) -> None:
+        """Beat if one is due at ``now``; ``queued`` is the depth of the emission queue."""
+        if now < self._next:
+            return
+        ledger = self._ledger
+        healthy = ledger.delivered > self._delivered or ledger.produced == self._produced
+        if self._path is not None and healthy:
+            self._path.write_text(now.isoformat(), encoding="utf-8")
+        _log.info("producer_progress", **ledger.counters(), queued=queued)
+        self._produced, self._delivered = ledger.produced, ledger.delivered
+        while self._next <= now:  # after a stall, the next beat is the next one ahead
+            self._next += self._every
+
+
 def _emit(
     records: Iterable[OutgoingRecord], sink: EventSink, ledger: _Ledger, stop: threading.Event
 ) -> None:
@@ -222,22 +313,34 @@ def _emit(
         sink.send(record)
 
 
+def _started(config: RunConfig, source: RunSource, mode: str) -> None:
+    _log.info(
+        "producer_started",
+        mode=mode,
+        target_eps=config.target_eps,
+        charge_points=source.charge_points,
+        run_id=config.run_id,
+        producer_id=config.producer_id,
+    )
+
+
 def _run_real_time(
     config: RunConfig, sink: EventSink, ledger: _Ledger, clock: Clock, stop: threading.Event
 ) -> None:
     start = clock.now()
-    source = _Source(config, start)
+    source = build_source(config, start)
+    _started(config, source, "real_time")
     deadline = None if config.duration_s is None else start + timedelta(seconds=config.duration_s)
-    next_beat = start
+    beat = _Beat(config, ledger, start)
     last = start
     tokens = 0.0
     while not stop.is_set():
         now = clock.now()
+        # The last tick stops at the deadline: what fell due by then is still sent.
+        final = False
         if deadline is not None and now >= deadline:
-            break
-        if config.heartbeat_path is not None and now >= next_beat:
-            config.heartbeat_path.write_text(now.isoformat(), encoding="utf-8")
-            next_beat += timedelta(seconds=config.heartbeat_every_s)
+            now, final = deadline, True
+        beat.maybe(now, len(source.queue))
         source.advance(now)
 
         multiplier = 1.0 if config.burst is None else config.burst.multiplier_at(now)
@@ -256,6 +359,8 @@ def _run_real_time(
             due = source.queue.pop_due(now, limit=int(tokens))
             tokens -= len(due)
         _emit(due, sink, ledger, stop)
+        if final:
+            break
 
         pause = _TICK_S
         next_due = source.queue.next_due()
@@ -272,12 +377,17 @@ def _run_backfill(
 ) -> None:
     assert config.backfill_from is not None  # noqa: S101
     assert config.backfill_to is not None  # noqa: S101
-    source = _Source(config, config.backfill_from)
+    source = build_source(config, config.backfill_from)
+    _started(config, source, "backfill")
+    logged = 0
     t = config.backfill_from
     while t < config.backfill_to and not stop.is_set():
         t = min(t + _BACKFILL_CHUNK, config.backfill_to)
         source.advance(t)
         _emit(source.queue.pop_due(t), sink, ledger, stop)
+        if ledger.produced - logged >= _BACKFILL_LOG_EVERY:
+            _log.info("producer_progress", **ledger.counters(), queued=len(source.queue))
+            logged = ledger.produced
     # What is left (late records, due after the interval) goes out in emission order.
     _emit(source.queue.pop_due(_FAR_FUTURE), sink, ledger, stop)
 
@@ -296,9 +406,10 @@ def run(
     to it. ``stop`` is honoured within one tick; records still queued at that moment are dropped
     (they were never produced).
 
-    Shutdown always runs, also when the loop or the sink raises: the sink is flushed (bounded to
-    30 s) and closed, every record whose delivery was never reported is counted as failed and
-    written to the manifest as not delivered, and the manifest is closed last.
+    Shutdown always runs, also when the loop or the sink raises: the sink is closed (its close
+    flushes once, bounded to 30 s), every record whose delivery was never reported is counted as
+    failed and written to the manifest as not delivered, the manifest is closed and one last line
+    logs the final counters.
     """
     ledger = _Ledger(config.run_id, manifest)
     sink = sink_factory(ledger.on_delivery)
@@ -309,9 +420,9 @@ def run(
             _run_backfill(config, sink, ledger, stop)
     finally:
         try:
-            sink.flush(_FLUSH_TIMEOUT_S)
             sink.close()
         finally:
             ledger.abandon_in_flight()
             manifest.close()
+            _log.info("producer_stopped", **ledger.counters())
     return ledger.stats()

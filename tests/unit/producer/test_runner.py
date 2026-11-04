@@ -12,10 +12,21 @@ from uuid import UUID
 
 import pyarrow.parquet as pq
 import pytest
+from structlog.testing import capture_logs
 
+from streamhouse.producer import runner as runner_module
 from streamhouse.producer.faults import BurstSchedule, FaultConfig, FaultKind, OutgoingRecord
 from streamhouse.producer.manifest import ManifestWriter
-from streamhouse.producer.runner import Clock, RunConfig, RunStats, SystemClock, run
+from streamhouse.producer.network import MAX_CHARGE_POINTS_PER_REGION
+from streamhouse.producer.runner import (
+    Clock,
+    RunConfig,
+    RunStats,
+    SystemClock,
+    build_source,
+    charge_points_in_busiest_region,
+    run,
+)
 from streamhouse.producer.sinks import DeliveryCallback, EventSink, MemorySink
 
 # 2026-01-01T00:00:00Z is a multiple of every burst cycle used below (100 s).
@@ -118,12 +129,34 @@ def _assert_consistent(stats: RunStats, sink: MemorySink, tmp_path: Path) -> Non
 # --- real time ---------------------------------------------------------------------------------
 
 
-def test_a_fleet_sized_for_100_events_per_second_produces_about_6000_in_a_minute(
-    tmp_path: Path,
+@pytest.mark.parametrize("seed", [42, 7])
+def test_the_runner_sends_exactly_what_the_fleet_and_the_injector_make_due_by_the_deadline(
+    tmp_path: Path, seed: int
 ) -> None:
-    stats, sink, _ = _go(tmp_path, _config(duration_s=60))
+    config = _config(duration_s=60, seed=seed, faults=FaultConfig(burst=None, late_rate=0.2))
 
-    # The fleet starts warm (steady state), so the first minute is already at the nominal rate.
+    stats, sink, _ = _go(tmp_path, config)
+
+    # The same fleet and injector, replayed in one step: every record due by the deadline, the
+    # last partial tick included, and nothing due after it.
+    source = build_source(config, START)
+    deadline = START + timedelta(seconds=60)
+    source.advance(deadline)
+    expected = source.queue.pop_due(deadline)
+    assert stats.produced == len(expected) > 0
+    assert [(r.key, r.value, r.emit_at) for r in sink.records] == [
+        (r.key, r.value, r.emit_at) for r in expected
+    ]
+    _assert_consistent(stats, sink, tmp_path)
+
+
+@pytest.mark.parametrize("seed", [42, 7])
+def test_a_fleet_sized_for_100_events_per_second_produces_about_6000_in_a_minute(
+    tmp_path: Path, seed: int
+) -> None:
+    stats, sink, _ = _go(tmp_path, _config(duration_s=60, seed=seed))
+
+    # The fleet starts in its steady state, so the first minute is already near the target.
     assert 5400 <= stats.produced <= 6600, stats.produced
     _assert_consistent(stats, sink, tmp_path)
     assert stats.failed == 0
@@ -277,24 +310,21 @@ def test_a_delivery_reported_twice_is_counted_once(tmp_path: Path) -> None:
 
 
 class SpySink(MemorySink):
-    """Records the order of flush/close and what the manifest held at that moment."""
+    """Records the order of flush and close."""
 
-    def __init__(self, on_delivery: DeliveryCallback, calls: list[str], pending: int = 0) -> None:
+    def __init__(self, on_delivery: DeliveryCallback, calls: list[str]) -> None:
         super().__init__(on_delivery)
         self.calls = calls
-        self.pending = pending
-        self.flush_timeout: float | None = None
 
     def flush(self, timeout_s: float) -> int:
         self.calls.append("flush")
-        self.flush_timeout = timeout_s
-        return self.pending
+        return 0
 
     def close(self) -> None:
         self.calls.append("close")
 
 
-def test_shutdown_flushes_with_a_bound_then_closes_the_sink_then_the_manifest(
+def test_shutdown_closes_the_sink_once_then_the_manifest(
     tmp_path: Path,
 ) -> None:
     calls: list[str] = []
@@ -312,9 +342,8 @@ def test_shutdown_flushes_with_a_bound_then_closes_the_sink_then_the_manifest(
     manifest = SpyManifest("run-1", str(tmp_path / "manifests"))
     run(_config(duration_s=2), factory, manifest, FakeClock(), threading.Event())
 
-    assert calls == ["flush", "close", "manifest.close"]
-    assert sinks[0].flush_timeout is not None
-    assert 0 < sinks[0].flush_timeout <= 60
+    # close() does the single bounded flush: no second wait before it.
+    assert calls == ["close", "manifest.close"]
 
 
 def test_an_error_from_the_sink_still_closes_everything_and_accounts_the_record(
@@ -358,6 +387,52 @@ def test_the_heartbeat_file_is_refreshed_every_interval(tmp_path: Path) -> None:
     stamps = [datetime.fromisoformat(text) for text in dict.fromkeys(seen)]
     assert [(t - START).total_seconds() for t in stamps][:3] == pytest.approx([0, 10, 20], abs=0.3)
     assert all(t.tzinfo is not None for t in stamps)
+
+
+def _heartbeat_stamps(
+    tmp_path: Path,
+    config: RunConfig,
+    factory: Callable[[DeliveryCallback], EventSink],
+    clock: FakeClock,
+) -> list[float]:
+    heartbeat = tmp_path / "heartbeat"
+    seen: list[str] = []
+    clock.on_sleep = lambda _c: seen.append(heartbeat.read_text())
+    config = replace(config, heartbeat_path=heartbeat, heartbeat_every_s=10)
+    run(config, factory, _manifest(tmp_path), clock, threading.Event())
+    stamps = [datetime.fromisoformat(text) for text in dict.fromkeys(seen)]
+    return [(t - START).total_seconds() for t in stamps]
+
+
+def test_the_heartbeat_goes_stale_when_records_are_sent_and_none_is_delivered(
+    tmp_path: Path,
+) -> None:
+    # A sink whose callbacks never fire: Kafka is gone and every record waits in the queue.
+    stamps = _heartbeat_stamps(
+        tmp_path, _config(duration_s=45), lambda _cb: MemorySink(), FakeClock()
+    )
+
+    assert stamps == pytest.approx([0])  # the first beat, then nothing: the healthcheck flips
+
+
+def test_the_heartbeat_stays_fresh_while_deliveries_succeed(tmp_path: Path) -> None:
+    stamps = _heartbeat_stamps(
+        tmp_path, _config(duration_s=45), lambda cb: MemorySink(cb), FakeClock()
+    )
+
+    assert stamps == pytest.approx([0, 10, 20, 30, 40], abs=0.3)
+
+
+def test_an_idle_interval_keeps_the_heartbeat_fresh_even_without_deliveries(
+    tmp_path: Path,
+) -> None:
+    # Inside the hold window [60, 100) of the burst nothing is sent, so nothing can be delivered.
+    clock = FakeClock(START + timedelta(seconds=60))
+    stamps = _heartbeat_stamps(
+        tmp_path, _config(duration_s=35, burst=BURST), lambda _cb: MemorySink(), clock
+    )
+
+    assert stamps == pytest.approx([60, 70, 80, 90], abs=0.3)
 
 
 def test_no_heartbeat_file_is_written_without_a_path(tmp_path: Path) -> None:
@@ -481,7 +556,106 @@ def test_a_stop_during_a_backfill_ends_it_early_and_consistently(tmp_path: Path)
     assert len(_entries(tmp_path)) == stats.produced
 
 
+# --- progress log ------------------------------------------------------------------------------
+
+PROGRESS_KEYS = {"produced", "delivered", "failed", "in_flight", "queued", "by_fault"}
+
+
+def test_a_real_time_run_logs_its_start_progress_every_beat_and_its_end(tmp_path: Path) -> None:
+    with capture_logs() as logs:
+        stats, _, _ = _go(tmp_path, _config(duration_s=25, heartbeat_every_s=10))
+
+    events = [entry["event"] for entry in logs]
+    assert events == [
+        "producer_started",
+        "producer_progress",
+        "producer_progress",
+        "producer_progress",
+        "producer_stopped",
+    ]
+    assert all(entry["log_level"] == "info" for entry in logs)
+    started = logs[0]
+    assert started["mode"] == "real_time"
+    assert started["target_eps"] == 100.0
+    assert started["charge_points"] > 0
+    assert (started["run_id"], started["producer_id"]) == ("run-1", "test-simulator")
+    progress = logs[2]
+    assert set(progress) >= PROGRESS_KEYS
+    assert progress["produced"] > 0
+    settled = progress["delivered"] + progress["failed"] + progress["in_flight"]
+    assert progress["produced"] == settled
+    stopped = logs[-1]
+    assert (stopped["produced"], stopped["delivered"], stopped["failed"]) == (
+        stats.produced,
+        stats.delivered,
+        stats.failed,
+    )
+    assert stopped["by_fault"] == stats.by_fault
+
+
+def test_the_progress_log_reports_records_waiting_for_their_delivery(tmp_path: Path) -> None:
+    with capture_logs() as logs:
+        run(
+            _config(duration_s=15, heartbeat_every_s=10),
+            lambda _cb: MemorySink(),
+            _manifest(tmp_path),
+            FakeClock(),
+            threading.Event(),
+        )
+
+    [_, second] = [entry for entry in logs if entry["event"] == "producer_progress"]
+    assert second["delivered"] == 0
+    assert second["in_flight"] == second["produced"] > 0
+    assert logs[-1]["failed"] == logs[-1]["produced"]  # abandoned at shutdown
+
+
+def test_the_log_never_carries_the_pepper_or_a_payload(tmp_path: Path) -> None:
+    with capture_logs() as logs:
+        _, sink, _ = _go(tmp_path, _config(duration_s=15))
+
+    text = repr(logs)
+    assert PEPPER.hex() not in text
+    assert repr(PEPPER) not in text
+    assert all(record.value.decode(errors="replace")[:40] not in text for record in sink.records)
+
+
+def test_a_backfill_logs_progress_every_so_many_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner_module, "_BACKFILL_LOG_EVERY", 10_000)
+
+    with capture_logs() as logs:
+        stats, _, _ = _go(tmp_path, _backfill())
+
+    assert logs[0]["event"] == "producer_started"
+    assert logs[0]["mode"] == "backfill"
+    progress = [entry for entry in logs if entry["event"] == "producer_progress"]
+    assert len(progress) >= stats.produced // 10_000 - 1 >= 3
+    assert all(set(entry) >= PROGRESS_KEYS for entry in progress)
+    produced = [entry["produced"] for entry in progress]
+    assert produced == sorted(produced)
+    assert logs[-1]["event"] == "producer_stopped"
+
+
 # --- configuration -------------------------------------------------------------------------------
+
+
+def test_the_pepper_is_not_in_the_repr_of_the_configuration() -> None:
+    text = repr(_config())
+
+    assert repr(PEPPER) not in text
+    assert "pepper" not in text
+
+
+def test_the_busiest_region_of_the_sized_fleet_is_counted_before_running() -> None:
+    small = charge_points_in_busiest_region(_config(target_eps=100.0))
+    assert 0 < small <= MAX_CHARGE_POINTS_PER_REGION
+    assert charge_points_in_busiest_region(_config(target_eps=2600.0)) > (
+        MAX_CHARGE_POINTS_PER_REGION
+    )
+    # Far beyond the limit the count is the lower bound that already proves it (no draw).
+    huge = charge_points_in_busiest_region(_config(target_eps=1e9))
+    assert huge > MAX_CHARGE_POINTS_PER_REGION
 
 
 @pytest.mark.parametrize(

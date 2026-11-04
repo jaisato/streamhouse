@@ -1,4 +1,5 @@
 import re
+from collections import Counter
 from dataclasses import FrozenInstanceError
 
 import pytest
@@ -9,6 +10,7 @@ from streamhouse.producer.network import (
     MODELS,
     Region,
     build_network,
+    charge_points_per_region,
 )
 from streamhouse.producer.tariffs import TARIFFS
 
@@ -95,3 +97,15 @@ def test_charge_points_of_site() -> None:
 def test_too_many_charge_points_for_a_region_is_rejected() -> None:
     with pytest.raises(ValueError, match="9999"):
         build_network(1, n_sites=1, cps_per_site=10_000)
+
+
+@pytest.mark.parametrize(("seed", "n_sites"), [(1, 3), (42, 40), (7, 500)])
+def test_the_charge_points_per_region_are_those_of_the_built_network(
+    seed: int, n_sites: int
+) -> None:
+    network = build_network(seed, n_sites=n_sites, cps_per_site=4, n_drivers=0)
+    built = Counter(cp.region for cp in network.charge_points)
+
+    counts = charge_points_per_region(seed, n_sites, 4)
+
+    assert counts == {region: built.get(region, 0) for region in Region}

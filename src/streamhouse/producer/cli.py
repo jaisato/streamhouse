@@ -9,6 +9,7 @@ the CLI works without them.
 from __future__ import annotations
 
 import json
+import re
 import signal
 import threading
 from collections.abc import Callable
@@ -23,6 +24,14 @@ import typer
 
 from streamhouse.config import KafkaSettings, ProducerSettings, S3Settings, load_settings
 from streamhouse.contracts.topics import ALL_TOPICS
+
+#: A run id names a directory of the manifest: one safe path segment, never ``.`` or ``..``.
+_RUN_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_RUN_ID_ERROR = (
+    "--run-id: solo letras, dígitos, «.», «_» y «-», de 1 a 64 caracteres, y no solo puntos"
+)
+#: What the error of a fleet too large says about the default configuration (measured).
+_MAX_RATE_HINT = "≈ 2 500 ev/s con la configuración por defecto"
 
 topics_app = typer.Typer(help="Manage the Kafka topics.", no_args_is_help=True)
 
@@ -46,6 +55,11 @@ def topics_init() -> None:
         raise _fail([str(error)]) from None
     for spec in ALL_TOPICS:
         typer.echo(f"{'creado' if spec.name in created else 'ya existía'} {spec.name}")
+
+
+def _spaced(number: int) -> str:
+    """Write ``number`` with a space between groups of three digits (``9 999``)."""
+    return f"{number:,}".replace(",", " ")
 
 
 def _parse_instant(option: str, text: str) -> datetime:
@@ -137,7 +151,13 @@ def produce(
 
     from streamhouse.producer.faults import FaultConfig
     from streamhouse.producer.manifest import ManifestWriter, s3_filesystem
-    from streamhouse.producer.runner import RunConfig, SystemClock, run
+    from streamhouse.producer.network import MAX_CHARGE_POINTS_PER_REGION
+    from streamhouse.producer.runner import (
+        RunConfig,
+        SystemClock,
+        charge_points_in_busiest_region,
+        run,
+    )
     from streamhouse.producer.sinks import (
         DeliveryCallback,
         EventSink,
@@ -145,6 +165,8 @@ def produce(
         kafka_producer_config,
     )
 
+    if run_id is not None and (not _RUN_ID.fullmatch(run_id) or not run_id.strip(".")):
+        raise _fail([_RUN_ID_ERROR])
     if (backfill_from is None) != (backfill_to is None):
         raise _fail(["--backfill-from y --backfill-to deben darse juntas o ninguna"])
     start = None if backfill_from is None else _parse_instant("--backfill-from", backfill_from)
@@ -179,6 +201,14 @@ def produce(
         )
     except ValueError as error:
         raise _fail([str(error)]) from None
+    needed = charge_points_in_busiest_region(config)
+    if needed > MAX_CHARGE_POINTS_PER_REGION:
+        raise _fail(
+            [
+                f"la tasa {rate:g} exige {_spaced(needed)} puntos de carga en la región más "
+                f"poblada; el máximo es {_spaced(MAX_CHARGE_POINTS_PER_REGION)} ({_MAX_RATE_HINT})"
+            ]
+        )
 
     def sink_factory(on_delivery: DeliveryCallback) -> EventSink:
         client = kafka_producer_config(kafka.bootstrap_servers, producer.producer_id)

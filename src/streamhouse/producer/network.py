@@ -8,7 +8,8 @@ from typing import Literal
 from streamhouse.contracts.enums import IdTagType
 from streamhouse.producer.tariffs import AC_STANDARD, DC_FAST, SUBSCRIPTION
 
-_MAX_CPS_PER_REGION = 9999
+#: Charge point ids number the points of a region with four digits.
+MAX_CHARGE_POINTS_PER_REGION = 9999
 
 
 class Region(StrEnum):
@@ -117,6 +118,18 @@ def _site_regions(rng: random.Random, n_sites: int) -> list[Region]:
     return chosen
 
 
+def charge_points_per_region(seed: int, n_sites: int, cps_per_site: int) -> dict[Region, int]:
+    """Return how many charge points :func:`build_network` puts in each region, without building it.
+
+    The regions of the sites are the first draws of the network's generator, so replaying them
+    with the same seed gives the same counts.
+    """
+    counts = dict.fromkeys(Region, 0)
+    for region in _site_regions(random.Random(seed), n_sites):
+        counts[region] += cps_per_site
+    return counts
+
+
 def build_network(
     seed: int, n_sites: int = 12, cps_per_site: int = 4, n_drivers: int = 500
 ) -> Network:
@@ -136,9 +149,10 @@ def build_network(
         sites.append(site)
         for _ in range(cps_per_site):
             per_region[region] += 1
-            if per_region[region] > _MAX_CPS_PER_REGION:
+            if per_region[region] > MAX_CHARGE_POINTS_PER_REGION:
                 raise ValueError(
-                    f"region {region} cannot have more than {_MAX_CPS_PER_REGION} charge points"
+                    f"region {region} cannot have more than "
+                    f"{MAX_CHARGE_POINTS_PER_REGION} charge points"
                 )
             charge_points.append(
                 ChargePoint(

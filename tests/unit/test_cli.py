@@ -350,6 +350,44 @@ def test_produce_rejects_invalid_arguments_before_running(
     assert produce_env.calls == []
 
 
+@pytest.mark.parametrize(
+    "run_id",
+    ["", "a/b", "../x", ".", "..", "x" * 65, "corrida 1", "ñu"],
+    ids=["empty", "slash", "parent", "dot", "dotdot", "too_long", "space", "non_ascii"],
+)
+def test_produce_rejects_a_run_id_that_is_not_a_safe_path_segment(
+    produce_env: RunSpy, run_id: str
+) -> None:
+    result = runner.invoke(app, ["produce", "--run-id", run_id])
+
+    assert result.exit_code == 1
+    assert "--run-id: solo letras, dígitos, «.», «_» y «-», de 1 a 64 caracteres" in result.output
+    assert produce_env.calls == []
+    assert ManifestSpy.instances == []
+
+
+def test_produce_accepts_a_run_id_of_64_safe_characters(produce_env: RunSpy) -> None:
+    run_id = "A1._-" + "z" * 59
+
+    result = runner.invoke(app, ["produce", "--run-id", run_id])
+
+    assert result.exit_code == 0, result.output
+    assert produce_env.calls[0][0].run_id == run_id
+
+
+def test_produce_rejects_a_rate_beyond_the_largest_network_without_a_traceback(
+    produce_env: RunSpy,
+) -> None:
+    result = runner.invoke(app, ["produce", "--rate", "3000"])
+
+    assert result.exit_code == 1
+    assert "la tasa 3000 exige" in result.output
+    assert "puntos de carga en la región más poblada; el máximo es 9 999" in result.output
+    assert "2 500 ev/s" in result.output
+    assert "Traceback" not in result.output
+    assert produce_env.calls == []
+
+
 def test_produce_passes_an_aware_backfill_interval_to_the_runner(produce_env: RunSpy) -> None:
     result = runner.invoke(
         app,
