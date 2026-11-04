@@ -78,11 +78,12 @@ segundos o minutos.
 
 ## Consecuencias
 
-- Cada mensaje del manifiesto lleva uno de nueve valores de `FaultKind`; las tasas medidas con 100 000 eventos y una
-  semilla fija quedan dentro de ±15 % de las configuradas, que es la comprobación de `tests/unit/producer/test_faults.py`.
-  Con una tasa de 0,1 % (`POWER_OUTLIER`) esa tolerancia equivale a unas 1,3 desviaciones típicas del muestreo, así que
-  la semilla del test es una regresión fijada y no una prueba estadística; para una comprobación real hacen falta más
-  eventos.
+- Cada mensaje del manifiesto lleva uno de nueve valores de `FaultKind`. `tests/unit/producer/test_faults.py` comprueba,
+  con 100 000 eventos, que el número de registros de cada defecto está a menos de
+  `max(15 % de lo esperado, 4 × √(n·p·(1−p)))` de la tasa configurada, donde `n` es la población a la que se aplica
+  (todos los eventos, o los `MeterValues` en `SOC_NULL` y `POWER_OUTLIER`): el 15 % del plan vale para los defectos
+  frecuentes, y las cuatro desviaciones típicas binomiales evitan que un defecto raro, como el 0,1 % de `POWER_OUTLIER`,
+  falle por ruido de muestreo con cualquier semilla.
 - Los registros `DUPLICATE` son registros adicionales: con `duplicate_rate = 0,01` se emite aproximadamente un 1 % más
   de mensajes que eventos simulados.
 - Un `LATE` o `VERY_LATE` lleva `produced_at` igual a su `emit_at`, de modo que el retraso se ve en

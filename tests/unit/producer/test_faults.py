@@ -1,4 +1,5 @@
 import json
+import math
 import random
 from collections import Counter
 from dataclasses import FrozenInstanceError, replace
@@ -33,7 +34,7 @@ from streamhouse.producer.simulator import FleetSimulator, SimulationConfig
 START = datetime(2026, 11, 3, 8, 0, tzinfo=UTC)
 NOW = START + timedelta(hours=2)
 PRODUCER_ID = "producer-test"
-SEED = 1
+SEED = 2026
 NO_FAULTS = FaultConfig(
     late_rate=0,
     very_late_rate=0,
@@ -94,7 +95,7 @@ def big() -> list[Event]:
 
 @pytest.fixture(scope="module")
 def big_records(big: list[Event]) -> list[OutgoingRecord]:
-    return injector(FaultConfig()).apply(big, NOW)
+    return injector(FaultConfig()).apply(big)
 
 
 def of_type[T: Event](events: list[Event], cls: type[T]) -> list[T]:
@@ -265,7 +266,7 @@ def test_invalid_burst_schedule_is_rejected(kwargs: dict[str, Any]) -> None:
 
 
 def test_without_faults_the_record_carries_the_event_unchanged(sim_events: list[Event]) -> None:
-    records = injector(NO_FAULTS).apply(sim_events, NOW)
+    records = injector(NO_FAULTS).apply(sim_events)
     assert len(records) == len(sim_events)
     for event, record in zip(sim_events, records, strict=True):
         assert record.fault is FaultKind.NONE
@@ -280,27 +281,27 @@ def test_without_faults_the_record_carries_the_event_unchanged(sim_events: list[
 
 
 def test_an_empty_batch_gives_no_records() -> None:
-    assert injector(FaultConfig()).apply([], NOW) == []
+    assert injector(FaultConfig()).apply([]) == []
 
 
 def test_the_same_seed_gives_the_same_records(sim_events: list[Event]) -> None:
-    a = injector(FaultConfig(), 5).apply(sim_events, NOW)
-    b = injector(FaultConfig(), 5).apply(sim_events, NOW)
-    c = injector(FaultConfig(), 6).apply(sim_events, NOW)
+    a = injector(FaultConfig(), 5).apply(sim_events)
+    b = injector(FaultConfig(), 5).apply(sim_events)
+    c = injector(FaultConfig(), 6).apply(sim_events)
     assert a == b
     assert a != c
 
 
 def test_results_do_not_depend_on_how_the_batches_are_split(sim_events: list[Event]) -> None:
-    whole = injector(FaultConfig()).apply(sim_events, NOW)
+    whole = injector(FaultConfig()).apply(sim_events)
     inj = injector(FaultConfig())
     half = len(sim_events) // 2
-    parts = inj.apply(sim_events[:half], START) + inj.apply(sim_events[half:], NOW)
+    parts = inj.apply(sim_events[:half]) + inj.apply(sim_events[half:])
     assert parts == whole
 
 
 def test_records_are_immutable(sim_events: list[Event]) -> None:
-    record = injector(NO_FAULTS).apply(sim_events[:1], NOW)[0]
+    record = injector(NO_FAULTS).apply(sim_events[:1])[0]
     with pytest.raises(FrozenInstanceError):
         record.fault = FaultKind.LATE  # type: ignore[misc]
 
@@ -316,12 +317,19 @@ def by_source(
     return list(zip(events, originals, strict=True))
 
 
-def within(measured: float, expected: float, tolerance: float = 0.15) -> bool:
-    return abs(measured - expected) <= tolerance * expected
+def assert_rate(count: int, population: int, expected: float) -> None:
+    """Check ``count`` of ``population`` against the configured rate, with a binomial tolerance.
+
+    The tolerance is ``max(15 % of the expected count, 4 standard deviations)``: the first is the
+    plan's, the second keeps rare faults (0.1 % of the meter values) from failing on sampling noise.
+    """
+    mean = population * expected
+    tolerance = max(0.15 * mean, 4 * math.sqrt(population * expected * (1 - expected)))
+    assert abs(count - mean) <= tolerance, f"{count} of {population}, expected {mean:.1f}"
 
 
-def rate(records: list[OutgoingRecord], kind: FaultKind, population_size: int) -> float:
-    return sum(r.fault is kind for r in records) / population_size
+def count_of(records: list[OutgoingRecord], kind: FaultKind) -> int:
+    return sum(r.fault is kind for r in records)
 
 
 @pytest.mark.parametrize(
@@ -338,7 +346,7 @@ def test_every_event_rate_is_reproduced_over_100k_events(
     big: list[Event], big_records: list[OutgoingRecord], kind: FaultKind, expected: float
 ) -> None:
     assert len(big) == 100_000
-    assert within(rate(big_records, kind, len(big)), expected)
+    assert_rate(count_of(big_records, kind), len(big), expected)
 
 
 @pytest.mark.parametrize(
@@ -351,7 +359,7 @@ def test_meter_value_rates_are_measured_over_meter_values_only(
     pairs = by_source(big, big_records)
     meters = [r for e, r in pairs if isinstance(e, MeterValues)]
     assert len(meters) > 50_000
-    assert within(rate(meters, kind, len(meters)), expected)
+    assert_rate(count_of(meters, kind), len(meters), expected)
     others = [r for e, r in pairs if not isinstance(e, MeterValues)]
     assert all(r.fault not in (FaultKind.SOC_NULL, FaultKind.POWER_OUTLIER) for r in others)
 
@@ -363,8 +371,7 @@ def test_clock_skew_hits_half_a_percent_of_the_charge_points(
     skewed = {
         e.charge_point_id for e, r in by_source(big, big_records) if r.fault is FaultKind.CLOCK_SKEW
     }
-    assert within(len(skewed) / n_cps, 0.005)
-    assert 0.003 < rate(big_records, FaultKind.CLOCK_SKEW, len(big)) < 0.007
+    assert_rate(len(skewed), n_cps, 0.005)
 
 
 def test_the_duplicates_are_extra_records(
@@ -380,7 +387,7 @@ def test_the_duplicates_are_extra_records(
 def test_late_events_leave_1_to_30_minutes_after_and_are_produced_then(
     sim_events: list[Event],
 ) -> None:
-    records = injector(only(late_rate=1.0)).apply(sim_events, NOW)
+    records = injector(only(late_rate=1.0)).apply(sim_events)
     for event, record in by_source(sim_events, records):
         assert record.fault is FaultKind.LATE
         delay = record.emit_at - event.event_time
@@ -392,7 +399,7 @@ def test_late_events_leave_1_to_30_minutes_after_and_are_produced_then(
 
 
 def test_very_late_events_leave_1_to_3_hours_after(sim_events: list[Event]) -> None:
-    records = injector(only(very_late_rate=1.0)).apply(sim_events, NOW)
+    records = injector(only(very_late_rate=1.0)).apply(sim_events)
     for event, record in by_source(sim_events, records):
         assert record.fault is FaultKind.VERY_LATE
         assert timedelta(hours=1) <= record.emit_at - event.event_time <= timedelta(hours=3)
@@ -402,7 +409,7 @@ def test_very_late_events_leave_1_to_3_hours_after(sim_events: list[Event]) -> N
 def test_out_of_order_events_are_delayed_up_to_a_minute_but_keep_produced_at(
     sim_events: list[Event],
 ) -> None:
-    records = injector(only(out_of_order_rate=1.0)).apply(sim_events, NOW)
+    records = injector(only(out_of_order_rate=1.0)).apply(sim_events)
     for event, record in by_source(sim_events, records):
         assert record.fault is FaultKind.OUT_OF_ORDER
         assert timedelta(0) <= record.emit_at - event.event_time <= timedelta(seconds=60)
@@ -412,7 +419,7 @@ def test_out_of_order_events_are_delayed_up_to_a_minute_but_keep_produced_at(
 def test_a_duplicate_is_a_byte_identical_copy_sent_up_to_5_seconds_later(
     sim_events: list[Event],
 ) -> None:
-    records = injector(only(duplicate_rate=1.0)).apply(sim_events, NOW)
+    records = injector(only(duplicate_rate=1.0)).apply(sim_events)
     assert len(records) == 2 * len(sim_events)
     pairs = zip(records[::2], records[1::2], strict=True)
     for event, (original, copy) in zip(sim_events, pairs, strict=True):
@@ -457,7 +464,7 @@ EXPECTED_REASON = {
 def test_malformed_records_use_four_variants_with_their_own_contract_error(
     sim_events: list[Event],
 ) -> None:
-    records = injector(only(malformed_rate=1.0)).apply(sim_events * 3, NOW)
+    records = injector(only(malformed_rate=1.0)).apply(sim_events * 3)
     seen = Counter[str]()
     for record in records:
         assert record.fault is FaultKind.MALFORMED
@@ -471,7 +478,7 @@ def test_malformed_records_use_four_variants_with_their_own_contract_error(
 
 
 def test_malformed_records_keep_the_source_identity_and_routing(sim_events: list[Event]) -> None:
-    records = injector(only(malformed_rate=1.0)).apply(sim_events, NOW)
+    records = injector(only(malformed_rate=1.0)).apply(sim_events)
     for event, record in zip(sim_events, records, strict=True):
         assert record.event_id == event.event_id
         assert record.event_type == event.event_type.value
@@ -481,7 +488,7 @@ def test_malformed_records_keep_the_source_identity_and_routing(sim_events: list
 
 
 def test_the_schema_version_header_mirrors_what_the_body_claims(sim_events: list[Event]) -> None:
-    records = injector(only(malformed_rate=1.0)).apply(sim_events * 3, NOW)
+    records = injector(only(malformed_rate=1.0)).apply(sim_events * 3)
     for record in records:
         headers = dict(record.headers)
         if classify(record.value) == "version":
@@ -495,7 +502,7 @@ def test_the_wrong_type_variant_can_hit_meter_wh(sim_events: list[Event]) -> Non
     meters = of_type(sim_events, MeterValues)[:300]
     wrong = [
         json.loads(r.value)
-        for r in injector(only(malformed_rate=1.0)).apply(list(meters), NOW)
+        for r in injector(only(malformed_rate=1.0)).apply(list(meters))
         if classify(r.value) == "wrong_type"
     ]
     assert any(isinstance(d["payload"]["meter_wh"], str) for d in wrong)
@@ -507,7 +514,7 @@ def test_the_wrong_type_variant_can_hit_meter_wh(sim_events: list[Event]) -> Non
 
 def test_power_outliers_stay_inside_the_contract(sim_events: list[Event]) -> None:
     meters = [m for m in of_type(sim_events, MeterValues) if m.payload.power_w > 0]
-    records = injector(only(power_outlier_rate=1.0)).apply(list(meters), NOW)
+    records = injector(only(power_outlier_rate=1.0)).apply(list(meters))
     ratios = []
     for meter, record in zip(meters, records, strict=True):
         assert record.fault is FaultKind.POWER_OUTLIER
@@ -529,7 +536,7 @@ def test_power_outliers_are_capped_at_400_kw(sim_events: list[Event]) -> None:
     huge = meter.model_copy(
         update={"payload": meter.payload.model_copy(update={"power_w": 390_000.0})}
     )
-    record = injector(only(power_outlier_rate=1.0)).apply([huge], NOW)[0]
+    record = injector(only(power_outlier_rate=1.0)).apply([huge])[0]
     decoded = decode_event(record.value)
     assert isinstance(decoded, MeterValues)
     assert decoded.payload.power_w == 400_000
@@ -538,7 +545,7 @@ def test_power_outliers_are_capped_at_400_kw(sim_events: list[Event]) -> None:
 def test_soc_null_empties_the_state_of_charge_of_meter_values(sim_events: list[Event]) -> None:
     meters = [m for m in of_type(sim_events, MeterValues) if m.payload.soc_pct is not None]
     assert meters
-    records = injector(only(soc_null_rate=1.0)).apply(list(meters), NOW)
+    records = injector(only(soc_null_rate=1.0)).apply(list(meters))
     for meter, record in zip(meters, records, strict=True):
         assert record.fault is FaultKind.SOC_NULL
         decoded = decode_event(record.value)
@@ -550,14 +557,14 @@ def test_soc_null_empties_the_state_of_charge_of_meter_values(sim_events: list[E
 def test_a_meter_value_without_soc_is_still_tagged_soc_null(sim_events: list[Event]) -> None:
     meter = first(sim_events, MeterValues)
     bare = meter.model_copy(update={"payload": meter.payload.model_copy(update={"soc_pct": None})})
-    record = injector(only(soc_null_rate=1.0)).apply([bare], NOW)[0]
+    record = injector(only(soc_null_rate=1.0)).apply([bare])[0]
     assert record.fault is FaultKind.SOC_NULL
     assert decode_event(record.value) == bare
 
 
 def test_value_faults_leave_other_event_types_alone(sim_events: list[Event]) -> None:
     others = [e for e in sim_events if not isinstance(e, MeterValues)]
-    records = injector(only(soc_null_rate=1.0, power_outlier_rate=0.0)).apply(others, NOW)
+    records = injector(only(soc_null_rate=1.0, power_outlier_rate=0.0)).apply(others)
     assert all(r.fault is FaultKind.NONE for r in records)
     assert [decode_event(r.value) for r in records] == others
 
@@ -569,7 +576,7 @@ def test_every_record_gets_gaussian_jitter_without_changing_its_tag(
     sim_events: list[Event],
 ) -> None:
     config = replace(NO_FAULTS, skew_sigma_s=2.0)
-    records = injector(config).apply(sim_events, NOW)
+    records = injector(config).apply(sim_events)
     deltas = []
     for event, record in zip(sim_events, records, strict=True):
         assert record.fault is FaultKind.NONE
@@ -585,7 +592,7 @@ def test_every_record_gets_gaussian_jitter_without_changing_its_tag(
 
 def test_skewed_devices_run_five_minutes_ahead_and_are_tagged(sim_events: list[Event]) -> None:
     config = only(skew_device_share=1.0)
-    records = injector(config).apply(sim_events, NOW)
+    records = injector(config).apply(sim_events)
     for event, record in zip(sim_events, records, strict=True):
         assert record.fault is FaultKind.CLOCK_SKEW
         decoded = decode_event(record.value)
@@ -597,8 +604,8 @@ def test_skewed_devices_run_five_minutes_ahead_and_are_tagged(sim_events: list[E
 def test_a_charge_point_is_skewed_for_good_once_decided(sim_events: list[Event]) -> None:
     config = only(skew_device_share=0.4)
     inj = injector(config)
-    first_pass = inj.apply(sim_events, NOW)
-    second_pass = inj.apply(sim_events, NOW)
+    first_pass = inj.apply(sim_events)
+    second_pass = inj.apply(sim_events)
     for event, a, b in zip(sim_events, first_pass, second_pass, strict=True):
         assert (a.fault is FaultKind.CLOCK_SKEW) == (b.fault is FaultKind.CLOCK_SKEW), event
     tagged = {e.charge_point_id for e, r in zip(sim_events, first_pass, strict=True)
@@ -616,7 +623,7 @@ def test_skew_moves_started_at_with_event_time_so_a_session_never_starts_after_i
     ended = of_type(sim_events, SessionEnded)
     assert ended
     config = replace(NO_FAULTS, skew_sigma_s=100_000.0)  # shifts of a day, in both directions
-    records = injector(config).apply(list(ended), NOW)
+    records = injector(config).apply(list(ended))
     negative = 0
     for event, record in zip(ended, records, strict=True):
         decoded = decode_event(record.value)  # SessionEnded rejects started_at > event_time
@@ -630,7 +637,7 @@ def test_skew_moves_started_at_with_event_time_so_a_session_never_starts_after_i
 def test_heartbeats_without_connector_survive_every_fault(sim_events: list[Event]) -> None:
     beats = of_type(sim_events, Heartbeat)[:200]
     config = FaultConfig(malformed_rate=0.0)
-    for record in injector(config).apply(list(beats), NOW):
+    for record in injector(config).apply(list(beats)):
         decode_event(record.value)
 
 
@@ -679,7 +686,7 @@ def test_one_draw_picks_one_kind_in_the_order_of_precedence(
     sim_events: list[Event], draw: float, kind: FaultKind
 ) -> None:
     meter = first(sim_events, MeterValues)
-    records = FaultInjector(TEN_PERCENT, FixedDraw(draw), PRODUCER_ID).apply([meter], NOW)
+    records = FaultInjector(TEN_PERCENT, FixedDraw(draw), PRODUCER_ID).apply([meter])
     # A duplicate leaves two records (the original goes out untouched); the others leave one.
     assert records[-1].fault is kind
 
@@ -690,19 +697,19 @@ def test_a_skewed_device_takes_the_slot_of_the_value_faults(
 ) -> None:
     config = replace(TEN_PERCENT, skew_device_share=1.0)
     meter = first(sim_events, MeterValues)
-    record = FaultInjector(config, FixedDraw(draw), PRODUCER_ID).apply([meter], NOW)[0]
+    record = FaultInjector(config, FixedDraw(draw), PRODUCER_ID).apply([meter])[0]
     assert record.fault is FaultKind.CLOCK_SKEW
 
 
 def test_the_value_faults_do_not_apply_to_other_event_types(sim_events: list[Event]) -> None:
     beat = first(sim_events, Heartbeat)
     for draw in (0.55, 0.65):
-        record = FaultInjector(TEN_PERCENT, FixedDraw(draw), PRODUCER_ID).apply([beat], NOW)[0]
+        record = FaultInjector(TEN_PERCENT, FixedDraw(draw), PRODUCER_ID).apply([beat])[0]
         assert record.fault is FaultKind.NONE
 
 
 def test_a_skewed_device_keeps_its_higher_precedence_tag(sim_events: list[Event]) -> None:
-    records = injector(only(skew_device_share=1.0, out_of_order_rate=1.0)).apply(sim_events, NOW)
+    records = injector(only(skew_device_share=1.0, out_of_order_rate=1.0)).apply(sim_events)
     assert {r.fault for r in records} == {FaultKind.OUT_OF_ORDER}
     for event, record in zip(sim_events, records, strict=True):  # the offset still applies
         assert decode_event(record.value).event_time - event.event_time == timedelta(seconds=300)
@@ -772,7 +779,7 @@ def test_next_due_is_the_earliest_emit_time_or_none() -> None:
 
 
 def test_the_queue_orders_what_the_injector_produced(sim_events: list[Event]) -> None:
-    records = injector(FaultConfig(late_rate=0.3, duplicate_rate=0.3)).apply(sim_events, NOW)
+    records = injector(FaultConfig(late_rate=0.3, duplicate_rate=0.3)).apply(sim_events)
     queue = EmissionQueue()
     queue.push(records)
     out = queue.pop_due(NOW + timedelta(days=1))

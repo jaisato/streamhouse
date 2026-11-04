@@ -254,11 +254,11 @@ class FaultInjector:
         self._event_cuts = _cumulative(timing, 0.0)
         self._value_cuts = _cumulative(values, self._event_cuts[-1][0])
 
-    def apply(self, events: Iterable[Event], now: datetime) -> list[OutgoingRecord]:
+    def apply(self, events: Iterable[Event]) -> list[OutgoingRecord]:
         """Return the records of ``events``, in order, each duplicate right after its original.
 
-        ``now`` is the instant the batch is handed over. Emission times derive from the events' own
-        times, so it does not change the result: splitting a run into batches never does.
+        Emission times derive from the events' own times, so splitting a run into batches never
+        changes the result.
         """
         records: list[OutgoingRecord] = []
         for event in events:
