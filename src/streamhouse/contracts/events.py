@@ -16,7 +16,7 @@ from __future__ import annotations
 import contextlib
 import re
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_EVEN, Context, Decimal
 from types import MappingProxyType
 from typing import Annotated, Literal, Self
@@ -51,6 +51,7 @@ SCHEMA_VERSION = "1.0"
 SCHEMA_MAJOR = int(SCHEMA_VERSION.partition(".")[0])
 #: A charge point has up to this many connectors, numbered from 1.
 MAX_CONNECTORS = 8
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 #: Largest signed 64-bit integer, the limit of the Spark ``BIGINT`` columns of the next layer.
 INT64_MAX = 2**63 - 1
 
@@ -392,6 +393,11 @@ EVENT_MODELS: Mapping[EventType, type[BaseEvent]] = MappingProxyType(
 )
 
 
-def new_event_id() -> UUID:
-    """Return a new time-ordered UUIDv7 (a standard-library ``UUID``) for ``event_id``."""
-    return uuid7()
+def new_event_id(at: datetime | None = None) -> UUID:
+    """Return a new time-ordered UUIDv7 (a standard-library ``UUID``) for ``event_id``.
+
+    With ``at`` (an aware datetime) the id carries that instant instead of the current one.
+    """
+    if at is None:
+        return uuid7()
+    return uuid7(nanoseconds=(at - _EPOCH) // timedelta(microseconds=1) * 1_000)
