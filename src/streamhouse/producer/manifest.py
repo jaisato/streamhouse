@@ -5,6 +5,7 @@ them and writes ``<base>/<run_id>/part-NNNNN.parquet`` files, so a later reconci
 loss and zero duplicates against the lakehouse. The schema is fixed (see :data:`_SCHEMA`).
 """
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -28,7 +29,12 @@ _FIELDS: dict[str, pa.DataType] = {
     "emitted_at": pa.timestamp("us", tz="UTC"),
 }
 _SCHEMA = pa.schema(_FIELDS)
+_PART = re.compile(r"part-.*\.parquet")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+class ManifestExistsError(ValueError):
+    """The run directory of the manifest already holds parts of an earlier run."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +59,10 @@ class ManifestWriter:
     A part is written every ``flush_every`` entries and at :meth:`close`. When ``filesystem`` is
     None the filesystem is resolved from ``base_uri`` (a local path or any URI pyarrow knows);
     when given, ``base_uri`` is the path inside it (``bucket/prefix`` for S3, without scheme).
+
+    A run id is used once: before the first part is written (or on :meth:`ensure_unused`) the run
+    directory is listed and, if a ``part-*.parquet`` is already there, :class:`ManifestExistsError`
+    is raised. Nothing is ever deleted or renumbered.
     """
 
     def __init__(
@@ -72,6 +82,24 @@ class ManifestWriter:
         self._flush_every = flush_every
         self._buffer: list[ManifestEntry] = []
         self._paths: list[str] = []
+        self._checked = False
+
+    def ensure_unused(self) -> None:
+        """Raise :class:`ManifestExistsError` if the run directory already holds a part.
+
+        Idempotent and free after the first call; :meth:`_write_part` calls it too, so callers
+        use it only to fail early, before producing anything.
+        """
+        if self._checked:
+            return
+        selector = pafs.FileSelector(self._directory, allow_not_found=True)
+        for info in self._filesystem.get_file_info(selector):
+            if info.type == pafs.FileType.File and _PART.fullmatch(info.base_name):
+                raise ManifestExistsError(
+                    f"el manifiesto de la ejecución {self._run_id} ya existe en "
+                    f"{self._directory}; usa otro --run-id"
+                )
+        self._checked = True
 
     def record(self, entry: ManifestEntry) -> None:
         """Buffer ``entry``; write a part when ``flush_every`` entries have accumulated."""
@@ -86,6 +114,7 @@ class ManifestWriter:
         return list(self._paths)
 
     def _write_part(self) -> None:
+        self.ensure_unused()
         columns = {
             "run_id": [e.run_id for e in self._buffer],
             "event_id": [None if e.event_id is None else str(e.event_id) for e in self._buffer],

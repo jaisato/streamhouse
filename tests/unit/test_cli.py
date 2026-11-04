@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
@@ -188,10 +188,15 @@ class ManifestSpy:
     """Stands in for ``ManifestWriter``: remembers its arguments."""
 
     instances: ClassVar[list[ManifestSpy]] = []
+    taken: ClassVar[str | None] = None  # a message makes ``ensure_unused`` refuse the run id
 
     def __init__(self, run_id: str, base_uri: str, filesystem: object = None) -> None:
         self.run_id, self.base_uri, self.filesystem = run_id, base_uri, filesystem
         self.instances.append(self)
+
+    def ensure_unused(self) -> None:
+        if self.taken is not None:
+            raise manifest_module.ManifestExistsError(self.taken)
 
 
 @pytest.fixture
@@ -199,6 +204,7 @@ def produce_env(monkeypatch: pytest.MonkeyPatch) -> RunSpy:
     monkeypatch.setenv("STREAMHOUSE_PRODUCER_PEPPER", PEPPER)
     spy = RunSpy()
     ManifestSpy.instances = []
+    monkeypatch.setattr(ManifestSpy, "taken", None)
     monkeypatch.setattr(runner_module, "run", spy)
     monkeypatch.setattr(manifest_module, "ManifestWriter", ManifestSpy)
     return spy
@@ -218,12 +224,50 @@ def test_produce_runs_with_the_documented_defaults(produce_env: RunSpy, tmp_path
     assert config.backfill_to is None
     assert config.producer_id == "streamhouse-simulator"
     assert config.pepper == PEPPER.encode()
-    assert re.fullmatch(r"\d{8}T\d{6}Z", config.run_id)
+    assert re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{6}", config.run_id)
     assert not stop.is_set()
     [manifest] = ManifestSpy.instances
     assert manifest.run_id == config.run_id
     assert manifest.base_uri == str(tmp_path / "manifests")  # relative paths are made absolute
     assert manifest.filesystem is None
+
+
+def test_produce_default_run_ids_differ_between_invocations(produce_env: RunSpy) -> None:
+    assert runner.invoke(app, ["produce"]).exit_code == 0
+    assert runner.invoke(app, ["produce"]).exit_code == 0
+
+    first, second = (call[0].run_id for call in produce_env.calls)
+    assert first != second
+    # A default run id passes the validation of an explicit one.
+    assert runner.invoke(app, ["produce", "--run-id", first]).exit_code == 0
+
+
+def test_produce_refuses_a_run_id_that_already_has_a_manifest(
+    produce_env: RunSpy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ManifestSpy, "taken", "el manifiesto de la ejecución corrida-1 ya existe")
+
+    result = runner.invoke(app, ["produce", "--run-id", "corrida-1"])
+
+    assert result.exit_code == 1
+    assert "el manifiesto de la ejecución corrida-1 ya existe" in result.output
+    assert "Traceback" not in result.output
+    assert produce_env.calls == []  # nothing was produced
+
+
+def test_produce_reports_a_manifest_refused_while_running_without_a_traceback(
+    produce_env: RunSpy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*_args: Any) -> RunStats:
+        raise manifest_module.ManifestExistsError("el manifiesto de la ejecución x ya existe")
+
+    monkeypatch.setattr(runner_module, "run", refuse)
+
+    result = runner.invoke(app, ["produce"])
+
+    assert result.exit_code == 1
+    assert "el manifiesto de la ejecución x ya existe" in result.output
+    assert "Traceback" not in result.output
 
 
 def test_produce_prints_the_stats_as_one_json_line(produce_env: RunSpy) -> None:
@@ -419,14 +463,21 @@ def test_produce_builds_the_kafka_sink_with_the_callback_of_the_run(
     monkeypatch.setenv("STREAMHOUSE_KAFKA_BOOTSTRAP_SERVERS", "kafka:19092")
     monkeypatch.setenv("STREAMHOUSE_PRODUCER_PRODUCER_ID", "simulador-2")
     built: list[tuple[dict[str, Any], DeliveryCallback]] = []
+    stops: list[Callable[[], bool] | None] = []
 
-    def fake_sink(config: dict[str, Any], on_delivery: DeliveryCallback) -> MemorySink:
+    def fake_sink(
+        config: dict[str, Any],
+        on_delivery: DeliveryCallback,
+        *,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> MemorySink:
         built.append((config, on_delivery))
+        stops.append(should_stop)
         return MemorySink(on_delivery)
 
     monkeypatch.setattr(sinks_module, "KafkaSink", fake_sink)
     assert runner.invoke(app, ["produce"]).exit_code == 0
-    [(config, factory, *_)] = produce_env.calls
+    [(config, factory, _manifest, stop)] = produce_env.calls
 
     def callback(record: OutgoingRecord, ok: bool) -> None:
         raise AssertionError("not called")
@@ -436,6 +487,11 @@ def test_produce_builds_the_kafka_sink_with_the_callback_of_the_run(
     assert isinstance(sink, MemorySink)
     [(kafka_config, on_delivery)] = built
     assert on_delivery is callback
+    [should_stop] = stops
+    assert should_stop is not None
+    assert not should_stop()
+    stop.set()
+    assert should_stop()  # the sink sees the stop event of the command
     assert kafka_config["bootstrap.servers"] == "kafka:19092"
     assert kafka_config["client.id"] == "simulador-2"
     assert config.producer_id == "simulador-2"

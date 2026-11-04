@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import signal
 import threading
 from collections.abc import Callable
@@ -130,7 +131,11 @@ def produce(
         ),
     ] = "manifests",
     run_id: Annotated[
-        str | None, typer.Option("--run-id", help="Run identifier; default: the UTC start time.")
+        str | None,
+        typer.Option(
+            "--run-id",
+            help="Run identifier, used once; default: the UTC start time plus 6 random hex digits.",
+        ),
     ] = None,
     backfill_from: Annotated[
         str | None,
@@ -150,7 +155,7 @@ def produce(
     import yaml
 
     from streamhouse.producer.faults import FaultConfig
-    from streamhouse.producer.manifest import ManifestWriter, s3_filesystem
+    from streamhouse.producer.manifest import ManifestExistsError, ManifestWriter, s3_filesystem
     from streamhouse.producer.network import MAX_CHARGE_POINTS_PER_REGION
     from streamhouse.producer.runner import (
         RunConfig,
@@ -185,7 +190,8 @@ def produce(
     if kafka is None or producer is None or (on_s3 and s3 is None):
         raise _fail(errors)
 
-    run_id = run_id or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    # The suffix only makes two producers started in the same second differ; it is not a secret.
+    run_id = run_id or f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
     try:
         config = RunConfig(
             target_eps=rate,
@@ -210,15 +216,22 @@ def produce(
             ]
         )
 
+    stop = threading.Event()
+
     def sink_factory(on_delivery: DeliveryCallback) -> EventSink:
         client = kafka_producer_config(kafka.bootstrap_servers, producer.producer_id)
-        return KafkaSink(client, on_delivery)
+        return KafkaSink(client, on_delivery, should_stop=stop.is_set)
 
     writer = ManifestWriter(run_id, base_uri, None if s3 is None else s3_filesystem(s3))
-    stop = threading.Event()
+    try:
+        writer.ensure_unused()  # fail before producing anything
+    except ManifestExistsError as error:
+        raise _fail([str(error)]) from None
     restore = _stop_on_signals(stop)
     try:
         stats = run(config, sink_factory, writer, SystemClock(), stop)
+    except ManifestExistsError as error:
+        raise _fail([str(error)]) from None
     finally:
         restore()
     typer.echo(json.dumps(asdict(stats)))

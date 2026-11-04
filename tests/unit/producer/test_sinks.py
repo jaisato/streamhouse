@@ -73,7 +73,9 @@ def test_kafka_producer_config_is_exact() -> None:
 def test_kafka_sink_produces_with_headers_as_list_and_reports_success() -> None:
     producer = FakeProducer({})
     reports: list[tuple[OutgoingRecord, bool]] = []
-    sink = KafkaSink({"a": 1}, lambda r, ok: reports.append((r, ok)), lambda config: producer)
+    sink = KafkaSink(
+        {"a": 1}, lambda r, ok: reports.append((r, ok)), producer_factory=lambda config: producer
+    )
     record = _record()
     sink.send(record)
     assert len(producer.produced) == 1
@@ -88,7 +90,9 @@ def test_kafka_sink_produces_with_headers_as_list_and_reports_success() -> None:
 def test_kafka_sink_reports_delivery_error_as_not_ok() -> None:
     producer = FakeProducer({}, error="boom")
     reports: list[tuple[OutgoingRecord, bool]] = []
-    sink = KafkaSink({}, lambda r, ok: reports.append((r, ok)), lambda config: producer)
+    sink = KafkaSink(
+        {}, lambda r, ok: reports.append((r, ok)), producer_factory=lambda config: producer
+    )
     record = _record()
     sink.send(record)
     assert reports == [(record, False)]
@@ -101,13 +105,13 @@ def test_kafka_sink_passes_config_to_the_factory() -> None:
         seen.append(config)
         return FakeProducer(config)
 
-    KafkaSink({"x": 1}, lambda r, ok: None, factory)
+    KafkaSink({"x": 1}, lambda r, ok: None, producer_factory=factory)
     assert seen == [{"x": 1}]
 
 
 def test_kafka_sink_polls_and_retries_when_the_queue_is_full() -> None:
     producer = FakeProducer({}, full_polls=2)
-    sink = KafkaSink({}, lambda r, ok: None, lambda config: producer)
+    sink = KafkaSink({}, lambda r, ok: None, producer_factory=lambda config: producer)
     sink.send(_record())
     assert len(producer.produced) == 1
     assert [p for p in producer.polls if p > 0] == [1.0, 1.0]
@@ -115,17 +119,69 @@ def test_kafka_sink_polls_and_retries_when_the_queue_is_full() -> None:
 
 def test_kafka_sink_gives_up_when_the_queue_never_clears() -> None:
     producer = FakeProducer({}, full_polls=10**6)
-    sink = KafkaSink({}, lambda r, ok: None, lambda config: producer)
+    sink = KafkaSink({}, lambda r, ok: None, producer_factory=lambda config: producer)
     with pytest.raises(BufferError):
         sink.send(_record())
     assert len(producer.polls) == 30
     assert not producer.produced
 
 
+def test_kafka_sink_settles_the_record_as_failed_at_once_when_stopping() -> None:
+    producer = FakeProducer({}, full_polls=10**6)
+    reports: list[tuple[OutgoingRecord, bool]] = []
+    sink = KafkaSink(
+        {},
+        lambda r, ok: reports.append((r, ok)),
+        producer_factory=lambda config: producer,
+        should_stop=lambda: True,
+    )
+    record = _record()
+    sink.send(record)  # no exception
+    assert reports == [(record, False)]
+    assert len(producer.polls) <= 1
+    assert not producer.produced
+
+
+def test_kafka_sink_stops_retrying_once_the_stop_signal_arrives() -> None:
+    producer = FakeProducer({}, full_polls=10**6)
+    reports: list[tuple[OutgoingRecord, bool]] = []
+    stopping = [False]
+
+    def should_stop() -> bool:
+        stopping[0] = len(producer.polls) >= 3
+        return stopping[0]
+
+    sink = KafkaSink(
+        {},
+        lambda r, ok: reports.append((r, ok)),
+        producer_factory=lambda config: producer,
+        should_stop=should_stop,
+    )
+    record = _record()
+    sink.send(record)
+    assert reports == [(record, False)]
+    assert len(producer.polls) == 3
+
+
+def test_kafka_sink_keeps_the_bounded_retries_while_not_stopping() -> None:
+    producer = FakeProducer({}, full_polls=10**6)
+    reports: list[tuple[OutgoingRecord, bool]] = []
+    sink = KafkaSink(
+        {},
+        lambda r, ok: reports.append((r, ok)),
+        producer_factory=lambda config: producer,
+        should_stop=lambda: False,
+    )
+    with pytest.raises(BufferError):
+        sink.send(_record())
+    assert len(producer.polls) == 30
+    assert reports == []
+
+
 def test_kafka_sink_flush_returns_undelivered_and_close_flushes_bounded() -> None:
     producer = FakeProducer({})
     producer.undelivered = 3
-    sink = KafkaSink({}, lambda r, ok: None, lambda config: producer)
+    sink = KafkaSink({}, lambda r, ok: None, producer_factory=lambda config: producer)
     assert sink.flush(5.0) == 3
     assert sink.close() is None
     assert producer.flushes == [5.0, 30.0]
@@ -150,5 +206,8 @@ def test_memory_sink_without_callback_never_fails() -> None:
 
 
 def test_sinks_satisfy_the_protocol() -> None:
-    sinks: list[EventSink] = [MemorySink(), KafkaSink({}, lambda r, ok: None, FakeProducer)]
+    sinks: list[EventSink] = [
+        MemorySink(),
+        KafkaSink({}, lambda r, ok: None, producer_factory=FakeProducer),
+    ]
     assert len(sinks) == 2

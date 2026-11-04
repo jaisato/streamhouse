@@ -10,7 +10,12 @@ import pytest
 
 from streamhouse.config import S3Settings
 from streamhouse.producer.faults import FaultKind
-from streamhouse.producer.manifest import ManifestEntry, ManifestWriter, s3_filesystem
+from streamhouse.producer.manifest import (
+    ManifestEntry,
+    ManifestExistsError,
+    ManifestWriter,
+    s3_filesystem,
+)
 
 _SCHEMA = pa.schema(
     [
@@ -146,3 +151,67 @@ def test_non_local_filesystem_writes_under_its_root(tmp_path: Path) -> None:
     (path,) = writer.close()
     assert path == "bucket/run-1/part-00000.parquet"
     assert pq.read_table(tmp_path / "bucket" / "run-1" / "part-00000.parquet").num_rows == 1
+
+
+def _earlier_part(tmp_path: Path, run_id: str = "run-1") -> Path:
+    directory = tmp_path / run_id
+    directory.mkdir()
+    part = directory / "part-00000.parquet"
+    part.write_bytes(b"earlier run")
+    return part
+
+
+def test_refuses_to_write_over_an_earlier_run_at_the_first_write(tmp_path: Path) -> None:
+    part = _earlier_part(tmp_path)
+    writer = ManifestWriter("run-1", str(tmp_path), flush_every=1)
+    with pytest.raises(ManifestExistsError, match="run-1") as excinfo:
+        writer.record(_entry())
+    assert str(tmp_path / "run-1") in str(excinfo.value)
+    assert isinstance(excinfo.value, ValueError)
+    assert part.read_bytes() == b"earlier run"  # never deleted nor replaced
+    assert [p.name for p in part.parent.iterdir()] == ["part-00000.parquet"]
+
+
+def test_refuses_when_close_is_the_first_write(tmp_path: Path) -> None:
+    part = _earlier_part(tmp_path)
+    writer = ManifestWriter("run-1", str(tmp_path))
+    writer.record(_entry())
+    with pytest.raises(ManifestExistsError):
+        writer.close()
+    assert part.read_bytes() == b"earlier run"
+
+
+def test_ensure_unused_checks_without_writing(tmp_path: Path) -> None:
+    _earlier_part(tmp_path)
+    with pytest.raises(ManifestExistsError):
+        ManifestWriter("run-1", str(tmp_path)).ensure_unused()
+    ManifestWriter("run-2", str(tmp_path)).ensure_unused()  # another run id is free
+    assert not (tmp_path / "run-2").exists()
+
+
+@pytest.mark.parametrize("create_directory", [False, True])
+def test_a_missing_or_empty_run_directory_is_free(tmp_path: Path, create_directory: bool) -> None:
+    if create_directory:
+        (tmp_path / "run-1").mkdir()
+        (tmp_path / "run-1" / "notes.txt").write_text("not a part")
+    writer = ManifestWriter("run-1", str(tmp_path), flush_every=1)
+    writer.record(_entry())
+    writer.record(_entry())
+    assert [Path(p).name for p in writer.close()] == ["part-00000.parquet", "part-00001.parquet"]
+
+
+def test_the_directory_is_checked_once_per_writer(tmp_path: Path) -> None:
+    writer = ManifestWriter("run-1", str(tmp_path), flush_every=1)
+    writer.record(_entry())  # first part: the directory was free
+    writer.record(_entry())  # its own part is there now, and that is fine
+    assert len(writer.close()) == 2
+
+
+def test_refuses_an_earlier_run_on_a_non_local_filesystem(tmp_path: Path) -> None:
+    (tmp_path / "bucket" / "run-1").mkdir(parents=True)
+    (tmp_path / "bucket" / "run-1" / "part-00003.parquet").write_bytes(b"earlier run")
+    fs = pafs.SubTreeFileSystem(str(tmp_path), pafs.LocalFileSystem())
+    writer = ManifestWriter("run-1", "bucket", filesystem=fs)
+    writer.record(_entry())
+    with pytest.raises(ManifestExistsError, match="bucket/run-1"):
+        writer.close()

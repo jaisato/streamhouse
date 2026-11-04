@@ -16,6 +16,10 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   mano (`openssl rand -hex 24`) o `make up` con el perfil `streaming` se niega a arrancar; debe tener al menos 16
   caracteres (uno vacío o más corto se rechaza nombrando la variable, sin repetir su valor). Cambiarla cambia todos los
   seudónimos: el mismo conductor pasa a ser otro en los datos nuevos.
+- El manifiesto del simulador no sobrescribe una ejecución anterior: un `run_id` se usa una sola vez (si su directorio
+  ya tiene partes, `streamhouse produce` sale con 1 antes de producir; el `run_id` por defecto lleva ahora seis
+  hexadecimales aleatorios), y al parar, los registros que no caben en la cola local de Kafka se dan por fallidos al
+  instante en vez de esperar hasta 30 s.
 - Simulador determinista con arranque caliente: `FleetSimulator` genera sesiones de carga, telemetría, estados, latidos
   y recibos de pago de la flota a partir de una semilla, y la flota empieza en su régimen estacionario
   (`warm_start=True`): la tasa está en torno a la nominal (±5 %) desde los primeros minutos, sin la rampa de una hora de

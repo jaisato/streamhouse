@@ -123,6 +123,10 @@ primera vez construye una flota grande antes del primero. `make up` espera a que
 el healthcheck valen solo para el servicio en tiempo real: un backfill no escribe latido y no es un servicio (registra
 el progreso cada 50 000 registros).
 
+Al parar (SIGTERM o Ctrl+C), los registros que no caben en la cola local del productor (Kafka caído y la cola llena) se
+dan por fallidos al instante, en vez de esperar sitio hasta 30 s; así el vaciado final queda dentro de los 30 s de
+`close()` y del plazo de 45 s del servicio, y esos registros constan en el manifiesto como no entregados.
+
 El contenedor tiene el sistema de ficheros de solo lectura (con un `tmpfs` en `/tmp` para el latido), no puede ganar
 privilegios y corre como el usuario `streamhouse` (uid 10001, sin shell). `docker compose stop producer` envía SIGTERM:
 el runner vacía el productor una sola vez (hasta 30 s; lo que no se entregue en ese plazo se abandona y el manifiesto
@@ -148,8 +152,10 @@ docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-s
 Al parar el servicio, `producer` escribe en Parquet lo que emitió y si Kafka lo confirmó (una fila por registro: `run_id`,
 `event_id`, `event_type`, `topic`, `fault`, `delivered`, `emitted_at`) en
 `s3://lakehouse/manifests/<run_id>/part-NNNNN.parquet` (el bucket es `STREAMHOUSE_S3_LAKEHOUSE_BUCKET`), donde
-`run_id` es la hora UTC de arranque; `--run-id` solo admite letras, dígitos, `.`, `_` y `-` (de 1 a 64), porque nombra
-un directorio. Es lo que un
+`run_id` es la hora UTC de arranque más seis hexadecimales aleatorios (`20261104T093000Z-3fa91c`, para que dos
+productores arrancados en el mismo segundo no coincidan); `--run-id` solo admite letras, dígitos, `.`, `_` y `-` (de 1 a
+64), porque nombra un directorio. Un `run_id` se usa una sola vez: si su directorio ya tiene algún `part-*.parquet`, el
+simulador se niega a arrancar (salida 1, antes de producir nada) y nunca borra ni renumera lo que hay. Es lo que un
 reconciliador compara con el lakehouse para demostrar cero pérdidas y cero duplicados. Desde el host, con `make produce`,
 va a `./manifests/` (ignorado por git).
 

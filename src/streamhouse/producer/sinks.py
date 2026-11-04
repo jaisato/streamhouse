@@ -53,23 +53,32 @@ def kafka_producer_config(bootstrap: str, client_id: str) -> dict[str, str | int
 
 
 class KafkaSink:
-    """Sends records with a ``confluent_kafka`` producer built by an injectable factory."""
+    """Sends records with a ``confluent_kafka`` producer built by an injectable factory.
+
+    ``should_stop`` tells whether the run is being stopped: while it returns true, a record that
+    cannot be queued is settled as failed at once instead of waiting for room in the queue.
+    """
 
     def __init__(
         self,
         config: dict[str, Any],
         on_delivery: DeliveryCallback,
+        *,
+        should_stop: Callable[[], bool] | None = None,
         producer_factory: Callable[[dict[str, Any]], Producer] = Producer,
     ) -> None:
         self._producer = producer_factory(config)
         self._on_delivery = on_delivery
+        self._should_stop = should_stop
 
     def send(self, record: OutgoingRecord) -> None:
         """Produce ``record`` and serve pending delivery callbacks.
 
         When the local queue is full the producer is polled for up to one second and the call is
         retried, at most 30 times (about 30 s); then the ``BufferError`` propagates. It never spins
-        without polling.
+        without polling. If ``should_stop`` returns true while the queue is full, the record is
+        reported as not delivered through the callback and the call returns, so a stop never waits
+        for room in the queue (the final flush of :meth:`close` keeps its own bound).
         """
 
         def delivered(error: KafkaError | None, _message: Message) -> None:
@@ -87,6 +96,9 @@ class KafkaSink:
                 )
                 break
             except BufferError:
+                if self._should_stop is not None and self._should_stop():
+                    self._on_delivery(record, False)
+                    return
                 if retries == _QUEUE_FULL_RETRIES:
                     raise
                 retries += 1
