@@ -14,6 +14,12 @@ always strictly after ``SessionEnded`` and the last of its events. The next arri
 the connector becomes ``Available`` again, so a connector is busy ``S / (S + A)`` of the time (S the
 session and A the mean gap), not ``S / A``.
 
+Warm start (``warm_start``, on by default): a fleet that begins empty needs about an hour to reach
+its nominal rate, so at ``start`` each connector is already mid-session with probability
+``S / (S + A)``, the occupancy model of :func:`size_network_for_rate`. Such a session began up to
+its length before ``start``: its ``SessionStarted`` is never emitted, and its ``SessionEnded``
+carries the true earlier ``started_at``. With ``warm_start=False`` every connector starts idle.
+
 Defaults that the configuration does not expose:
 
 * Session length is log-normal (sigma 0.5) around ``mean_session_min``, bounded to 5-240 minutes; DC
@@ -85,6 +91,7 @@ _AC_VOLTAGE_V = 230.0
 _DC_TAPER_FROM_SOC = 80.0
 _DC_MIN_TAPER = 0.2
 _DRAW_TRIES = 8
+_WARM_STEPS = 12
 #: Events of one session besides its meter readings: Preparing, Started, Charging, Ended,
 #: Finishing, Available and the receipt.
 _SESSION_EVENTS = 7
@@ -120,10 +127,11 @@ class SimulationConfig:
     heartbeat_interval_s: int = 60
     arrivals_per_connector_hour: float = 0.8
     mean_session_min: float = 45
+    warm_start: bool = True
 
     def __post_init__(self) -> None:
         for name, value in vars(self).items():
-            if value <= 0:
+            if name != "warm_start" and value <= 0:
                 raise ValueError(f"{name} must be positive, got {value}")
 
 
@@ -227,7 +235,8 @@ class FleetSimulator:
             self._push(rng.uniform(0, hb), _HEARTBEAT, cp)
             for connector in range(1, cp.model.connectors + 1):
                 self._meter_wh[(cp.charge_point_id, connector)] = rng.randrange(5_000_000)
-                self._schedule_arrival(0.0, (cp, connector))
+                if not (config.warm_start and self._seed_warm_session(cp, connector)):
+                    self._schedule_arrival(0.0, (cp, connector))
 
     def advance(self, until: datetime) -> list[Event]:
         """Return the events with ``event_time`` in ``(previous until, until]``, in time order."""
@@ -349,9 +358,15 @@ class FleetSimulator:
         if driver is None:
             self._schedule_arrival(t, (cp, connector))
             return []
+        session = self._new_session(t, cp, connector, driver)
+        self._push(t + self._rng.uniform(*_PREPARING_S), _START, session)
+        return [self._status(t, cp, connector, ChargePointStatus.Preparing)]
+
+    def _new_session(self, t: float, cp: ChargePoint, connector: int, driver: Driver) -> _Session:
+        """Open a session for ``driver``: the driver is busy until it ends."""
         self._busy.add(driver.id_tag)
         rng = self._rng
-        session = _Session(
+        return _Session(
             cp=cp,
             connector=connector,
             driver=driver,
@@ -361,17 +376,49 @@ class FleetSimulator:
             accept=rng.uniform(0.5, 1.0) if cp.model.current == "DC" else rng.uniform(0.6, 1.0),
             soc=rng.uniform(5, 60),
         )
-        self._push(t + rng.uniform(*_PREPARING_S), _START, session)
-        return [self._status(t, cp, connector, ChargePointStatus.Preparing)]
 
-    def _begin(self, t: float, s: _Session) -> list[Event]:
+    def _draw_session_s(self, s: _Session) -> float:
+        """Draw the length of a session: log-normal around the mean of its model, bounded."""
         mean_min = _mean_session_s(self._config, s.cp.model) / 60
         mu = math.log(mean_min) - _SESSION_SIGMA**2 / 2
-        minutes = min(
-            _MAX_SESSION_MIN, max(_MIN_SESSION_MIN, self._rng.lognormvariate(mu, _SESSION_SIGMA))
-        )
+        lognormal = self._rng.lognormvariate(mu, _SESSION_SIGMA)
+        return min(_MAX_SESSION_MIN, max(_MIN_SESSION_MIN, lognormal)) * 60
+
+    def _seed_warm_session(self, cp: ChargePoint, connector: int) -> bool:
+        """Maybe start the simulation with this connector mid-session; say whether it did.
+
+        The connector is busy with the stationary probability ``S / (S + A)``. The session began
+        ``elapsed`` seconds before the start (uniform over its length) and the energy of that time
+        is integrated in a few steps, so the SoC and the taper are those of a session in progress.
+        Nothing is emitted for the past: the first sign of it is a reading or its ``SessionEnded``.
+        """
+        session_s = _mean_session_s(self._config, cp.model)
+        busy_probability = session_s / (session_s + 3600 / self._config.arrivals_per_connector_hour)
+        if self._rng.random() >= busy_probability:
+            return False
+        driver = self._pick_driver(cp.region)
+        if driver is None:
+            return False
+        s = self._new_session(0.0, cp, connector, driver)
+        planned = self._draw_session_s(s)
+        elapsed = self._rng.uniform(0, planned)
+        s.start_s = s.last_s = -elapsed
+        s.end_s = planned - elapsed
+        s.session_id = self._uuid7(self._at(s.start_s))
+        s.meter_start_wh = self._meter_wh[s.key]
+        s.power_w = self._power_w(s)
+        for step in range(1, _WARM_STEPS + 1):
+            self._integrate(s, s.start_s + elapsed * step / _WARM_STEPS)
+        # The first reading falls within the next interval, and never after the end.
+        first_reading_s = self._rng.uniform(0, min(self._config.meter_interval_s, s.end_s))
+        self._push(first_reading_s, _METER, s)
+        self._push(s.end_s, _END, s)
+        return True
+
+    def _begin(self, t: float, s: _Session) -> list[Event]:
+        seconds = self._draw_session_s(s)
         s.start_s = s.last_s = t
-        s.end_s = t + minutes * 60
+        s.end_s = t + seconds
         s.meter_start_wh = self._meter_wh[s.key]
         s.power_w = self._power_w(s)
         self._schedule_meter(t, s)

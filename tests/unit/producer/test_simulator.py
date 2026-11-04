@@ -1,3 +1,4 @@
+import hashlib
 import itertools
 import math
 import random
@@ -38,7 +39,8 @@ from streamhouse.producer.tariffs import TARIFFS, price_session
 
 START = datetime(2026, 11, 3, 8, 0, tzinfo=UTC)
 PEPPER = bytes(range(32))
-CONFIG = SimulationConfig(arrivals_per_connector_hour=2.0, mean_session_min=20)
+CONFIG = SimulationConfig(arrivals_per_connector_hour=2.0, mean_session_min=20, warm_start=False)
+WARM_CONFIG = SimulationConfig(arrivals_per_connector_hour=2.0, mean_session_min=20)
 TWO_HOURS = START + timedelta(hours=2)
 
 
@@ -52,6 +54,11 @@ def make_sim(
 @pytest.fixture(scope="module")
 def events() -> list[Event]:
     return make_sim().advance(TWO_HOURS)
+
+
+@pytest.fixture(scope="module")
+def warm_events() -> list[Event]:
+    return make_sim(1, config=WARM_CONFIG).advance(TWO_HOURS)
 
 
 def key_of(event: Event) -> tuple[str, int | None]:
@@ -128,6 +135,10 @@ def test_event_ids_are_unique_uuid7_with_the_event_time(events: list[Event]) -> 
 
 
 def test_meter_counter_never_decreases_per_connector(events: list[Event]) -> None:
+    assert_meter_never_decreases(events)
+
+
+def assert_meter_never_decreases(events: list[Event]) -> None:
     last: dict[tuple[str, int | None], int] = {}
     for e in events:
         if isinstance(e, MeterValues):
@@ -142,14 +153,18 @@ def test_meter_counter_never_decreases_per_connector(events: list[Event]) -> Non
         last[key_of(e)] = reading
 
 
-def test_each_session_runs_started_meters_ended_receipt(events: list[Event]) -> None:
+def group_by_session(events: list[Event]) -> dict[Any, list[Event]]:
     by_session: dict[Any, list[Event]] = defaultdict(list)
     for e in events:
         session_id = getattr(e.payload, "session_id", None)
         if session_id is not None:
             by_session[session_id].append(e)
+    return by_session
+
+
+def test_each_session_runs_started_meters_ended_receipt(events: list[Event]) -> None:
     complete = 0
-    for sequence in by_session.values():
+    for sequence in group_by_session(events).values():
         kinds = [type(e) for e in sequence]
         assert kinds[0] is SessionStarted
         n_meters = kinds.count(MeterValues)
@@ -467,4 +482,112 @@ def test_the_sized_fleet_produces_the_target_rate_in_steady_state() -> None:
     sim.advance(START + timedelta(minutes=45))
     window = sim.advance(START + timedelta(minutes=90))
     rate = len(window) / (45 * 60)
+    assert math.isclose(rate, target, rel_tol=0.2)
+
+
+# --- warm start ------------------------------------------------------------------------------
+
+
+def test_warm_sessions_without_an_observed_start_began_before_the_simulation(
+    warm_events: list[Event],
+) -> None:
+    complete = unseen = 0
+    for sequence in group_by_session(warm_events).values():
+        kinds = [type(e) for e in sequence]
+        if kinds[0] is SessionStarted:
+            n_meters = kinds.count(MeterValues)
+            assert kinds[1 : 1 + n_meters] == [MeterValues] * n_meters
+            assert kinds[1 + n_meters :] in ([], [SessionEnded], [SessionEnded, PaymentReceipt])
+            complete += kinds[-1] is PaymentReceipt
+            continue
+        n_meters = kinds.count(MeterValues)
+        assert kinds[:n_meters] == [MeterValues] * n_meters
+        assert kinds[n_meters:] in ([], [SessionEnded], [SessionEnded, PaymentReceipt])
+        if SessionEnded in kinds:
+            unseen += 1
+            ended = sequence[n_meters]
+            assert isinstance(ended, SessionEnded)
+            assert ended.payload.started_at < START
+    assert complete > 20
+    assert unseen > 10
+
+
+def test_warm_start_keeps_the_meter_monotonic(warm_events: list[Event]) -> None:
+    assert_meter_never_decreases(warm_events)
+
+
+def test_warm_start_status_begins_with_the_busy_connectors_charging(
+    warm_events: list[Event],
+) -> None:
+    first_meter: dict[tuple[str, int | None], datetime] = {}
+    first_status: dict[tuple[str, int | None], StatusNotification] = {}
+    for e in warm_events:
+        if isinstance(e, MeterValues):
+            first_meter.setdefault(key_of(e), e.event_time)
+        elif isinstance(e, StatusNotification):
+            first_status.setdefault(key_of(e), e)
+    # A connector whose first sign of life is a meter reading was Charging from the start, and its
+    # first status is then the end of that session.
+    warm = [
+        k for k, t in first_meter.items() if k not in first_status or first_status[k].event_time > t
+    ]
+    assert len(warm) > 5
+    for k in warm:
+        if k in first_status:
+            assert first_status[k].payload.status is ChargePointStatus.Finishing
+
+
+def test_warm_receipts_are_priced_on_the_whole_session(warm_events: list[Event]) -> None:
+    sessions = group_by_session(warm_events)
+    checked = 0
+    for sequence in sessions.values():
+        if isinstance(sequence[0], SessionStarted) or not isinstance(sequence[-1], PaymentReceipt):
+            continue
+        ended, receipt = sequence[-2], sequence[-1]
+        assert isinstance(ended, SessionEnded)
+        assert isinstance(receipt, PaymentReceipt)
+        readings = [e.payload.meter_wh for e in sequence if isinstance(e, MeterValues)]
+        assert ended.payload.meter_stop_wh >= max(readings, default=0)
+        # The whole session charged at least what the meter shows after its first reading.
+        assert receipt.payload.energy_kwh * 1000 >= ended.payload.meter_stop_wh - min(
+            readings, default=ended.payload.meter_stop_wh
+        )
+        assert receipt.payload.energy_kwh > 0
+        minutes = Decimal(round((ended.event_time - ended.payload.started_at).total_seconds())) / 60
+        price = price_session(
+            TARIFFS[receipt.payload.tariff_id], receipt.payload.energy_kwh, minutes
+        )
+        assert receipt.payload.price_total == price.total
+        checked += 1
+    assert checked > 5
+
+
+def test_warm_start_is_deterministic(warm_events: list[Event]) -> None:
+    assert make_sim(1, config=WARM_CONFIG).advance(TWO_HOURS) == warm_events
+    assert make_sim(2, config=WARM_CONFIG).advance(TWO_HOURS) != warm_events
+
+
+def test_warm_start_with_no_drivers_stays_idle() -> None:
+    net = build_network(7, n_sites=2, cps_per_site=2, n_drivers=0)
+    out = make_sim(1, net, WARM_CONFIG).advance(START + timedelta(minutes=30))
+    assert {type(e) for e in out} == {Heartbeat}
+
+
+def test_cold_start_output_is_pinned() -> None:
+    out = make_sim(1).advance(START + timedelta(minutes=20))
+    ids = hashlib.sha256("".join(str(e.event_id) for e in out).encode()).hexdigest()
+    body = hashlib.sha256("".join(e.model_dump_json() for e in out).encode()).hexdigest()
+    assert len(out) == 684
+    assert ids == "bb5b209ac8a3e2aba06e63aa78691f4d92e394cba7c188809b35a18055f2b373"
+    assert body == "51ae1e412b98a37d13024d877d2181052fad6b74c21d6b0a92bb07d8133d3605"
+
+
+def test_the_default_configuration_starts_warm_and_reaches_the_rate_at_once() -> None:
+    config = SimulationConfig()
+    assert config.warm_start
+    target = 20.0
+    n_cps = size_network_for_rate(target, config)
+    net = build_network(11, n_sites=n_cps, cps_per_site=1, n_drivers=max(500, 10 * n_cps))
+    sim = FleetSimulator(net, config, random.Random(5), START, PEPPER)
+    rate = len(sim.advance(START + timedelta(minutes=10))) / 600
     assert math.isclose(rate, target, rel_tol=0.2)
