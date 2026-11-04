@@ -96,6 +96,8 @@ class ManifestWriter:
             "emitted_at": [e.emitted_at for e in self._buffer],
         }
         table = pa.table(columns, schema=_SCHEMA)
+        # Only a local filesystem needs the directory to exist; object stores (S3) have no
+        # directories, and creating one there would only write an empty marker object.
         if isinstance(self._filesystem, pafs.LocalFileSystem):
             self._filesystem.create_dir(self._directory, recursive=True)
         path = f"{self._directory}/part-{len(self._paths):05d}.parquet"

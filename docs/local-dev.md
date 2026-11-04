@@ -26,6 +26,10 @@ make up         # levanta la plataforma y espera a que esté lista
 make smoke      # Kafka, el almacén S3 y Postgres responden
 ```
 
+La primera vez, `make up` construye además la imagen de la aplicación (`streamhouse-app:local`, unos minutos): el
+trabajo `topics-init` del perfil `core` la usa para crear los topics de Kafka. Las siguientes veces la reutiliza;
+`make docker-build` la reconstruye tras cambiar el código.
+
 `make smoke` imprime una línea por servicio y sale con 1 si alguno falla:
 
 ```text
@@ -67,7 +71,7 @@ COMPOSE_PROFILES=core,ui make up    # core y Kafka UI
 
 | Perfil | Servicios | Estado |
 |---|---|---|
-| `core` | `kafka`, `objectstore` (SeaweedFS), `objectstore-init` (trabajo de un solo uso que crea los buckets) y `postgres` | disponible |
+| `core` | `kafka`, `objectstore` (SeaweedFS), `objectstore-init` y `topics-init` (trabajos de un solo uso que crean los buckets y los topics) y `postgres` | disponible |
 | `ui` | `kafka-ui` | disponible |
 | `streaming` | `producer` (simulador de la red de carga) | disponible; ver [Simulador](#simulador-perfil-streaming) |
 | `orchestration`, `serving` | Airflow, API y cuadro de mando | llegan en fases posteriores |
@@ -85,29 +89,48 @@ compose construye con el `Dockerfile` si no existe; `make docker-build` la recon
   Crea los seis topics (los cinco de eventos y `ev.dlq`) con sus particiones y su retención, y termina con código 0;
   repetirlo no cambia nada. Kafka no crea topics por su cuenta.
 - **`producer`**: espera a `topics-init` y a `objectstore-init` y ejecuta `streamhouse produce --rate ${PRODUCER_RATE:-50}
-  --faults /app/config/faults.yaml --manifest s3://lakehouse/manifests`. Simula la red de carga en tiempo real y publica
-  en Kafka con un productor idempotente. La flota arranca ya en su régimen estacionario (`warm_start`): la tasa es la
-  nominal desde el primer minuto, sin rampa. `PRODUCER_RATE` (eventos por segundo, 50 por defecto) se puede fijar en
-  `.env` (está comentada en `.env.example`) o en la orden: `PRODUCER_RATE=200 COMPOSE_PROFILES=core,streaming make up`.
+  --faults /app/config/faults.yaml --manifest s3://${STREAMHOUSE_S3_LAKEHOUSE_BUCKET:-lakehouse}/manifests`. Simula la
+  red de carga en tiempo real y publica en Kafka con un productor idempotente. La flota arranca en su estado
+  estacionario (`warm_start`): la tasa está en torno a la nominal (±5 %) desde los primeros minutos, sin la rampa de
+  una hora de una flota vacía. `PRODUCER_RATE` (eventos por segundo, 50 por defecto) se puede fijar en `.env` (está
+  comentada en `.env.example`) o en la orden: `PRODUCER_RATE=200 COMPOSE_PROFILES=core,streaming make up`. El máximo
+  es de unos 2 500 ev/s con la configuración por defecto: la región más poblada no puede tener más de 9 999 puntos de
+  carga, y `produce` rechaza una tasa mayor antes de arrancar.
 
 ### El pepper
 
 `STREAMHOUSE_PRODUCER_PEPPER` es obligatoria: compose no arranca sin ella, igual que sin las claves S3. Es el secreto del
-HMAC-SHA256 que convierte el identificador de cada conductor en un seudónimo estable. Un `.env` anterior a esta variable
-tiene que añadirla (`make env` solo rellena un `.env` nuevo; a mano, `STREAMHOUSE_PRODUCER_PEPPER=$(openssl rand -hex 24)`).
+HMAC-SHA256 que convierte el identificador de cada conductor en un seudónimo estable, y debe tener al menos 16
+caracteres: `produce` rechaza uno vacío o más corto nombrando la variable (sin repetir su valor). Un `.env` anterior a
+esta variable tiene que añadirla (`make env` solo rellena un `.env` nuevo, con 48 caracteres hexadecimales; a mano,
+`STREAMHOUSE_PRODUCER_PEPPER=$(openssl rand -hex 24)`).
 **Cambiarla cambia todos los seudónimos**: el mismo conductor simulado pasa a ser otro, así que los datos nuevos ya no
 se pueden cruzar con los emitidos antes. En un entorno de pruebas da igual; en uno con datos que se conservan, no se toca.
 
 ### Salud y parada
 
-El runner escribe `/tmp/heartbeat` cada 10 s y el healthcheck del servicio exige que el último latido tenga menos de
-30 s (tres latidos); el `start_period` es de 90 s porque la primera vez construye una flota grande antes del primero.
-`make up` espera a que `producer` esté `healthy`. El latido y el healthcheck valen solo para el servicio en tiempo real:
-un backfill no escribe latido y no es un servicio.
+Cada 10 s el runner escribe una línea de progreso en el log (JSON, solo contadores: `produced`, `delivered`, `failed`,
+`in_flight`, `queued` y `by_fault`; nunca cargas, claves ni el pepper), más una al arrancar (tamaño de la flota, tasa,
+modo, `run_id` y `producer_id`) y otra al parar con los totales. `make logs SERVICE=producer` las muestra.
+
+En cada uno de esos instantes escribe también `/tmp/heartbeat`, pero solo si desde el latido anterior Kafka confirmó al
+menos una entrega o no se envió nada (la retención de una ráfaga, en la que los dispositivos no envían, es sana). Si
+envía durante un intervalo entero sin que se confirme ninguna entrega (Kafka caído: los mensajes esperan en la cola del
+productor hasta 10 minutos), el latido envejece. El healthcheck exige que el último tenga menos de 30 s (tres latidos),
+así que el servicio pasa a `unhealthy` unos 30 s después de perder Kafka; el `start_period` es de 90 s porque la
+primera vez construye una flota grande antes del primero. `make up` espera a que `producer` esté `healthy`. El latido y
+el healthcheck valen solo para el servicio en tiempo real: un backfill no escribe latido y no es un servicio (registra
+el progreso cada 50 000 registros).
 
 El contenedor tiene el sistema de ficheros de solo lectura (con un `tmpfs` en `/tmp` para el latido), no puede ganar
 privilegios y corre como el usuario `streamhouse` (uid 10001, sin shell). `docker compose stop producer` envía SIGTERM:
-el runner vacía el productor (hasta 30 s) y escribe el manifiesto, y compose espera hasta 70 s antes de matarlo.
+el runner vacía el productor una sola vez (hasta 30 s; lo que no se entregue en ese plazo se abandona y el manifiesto
+lo da por no entregado) y escribe el manifiesto, y compose espera hasta 45 s antes de matarlo.
+
+El simulador no guarda estado entre arranques: cada arranque (un `restart`, un `make down && make up`) vuelve a sembrar
+la flota y los contadores, las sesiones que estaban abiertas al parar nunca reciben su `SessionEnded`, y la flota
+caliente del arranque siguiente emite el `SessionEnded` de sesiones cuyo `SessionStarted` nunca se vio. Silver tiene que
+tolerar ambas cosas.
 
 `compose.override.yaml` monta `config/faults.yaml` en el contenedor: edítalo y ejecuta `docker compose restart producer`
 para probar otras tasas de defectos (ver el [ADR-0004](adr/0004-defectos-por-defecto-del-simulador.md)).
@@ -123,7 +146,9 @@ docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-s
 
 Al parar el servicio, `producer` escribe en Parquet lo que emitió y si Kafka lo confirmó (una fila por registro: `run_id`,
 `event_id`, `event_type`, `topic`, `fault`, `delivered`, `emitted_at`) en
-`s3://lakehouse/manifests/<run_id>/part-NNNNN.parquet`, donde `run_id` es la hora UTC de arranque. Es lo que un
+`s3://lakehouse/manifests/<run_id>/part-NNNNN.parquet` (el bucket es `STREAMHOUSE_S3_LAKEHOUSE_BUCKET`), donde
+`run_id` es la hora UTC de arranque; `--run-id` solo admite letras, dígitos, `.`, `_` y `-` (de 1 a 64), porque nombra
+un directorio. Es lo que un
 reconciliador compara con el lakehouse para demostrar cero pérdidas y cero duplicados. Desde el host, con `make produce`,
 va a `./manifests/` (ignorado por git).
 

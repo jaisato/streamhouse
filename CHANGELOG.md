@@ -13,32 +13,40 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   la seudonimización de los conductores, un HMAC-SHA256 con un *pepper* secreto que se lee de
   `STREAMHOUSE_PRODUCER_PEPPER` y nunca sale en logs ni en mensajes. **Variable nueva y obligatoria:
   `STREAMHOUSE_PRODUCER_PEPPER`.** `make env` la genera en los `.env` nuevos; un `.env` anterior tiene que añadirla a
-  mano (`openssl rand -hex 24`) o `make up` con el perfil `streaming` se niega a arrancar. Cambiarla cambia todos los
+  mano (`openssl rand -hex 24`) o `make up` con el perfil `streaming` se niega a arrancar; debe tener al menos 16
+  caracteres (uno vacío o más corto se rechaza nombrando la variable, sin repetir su valor). Cambiarla cambia todos los
   seudónimos: el mismo conductor pasa a ser otro en los datos nuevos.
 - Simulador determinista con arranque caliente: `FleetSimulator` genera sesiones de carga, telemetría, estados, latidos
   y recibos de pago de la flota a partir de una semilla, y la flota empieza en su régimen estacionario
-  (`warm_start=True`), de modo que la tasa es la nominal desde el primer minuto y no hay rampa de arranque.
+  (`warm_start=True`): la tasa está en torno a la nominal (±5 %) desde los primeros minutos, sin la rampa de una hora de
+  una flota vacía. La duración de las sesiones en curso al arrancar se sortea sesgada por longitud, como la de una
+  sesión sorprendida en un instante cualquiera.
   `size_network_for_rate` dimensiona la red para los eventos por segundo pedidos.
 - Inyección de defectos configurable (`FaultInjector`, `config/faults.yaml`, [ADR-0004](docs/adr/0004-defectos-por-defecto-del-simulador.md)):
-  eventos tardíos y muy tardíos, fuera de orden, duplicados, mal formados (JSON truncado, campo ausente, tipo erróneo o
-  `schema_version` 9.0), desfase del reloj del dispositivo, picos de potencia y `soc` nulo. Cada evento recibe como
+  eventos tardíos y muy tardíos, fuera de orden, duplicados, mal formados (JSON truncado, campo ausente, tipo erróneo,
+  `schema_version` 9.0 o `event_type` desconocido, de modo que la DLQ recibe todos los motivos de rechazo), desfase del reloj del dispositivo, picos de potencia y `soc` nulo. Cada evento recibe como
   mucho un defecto, con una precedencia fija, y los valores por defecto son los del ADR; `BurstSchedule` añade las
   tormentas de reconexión periódicas (los dispositivos retienen y luego envían de golpe, sin cambiar la tasa media).
 - Productor Kafka idempotente y manifiesto Parquet: `KafkaSink` (`acks=all`, idempotencia, zstd) informa de la suerte
   de cada registro, y `ManifestWriter` escribe en Parquet (`<base>/<run_id>/part-NNNNN.parquet`, en un directorio, un
   URI o `s3://bucket/ruta`) lo que se emitió y si el broker lo confirmó, para que un reconciliador demuestre cero
   pérdidas y cero duplicados contra el lakehouse.
-- Ejecución en tiempo real y backfill, `topics init` y `produce`: `run` emite hasta `--duration` o hasta SIGTERM (vacía
-  el productor y cierra el manifiesto, hasta 60 s) o, con `--backfill-from` y `--backfill-to`, un intervalo pasado tan
+- Ejecución en tiempo real y backfill, `topics init` y `produce`: `run` emite hasta `--duration` (lo que vence en el
+  último tramo incluido) o hasta SIGTERM (vacía el productor una sola vez, hasta 30 s, y cierra el manifiesto) o, con `--backfill-from` y `--backfill-to`, un intervalo pasado tan
   deprisa como Kafka lo acepta. `streamhouse topics init` crea los seis topics (el de cartas muertas incluido) y se
   puede repetir; `streamhouse produce` imprime los totales en JSON y sale con 1 si algún registro no se entregó.
-  `ProducerSettings` lee `STREAMHOUSE_PRODUCER_PEPPER` y `STREAMHOUSE_PRODUCER_PRODUCER_ID`. El servicio en tiempo real
-  escribe un latido en `/tmp/heartbeat` cada 10 s.
+  `ProducerSettings` lee `STREAMHOUSE_PRODUCER_PEPPER` y `STREAMHOUSE_PRODUCER_PRODUCER_ID`. El runner registra una
+  línea de progreso con los contadores cada 10 s (cada 50 000 registros en un backfill), además de una al arrancar y otra
+  al parar, y en tiempo real escribe un latido en `/tmp/heartbeat` cada 10 s solo si desde el anterior se confirmó alguna
+  entrega o no se envió nada: sin Kafka, el healthcheck pasa a `unhealthy` en unos 30 s. `--run-id` solo admite letras,
+  dígitos, `.`, `_` y `-` (de 1 a 64), y una tasa que exija más de 9 999 puntos de carga en una región (unos 2 500 ev/s)
+  se rechaza antes de arrancar.
 - Imagen de la aplicación y servicios de compose: `Dockerfile` en dos etapas (uv 0.13.7 fijado, dependencias de
   `uv.lock` con `--locked`, sin JVM ni uv en la imagen final, usuario sin shell con uid 10001, etiquetas OCI,
   `ENTRYPOINT ["streamhouse"]`) y un `.dockerignore` que cierra el contexto salvo lo que la imagen usa. `compose.yaml`
-  suma `topics-init` (perfil `core`, trabajo de un solo uso) y `producer` (perfil `streaming`: sistema de ficheros de
-  solo lectura, `tmpfs` en `/tmp`, `no-new-privileges`, healthcheck sobre el latido y 70 s de plazo para parar);
+  suma `topics-init` (perfil `core`, trabajo de un solo uso) y `producer` (perfil `streaming`, con el manifiesto en el
+  bucket `STREAMHOUSE_S3_LAKEHOUSE_BUCKET`), los dos con sistema de ficheros de solo lectura, `tmpfs` en `/tmp` y
+  `no-new-privileges`; `producer` tiene además un healthcheck sobre el latido y 45 s de plazo para parar;
   `compose.override.yaml` monta `config/faults.yaml` para que los cambios locales valgan al reiniciar. Objetivos nuevos
   de `make`: `docker-build`, `hadolint`, `topics` y `produce`. hadolint (imagen fijada por digest, `.hadolint.yaml` sin
   reglas silenciadas) corre en `make repo-checks` y en el job «Repositorio» del CI; `integration.yml` construye la
