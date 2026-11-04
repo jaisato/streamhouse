@@ -121,7 +121,7 @@ _PAYMENT_STATUSES = (
 
 @dataclass(frozen=True)
 class SimulationConfig:
-    """Pace of the simulation; every value must be positive."""
+    """Pace of the simulation; every value must be positive and finite."""
 
     meter_interval_s: int = 10
     heartbeat_interval_s: int = 60
@@ -131,8 +131,8 @@ class SimulationConfig:
 
     def __post_init__(self) -> None:
         for name, value in vars(self).items():
-            if name != "warm_start" and value <= 0:
-                raise ValueError(f"{name} must be positive, got {value}")
+            if name != "warm_start" and not (math.isfinite(value) and value > 0):
+                raise ValueError(f"{name} must be positive and finite, got {value}")
 
 
 class _Common(TypedDict):
@@ -213,6 +213,8 @@ class FleetSimulator:
         start: datetime,
         pepper: bytes,
     ) -> None:
+        if start.utcoffset() is None:
+            raise ValueError("start must be an aware datetime")
         self._network, self._config, self._rng = network, config, rng
         self._start = start.astimezone(UTC)
         self._now = self._start
@@ -239,7 +241,12 @@ class FleetSimulator:
                     self._schedule_arrival(0.0, (cp, connector))
 
     def advance(self, until: datetime) -> list[Event]:
-        """Return the events with ``event_time`` in ``(previous until, until]``, in time order."""
+        """Return the events with ``event_time`` in ``(previous until, until]``, in time order.
+
+        ``until`` must be aware, like the start: a naive instant would be read as local time.
+        """
+        if until.utcoffset() is None:
+            raise ValueError("until must be an aware datetime")
         until = until.astimezone(UTC)
         if until <= self._now:
             return []
@@ -377,18 +384,26 @@ class FleetSimulator:
             soc=rng.uniform(5, 60),
         )
 
-    def _draw_session_s(self, s: _Session) -> float:
-        """Draw the length of a session: log-normal around the mean of its model, bounded."""
+    def _draw_session_s(self, s: _Session, in_progress: bool = False) -> float:
+        """Draw the length of a session: log-normal around the mean of its model, bounded.
+
+        ``in_progress`` draws the length of a session found under way at a random instant, which
+        is length-biased (a long session is more likely to be caught): for the log-normal that is
+        the same law with ``mu + sigma**2``. It consumes the RNG exactly like the plain draw.
+        """
         mean_min = _mean_session_s(self._config, s.cp.model) / 60
         mu = math.log(mean_min) - _SESSION_SIGMA**2 / 2
+        if in_progress:
+            mu += _SESSION_SIGMA**2
         lognormal = self._rng.lognormvariate(mu, _SESSION_SIGMA)
         return min(_MAX_SESSION_MIN, max(_MIN_SESSION_MIN, lognormal)) * 60
 
     def _seed_warm_session(self, cp: ChargePoint, connector: int) -> bool:
         """Maybe start the simulation with this connector mid-session; say whether it did.
 
-        The connector is busy with the stationary probability ``S / (S + A)``. The session began
-        ``elapsed`` seconds before the start (uniform over its length) and the energy of that time
+        The connector is busy with the stationary probability ``S / (S + A)``. Its length is drawn
+        length-biased, as the session in progress at a random instant is, and it began ``elapsed``
+        seconds before the start (uniform over that length); the energy of that time
         is integrated in a few steps, so the SoC and the taper are those of a session in progress.
         Nothing is emitted for the past: the first sign of it is a reading or its ``SessionEnded``.
         """
@@ -400,7 +415,7 @@ class FleetSimulator:
         if driver is None:
             return False
         s = self._new_session(0.0, cp, connector, driver)
-        planned = self._draw_session_s(s)
+        planned = self._draw_session_s(s, in_progress=True)
         elapsed = self._rng.uniform(0, planned)
         s.start_s = s.last_s = -elapsed
         s.end_s = planned - elapsed

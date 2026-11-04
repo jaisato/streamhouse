@@ -2,6 +2,7 @@ import hashlib
 import itertools
 import math
 import random
+import statistics
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
@@ -450,6 +451,23 @@ def test_the_configuration_rejects_non_positive_values(field: str) -> None:
         SimulationConfig(**{field: 0})
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf")], ids=["nan", "inf"])
+@pytest.mark.parametrize("field", ["arrivals_per_connector_hour", "mean_session_min"])
+def test_the_configuration_rejects_values_that_are_not_finite(field: str, value: float) -> None:
+    with pytest.raises(ValueError, match=field):
+        SimulationConfig(**{field: value})
+
+
+def test_a_naive_start_or_horizon_is_an_error() -> None:
+    net = build_network(7, n_sites=1, cps_per_site=1, n_drivers=10)
+    naive = datetime(2026, 11, 3, 8, 0)  # naive on purpose
+    with pytest.raises(ValueError, match="start must be an aware datetime"):
+        FleetSimulator(net, CONFIG, random.Random(1), naive, PEPPER)
+    sim = make_sim()
+    with pytest.raises(ValueError, match="until must be an aware datetime"):
+        sim.advance(naive)
+
+
 def test_default_configuration() -> None:
     assert SimulationConfig() == SimulationConfig(10, 60, 0.8, 45)
 
@@ -510,6 +528,33 @@ def test_warm_sessions_without_an_observed_start_began_before_the_simulation(
             assert ended.payload.started_at < START
     assert complete > 20
     assert unseen > 10
+
+
+def test_a_warm_session_in_progress_is_drawn_length_biased() -> None:
+    # A connector found busy at a random instant is more likely to be in a long session: the
+    # lengths in progress follow L f(L) / E[L], whose mean is E[L] exp(sigma**2) for the
+    # log-normal (about 1.28 x the mean with sigma 0.5). Unbiased draws would make the warm
+    # sessions as long as the cold ones and the fleet would under-deliver for its first hour.
+    ac = ChargePointModel("Wallbox", "Pulsar Max", 11.0, 2, "AC")
+    sites = tuple(Site(f"SITE-{i:03d}", Region.MAD) for i in range(1, 101))
+    cps = tuple(
+        ChargePoint(f"CP-ES-MAD-{i:04d}", site.site_id, Region.MAD, ac, "3.2.1")
+        for i, site in enumerate(sites, start=1)
+    )
+    drivers = build_network(3, n_sites=1, cps_per_site=1, n_drivers=2000).drivers
+    sim = FleetSimulator(Network(sites, cps, drivers), WARM_CONFIG, random.Random(9), START, PEPPER)
+    warm: list[float] = []
+    cold: list[float] = []
+    for sequence in group_by_session(sim.advance(START + timedelta(hours=8))).values():
+        ended = next((e for e in sequence if isinstance(e, SessionEnded)), None)
+        if ended is None:
+            continue
+        minutes = (ended.event_time - ended.payload.started_at).total_seconds() / 60
+        (cold if isinstance(sequence[0], SessionStarted) else warm).append(minutes)
+    assert len(warm) > 50
+    assert len(cold) > 500
+    ratio = statistics.fmean(warm) / statistics.fmean(cold)
+    assert 1.15 < ratio < 1.45, ratio
 
 
 def test_warm_start_keeps_the_meter_monotonic(warm_events: list[Event]) -> None:
@@ -574,6 +619,12 @@ def test_warm_start_with_no_drivers_stays_idle() -> None:
 
 
 def test_cold_start_output_is_pinned() -> None:
+    """Pin the cold-start output of a seed, so an unintended change of RNG consumption shows up.
+
+    The hashes can only be regenerated from the code, never verified independently: regenerate
+    them only when a change is meant to alter the events of a seed (a new draw, a new field), say so
+    in the commit, and never just to make this test pass after an unexplained difference.
+    """
     out = make_sim(1).advance(START + timedelta(minutes=20))
     ids = hashlib.sha256("".join(str(e.event_id) for e in out).encode()).hexdigest()
     body = hashlib.sha256("".join(e.model_dump_json() for e in out).encode()).hexdigest()
