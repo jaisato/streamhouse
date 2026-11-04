@@ -148,10 +148,11 @@ services:
     tmpfs: ["/tmp"]
     security_opt: ["no-new-privileges:true"]
     healthcheck:
-      # El runner escribe /tmp/heartbeat cada 10 s, pero solo si desde el latido anterior Kafka confirmó
-      # alguna entrega o no se envió nada (la retención de una ráfaga es sana); si envía y no se
-      # confirma ninguna, el latido envejece. Sano si tiene menos de 30 s (tres latidos): sin Kafka,
-      # unhealthy en unos 30 s. start_period amplio: la primera vez construye la flota antes del primero.
+      # El runner escribe /tmp/heartbeat cada 10 s, pero solo si desde el latido anterior Kafka
+      # confirmó alguna entrega o no se envió nada (la retención de una ráfaga es sana); si envía y
+      # no se confirma ninguna, el latido envejece. Sano si tiene menos de 30 s (tres latidos); con
+      # tres fallos seguidos cada 15 s, sin Kafka pasa a unhealthy en poco más de un minuto.
+      # start_period amplio: la primera vez construye la flota antes del primer latido.
       test: ["CMD-SHELL", "test $(( $(date +%s) - $(stat -c %Y /tmp/heartbeat) )) -lt 30"]
       interval: 15s
       timeout: 5s

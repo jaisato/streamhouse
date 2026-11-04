@@ -38,7 +38,7 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   `ProducerSettings` lee `STREAMHOUSE_PRODUCER_PEPPER` y `STREAMHOUSE_PRODUCER_PRODUCER_ID`. El runner registra una
   línea de progreso con los contadores cada 10 s (cada 50 000 registros en un backfill), además de una al arrancar y otra
   al parar, y en tiempo real escribe un latido en `/tmp/heartbeat` cada 10 s solo si desde el anterior se confirmó alguna
-  entrega o no se envió nada: sin Kafka, el healthcheck pasa a `unhealthy` en unos 30 s. `--run-id` solo admite letras,
+  entrega o no se envió nada: sin Kafka, el servicio pasa a `unhealthy` en poco más de un minuto (medido: 70 s). `--run-id` solo admite letras,
   dígitos, `.`, `_` y `-` (de 1 a 64), y una tasa que exija más de 9 999 puntos de carga en una región (unos 2 500 ev/s)
   se rechaza antes de arrancar.
 - Imagen de la aplicación y servicios de compose: `Dockerfile` en dos etapas (uv 0.13.7 fijado, dependencias de

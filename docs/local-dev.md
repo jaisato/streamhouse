@@ -117,7 +117,8 @@ En cada uno de esos instantes escribe también `/tmp/heartbeat`, pero solo si de
 menos una entrega o no se envió nada (la retención de una ráfaga, en la que los dispositivos no envían, es sana). Si
 envía durante un intervalo entero sin que se confirme ninguna entrega (Kafka caído: los mensajes esperan en la cola del
 productor hasta 10 minutos), el latido envejece. El healthcheck exige que el último tenga menos de 30 s (tres latidos),
-así que el servicio pasa a `unhealthy` unos 30 s después de perder Kafka; el `start_period` es de 90 s porque la
+y lo comprueba cada 15 s, con tres fallos seguidos para darlo por perdido: el servicio pasa a `unhealthy` poco más de
+un minuto después de perder Kafka (medido: 70 s, con `docker compose stop kafka`); el `start_period` es de 90 s porque la
 primera vez construye una flota grande antes del primero. `make up` espera a que `producer` esté `healthy`. El latido y
 el healthcheck valen solo para el servicio en tiempo real: un backfill no escribe latido y no es un servicio (registra
 el progreso cada 50 000 registros).
