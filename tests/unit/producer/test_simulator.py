@@ -167,7 +167,10 @@ def check_receipt(sequence: list[Event]) -> None:
     assert isinstance(ended, SessionEnded)
     assert isinstance(receipt, PaymentReceipt)
     assert ended.payload.started_at == started.event_time
-    assert receipt.event_time >= ended.event_time
+    # Guaranteed order: the receipt is strictly after the end and closes the session. Its order
+    # relative to the connector's Available status is deliberately not fixed.
+    assert receipt.event_time > ended.event_time
+    assert all(e.event_time < receipt.event_time for e in sequence[:-1])
     readings = [e.payload.meter_wh for e in sequence[1:-2] if isinstance(e, MeterValues)]
     assert started.payload.meter_start_wh <= min(readings, default=ended.payload.meter_stop_wh)
     assert max(readings, default=0) <= ended.payload.meter_stop_wh

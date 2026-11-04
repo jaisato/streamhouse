@@ -7,9 +7,12 @@ same events however the time axis is split into ``advance`` calls.
 
 Lifecycle of a connector, which starts ``Available``: an arrival after an exponential gap, then
 ``Preparing``; a few seconds later ``SessionStarted`` and ``Charging``; ``MeterValues`` every
-``meter_interval_s``; ``SessionEnded`` and ``Finishing``; ``Available`` and a ``PaymentReceipt``
-shortly after. The next arrival is drawn when the connector becomes ``Available`` again, so a
-connector is busy ``S / (S + A)`` of the time (S the session and A the mean gap), not ``S / A``.
+``meter_interval_s``; ``SessionEnded`` and ``Finishing``; ``Available`` 10-40 s later. The
+``PaymentReceipt`` is issued by the billing backend 5-60 s after ``SessionEnded``, scheduled
+independently of the ``Available`` transition: it may come before or after it. Per session it is
+always strictly after ``SessionEnded`` and the last of its events. The next arrival is drawn when
+the connector becomes ``Available`` again, so a connector is busy ``S / (S + A)`` of the time (S the
+session and A the mean gap), not ``S / A``.
 
 Defaults that the configuration does not expose:
 
