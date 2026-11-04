@@ -1,0 +1,154 @@
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Any
+from uuid import uuid4
+
+import pytest
+
+from streamhouse.producer.faults import FaultKind, OutgoingRecord
+from streamhouse.producer.sinks import EventSink, KafkaSink, MemorySink, kafka_producer_config
+
+
+def _record(topic: str = "t") -> OutgoingRecord:
+    return OutgoingRecord(
+        topic=topic,
+        key=b"k",
+        value=b"v",
+        headers=(("h", b"1"),),
+        event_id=uuid4(),
+        event_type="Heartbeat",
+        fault=FaultKind.NONE,
+        emit_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+
+
+class FakeProducer:
+    """Records produce calls and serves delivery callbacks on poll, like confluent's Producer."""
+
+    def __init__(
+        self, config: dict[str, Any], *, full_polls: int = 0, error: object = None
+    ) -> None:
+        self.config = config
+        self.produced: list[dict[str, Any]] = []
+        self.polls: list[float] = []
+        self.flushes: list[float] = []
+        self.undelivered = 0
+        self._full_polls = full_polls
+        self._error = error
+        self._pending: list[Callable[[object, object], None]] = []
+
+    def produce(self, **kwargs: Any) -> None:
+        if self._full_polls > 0:
+            raise BufferError("queue full")
+        self.produced.append(kwargs)
+        self._pending.append(kwargs["on_delivery"])
+
+    def poll(self, timeout: float) -> int:
+        self.polls.append(timeout)
+        if self._full_polls > 0 and timeout > 0:
+            self._full_polls -= 1
+        served = len(self._pending)
+        for callback in self._pending:
+            callback(self._error, object())
+        self._pending.clear()
+        return served
+
+    def flush(self, timeout: float) -> int:
+        self.flushes.append(timeout)
+        return self.undelivered
+
+
+def test_kafka_producer_config_is_exact() -> None:
+    assert kafka_producer_config("broker:9092", "sim-1") == {
+        "bootstrap.servers": "broker:9092",
+        "client.id": "sim-1",
+        "acks": "all",
+        "enable.idempotence": True,
+        "compression.type": "zstd",
+        "linger.ms": 20,
+        "delivery.timeout.ms": 600000,
+    }
+
+
+def test_kafka_sink_produces_with_headers_as_list_and_reports_success() -> None:
+    producer = FakeProducer({})
+    reports: list[tuple[OutgoingRecord, bool]] = []
+    sink = KafkaSink({"a": 1}, lambda r, ok: reports.append((r, ok)), lambda config: producer)
+    record = _record()
+    sink.send(record)
+    assert len(producer.produced) == 1
+    call = producer.produced[0]
+    assert (call["topic"], call["key"], call["value"]) == ("t", b"k", b"v")
+    assert call["headers"] == [("h", b"1")]
+    assert isinstance(call["headers"], list)
+    assert producer.polls == [0]
+    assert reports == [(record, True)]
+
+
+def test_kafka_sink_reports_delivery_error_as_not_ok() -> None:
+    producer = FakeProducer({}, error="boom")
+    reports: list[tuple[OutgoingRecord, bool]] = []
+    sink = KafkaSink({}, lambda r, ok: reports.append((r, ok)), lambda config: producer)
+    record = _record()
+    sink.send(record)
+    assert reports == [(record, False)]
+
+
+def test_kafka_sink_passes_config_to_the_factory() -> None:
+    seen: list[dict[str, Any]] = []
+
+    def factory(config: dict[str, Any]) -> FakeProducer:
+        seen.append(config)
+        return FakeProducer(config)
+
+    KafkaSink({"x": 1}, lambda r, ok: None, factory)
+    assert seen == [{"x": 1}]
+
+
+def test_kafka_sink_polls_and_retries_when_the_queue_is_full() -> None:
+    producer = FakeProducer({}, full_polls=2)
+    sink = KafkaSink({}, lambda r, ok: None, lambda config: producer)
+    sink.send(_record())
+    assert len(producer.produced) == 1
+    assert [p for p in producer.polls if p > 0] == [1.0, 1.0]
+
+
+def test_kafka_sink_gives_up_when_the_queue_never_clears() -> None:
+    producer = FakeProducer({}, full_polls=10**6)
+    sink = KafkaSink({}, lambda r, ok: None, lambda config: producer)
+    with pytest.raises(BufferError):
+        sink.send(_record())
+    assert len(producer.polls) == 30
+    assert not producer.produced
+
+
+def test_kafka_sink_flush_returns_undelivered_and_close_flushes_bounded() -> None:
+    producer = FakeProducer({})
+    producer.undelivered = 3
+    sink = KafkaSink({}, lambda r, ok: None, lambda config: producer)
+    assert sink.flush(5.0) == 3
+    assert sink.close() is None
+    assert producer.flushes == [5.0, 30.0]
+
+
+def test_memory_sink_keeps_records_and_reports_delivery() -> None:
+    reports: list[tuple[OutgoingRecord, bool]] = []
+    bad, good = _record("bad"), _record("good")
+    sink = MemorySink(lambda r, ok: reports.append((r, ok)), fail_when=lambda r: r.topic == "bad")
+    sink.send(bad)
+    sink.send(good)
+    assert sink.records == [bad, good]
+    assert reports == [(bad, False), (good, True)]
+    assert sink.flush(1.0) == 0
+    assert sink.close() is None
+
+
+def test_memory_sink_without_callback_never_fails() -> None:
+    sink = MemorySink()
+    sink.send(_record())
+    assert len(sink.records) == 1
+
+
+def test_sinks_satisfy_the_protocol() -> None:
+    sinks: list[EventSink] = [MemorySink(), KafkaSink({}, lambda r, ok: None, FakeProducer)]
+    assert len(sinks) == 2

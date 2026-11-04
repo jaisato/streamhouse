@@ -25,6 +25,7 @@ streamhouse = "streamhouse.cli:app"
 [project.optional-dependencies]
 producer = [
   "confluent-kafka>=2.16,<3",
+  "pyarrow>=26,<27",
   "pyyaml>=6.0.3",
 ]
 serving = [
@@ -39,6 +40,7 @@ dev = [
   "mypy>=2.4",
   "pip-audit>=2.10",
   "pre-commit>=4.7",
+  "pyarrow-stubs>=20.0.0.20260819",
   "pytest>=9.2",
   "pytest-cov>=7.1",
   "pyyaml>=6.0.3",

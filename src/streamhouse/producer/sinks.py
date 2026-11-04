@@ -1,0 +1,132 @@
+"""Where the simulator's records go: an idempotent Kafka producer, or memory for tests.
+
+:class:`EventSink` is the narrow interface the runner depends on. A sink reports the fate of each
+record through an ``on_delivery(record, ok)`` callback so the runner can write the manifest of
+what was really delivered. Sinks never log or expose the bytes of a record.
+"""
+
+from collections.abc import Callable
+from typing import Any, Protocol
+
+from confluent_kafka import KafkaError, Message, Producer
+
+from streamhouse.producer.faults import OutgoingRecord
+
+#: How many times a full local queue is polled before ``send`` gives up (one second each).
+_QUEUE_FULL_RETRIES = 30
+_QUEUE_FULL_POLL_S = 1.0
+#: Bound of the flush done by :meth:`KafkaSink.close`.
+_CLOSE_FLUSH_TIMEOUT_S = 30.0
+
+DeliveryCallback = Callable[[OutgoingRecord, bool], None]
+
+
+class EventSink(Protocol):
+    """Destination of :class:`OutgoingRecord`: send one, wait for the rest, release resources."""
+
+    def send(self, record: OutgoingRecord) -> None:
+        """Hand ``record`` to the sink; its delivery is reported through the callback later."""
+
+    def flush(self, timeout_s: float) -> int:
+        """Wait up to ``timeout_s`` for pending deliveries and return how many are still pending."""
+
+    def close(self) -> None:
+        """Flush with a bounded wait and release the sink."""
+
+
+def kafka_producer_config(bootstrap: str, client_id: str) -> dict[str, str | int | bool]:
+    """Return the librdkafka settings of the simulator's producer.
+
+    Idempotence with ``acks=all`` makes broker-side retries safe from duplicates and reordering,
+    and the ten-minute delivery timeout lets the producer ride out a broker restart instead of
+    dropping records. Nothing else is set: the rest stays at the library defaults.
+    """
+    return {
+        "bootstrap.servers": bootstrap,
+        "client.id": client_id,
+        "acks": "all",
+        "enable.idempotence": True,
+        "compression.type": "zstd",
+        "linger.ms": 20,
+        "delivery.timeout.ms": 600000,
+    }
+
+
+class KafkaSink:
+    """Sends records with a ``confluent_kafka`` producer built by an injectable factory."""
+
+    def __init__(
+        self,
+        config: dict[str, Any],
+        on_delivery: DeliveryCallback,
+        producer_factory: Callable[[dict[str, Any]], Producer] = Producer,
+    ) -> None:
+        self._producer = producer_factory(config)
+        self._on_delivery = on_delivery
+
+    def send(self, record: OutgoingRecord) -> None:
+        """Produce ``record`` and serve pending delivery callbacks.
+
+        When the local queue is full the producer is polled for up to one second and the call is
+        retried, at most 30 times (about 30 s); then the ``BufferError`` propagates. It never spins
+        without polling.
+        """
+
+        def delivered(error: KafkaError | None, _message: Message) -> None:
+            self._on_delivery(record, error is None)
+
+        retries = 0
+        while True:
+            try:
+                self._producer.produce(
+                    topic=record.topic,
+                    key=record.key,
+                    value=record.value,
+                    headers=list(record.headers),
+                    on_delivery=delivered,
+                )
+                break
+            except BufferError:
+                if retries == _QUEUE_FULL_RETRIES:
+                    raise
+                retries += 1
+                self._producer.poll(_QUEUE_FULL_POLL_S)
+        self._producer.poll(0)
+
+    def flush(self, timeout_s: float) -> int:
+        """Wait up to ``timeout_s`` and return the number of messages still undelivered."""
+        return self._producer.flush(timeout_s)
+
+    def close(self) -> None:
+        """Flush with a bounded wait (30 s); whatever stays undelivered is reported as failed."""
+        self._producer.flush(_CLOSE_FLUSH_TIMEOUT_S)
+
+
+class MemorySink:
+    """Keeps every record in :attr:`records`; the delivery callback fires synchronously.
+
+    ``fail_when`` decides which records are reported as not delivered (none by default).
+    """
+
+    def __init__(
+        self,
+        on_delivery: DeliveryCallback | None = None,
+        fail_when: Callable[[OutgoingRecord], bool] | None = None,
+    ) -> None:
+        self.records: list[OutgoingRecord] = []
+        self._on_delivery = on_delivery
+        self._fail_when = fail_when
+
+    def send(self, record: OutgoingRecord) -> None:
+        """Store ``record`` and report its delivery."""
+        self.records.append(record)
+        if self._on_delivery is not None:
+            failed = self._fail_when is not None and self._fail_when(record)
+            self._on_delivery(record, not failed)
+
+    def flush(self, timeout_s: float) -> int:
+        """Nothing is ever pending."""
+        return 0
+
+    def close(self) -> None:
+        """Nothing to release."""
