@@ -68,6 +68,9 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "PT", "S"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "S105", "S106", "S311", "S603", "S607"]
+# The simulator's RNG is not cryptographic on purpose: it only has to be reproducible from a seed.
+# Pseudonyms use ``hmac``, never ``random``.
+"src/streamhouse/producer/*.py" = ["S311"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["streamhouse"]
