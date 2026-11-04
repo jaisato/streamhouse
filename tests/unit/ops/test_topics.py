@@ -160,11 +160,20 @@ def test_gives_up_after_the_timeout_with_an_error_that_names_kafka_and_the_addre
 
 
 def test_a_future_that_never_completes_is_also_bounded() -> None:
+    fake_time = FakeTime()
+
+    class StuckFuture(Future[None]):
+        """Never completes: a wait uses up its timeout on the fake clock, not the real one."""
+
+        def result(self, timeout: float | None = None) -> None:
+            assert timeout is not None  # an unbounded wait would hang the command
+            fake_time.now += timeout
+            raise TimeoutError
+
     class StuckAdmin(FakeAdmin):
         def create_topics(self, new_topics: list[Any], **_options: Any) -> dict[str, Future[None]]:
-            return {topic.topic: Future() for topic in new_topics}
-
-    fake_time = FakeTime()
+            return {topic.topic: StuckFuture() for topic in new_topics}
 
     with pytest.raises(TopicProvisioningError, match="kafka:19092"):
         _ensure(StuckAdmin(), timeout_s=2, fake_time=fake_time)
+    assert 2 <= fake_time.now < 2 + 5

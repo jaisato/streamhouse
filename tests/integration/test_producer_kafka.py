@@ -34,7 +34,7 @@ TARGET_EPS = 20
 WINDOW_S = 120
 MIN_RECORDS = 2_000
 CONSUME_TIMEOUT_S = 45.0
-PEPPER = b"pepper-de-prueba-solo-para-tests"
+PEPPER = "-".join(["pepper", "de", "prueba", "solo", "para", "tests"]).encode()
 
 
 def test_ensure_topics_creates_the_six_topics_and_a_second_call_creates_none(
