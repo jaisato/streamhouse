@@ -20,6 +20,14 @@ impacto y cómo reproducirlo. La respuesta llega en un plazo de 72 horas.
   ejecución y Dependabot propone actualizaciones agrupadas cada mes.
 - Las acciones de GitHub van fijadas por SHA y los workflows parten de `permissions: {}`.
 - La salida de `streamhouse config show` enmascara los secretos.
+- Seudonimización en el simulador: el identificador de cada conductor (`id_tag`) se sustituye por un HMAC-SHA256 con
+  un *pepper* secreto (`STREAMHOUSE_PRODUCER_PEPPER`, de al menos 16 caracteres) antes de salir del productor. El
+  `id_tag` en claro nunca sale del productor: no va en ningún evento, log ni manifiesto.
+- El pepper es un secreto que vive fuera del lakehouse (en `.env` y en el entorno del contenedor), nunca junto a los
+  datos que seudonimiza, y no aparece en logs, mensajes de error ni en la representación de la configuración.
+- Cada `SessionStarted` lleva `pepper_version`, la versión del pepper con que se calcularon sus seudónimos.
+- Rotar el pepper cambia todos los seudónimos: el mismo conductor pasa a ser otro en los datos nuevos y ya no se puede
+  cruzar con lo emitido antes.
 
 Esta página se amplía en cada fase con las medidas que esa fase introduce: datos sintéticos y seudonimización con el
 simulador, y el modelo de amenazas de producción con la infraestructura de despliegue.

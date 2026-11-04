@@ -1156,3 +1156,13 @@ def test_new_event_id_embeds_the_current_time() -> None:
 
 def test_new_event_ids_are_unique() -> None:
     assert len({new_event_id() for _ in range(1_000)}) == 1_000
+
+
+def test_new_event_id_at_embeds_the_given_time() -> None:
+    at = datetime(2026, 11, 3, 10, 15, 30, 123_000, tzinfo=UTC)
+
+    event_id = new_event_id(at)
+
+    assert event_id.version == 7
+    assert (event_id.int >> 80) == int(at.timestamp() * 1000)
+    assert new_event_id(at) != event_id

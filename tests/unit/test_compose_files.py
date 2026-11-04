@@ -8,12 +8,15 @@ import os
 import re
 import shlex
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
+import typer.main
 import yaml
 
+from streamhouse.cli import app
 from streamhouse.config import S3Settings
 from tests.integration import containers
 
@@ -24,6 +27,7 @@ SECRET_VARIABLES = (
     "AIRFLOW_DB_PASSWORD",
     "STREAMHOUSE_S3_ACCESS_KEY",
     "STREAMHOUSE_S3_SECRET_KEY",
+    "STREAMHOUSE_PRODUCER_PEPPER",
 )
 
 
@@ -240,3 +244,156 @@ def test_integration_seaweedfs_uses_the_volume_growth_of_compose() -> None:
     tuning = {name: str(value) for name, value in environment.items() if name.startswith("WEED_")}
 
     assert tuning == containers.SEAWEEDFS_TUNING
+
+
+# --- The application image: topics-init (a job) and producer (a service) -----------------------
+
+
+def test_topics_init_is_an_initialisation_job_that_waits_for_a_healthy_kafka() -> None:
+    service = _load("compose.yaml")["services"]["topics-init"]
+
+    assert service["profiles"] == ["core"]
+    assert service["restart"] == "no"
+    assert "healthcheck" not in service, (
+        "con healthcheck, wait-for-stack.sh no lo trata como trabajo"
+    )
+    assert service["command"] == ["topics", "init"]
+    assert service["environment"]["STREAMHOUSE_KAFKA_BOOTSTRAP_SERVERS"] == "kafka:19092"
+    assert service["depends_on"] == {"kafka": {"condition": "service_healthy"}}
+
+
+def test_topics_init_and_producer_share_one_locally_built_image() -> None:
+    services = _load("compose.yaml")["services"]
+    image = "${STREAMHOUSE_IMAGE:-streamhouse-app}:${IMAGE_TAG:-local}"
+
+    for name in ("topics-init", "producer"):
+        assert services[name]["image"] == image
+        assert services[name]["build"] == {"context": ".", "dockerfile": "Dockerfile"}
+
+
+def test_producer_is_a_streaming_service_that_starts_after_the_topics_and_the_buckets() -> None:
+    service = _load("compose.yaml")["services"]["producer"]
+
+    assert service["profiles"] == ["streaming"]
+    assert service["restart"] == "unless-stopped"
+    assert service["depends_on"] == {
+        "topics-init": {"condition": "service_completed_successfully"},
+        "objectstore-init": {"condition": "service_completed_successfully"},
+    }
+    # A shutdown flushes Kafka once (up to 30 s) and then closes the manifest: 45 s cover both.
+    assert service["stop_grace_period"] == "45s"
+
+
+def test_producer_reaches_kafka_and_the_object_store_through_the_compose_network() -> None:
+    environment = _load("compose.yaml")["services"]["producer"]["environment"]
+
+    assert environment["STREAMHOUSE_KAFKA_BOOTSTRAP_SERVERS"] == "kafka:19092"
+    assert environment["STREAMHOUSE_S3_ENDPOINT"] == "http://objectstore:8333"
+    for secret in (
+        "STREAMHOUSE_PRODUCER_PEPPER",
+        "STREAMHOUSE_S3_ACCESS_KEY",
+        "STREAMHOUSE_S3_SECRET_KEY",
+    ):
+        assert environment[secret].startswith(f"${{{secret}:?"), f"{secret} debe ser obligatorio"
+
+
+@pytest.mark.parametrize("name", ["producer", "topics-init"])
+def test_the_services_of_the_app_image_are_hardened(name: str) -> None:
+    service = _load("compose.yaml")["services"][name]
+
+    assert service["read_only"] is True
+    assert service["tmpfs"] == ["/tmp"]  # noqa: S108 - where the heartbeat lives
+    assert service["security_opt"] == ["no-new-privileges:true"]
+
+
+def test_producer_command_uses_options_the_cli_has() -> None:
+    command = _load("compose.yaml")["services"]["producer"]["command"]
+    # Read the options from the command object: the rendered help is colour-dependent.
+    produce = typer.main.get_command(app).commands["produce"]  # type: ignore[attr-defined]
+    cli_options = {opt for param in produce.params for opt in param.opts}
+
+    options = [token for token in command if token.startswith("--")]
+    assert command[0] == "produce"
+    assert {"--rate", "--faults", "--manifest"} <= set(options)
+    for option in options:
+        assert option in cli_options, f"streamhouse produce no tiene {option}"
+    # The manifest goes to the object store, so that it outlives the container, and to the
+    # lakehouse bucket the clients are configured with.
+    assert command[command.index("--manifest") + 1] == (
+        "s3://${STREAMHOUSE_S3_LAKEHOUSE_BUCKET:-lakehouse}/manifests"
+    )
+
+
+HEARTBEAT = "/tmp/heartbeat"  # noqa: S108 - the path inside the container's tmpfs
+
+
+def _heartbeat_check(tmp_path: Path, age_s: int | None) -> bool:
+    test = _load("compose.yaml")["services"]["producer"]["healthcheck"]["test"]
+    assert test[0] == "CMD-SHELL"
+    heartbeat = tmp_path / "heartbeat"
+    if age_s is not None:
+        heartbeat.write_text("2026-11-04T10:00:00+00:00")
+        now = time.time()
+        os.utime(heartbeat, (now - age_s, now - age_s))
+
+    result = subprocess.run(
+        ["sh", "-c", test[1].replace(HEARTBEAT, str(heartbeat))],
+        capture_output=True,
+        check=False,
+    )
+    return result.returncode == 0
+
+
+@pytest.mark.parametrize(
+    ("age_s", "healthy"),
+    [
+        pytest.param(2, True, id="recent-heartbeat"),
+        pytest.param(19, True, id="inside-three-beats"),
+        pytest.param(60, False, id="stale-heartbeat"),
+        pytest.param(None, False, id="no-heartbeat"),
+    ],
+)
+def test_producer_is_healthy_only_while_the_runner_keeps_writing_its_heartbeat(
+    tmp_path: Path, age_s: int | None, healthy: bool
+) -> None:
+    # The runner touches /tmp/heartbeat every 10 s; the check allows three missed beats.
+    assert _heartbeat_check(tmp_path, age_s) is healthy
+
+
+def test_producer_healthcheck_gives_the_fleet_time_to_be_built() -> None:
+    check = _load("compose.yaml")["services"]["producer"]["healthcheck"]
+
+    assert (check["interval"], check["timeout"], check["retries"]) == ("15s", "5s", 3)
+    assert check["start_period"] == "90s"
+
+
+def test_local_override_mounts_the_fault_file_into_the_producer() -> None:
+    volumes = _load("compose.override.yaml")["services"]["producer"]["volumes"]
+
+    assert volumes == ["./config/faults.yaml:/app/config/faults.yaml:ro"]
+
+
+def test_env_example_documents_the_producer_rate_commented_out() -> None:
+    assert re.search(r"^# PRODUCER_RATE=50$", (ROOT / ".env.example").read_text(), re.MULTILINE)
+
+
+def _required_variables() -> set[str]:
+    return set(re.findall(r"\$\{(\w+):\?", (ROOT / "compose.yaml").read_text()))
+
+
+def test_the_dummy_values_that_validate_compose_cover_every_required_variable() -> None:
+    # `make repo-checks` and the CI job run `docker compose config -q` without a real .env: a
+    # required variable without a dummy value makes it fail, as the producer's pepper did.
+    makefile = (ROOT / "Makefile").read_text()
+    dummy_block = re.search(r"^COMPOSE_DUMMY_ENV := (.*?)\n\n", makefile, re.S | re.M)
+    ci = _load_workflow("ci.yml")
+    step = next(s for s in ci["jobs"]["repo-checks"]["steps"] if "compose" in s.get("name", ""))
+
+    assert dummy_block
+    assert _required_variables() <= set(re.findall(r"(\w+)=x", dummy_block.group(1)))
+    assert _required_variables() <= set(step["env"])
+
+
+def _load_workflow(name: str) -> dict[str, Any]:
+    data: dict[str, Any] = yaml.safe_load((ROOT / ".github" / "workflows" / name).read_text())
+    return data

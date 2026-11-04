@@ -26,6 +26,10 @@ make up         # levanta la plataforma y espera a que esté lista
 make smoke      # Kafka, el almacén S3 y Postgres responden
 ```
 
+La primera vez, `make up` construye además la imagen de la aplicación (`streamhouse-app:local`, unos minutos): el
+trabajo `topics-init` del perfil `core` la usa para crear los topics de Kafka. Las siguientes veces la reutiliza;
+`make docker-build` la reconstruye tras cambiar el código.
+
 `make smoke` imprime una línea por servicio y sale con 1 si alguno falla:
 
 ```text
@@ -43,6 +47,10 @@ OK     postgres       6 ms  postgres localhost:5432/streamhouse: PostgreSQL 17.1
 | `make smoke` | Comprueba que Kafka, el almacén S3 y Postgres responden (`streamhouse ops smoke`, con la configuración de `.env`). |
 | `make test-integration` | Tests de integración contra Kafka, SeaweedFS y Postgres reales, en contenedores propios de Testcontainers. Necesita Docker, pero no `make up` ni `.env`: usan puertos aleatorios y credenciales de prueba, y tardan unos 23 s. El workflow `integration.yml` (con un push a `main` que toque algo que les afecte, y a mano) ejecuta `uv run pytest -m integration tests/integration`, el mismo comando que este objetivo. |
 | `make s3-compat` | Prueba de compatibilidad S3: Spark con Delta por S3A, DuckDB y una URL firmada, contra el almacén de `.env`. Necesita `make up` y Java 17 o 21 (ver [más abajo](#compatibilidad-s3-make-s3-compat)). |
+| `make topics` | Crea los topics de Kafka desde el host (`streamhouse topics init` con el `.env`). Necesita `make up`. |
+| `make produce` | Ejecuta el simulador desde el host (`streamhouse produce`) hasta Ctrl+C: `RATE=100 make produce` cambia los eventos por segundo (50 por defecto) y el manifiesto queda en `./manifests/`. Necesita `make up`. |
+| `make docker-build` | Construye la imagen de la aplicación, `streamhouse-app:local`. |
+| `make hadolint` | Comprueba el `Dockerfile` con hadolint (imagen fijada por digest). Forma parte de `make repo-checks`. |
 | `make ps` | Estado de todos los servicios, también los parados. |
 | `make logs` | Sigue los logs: `make logs SERVICE=objectstore` para un solo servicio. |
 | `make down` | Para todos los servicios y conserva los volúmenes. |
@@ -63,15 +71,121 @@ COMPOSE_PROFILES=core,ui make up    # core y Kafka UI
 
 | Perfil | Servicios | Estado |
 |---|---|---|
-| `core` | `kafka`, `objectstore` (SeaweedFS), `objectstore-init` (trabajo de un solo uso que crea los buckets) y `postgres` | disponible |
+| `core` | `kafka`, `objectstore` (SeaweedFS), `objectstore-init` y `topics-init` (trabajos de un solo uso que crean los buckets y los topics) y `postgres` | disponible |
 | `ui` | `kafka-ui` | disponible |
-| `streaming`, `orchestration`, `serving` | Spark y simulador, Airflow, API y cuadro de mando | llegan en fases posteriores |
+| `streaming` | `producer` (simulador de la red de carga) | disponible; ver [Simulador](#simulador-perfil-streaming) |
+| `orchestration`, `serving` | Airflow, API y cuadro de mando | llegan en fases posteriores |
+
+## Simulador (perfil `streaming`)
+
+```bash
+COMPOSE_PROFILES=core,streaming make up
+```
+
+Además del perfil `core`, levanta dos servicios que comparten la imagen de la aplicación (`streamhouse-app:local`, que
+compose construye con el `Dockerfile` si no existe; `make docker-build` la reconstruye):
+
+- **`topics-init`** (perfil `core`): trabajo de un solo uso que ejecuta `streamhouse topics init` contra `kafka:19092`.
+  Crea los seis topics (los cinco de eventos y `ev.dlq`) con sus particiones y su retención, y termina con código 0;
+  repetirlo no cambia nada. Kafka no crea topics por su cuenta.
+- **`producer`**: espera a `topics-init` y a `objectstore-init` y ejecuta `streamhouse produce --rate ${PRODUCER_RATE:-50}
+  --faults /app/config/faults.yaml --manifest s3://${STREAMHOUSE_S3_LAKEHOUSE_BUCKET:-lakehouse}/manifests`. Simula la
+  red de carga en tiempo real y publica en Kafka con un productor idempotente. La flota arranca en su estado
+  estacionario (`warm_start`): la tasa está en torno a la nominal (±5 %) desde los primeros minutos, sin la rampa de
+  una hora de una flota vacía. `PRODUCER_RATE` (eventos por segundo, 50 por defecto) se puede fijar en `.env` (está
+  comentada en `.env.example`) o en la orden: `PRODUCER_RATE=200 COMPOSE_PROFILES=core,streaming make up`. El máximo
+  es de unos 2 500 ev/s con la configuración por defecto: la región más poblada no puede tener más de 9 999 puntos de
+  carga, y `produce` rechaza una tasa mayor antes de arrancar.
+
+### El pepper
+
+`STREAMHOUSE_PRODUCER_PEPPER` es obligatoria: compose no arranca sin ella, igual que sin las claves S3. Es el secreto del
+HMAC-SHA256 que convierte el identificador de cada conductor en un seudónimo estable, y debe tener al menos 16
+caracteres: `produce` rechaza uno vacío o más corto nombrando la variable (sin repetir su valor). Un `.env` anterior a
+esta variable tiene que añadirla (`make env` solo rellena un `.env` nuevo, con 48 caracteres hexadecimales; a mano,
+`STREAMHOUSE_PRODUCER_PEPPER=$(openssl rand -hex 24)`).
+**Cambiarla cambia todos los seudónimos**: el mismo conductor simulado pasa a ser otro, así que los datos nuevos ya no
+se pueden cruzar con los emitidos antes. En un entorno de pruebas da igual; en uno con datos que se conservan, no se toca.
+
+### Salud y parada
+
+Cada 10 s el runner escribe una línea de progreso en el log (JSON, solo contadores: `produced`, `delivered`, `failed`,
+`in_flight`, `queued` y `by_fault`; nunca cargas, claves ni el pepper), más una al arrancar (tamaño de la flota, tasa,
+modo, `run_id` y `producer_id`) y otra al parar con los totales. `make logs SERVICE=producer` las muestra.
+
+En cada uno de esos instantes escribe también `/tmp/heartbeat`, pero solo si desde el latido anterior Kafka confirmó al
+menos una entrega o no se envió nada (la retención de una ráfaga, en la que los dispositivos no envían, es sana). Si
+envía durante un intervalo entero sin que se confirme ninguna entrega (Kafka caído: los mensajes esperan en la cola del
+productor hasta 10 minutos), el latido envejece. El healthcheck exige que el último tenga menos de 30 s (tres latidos),
+y lo comprueba cada 15 s, con tres fallos seguidos para darlo por perdido: el servicio pasa a `unhealthy` poco más de
+un minuto después de perder Kafka (medido: 70 s, con `docker compose stop kafka`); el `start_period` es de 90 s porque la
+primera vez construye una flota grande antes del primero. `make up` espera a que `producer` esté `healthy`. El latido y
+el healthcheck valen solo para el servicio en tiempo real: un backfill no escribe latido y no es un servicio (registra
+el progreso cada 50 000 registros).
+
+Al parar (SIGTERM o Ctrl+C), los registros que no caben en la cola local del productor (Kafka caído y la cola llena) se
+dan por fallidos al instante, en vez de esperar sitio hasta 30 s; así el vaciado final queda dentro de los 30 s de
+`close()` y del plazo de 45 s del servicio, y esos registros constan en el manifiesto como no entregados.
+
+El contenedor tiene el sistema de ficheros de solo lectura (con un `tmpfs` en `/tmp` para el latido), no puede ganar
+privilegios y corre como el usuario `streamhouse` (uid 10001, sin shell). `docker compose stop producer` envía SIGTERM:
+el runner vacía el productor una sola vez (hasta 30 s; lo que no se entregue en ese plazo se abandona y el manifiesto
+lo da por no entregado) y escribe el manifiesto, y compose espera hasta 45 s antes de matarlo.
+
+El simulador no guarda estado entre arranques: cada arranque (un `restart`, un `make down && make up`) vuelve a sembrar
+la flota y los contadores, las sesiones que estaban abiertas al parar nunca reciben su `SessionEnded`, y la flota
+caliente del arranque siguiente emite el `SessionEnded` de sesiones cuyo `SessionStarted` nunca se vio. Silver tiene que
+tolerar ambas cosas.
+
+`compose.override.yaml` monta `config/faults.yaml` en el contenedor: edítalo y ejecuta `docker compose restart producer`
+para probar otras tasas de defectos (ver el [ADR-0004](adr/0004-defectos-por-defecto-del-simulador.md)).
+
+### Mirar lo que publica
+
+```bash
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:19092 \
+  --topic ev.telemetry.meter_values --from-beginning --max-messages 3 --property print.headers=true
+```
+
+### El manifiesto
+
+Al parar el servicio, `producer` escribe en Parquet lo que emitió y si Kafka lo confirmó (una fila por registro: `run_id`,
+`event_id`, `event_type`, `topic`, `fault`, `delivered`, `emitted_at`) en
+`s3://lakehouse/manifests/<run_id>/part-NNNNN.parquet` (el bucket es `STREAMHOUSE_S3_LAKEHOUSE_BUCKET`), donde
+`run_id` es la hora UTC de arranque más seis hexadecimales aleatorios (`20261104T093000Z-3fa91c`, para que dos
+productores arrancados en el mismo segundo no coincidan); `--run-id` solo admite letras, dígitos, `.`, `_` y `-` (de 1 a
+64), porque nombra un directorio. Un `run_id` se usa una sola vez: si su directorio ya tiene algún `part-*.parquet`, el
+simulador se niega a arrancar (salida 1, antes de producir nada) y nunca borra ni renumera lo que hay. Es lo que un
+reconciliador compara con el lakehouse para demostrar cero pérdidas y cero duplicados. Desde el host, con `make produce`,
+va a `./manifests/` (ignorado por git).
+
+### Backfill
+
+Un backfill emite un intervalo pasado tan deprisa como Kafka lo acepta, sin esperar. Es una ejecución puntual, no un
+servicio: desde el host,
+
+```bash
+uv run streamhouse produce --rate 100 --faults config/faults.yaml --manifest manifests \
+  --backfill-from 2026-11-01T00:00:00Z --backfill-to 2026-11-01T06:00:00Z
+```
+
+o en la red de compose, con `docker compose run --rm --no-deps producer produce --backfill-from ... --backfill-to ...
+--manifest s3://lakehouse/manifests` (el `command` del servicio se sustituye entero, así que hay que repetir lo que
+haga falta). Imprime los totales (`produced`, `delivered`, `failed`) en JSON y sale con 1 si algún registro no se
+entregó.
+
+### La imagen
+
+`make docker-build` construye `streamhouse-app:local` (`Dockerfile` en dos etapas: uv resuelve `uv.lock` con `--locked`
+y la imagen final solo lleva el entorno virtual, sin uv, sin compiladores y sin JVM). El contexto de construcción lo
+cierra `.dockerignore`: ni `.env` ni `.git` entran en una capa. `make hadolint` comprueba el `Dockerfile`, y el CI lo
+hace en cada PR; la imagen solo se construye en `integration.yml`, al fusionar en `main`.
 
 ## Puertos
 
 | Servicio | En el host | Perfil | Para qué |
 |---|---|---|---|
-| Kafka | `127.0.0.1:9092` | `core` | Clientes del host (CLI, tests, simulador). Entre contenedores se usa `kafka:19092`. |
+| Kafka | `127.0.0.1:9092` | `core` | Clientes del host (CLI, tests, `make produce`). Entre contenedores se usa `kafka:19092`. |
 | SeaweedFS (API S3) | `127.0.0.1:8333` | `core` | `STREAMHOUSE_S3_ENDPOINT=http://localhost:8333`, con acceso por ruta. |
 | Postgres | `127.0.0.1:5432` | `core` | Bases de datos `streamhouse` y `airflow`. |
 | Kafka UI | `127.0.0.1:8089` | `ui` | Consola web de Kafka (el contenedor escucha en el 8080). |
@@ -92,6 +206,7 @@ del proyecto; una variable del entorno tiene prioridad sobre el fichero.
 | `STREAMHOUSE_S3_ACCESS_KEY` y `STREAMHOUSE_S3_SECRET_KEY` | La identidad S3 que SeaweedFS crea al arrancar (`deploy/seaweedfs/entrypoint.sh`) y todos los clientes S3. |
 | `POSTGRES_PASSWORD` | El superusuario `postgres`. |
 | `STREAMHOUSE_DB_PASSWORD` y `AIRFLOW_DB_PASSWORD` | Los roles `streamhouse` y `airflow`, que crea `deploy/postgres/init/01-databases.sh`. |
+| `STREAMHOUSE_PRODUCER_PEPPER` | El secreto del HMAC que seudonimiza a los conductores en el simulador; `make env` lo genera. Ver [Simulador](#simulador-perfil-streaming). |
 | `STREAMHOUSE_S3_BUCKETS` (opcional) | Los buckets que crea `objectstore-init`, separados por espacios. Por defecto, `lakehouse exports quality`. |
 | `STREAMHOUSE_S3_LAKEHOUSE_BUCKET`, `STREAMHOUSE_S3_EXPORTS_BUCKET` y `STREAMHOUSE_S3_QUALITY_BUCKET` (opcionales) | Los buckets que usan los clientes (`make smoke`, `make s3-compat` y, más adelante, Spark y la API). Por defecto, `lakehouse`, `exports` y `quality`. |
 
@@ -211,6 +326,7 @@ docker compose exec postgres psql -U streamhouse -d streamhouse
   broker); uno que corre en un contenedor de la red de compose usa `kafka:19092`. Al revés no funciona: `kafka` no se
   resuelve en el host y `localhost` dentro de un contenedor es el propio contenedor. Los topics no se crean solos
   (`KAFKA_AUTO_CREATE_TOPICS_ENABLE=false`).
+- **`make up` con el perfil `streaming` dice `define STREAMHOUSE_PRODUCER_PEPPER`.** Tu `.env` es anterior a la variable: añádela (ver [El pepper](#el-pepper)).
 - **Empezar de cero.** `make down-volumes && make up` borra Kafka, el almacén y Postgres (los volúmenes
   `streamhouse_kafka-data`, `streamhouse_objectstore-data` y `streamhouse_postgres-data`). Es la salida cuando algo
   quedó a medias y es obligatorio tras `./scripts/gen-env.sh --force`, porque Postgres conserva las contraseñas

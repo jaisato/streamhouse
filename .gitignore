@@ -26,6 +26,7 @@ htmlcov/
 # Datos y artefactos de ejecución
 data/
 checkpoints/
+manifests/
 spark-warehouse/
 metastore_db/
 derby.log

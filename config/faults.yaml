@@ -1,0 +1,48 @@
+# streamhouse: defectos que el simulador inyecta en el flujo de eventos (ADR-0004).
+# Los valores de este fichero son los de por defecto: borra una clave para volver al valor del código.
+# Se usa con `streamhouse produce --faults config/faults.yaml`.
+#
+# Cada evento recibe como mucho un defecto. Si varios podrían aplicarse, gana el primero de esta lista:
+# MALFORMED > DUPLICATE > VERY_LATE > LATE > OUT_OF_ORDER > CLOCK_SKEW > POWER_OUTLIER > SOC_NULL.
+# Las tasas son probabilidades entre 0 y 1 sobre los eventos a los que el defecto se aplica; las de un
+# MeterValues no pueden sumar más de 1. Los retardos se dan en segundos.
+
+# Llega tarde: el dispositivo envía entre 1 y 30 minutos después y marca produced_at al enviar.
+late_rate: 0.02
+late_delay_s: [60, 1800]
+
+# Llega muy tarde: entre 1 y 3 horas después (el dispositivo estuvo desconectado).
+very_late_rate: 0.003
+very_late_delay_s: [3600, 10800]
+
+# Fuera de orden: el transporte lo retrasa hasta 60 s sin tocar produced_at.
+out_of_order_rate: 0.05
+out_of_order_max_s: 60
+
+# Duplicado: el original sale a su hora y una copia idéntica (mismo event_id) hasta 5 s después.
+duplicate_rate: 0.01
+duplicate_max_delay_s: 5
+
+# Mal formado: JSON truncado, campo obligatorio ausente, tipo erróneo o schema_version "9.0".
+malformed_rate: 0.005
+
+# Reloj del dispositivo: todos los eventos reciben un desfase gaussiano N(0, sigma) en event_time;
+# además, una parte de los puntos de carga (decidida una vez por id) va con un reloj adelantado.
+skew_sigma_s: 2
+skew_device_share: 0.005
+skew_device_offset_s: 300
+
+# Valores: solo para MeterValues. soc_null deja soc_pct a null; power_outlier multiplica
+# power_w por un factor entre 1,5 y 3 (con tope de 400 kW, el máximo del contrato).
+soc_null_rate: 0.30
+power_outlier_rate: 0.001
+
+# Ráfaga: cortes periódicos tras los que los dispositivos reenvían de golpe lo retenido.
+# Durante duration_s x (multiplier - 1) s antes de cada ráfaga no se emite nada, y en la ráfaga de
+# duration_s s se emite a multiplier veces la tasa; la media no cambia. Las fases se alinean al epoch
+# Unix. every_s tiene que ser al menos duration_s x multiplier. enabled: false la desactiva.
+burst:
+  enabled: true
+  every_s: 600
+  duration_s: 30
+  multiplier: 10

@@ -77,6 +77,9 @@ def test_integration_runs_only_on_main_when_something_it_covers_changes_and_by_h
             "uv.lock",
             "compose*.yaml",
             "deploy/**",
+            "Dockerfile",
+            ".dockerignore",
+            "config/**",
             ".github/workflows/integration.yml",
         ],
     }
@@ -87,9 +90,31 @@ def test_integration_has_a_single_job_that_runs_the_integration_tests() -> None:
 
     assert list(jobs) == ["integration"]
     assert jobs["integration"]["timeout-minutes"] == 25
-    assert (
-        jobs["integration"]["steps"][-1]["run"] == "uv run pytest -m integration tests/integration"
-    )
+    assert _index_of_tests(jobs["integration"]["steps"]) is not None
+
+
+def _index_of_tests(steps: list[dict[str, Any]]) -> int | None:
+    runs = [
+        index
+        for index, step in enumerate(steps)
+        if step.get("run") == "uv run pytest -m integration tests/integration"
+    ]
+    return runs[0] if len(runs) == 1 else None
+
+
+def test_integration_builds_the_app_image_and_runs_it_after_the_tests() -> None:
+    # The build is the only place the Dockerfile is exercised: PRs do not build images (cost).
+    steps = _load("integration.yml")["jobs"]["integration"]["steps"]
+    tests = _index_of_tests(steps)
+    lines = [
+        line.strip() for step in steps[tests + 1 :] for line in step.get("run", "").splitlines()
+    ]
+
+    # Only what comes after the tests counts, and in this order.
+    assert lines == [
+        "docker build -t streamhouse-app:ci .",
+        "docker run --rm streamhouse-app:ci --version",
+    ]
 
 
 def test_integration_pulls_the_images_of_compose_before_running_the_tests() -> None:
@@ -108,4 +133,28 @@ def test_integration_pulls_the_images_of_compose_before_running_the_tests() -> N
     assert {image for _, image in pulls} == {
         services[name]["image"] for name in ("kafka", "objectstore", "postgres")
     }
-    assert max(index for index, _ in pulls) < len(steps) - 1  # the tests are the last step
+    tests = _index_of_tests(steps)
+    assert tests is not None
+    assert max(index for index, _ in pulls) < tests
+
+
+HADOLINT_IMAGE = re.compile(r"hadolint/hadolint:v\d+\.\d+\.\d+@sha256:[0-9a-f]{64}")
+
+
+def test_ci_lints_the_dockerfile_with_the_same_hadolint_as_the_makefile() -> None:
+    steps = _load("ci.yml")["jobs"]["repo-checks"]["steps"]
+    step = next(step for step in steps if "hadolint" in step.get("name", ""))
+    in_ci = HADOLINT_IMAGE.search(step["run"])
+    in_makefile = HADOLINT_IMAGE.search((ROOT / "Makefile").read_text())
+
+    assert in_ci
+    assert in_makefile
+    assert in_ci.group() == in_makefile.group()
+    assert "< Dockerfile" in step["run"]
+
+
+def test_ci_does_not_build_images() -> None:
+    # In a private repository every minute is paid: pull requests only lint the Dockerfile.
+    text = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+
+    assert "docker build" not in text

@@ -7,9 +7,15 @@ COMPOSE ?= docker compose
 
 # Valores ficticios solo para validar la sintaxis de compose sin un .env real.
 COMPOSE_DUMMY_ENV := POSTGRES_PASSWORD=x STREAMHOUSE_DB_PASSWORD=x AIRFLOW_DB_PASSWORD=x \
-	STREAMHOUSE_S3_ACCESS_KEY=x STREAMHOUSE_S3_SECRET_KEY=x
+	STREAMHOUSE_S3_ACCESS_KEY=x STREAMHOUSE_S3_SECRET_KEY=x STREAMHOUSE_PRODUCER_PEPPER=x
 
-.PHONY: help install lock lint format typecheck test test-integration audit repo-checks ci clean env up down down-volumes ps logs smoke s3-compat schemas
+# Imagen de hadolint fijada por digest; la usan este Makefile y el job «Repositorio» del CI.
+HADOLINT_IMAGE := hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
+
+# Eventos por segundo de `make produce`.
+RATE ?= 50
+
+.PHONY: help install lock lint format typecheck test test-integration audit repo-checks ci clean env up down down-volumes ps logs smoke s3-compat schemas docker-build hadolint topics produce
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -46,7 +52,7 @@ audit: ## Auditoría de vulnerabilidades de las dependencias fijadas (pip-audit)
 	$(UV) export --frozen --all-extras --all-groups --no-emit-project --format requirements-txt \
 		| $(UV) run pip-audit --requirement /dev/stdin --disable-pip --progress-spinner off
 
-repo-checks: ## Comprobaciones de ficheros: actionlint, shellcheck y compose (gitleaks corre en pre-commit)
+repo-checks: hadolint ## Comprobaciones de ficheros: hadolint, actionlint, shellcheck y compose (gitleaks corre en pre-commit)
 	$(UV) tool run --from 'actionlint-py==1.7.12.25' --with 'shellcheck-py==0.11.0.1' actionlint -no-color
 	$(UV) tool run --from 'shellcheck-py==0.11.0.1' shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh
 	$(COMPOSE_DUMMY_ENV) $(COMPOSE) --profile '*' config -q
@@ -74,6 +80,18 @@ ps: ## Estado de los servicios
 
 logs: ## Sigue los logs; SERVICE=<nombre> para uno solo
 	$(COMPOSE) --profile '*' logs -f --tail=100 $(SERVICE)
+
+docker-build: ## Construye la imagen de la aplicación (streamhouse-app:local)
+	docker build -t streamhouse-app:local .
+
+hadolint: ## Comprueba el Dockerfile con hadolint (requiere Docker)
+	docker run --rm -i $(HADOLINT_IMAGE) < Dockerfile
+
+topics: ## Crea los topics de Kafka desde el host (lee .env; requiere make up)
+	$(UV) run streamhouse topics init
+
+produce: ## Simula la red en tiempo real desde el host hasta Ctrl+C; RATE=<eventos/s>, manifiesto en ./manifests
+	$(UV) run streamhouse produce --rate $(RATE) --faults config/faults.yaml --manifest manifests
 
 smoke: ## Comprueba que Kafka, el almacén S3 y Postgres responden (lee .env; requiere make up)
 	$(UV) run streamhouse ops smoke

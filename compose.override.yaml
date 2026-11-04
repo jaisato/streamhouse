@@ -9,6 +9,10 @@ services:
   postgres:
     ports:
       - "127.0.0.1:5432:5432"
+  producer:
+    # Edita config/faults.yaml y reinicia el servicio (`docker compose restart producer`).
+    volumes:
+      - ./config/faults.yaml:/app/config/faults.yaml:ro
   kafka-ui:
     ports:
       - "127.0.0.1:8089:8080"

@@ -25,6 +25,8 @@ streamhouse = "streamhouse.cli:app"
 [project.optional-dependencies]
 producer = [
   "confluent-kafka>=2.16,<3",
+  "pyarrow>=26,<27",
+  "pyyaml>=6.0.3,<7",
 ]
 serving = [
   "boto3>=1.43,<2",
@@ -38,9 +40,10 @@ dev = [
   "mypy>=2.4",
   "pip-audit>=2.10",
   "pre-commit>=4.7",
+  "pyarrow-stubs>=20.0.0.20260819",
   "pytest>=9.2",
   "pytest-cov>=7.1",
-  "pyyaml>=6.0.3",
+  "pyyaml>=6.0.3,<7",
   "ruff==0.17.3",
   "testcontainers>=4.15",
   "types-boto3[s3]>=1.43",
@@ -68,6 +71,9 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "PT", "S"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "S105", "S106", "S311", "S603", "S607"]
+# The simulator's RNG is not cryptographic on purpose: it only has to be reproducible from a seed.
+# Pseudonyms use ``hmac``, never ``random``.
+"src/streamhouse/producer/*.py" = ["S311"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["streamhouse"]

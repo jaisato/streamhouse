@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from streamhouse.config import (
     DatabaseSettings,
     KafkaSettings,
+    ProducerSettings,
     S3Settings,
     describe_settings_error,
 )
@@ -302,3 +303,71 @@ def test_a_process_without_database_secret_can_still_use_kafka_and_s3(
     assert S3Settings().buckets
     with pytest.raises(ValidationError):
         DatabaseSettings()
+
+
+# --- producer ---------------------------------------------------------------------------------
+
+
+def test_producer_settings_require_the_pepper_and_name_its_variable() -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        ProducerSettings()
+
+    assert describe_settings_error(excinfo.value, ProducerSettings) == [
+        "Falta la variable STREAMHOUSE_PRODUCER_PEPPER"
+    ]
+
+
+def test_producer_settings_read_the_pepper_and_default_the_producer_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pepper = "-".join(["pimienta", "de", "prueba"])
+    monkeypatch.setenv("STREAMHOUSE_PRODUCER_PEPPER", pepper)
+
+    settings = ProducerSettings()
+
+    assert settings.pepper.get_secret_value() == pepper
+    assert settings.producer_id == "streamhouse-simulator"
+    assert pepper not in repr(settings)
+
+
+@pytest.mark.parametrize("length", [0, 1, 15], ids=["empty", "one", "fifteen"])
+def test_producer_settings_reject_a_short_pepper_naming_the_variable_not_the_value(
+    monkeypatch: pytest.MonkeyPatch, length: int
+) -> None:
+    pepper = "".join(["q"] * length)
+    monkeypatch.setenv("STREAMHOUSE_PRODUCER_PEPPER", pepper)
+
+    with pytest.raises(ValidationError) as excinfo:
+        ProducerSettings()
+
+    [line] = describe_settings_error(excinfo.value, ProducerSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_PRODUCER_PEPPER: ")
+    assert "16" in line
+    if pepper:
+        assert pepper not in line
+        assert pepper not in str(excinfo.value)
+
+
+def test_producer_settings_accept_the_pepper_that_make_env_generates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pepper = bytes(range(24)).hex()  # 48 hex digits, like `openssl rand -hex 24`
+    monkeypatch.setenv("STREAMHOUSE_PRODUCER_PEPPER", pepper)
+
+    assert ProducerSettings().pepper.get_secret_value() == pepper
+
+
+def test_producer_settings_accept_a_pepper_of_exactly_16_characters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pepper = "".join(["k"] * 16)
+    monkeypatch.setenv("STREAMHOUSE_PRODUCER_PEPPER", pepper)
+
+    assert ProducerSettings().pepper.get_secret_value() == pepper
+
+
+def test_producer_settings_read_the_producer_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_PRODUCER_PEPPER", bytes(range(24)).hex())
+    monkeypatch.setenv("STREAMHOUSE_PRODUCER_PRODUCER_ID", "simulador-2")
+
+    assert ProducerSettings().producer_id == "simulador-2"
