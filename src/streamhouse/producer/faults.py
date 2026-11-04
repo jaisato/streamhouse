@@ -45,6 +45,8 @@ from streamhouse.contracts.topics import key_for, topic_for
 
 #: What a malformed record claims as its ``schema_version``: a major that no reader understands.
 _UNSUPPORTED_VERSION = "9.0"
+#: What a malformed record claims as its ``event_type``: a real OCPP message outside the contract.
+_UNKNOWN_EVENT_TYPE = "BootNotification"
 #: Envelope fields whose removal is a validation error (not an unknown event type or version).
 _REMOVABLE_FIELDS = ("charge_point_id", "event_id", "event_time", "produced_at", "payload")
 _MAX_POWER_W = 400_000.0
@@ -84,7 +86,8 @@ class BurstSchedule:
     rate is ``multiplier`` during the first ``duration_s`` seconds (the burst), ``0.0`` during the
     ``duration_s x (multiplier - 1)`` seconds before the burst (devices offline, records held) and
     ``1.0`` the rest of the time. What is held is exactly what the burst sends beyond the normal
-    pace, so the mean rate is unchanged, and no ``event_time`` ever lies in the future.
+    pace, so the mean rate is unchanged, and no ``event_time`` ever lies in the future. The
+    multiplier is at least 1 (a burst never slows the pace down).
     """
 
     every_s: int = 600
@@ -94,6 +97,8 @@ class BurstSchedule:
     def __post_init__(self) -> None:
         for name in ("every_s", "duration_s", "multiplier"):
             _positive(name, getattr(self, name))
+        if self.multiplier < 1:
+            raise ValueError(f"multiplier must be at least 1, got {self.multiplier!r}")
         if self.duration_s * self.multiplier > self.every_s:
             raise ValueError(
                 "duration_s x multiplier must not exceed every_s, got "
@@ -101,7 +106,12 @@ class BurstSchedule:
             )
 
     def multiplier_at(self, t: datetime) -> float:
-        """Return the factor of the emission rate at ``t``: ``0.0``, ``1.0`` or ``multiplier``."""
+        """Return the factor of the emission rate at ``t``: ``0.0``, ``1.0`` or ``multiplier``.
+
+        ``t`` must be aware: a naive instant would be read in the local time zone.
+        """
+        if t.utcoffset() is None:
+            raise ValueError("multiplier_at needs an aware datetime")
         phase = t.timestamp() % self.every_s
         if phase < self.duration_s:
             return float(self.multiplier)
@@ -207,7 +217,10 @@ def _burst_from(section: object) -> BurstSchedule | None:
     unknown = sorted(str(key) for key in section if key not in _BURST_KEYS)
     if unknown:
         raise ValueError(f"unknown burst setting(s): {', '.join(unknown)}")
-    if not section.get("enabled", True):
+    enabled = section.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ValueError("burst.enabled must be true or false")
+    if not enabled:
         return None
     return BurstSchedule(**{key: value for key, value in section.items() if key != "enabled"})
 
@@ -291,14 +304,14 @@ class FaultInjector:
         if payload:
             updates["payload"] = event.payload.model_copy(update=payload)
         sent = event.model_copy(update=updates)
-        value, described = encode_event(sent), sent
+        value, headers = encode_event(sent), build_headers(sent, self._producer_id)
         if kind is FaultKind.MALFORMED:
-            value, described = self._corrupt(value, sent)
+            value, headers = self._corrupt(value, sent, headers)
         record = OutgoingRecord(
             topic=topic_for(event.event_type).name,
             key=key_for(event),
             value=value,
-            headers=tuple(build_headers(described, self._producer_id)),
+            headers=tuple(headers),
             event_id=event.event_id,
             event_type=event.event_type.value,
             fault=FaultKind.NONE if kind is FaultKind.DUPLICATE else kind,
@@ -327,18 +340,23 @@ class FaultInjector:
                     return kind
         return FaultKind.NONE
 
-    def _corrupt(self, value: bytes, sent: Event) -> tuple[bytes, Event]:
-        """Break ``value`` in one of four ways; also return the event the headers should describe.
+    def _corrupt(
+        self, value: bytes, sent: Event, headers: list[tuple[str, bytes]]
+    ) -> tuple[bytes, list[tuple[str, bytes]]]:
+        """Break ``value`` in one of five ways and return it with the ``headers`` it should carry.
 
-        The four variants are chosen uniformly: truncated JSON (``INVALID_JSON``), a required field
-        removed and a field of the wrong JSON type (both ``VALIDATION_FAILED``) and a
-        ``schema_version`` of ``"9.0"`` (``UNSUPPORTED_SCHEMA_VERSION``), which the header repeats.
+        The five variants are chosen uniformly, one per :class:`ContractErrorReason` the
+        dead-letter topic records (two for ``VALIDATION_FAILED``): truncated JSON
+        (``INVALID_JSON``), a required field removed and a field of the wrong JSON type (both
+        ``VALIDATION_FAILED``), a ``schema_version`` of ``"9.0"`` (``UNSUPPORTED_SCHEMA_VERSION``)
+        and an ``event_type`` of ``"BootNotification"`` (``UNKNOWN_EVENT_TYPE``). The headers
+        repeat what the body claims, so the last two say ``9.0`` and ``BootNotification``.
         """
         rng = self._rng
-        variant = rng.randrange(4)
+        variant = rng.randrange(5)
         if variant == 0:
             # A proper prefix of a JSON object never closes it, so it never parses.
-            return value[: rng.randint(1, len(value) - 1)], sent
+            return value[: rng.randint(1, len(value) - 1)], headers
         document = json.loads(value)
         if variant == 1:
             del document[rng.choice(_REMOVABLE_FIELDS)]
@@ -350,10 +368,18 @@ class FaultInjector:
                 document["charge_point_id"] = 42
             else:
                 document["payload"]["meter_wh"] = str(sent.payload.meter_wh)
-        else:
+        elif variant == 3:
             document["schema_version"] = _UNSUPPORTED_VERSION
-            sent = sent.model_copy(update={"schema_version": _UNSUPPORTED_VERSION})
-        return json.dumps(document, separators=(",", ":")).encode("utf-8"), sent
+            headers = _with_header(headers, "schema_version", _UNSUPPORTED_VERSION)
+        else:
+            document["event_type"] = _UNKNOWN_EVENT_TYPE
+            headers = _with_header(headers, "event_type", _UNKNOWN_EVENT_TYPE)
+        return json.dumps(document, separators=(",", ":")).encode("utf-8"), headers
+
+
+def _with_header(headers: list[tuple[str, bytes]], name: str, text: str) -> list[tuple[str, bytes]]:
+    """Return ``headers`` with the value of ``name`` replaced by the UTF-8 bytes of ``text``."""
+    return [(key, text.encode("utf-8") if key == name else value) for key, value in headers]
 
 
 def _cumulative(

@@ -162,6 +162,12 @@ def test_yaml_burst_section_overrides_and_can_be_disabled(tmp_path: Path) -> Non
     assert on.burst == BurstSchedule()
 
 
+@pytest.mark.parametrize("value", ['"no"', "0", "1", "[]"])
+def test_yaml_burst_enabled_must_be_a_boolean(tmp_path: Path, value: str) -> None:
+    with pytest.raises(ValueError, match=r"burst\.enabled must be true or false"):
+        FaultConfig.from_yaml(write(tmp_path, f"burst:\n  enabled: {value}\n"))
+
+
 @pytest.mark.parametrize(
     ("text", "name"),
     [
@@ -252,6 +258,7 @@ def test_burst_accepts_the_tightest_schedule() -> None:
         {"every_s": 0},
         {"duration_s": -1},
         {"multiplier": 0},
+        {"multiplier": 0.5},
         {"multiplier": float("nan")},
         {"multiplier": float("inf")},
         {"every_s": 100, "duration_s": 30, "multiplier": 10},  # 300 > 100
@@ -260,6 +267,11 @@ def test_burst_accepts_the_tightest_schedule() -> None:
 def test_invalid_burst_schedule_is_rejected(kwargs: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match=r"every_s|duration_s|multiplier"):
         BurstSchedule(**kwargs)
+
+
+def test_the_burst_multiplier_of_a_naive_instant_is_an_error() -> None:
+    with pytest.raises(ValueError, match="aware datetime"):
+        BurstSchedule().multiplier_at(datetime(2026, 1, 1))  # naive on purpose
 
 
 # --- the record of an untouched event --------------------------------------------------------
@@ -438,7 +450,16 @@ def test_a_duplicate_is_a_byte_identical_copy_sent_up_to_5_seconds_later(
 
 # --- malformed records -----------------------------------------------------------------------
 
-REQUIRED = {"event_id", "event_type", "schema_version", "event_time", "charge_point_id", "payload"}
+REQUIRED = {
+    "event_id",
+    "event_type",
+    "schema_version",
+    "event_time",
+    "produced_at",
+    "charge_point_id",
+    "payload",
+}
+UNKNOWN_TYPE = "BootNotification"
 
 
 def classify(value: bytes) -> str:
@@ -448,6 +469,8 @@ def classify(value: bytes) -> str:
         return "truncated"
     if document["schema_version"] == "9.0":
         return "version"
+    if document["event_type"] == UNKNOWN_TYPE:
+        return "unknown_type"
     if not document.keys() >= REQUIRED:
         return "missing"
     return "wrong_type"
@@ -458,10 +481,11 @@ EXPECTED_REASON = {
     "missing": ContractErrorReason.VALIDATION_FAILED,
     "wrong_type": ContractErrorReason.VALIDATION_FAILED,
     "version": ContractErrorReason.UNSUPPORTED_SCHEMA_VERSION,
+    "unknown_type": ContractErrorReason.UNKNOWN_EVENT_TYPE,
 }
 
 
-def test_malformed_records_use_four_variants_with_their_own_contract_error(
+def test_malformed_records_use_five_variants_with_their_own_contract_error(
     sim_events: list[Event],
 ) -> None:
     records = injector(only(malformed_rate=1.0)).apply(sim_events * 3)
@@ -473,8 +497,10 @@ def test_malformed_records_use_four_variants_with_their_own_contract_error(
         with pytest.raises(ContractError) as info:
             decode_event(record.value)
         assert info.value.reason is EXPECTED_REASON[variant]
+    # Every reason the dead-letter topic can record is exercised.
     assert set(seen) == set(EXPECTED_REASON)
-    assert min(seen.values()) > 0.15 * len(records)  # chosen uniformly: each is about a quarter
+    assert {EXPECTED_REASON[v] for v in seen} == set(ContractErrorReason)
+    assert min(seen.values()) > 0.12 * len(records)  # chosen uniformly: each is about a fifth
 
 
 def test_malformed_records_keep_the_source_identity_and_routing(sim_events: list[Event]) -> None:
@@ -487,15 +513,19 @@ def test_malformed_records_keep_the_source_identity_and_routing(sim_events: list
         assert record.emit_at == event.event_time
 
 
-def test_the_schema_version_header_mirrors_what_the_body_claims(sim_events: list[Event]) -> None:
+def test_the_version_and_type_headers_mirror_what_the_body_claims(sim_events: list[Event]) -> None:
     records = injector(only(malformed_rate=1.0)).apply(sim_events * 3)
     for record in records:
         headers = dict(record.headers)
-        if classify(record.value) == "version":
+        variant = classify(record.value)
+        if variant == "version":
             assert headers["schema_version"] == b"9.0"
         else:
             assert headers["schema_version"] == SCHEMA_VERSION.encode()
-        assert headers["event_type"] == (record.event_type or "").encode()
+        if variant == "unknown_type":
+            assert headers["event_type"] == UNKNOWN_TYPE.encode()
+        else:
+            assert headers["event_type"] == (record.event_type or "").encode()
 
 
 def test_the_wrong_type_variant_can_hit_meter_wh(sim_events: list[Event]) -> None:
