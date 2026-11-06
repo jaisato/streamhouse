@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote, urlsplit
 
-from pydantic import SecretBytes, SecretStr, ValidationError, field_validator
+from pydantic import Field, SecretBytes, SecretStr, ValidationError, field_validator
 from pydantic_core import PydanticCustomError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -147,6 +147,9 @@ class StreamingSettings(BaseSettings):
     ``control_token`` has no default, so the job refuses to start without it even though the
     control plane that checks it arrives later. ``driver_memory`` only takes effect when the
     session starts the JVM (see :func:`streamhouse.streaming.session.build_spark_session`).
+    ``fail_on_data_loss`` is the ``failOnDataLoss`` of the Kafka source: turn it off only for the
+    one restart after Kafka retention deleted offsets the job had not read (``docs/streaming.md``).
+    Counts and durations must be positive, and an empty ``driver_host`` means none.
     """
 
     model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_STREAMING_")
@@ -154,24 +157,31 @@ class StreamingSettings(BaseSettings):
     master: str = "local[2]"
     bucket: str = "lakehouse"
     checkpoint_prefix: str = "_checkpoints"
-    trigger_seconds: int = 5
-    max_offsets_per_trigger: int = 50_000
+    trigger_seconds: int = Field(default=5, gt=0)
+    max_offsets_per_trigger: int = Field(default=50_000, gt=0)
     watermark: str = "1 hour"
-    bronze_retention_days: int = 30
-    quarantine_retention_days: int = 90
-    control_port: int = 8090
+    bronze_retention_days: int = Field(default=30, gt=0)
+    quarantine_retention_days: int = Field(default=90, gt=0)
+    fail_on_data_loss: bool = True
+    control_port: int = Field(default=8090, ge=1, le=65535)
     control_token: SecretStr
     driver_memory: str = "1500m"
-    shuffle_partitions: int = 4
+    shuffle_partitions: int = Field(default=4, gt=0)
     ui: bool = False
     # Cluster mode (a ``spark://`` master): the name the executors use to reach the driver, and the
     # size of the executors. Ignored, except ``driver_host``, with a ``local[*]`` master.
     driver_host: str | None = None
     executor_memory: str = "2g"
-    executor_cores: int = 2
-    cores_max: int = 2
+    executor_cores: int = Field(default=2, gt=0)
+    cores_max: int = Field(default=2, gt=0)
     # The container's own filesystem: the file only has to be touched, never read back elsewhere.
     heartbeat_path: Path | None = Path("/tmp/heartbeat")  # noqa: S108
+
+    @field_validator("driver_host", mode="before")
+    @classmethod
+    def _empty_driver_host_is_none(cls, value: object) -> object:
+        """``STREAMHOUSE_STREAMING_DRIVER_HOST=`` (as ``.env.example`` shows it) means no host."""
+        return None if isinstance(value, str) and not value.strip() else value
 
 
 class DatabaseSettings(BaseSettings):

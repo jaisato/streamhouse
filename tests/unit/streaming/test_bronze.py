@@ -41,6 +41,15 @@ def test_kafka_options_for_the_five_event_topics(ctx: StreamingContext) -> None:
     }
 
 
+def test_fail_on_data_loss_follows_the_settings(ctx: StreamingContext) -> None:
+    # The runbook's way out after Kafka retention deleted offsets Bronze had not read.
+    lenient = StreamingContext(
+        ctx.settings.model_copy(update={"fail_on_data_loss": False}), ctx.kafka, ctx.s3
+    )
+
+    assert kafka_options(lenient, TOPICS, min_partitions=4)["failOnDataLoss"] == "false"
+
+
 def test_the_kafka_source_schema_has_the_columns_spark_documents() -> None:
     assert read_kafka_schema().simpleString() == (
         "struct<key:binary,value:binary,topic:string,partition:int,offset:bigint,"

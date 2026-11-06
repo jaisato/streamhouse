@@ -397,6 +397,7 @@ def test_streaming_settings_defaults_and_prefix(monkeypatch: pytest.MonkeyPatch)
     assert settings.executor_memory == "2g"
     assert settings.executor_cores == 2
     assert settings.cores_max == 2
+    assert settings.fail_on_data_loss is True
     assert settings.control_token.get_secret_value() == token
 
 
@@ -426,6 +427,65 @@ def test_streaming_settings_read_the_cluster_variables(monkeypatch: pytest.Monke
     assert settings.executor_memory == "3g"
     assert settings.executor_cores == 1
     assert settings.cores_max == 4
+
+
+def test_streaming_settings_can_turn_fail_on_data_loss_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS", "false")
+
+    assert StreamingSettings().fail_on_data_loss is False
+
+
+def test_an_empty_driver_host_means_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    # `.env.example` documents the variable as `STREAMHOUSE_STREAMING_DRIVER_HOST=`: uncommenting
+    # it as is must not hand Spark an empty host name.
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_DRIVER_HOST", "")
+
+    assert StreamingSettings().driver_host is None
+
+
+POSITIVE_STREAMING_FIELDS = [
+    "trigger_seconds",
+    "max_offsets_per_trigger",
+    "shuffle_partitions",
+    "executor_cores",
+    "cores_max",
+    "bronze_retention_days",
+    "quarantine_retention_days",
+]
+
+
+@pytest.mark.parametrize("field", POSITIVE_STREAMING_FIELDS)
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_streaming_counts_and_durations_must_be_positive(
+    monkeypatch: pytest.MonkeyPatch, field: str, value: str
+) -> None:
+    variable = f"STREAMHOUSE_STREAMING_{field.upper()}"
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    monkeypatch.setenv(variable, value)
+
+    with pytest.raises(ValidationError) as excinfo:
+        StreamingSettings()
+
+    [line] = describe_settings_error(excinfo.value, StreamingSettings)
+    assert line.startswith(f"Valor no válido en {variable}: ")
+
+
+@pytest.mark.parametrize(
+    ("value", "valid"), [("0", False), ("1", True), ("65535", True), ("65536", False)]
+)
+def test_the_control_port_is_a_tcp_port(
+    monkeypatch: pytest.MonkeyPatch, value: str, valid: bool
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_PORT", value)
+
+    if valid:
+        assert StreamingSettings().control_port == int(value)
+    else:
+        with pytest.raises(ValidationError, match="control_port"):
+            StreamingSettings()
 
 
 def test_streaming_settings_need_the_control_token_and_name_the_variable() -> None:

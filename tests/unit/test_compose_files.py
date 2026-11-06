@@ -487,6 +487,10 @@ def test_the_streaming_driver_runs_the_bronze_query_against_the_cluster() -> Non
     assert environment["STREAMHOUSE_S3_ENDPOINT"] == "http://objectstore:8333"
     assert environment["STREAMHOUSE_LOG_LEVEL"] == "${STREAMHOUSE_LOG_LEVEL:-INFO}"
     assert environment["STREAMHOUSE_STREAMING_UI"] == "${STREAMHOUSE_STREAMING_UI:-false}"
+    # The runbook's one restart with failOnDataLoss off comes from the shell or .env.
+    assert environment["STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS"] == (
+        "${STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS:-true}"
+    )
     for secret in (
         "STREAMHOUSE_STREAMING_CONTROL_TOKEN",
         "STREAMHOUSE_S3_ACCESS_KEY",
@@ -582,7 +586,8 @@ def test_local_override_publishes_the_three_spark_uis_on_localhost() -> None:
         "# STREAMHOUSE_STREAMING_EXECUTOR_MEMORY=2g",
         "# STREAMHOUSE_STREAMING_EXECUTOR_CORES=2",
         "# STREAMHOUSE_STREAMING_CORES_MAX=2",
+        "# STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS=true",
     ],
 )
-def test_env_example_documents_the_cluster_settings_commented_out(line: str) -> None:
+def test_env_example_documents_the_streaming_settings_commented_out(line: str) -> None:
     assert re.search(rf"^{re.escape(line)}$", (ROOT / ".env.example").read_text(), re.MULTILINE)

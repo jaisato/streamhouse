@@ -34,8 +34,9 @@ def kafka_options(
 ) -> dict[str, str]:
     """The options of the Kafka source.
 
-    ``failOnDataLoss`` makes the query stop, instead of skipping records, when retention deletes
-    offsets it had not read. ``minPartitions`` splits large partitions so every core gets work.
+    ``failOnDataLoss`` (``fail_on_data_loss``, on by default) makes the query stop, instead of
+    skipping records, when retention deletes offsets it had not read. ``minPartitions`` splits
+    large partitions so every core gets work.
     """
     return {
         "kafka.bootstrap.servers": ctx.kafka.bootstrap_servers,
@@ -43,7 +44,7 @@ def kafka_options(
         "startingOffsets": "earliest",
         "maxOffsetsPerTrigger": str(ctx.settings.max_offsets_per_trigger),
         "includeHeaders": "true",
-        "failOnDataLoss": "true",
+        "failOnDataLoss": str(ctx.settings.fail_on_data_loss).lower(),
         "minPartitions": str(min_partitions),
     }
 
