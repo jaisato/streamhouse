@@ -8,6 +8,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 import pytest
+from delta.tables import DeltaTable
 from pyspark.sql import SparkSession
 from pyspark.sql.types import StructType
 
@@ -46,12 +47,13 @@ def test_bronze_events_is_the_specified_table() -> None:
     assert BRONZE_EVENTS.path == "bronze/events"
     assert BRONZE_EVENTS.schema_ddl == BRONZE_DDL
     assert BRONZE_EVENTS.partition_by == ("ingest_date", "topic")
-    # The compatibility four, plus fewer small files (optimized writes and auto compaction) and a
-    # transaction log kept 7 days: it only bounds time travel; the data stays 30 days.
+    # The compatibility four, plus optimized writes (one file per partition and batch) and a
+    # transaction log kept 7 days: it only bounds time travel; the data stays 30 days. No auto
+    # compaction: it rewrote the day's partition after almost every batch; the scheduled OPTIMIZE
+    # of the control plane compacts instead.
     assert dict(BRONZE_EVENTS.properties) == {
         **COMPAT_PROPERTIES,
         "delta.autoOptimize.optimizeWrite": "true",
-        "delta.autoOptimize.autoCompact": "true",
         "delta.logRetentionDuration": "interval 7 days",
     }
     assert BRONZE_EVENTS.z_order == ()
@@ -193,7 +195,7 @@ def _data_files(table: Path, topic: str) -> list[Path]:
 
 @pytest.fixture
 def few_files_compact(spark: SparkSession) -> Iterator[None]:
-    """Auto compaction from 3 small files on (the default waits for 50), only for one test."""
+    """Auto compaction, were it on, from 3 small files on (the default is 50); for one test."""
     key = "spark.databricks.delta.autoCompact.minNumFiles"
     saved = spark.conf.get(key, None)
     spark.conf.set(key, "3")
@@ -219,22 +221,41 @@ def test_an_optimized_write_leaves_one_file_per_partition(
     assert len(_data_files(tmp_path / "bronze", "b")) == 1
 
 
-def test_auto_compaction_keeps_the_legacy_protocol_duckdb_reads(
-    spark: SparkSession, tmp_path: Path, few_files_compact: None
-) -> None:
-    uri = str(tmp_path / "bronze")
-    ensure_table(spark, uri, BRONZE_EVENTS)
-    before = read_protocol(spark, uri)
-
-    for batch in range(4):
+def _append_batches(spark: SparkSession, uri: str, batches: int) -> None:
+    for batch in range(batches):
         spark.createDataFrame(
             _bronze_rows("a", range(batch * 10, batch * 10 + 10)), schema=BRONZE_EVENTS.schema_ddl
         ).write.format("delta").mode("append").save(uri)
 
+
+def test_appends_to_bronze_are_never_compacted_by_the_writer(
+    spark: SparkSession, tmp_path: Path, few_files_compact: None
+) -> None:
+    # Even with a low threshold, no OPTIMIZE rides on a write: Bronze has no autoCompact.
+    uri = str(tmp_path / "bronze")
+    ensure_table(spark, uri, BRONZE_EVENTS)
+
+    _append_batches(spark, uri, 4)
+
+    operations = [row.operation for row in spark.sql(f"DESCRIBE HISTORY delta.`{uri}`").collect()]
+    assert "OPTIMIZE" not in operations, operations
+    assert len(_data_files(tmp_path / "bronze", "a")) == 4
+
+
+def test_an_explicit_optimize_keeps_the_legacy_protocol_duckdb_reads(
+    spark: SparkSession, tmp_path: Path
+) -> None:
+    # What the scheduled OPTIMIZE of the control plane will do to Bronze.
+    uri = str(tmp_path / "bronze")
+    ensure_table(spark, uri, BRONZE_EVENTS)
+    before = read_protocol(spark, uri)
+    _append_batches(spark, uri, 4)
+
+    DeltaTable.forPath(spark, uri).optimize().executeCompaction()
+
     history = spark.sql(f"DESCRIBE HISTORY delta.`{uri}`").collect()
-    compactions = [row for row in history if row.operation == "OPTIMIZE"]
-    assert compactions, [row.operation for row in history]
-    assert all(row.operationParameters.get("auto") == "true" for row in compactions)
+    assert history[0].operation == "OPTIMIZE"
+    assert len(spark.read.format("delta").load(uri).inputFiles()) == 1
     assert read_protocol(spark, uri) == before == ProtocolInfo(1, 2, LEGACY_FEATURES)
     assert assert_compatible(spark, uri) == before
     assert spark.read.format("delta").load(uri).count() == 40

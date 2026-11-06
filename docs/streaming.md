@@ -113,27 +113,34 @@ Parquet pequeño por tarea y partición de la tabla: unos 30 por lote, medio mil
 Delta (cada 10 commits) crece con el número de ficheros vivos. Para evitarlo:
 
 - `start_bronze` reparte cada lote por `(ingest_date, topic)` antes de escribir: un fichero por topic y lote.
-- La tabla lleva `delta.autoOptimize.optimizeWrite=true` (cada escritura se agrupa en un fichero por partición) y
-  `delta.autoOptimize.autoCompact=true`: tras un commit, Delta junta los ficheros pequeños de las particiones que
-  acaba de tocar cuando una acumula bastantes (50 por defecto, `spark.databricks.delta.autoCompact.minNumFiles`).
+- La tabla lleva `delta.autoOptimize.optimizeWrite=true`: cada escritura se agrupa en un fichero por partición.
 - `delta.logRetentionDuration=interval 7 days`: el log guarda una semana en vez de 30 días. Solo limita el viaje en el
   tiempo (`VERSION AS OF`); los datos siguen 30 días.
+- **Sin compactación automática** (`delta.autoOptimize.autoCompact`): probada en local, se disparaba tras casi cada
+  lote y reescribía entera la partición del día de cada topic, una reescritura que crece durante todo el día y ya
+  llevaba los lotes a 7–13 s con un disparador de 5 s. La compactación es el `OPTIMIZE` programado del plano de
+  control de la PR 8 (cada hora, Bronze incluida).
 
-Ninguna de las tres es una *table feature*: el protocolo sigue en (1, 2). En `DESCRIBE HISTORY` cada lote aparece como
-`STREAMING UPDATE` y, de vez en cuando, una compactación como `OPTIMIZE` con `operationParameters.auto = true`. Los
-ficheros que la compactación sustituye dejan de estar vivos, pero siguen en el almacén hasta un `VACUUM`.
+Ninguna de las dos propiedades es una *table feature*: el protocolo sigue en (1, 2), también después de un `OPTIMIZE`
+(un test lo comprueba). En `DESCRIBE HISTORY` cada lote aparece como `STREAMING UPDATE`; cuando llegue la PR 8, cada
+hora habrá además un `OPTIMIZE`. Los ficheros que la compactación sustituye dejan de estar vivos, pero siguen en el
+almacén hasta un `VACUUM`.
 
-Medido en local (compose, unos 50 eventos por segundo): antes, cada lote añadía unos 20 ficheros vivos (≈ 200 por
-minuto); ahora la tabla se queda en 5 ficheros vivos, uno por topic, y el almacén crece unos 10 ficheros por lote (los 5
-nuevos y los 5 compactados). La compactación automática se dispara tras casi cada lote y reescribe la partición del día
-entera de cada topic (unos 14 MB a esa hora), y los lotes pasan de unos 5 s a 7–13 s: vigila `batch_duration_ms` a
-medida que crece la partición del día.
+Hasta que llegue la PR 8, en local nada compacta Bronze: cada lote añade unos 5 ficheros (uno por topic), unos 3 600
+por hora a un lote cada 5 s. No afecta a lo que se lee, pero un stack local que lleve días en marcha acumula ficheros y
+un log más pesado; `make down-volumes` lo deja a cero (borra también Kafka, S3 y Postgres).
+
+Medido en local (compose, unos 50 eventos por segundo): antes de este cambio cada lote añadía unos 20 ficheros vivos
+(≈ 200 por minuto); ahora añade unos 5 y no hay ningún `OPTIMIZE` entre lotes. Los lotes con datos tardan unos 6 s
+(mediana 5,8 s, p90 8,5 s), algo más que el disparador de 5 s, igual con `optimizeWrite` que sin él: es el coste de
+escribir cinco particiones y confirmar el commit en el almacén local, no de la compactación.
 
 Una tabla creada antes de este cambio no recibe las propiedades nuevas (`ensure_table` no toca una tabla que ya
 existe). En desarrollo basta `make down-volumes`, que lo borra todo; para conservarla, con el driver parado (un solo
-escritor) se añaden con un `ALTER TABLE` desde un contenedor de usar y tirar. Solo las tres nuevas: volver a fijar
+escritor) se añaden con un `ALTER TABLE` desde un contenedor de usar y tirar. Solo las nuevas: volver a fijar
 `delta.columnMapping.mode=none` en una tabla que ya lo tiene hace que Delta la reescriba entera (`REMOVE COLUMN
-MAPPING` en el historial).
+MAPPING` en el historial). El `UNSET` quita la compactación automática a una tabla creada con una versión intermedia de
+esta rama; en las demás no hace nada.
 
 ```bash
 export COMPOSE_PROFILES=core,streaming
@@ -148,7 +155,9 @@ settings = StreamingSettings()
 spark = build_spark_session(settings, S3Settings(), "alter-bronze")
 new = {k: v for k, v in BRONZE_EVENTS.properties.items() if k not in COMPAT_PROPERTIES}
 properties = ", ".join(f"'{key}' = '{value}'" for key, value in new.items())
-spark.sql(f"ALTER TABLE delta.`{table_uri(settings, BRONZE_EVENTS)}` SET TBLPROPERTIES ({properties})")
+table = f"delta.`{table_uri(settings, BRONZE_EVENTS)}`"
+spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ({properties})")
+spark.sql(f"ALTER TABLE {table} UNSET TBLPROPERTIES IF EXISTS ('delta.autoOptimize.autoCompact')")
 EOF
 docker compose up -d streaming
 ```

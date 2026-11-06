@@ -17,9 +17,11 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   - Tabla `bronze_events` (`s3a://lakehouse/bronze/events`): cada registro de Kafka con su topic, partición, offset,
     marca de tiempo, clave, valor sin decodificar y cabeceras, particionada por `ingest_date` y `topic` y con el
     protocolo Delta (1, 2) que DuckDB lee; el driver se niega a escribir en una tabla con un protocolo mayor (lo dice
-    al primer intento, nombrando la tabla). Escrituras optimizadas, compactación automática y log de 7 días
-    (`delta.autoOptimize.*`, `delta.logRetentionDuration`), y cada lote repartido por `(ingest_date, topic)`: un
-    fichero por topic y lote en vez de uno por partición de Kafka.
+    al primer intento, nombrando la tabla). Escrituras optimizadas y log de 7 días
+    (`delta.autoOptimize.optimizeWrite`, `delta.logRetentionDuration`), y cada lote repartido por
+    `(ingest_date, topic)`: un fichero por topic y lote en vez de uno por partición de Kafka. Sin compactación
+    automática (reescribía la partición del día tras casi cada lote): compacta el `OPTIMIZE` programado del plano de
+    control de la PR 8, cada hora; hasta entonces, en local, unos 5 ficheros por lote (`make down-volumes` los borra).
   - Driver único: `streamhouse streaming run --queries bronze` ejecuta todas las queries en una sesión, cada una en su
     pool, con checkpoint en `s3a://lakehouse/_checkpoints/<query>`, latido en `/tmp/heartbeat` mientras todas
     progresan y parada limpia con SIGTERM (código 0; 1 si una query falla), también durante los reintentos del
