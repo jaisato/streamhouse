@@ -195,6 +195,10 @@ def run_streaming(
         )
     by_name = {spec.name: spec for name in names for spec in TABLES_BY_QUERY.get(name, ())}
     specs = tuple(by_name.values())
+    # A heartbeat left by the previous run (the container's /tmp outlives restarts) would pass the
+    # healthcheck while this one is still starting: only this run's first beat may write it again.
+    if ctx.settings.heartbeat_path is not None:
+        ctx.settings.heartbeat_path.unlink(missing_ok=True)
     spark = _start_up(ctx, specs, session_factory, clock)
     listener = ProgressListener(clock)
     spark.streams.addListener(listener)

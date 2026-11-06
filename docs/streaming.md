@@ -127,7 +127,9 @@ Cada 10 s el driver escribe la hora en `/tmp/heartbeat`, pero solo si **cada** q
 que un Kafka sin mensajes nuevos es sano; una query atascada o caída deja el fichero sin tocar (y el log avisa con
 `heartbeat_withheld`). El healthcheck exige que el latido tenga menos de 60 s, cada 15 s, con tres fallos seguidos para
 dar el servicio por `unhealthy` y un `start_period` de 120 s (arranque de la JVM, registro en el master y primer
-latido). `make up` espera a que `streaming` esté `healthy`.
+latido). `/tmp` es un volumen que sobrevive a los reinicios, así que el driver borra el latido anterior antes de
+arrancar: tras un reinicio el servicio no vuelve a `healthy` hasta el primer latido de la ejecución nueva. `make up`
+espera a que `streaming` esté `healthy`.
 
 ## Memoria
 

@@ -266,7 +266,9 @@ services:
     healthcheck:
       # El driver toca /tmp/heartbeat cada 10 s mientras todas las queries emiten progreso (un lote
       # vacío también cuenta); una query atascada o caída deja el latido viejo. Sano con menos de
-      # 60 s. start_period amplio: arranque de la JVM, registro en el master y primer latido.
+      # 60 s. /tmp es un volumen que sobrevive a los reinicios: el driver borra el latido anterior
+      # al arrancar, así que tras un reinicio no hay latido hasta el primero de esta ejecución.
+      # start_period amplio: arranque de la JVM, registro en el master y primer latido.
       test: ["CMD-SHELL", "test $(( $(date +%s) - $(stat -c %Y /tmp/heartbeat) )) -lt 60"]
       interval: 15s
       timeout: 5s

@@ -17,7 +17,7 @@ import typer.main
 import yaml
 
 from streamhouse.cli import app
-from streamhouse.config import S3Settings
+from streamhouse.config import S3Settings, StreamingSettings
 from streamhouse.streaming import versions
 from tests.integration import containers
 
@@ -545,6 +545,19 @@ def test_the_streaming_driver_is_healthy_only_while_every_query_progresses(
 ) -> None:
     # The driver touches /tmp/heartbeat every 10 s while every query reports progress.
     assert _heartbeat_check(tmp_path, age_s, "streaming") is healthy
+
+
+def test_the_streaming_healthcheck_reads_the_heartbeat_the_driver_clears_at_start() -> None:
+    # /tmp is a named volume: the driver unlinks its default heartbeat path before starting up, so
+    # a beat left by the previous run cannot make a restarting container look healthy.
+    test = _load("compose.yaml")["services"]["streaming"]["healthcheck"]["test"]
+    default = StreamingSettings.model_fields["heartbeat_path"].default
+
+    assert str(default) in test[1]
+    assert (
+        "STREAMHOUSE_STREAMING_HEARTBEAT_PATH"
+        not in _load("compose.yaml")["services"]["streaming"]["environment"]
+    )
 
 
 def test_the_streaming_healthcheck_gives_spark_time_to_start() -> None:

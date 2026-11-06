@@ -44,14 +44,69 @@ def test_the_build_args_default_to_the_pinned_versions() -> None:
     assert _arg_default("UV_VERSION") == versions.UV_VERSION
 
 
-def test_both_spark_stages_start_from_the_tag_of_versions_env() -> None:
+def _stages() -> dict[str, list[str]]:
+    """The instructions of each stage, by name (the last one, unnamed, is ``runtime``)."""
+    stages: dict[str, list[str]] = {}
+    current: list[str] = []
+    for line in INSTRUCTIONS:
+        if line.startswith("FROM "):
+            words = line.split()
+            current = stages.setdefault(words[3] if len(words) > 3 else "runtime", [])
+        current.append(line)
+    return stages
+
+
+STAGES = _stages()
+
+
+def test_the_spark_stages_start_from_the_tag_of_versions_env() -> None:
     froms = [line for line in INSTRUCTIONS if line.startswith("FROM ")]
 
-    assert froms[0] == "FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv"
-    assert froms[1:] == [
-        "FROM apache/spark:${SPARK_IMAGE_TAG} AS builder",
+    assert froms == [
+        "FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv",
+        "FROM apache/spark:${SPARK_IMAGE_TAG} AS python",
+        "FROM python AS jars",
+        "FROM python AS builder",
         "FROM apache/spark:${SPARK_IMAGE_TAG}",
     ]
+
+
+def test_the_jars_stage_depends_only_on_python_and_its_three_files() -> None:
+    # Any input of this stage invalidates the Ivy download (about 1.1 GB): no source, no lock file.
+    copies = [line for line in STAGES["jars"] if line.startswith("COPY ")]
+
+    assert copies == [
+        "COPY docker/versions.env docker/spark/bake-jars.sh docker/spark/noop.py /opt/streamhouse/"
+    ]
+    assert not any("src" in line or "uv.lock" in line for line in STAGES["jars"])
+
+
+def test_the_runtime_copies_the_jars_before_python_and_the_virtual_environment() -> None:
+    # Layers go from what changes least to what changes most: a code change rewrites only the venv.
+    copies = [line for line in STAGES["runtime"] if line.startswith("COPY ")]
+
+    def index(prefix: str) -> int:
+        return next(i for i, line in enumerate(copies) if line.startswith(prefix))
+
+    assert index("COPY --from=jars /opt/streamhouse/jars/") == 0
+    assert index("COPY --from=jars") < index("COPY --from=python /opt/python")
+    assert index("COPY --from=python /opt/python") < index("COPY --from=builder /app/.venv")
+
+
+def test_only_the_python_stage_runs_as_root() -> None:
+    for name, lines in STAGES.items():
+        users = [line for line in lines if line.startswith("USER ")]
+        if name == "python":
+            assert users == ["USER 0", "USER 185"]
+        elif name in ("jars", "builder"):
+            assert users == []  # they inherit USER 185 from the python stage
+
+
+def test_the_uv_cache_lives_in_a_build_mount_not_in_a_layer() -> None:
+    syncs = [line for line in STAGES["builder"] if "uv sync" in line]
+
+    assert syncs
+    assert all("--mount=type=cache,target=/tmp/uv-cache" in line for line in syncs)
 
 
 def test_the_virtual_environment_comes_from_the_lock_without_pyspark() -> None:
@@ -101,11 +156,11 @@ def test_the_runtime_has_no_package_manager_no_uv_and_no_ivy() -> None:
 
 
 def test_the_jars_are_resolved_once_at_build_time() -> None:
-    builder = DOCKERFILE.split("\nFROM ")[-2]
+    jars = " ".join(STAGES["jars"])
 
-    assert re.search(r'bake-jars\.sh "\$SPARK_PACKAGES" /opt/streamhouse/jars', builder)
-    assert ". /opt/streamhouse/versions.env" in builder
-    assert "COPY --from=builder /opt/streamhouse/jars/ /opt/spark/jars/" in RUNTIME
+    assert re.search(r'bake-jars\.sh "\$SPARK_PACKAGES" /opt/streamhouse/jars', jars)
+    assert ". /opt/streamhouse/versions.env" in jars
+    assert "COPY --from=jars /opt/streamhouse/jars/ /opt/spark/jars/" in RUNTIME
 
 
 def test_the_image_starts_through_the_entrypoint_and_carries_the_oci_labels() -> None:

@@ -437,6 +437,49 @@ def test_the_heartbeat_follows_progress_and_stops_when_a_query_stops_progressing
     assert any(log["event"] == "heartbeat_withheld" for log in logs)
 
 
+def test_a_stale_heartbeat_is_removed_before_start_up_and_rewritten_only_by_the_first_beat(
+    ctx: StreamingContext,
+) -> None:
+    # The container's /tmp is a named volume: a heartbeat from the previous run would make the
+    # healthcheck pass while the new JVM is still starting.
+    path = ctx.settings.heartbeat_path
+    assert path is not None
+    stale = "2026-11-06T09:59:50+00:00"
+    path.write_text(stale, encoding="utf-8")
+    query = FakeQuery("q")
+    spark = fake_session()
+    stop = threading.Event()
+    seen_at_start: list[bool] = []
+    contents: list[str] = []
+
+    def factory(*_args: Any, **_kwargs: Any) -> Any:
+        seen_at_start.append(path.exists())
+        return spark
+
+    def on_sleep(clock: FakeClock) -> None:
+        if path.exists():
+            contents.append(path.read_text(encoding="utf-8"))
+        listener_of(spark).onQueryProgress(progress_event(query))
+        if clock.elapsed >= 30:
+            stop.set()
+
+    code = run_streaming(
+        ctx,
+        ["q"],
+        stop,
+        session_factory=factory,
+        clock=FakeClock(on_sleep),
+        queries={"q": fake_starter(query)},
+        heartbeat_every_s=10,
+    )
+
+    assert code == 0
+    assert seen_at_start == [False]  # gone before the session (the slow part) is created
+    assert contents
+    assert stale not in contents  # every heartbeat seen afterwards was written by this run
+    assert all(datetime.fromisoformat(beat) >= T0 for beat in contents)
+
+
 def test_an_idle_event_counts_as_progress_and_a_disabled_heartbeat_writes_nothing(
     ctx: StreamingContext, tmp_path: Path
 ) -> None:
