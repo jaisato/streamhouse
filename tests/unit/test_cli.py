@@ -103,11 +103,12 @@ def test_make_schemas_runs_the_export_into_the_schemas_directory() -> None:
 # --- topics init and produce ---------------------------------------------------------------------
 
 
-def test_importing_the_cli_loads_none_of_the_producer_extras() -> None:
+def test_importing_the_cli_loads_none_of_the_optional_extras() -> None:
     # `streamhouse --help` and `config show` must work with only the core dependencies installed.
     code = (
         "import sys, streamhouse.cli\n"
-        "loaded = {'confluent_kafka', 'pyarrow', 'yaml'} & set(sys.modules)\n"
+        "loaded = {'confluent_kafka', 'pyarrow', 'yaml', 'pyspark', 'delta', 'duckdb'}"
+        " & set(sys.modules)\n"
         "assert not loaded, loaded\n"
     )
 
@@ -569,3 +570,156 @@ def test_produce_with_an_s3_manifest_and_no_s3_settings_names_the_variables(
 
 def test_a_local_manifest_does_not_need_the_s3_settings(produce_env: RunSpy) -> None:
     assert runner.invoke(app, ["produce"]).exit_code == 0
+
+
+# --- streaming run --------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def streaming_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", "token-de-prueba")
+    monkeypatch.setenv("STREAMHOUSE_KAFKA_BOOTSTRAP_SERVERS", "kafka:19092")
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "clave-de-acceso")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "clave-secreta")
+
+
+def test_help_lists_the_streaming_and_lakehouse_commands() -> None:
+    root = runner.invoke(app, ["--help"])
+    streaming = runner.invoke(app, ["streaming", "run", "--help"])
+    lakehouse = runner.invoke(app, ["lakehouse", "show", "--help"])
+
+    assert "streaming" in root.output
+    assert "lakehouse" in root.output
+    assert "--queries" in _plain(streaming.output)
+    assert "--json" in _plain(lakehouse.output)
+
+
+def test_streaming_run_passes_the_context_the_queries_and_a_stop_event_and_exits_with_its_code(
+    streaming_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from streamhouse.streaming import driver
+
+    calls: list[tuple[Any, list[str], threading.Event]] = []
+
+    def fake_run(ctx: Any, names: Sequence[str], stop: threading.Event) -> int:
+        calls.append((ctx, list(names), stop))
+        return 1
+
+    monkeypatch.setattr(driver, "run_streaming", fake_run)
+
+    result = runner.invoke(app, ["streaming", "run", "--queries", "bronze, silver,"])
+
+    assert result.exit_code == 1
+    ctx, names, stop = calls[0]
+    assert names == ["bronze", "silver"]
+    assert not stop.is_set()
+    assert ctx.kafka.bootstrap_servers == "kafka:19092"
+    assert ctx.settings.control_token.get_secret_value() == "token-de-prueba"
+    assert "token-de-prueba" not in result.output
+    assert "clave-secreta" not in result.output
+
+
+def test_streaming_run_defaults_to_bronze_and_exits_zero(
+    streaming_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from streamhouse.streaming import driver
+
+    names: list[list[str]] = []
+    monkeypatch.setattr(
+        driver, "run_streaming", lambda _ctx, queries, _stop: names.append(list(queries)) or 0
+    )
+
+    result = runner.invoke(app, ["streaming", "run"])
+
+    assert result.exit_code == 0, result.output
+    assert names == [["bronze"]]
+
+
+def test_streaming_run_names_the_missing_variables_and_exits_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in (
+        "STREAMHOUSE_STREAMING_CONTROL_TOKEN",
+        "STREAMHOUSE_S3_ACCESS_KEY",
+        "STREAMHOUSE_S3_SECRET_KEY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    from streamhouse.streaming import driver
+
+    monkeypatch.setattr(driver, "run_streaming", pytest.fail)
+
+    result = runner.invoke(app, ["streaming", "run"])
+
+    assert result.exit_code == 1
+    assert "STREAMHOUSE_STREAMING_CONTROL_TOKEN" in result.output
+    assert "STREAMHOUSE_S3_ACCESS_KEY" in result.output
+
+
+@pytest.mark.parametrize("error_type", ["StartupError", "UnknownQueryError"])
+def test_streaming_run_turns_startup_and_name_errors_into_exit_one_without_a_traceback(
+    streaming_env: None, monkeypatch: pytest.MonkeyPatch, error_type: str
+) -> None:
+    from streamhouse.streaming import driver
+
+    def fake_run(_ctx: Any, _names: Sequence[str], _stop: threading.Event) -> int:
+        raise getattr(driver, error_type)("S3 is not available after 6 attempts: boom")
+
+    monkeypatch.setattr(driver, "run_streaming", fake_run)
+
+    result = runner.invoke(app, ["streaming", "run"])
+
+    assert result.exit_code == 1
+    assert "S3 is not available after 6 attempts: boom" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_streaming_run_with_an_unknown_query_lists_the_known_ones(
+    streaming_env: None,
+) -> None:
+    result = runner.invoke(app, ["streaming", "run", "--queries", "nope"])
+
+    assert result.exit_code == 1
+    assert "unknown query nope; known queries: bronze" in result.output
+
+
+def test_streaming_run_signals_set_the_stop_event_and_the_handlers_are_restored(
+    streaming_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from streamhouse.streaming import driver
+
+    before = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
+    seen: list[bool] = []
+
+    def fake_run(_ctx: Any, _names: Sequence[str], stop: threading.Event) -> int:
+        for number in (signal.SIGTERM, signal.SIGINT):
+            stop.clear()
+            handler = signal.getsignal(number)
+            assert callable(handler)
+            handler(number, None)
+            seen.append(stop.is_set())
+        return 0
+
+    monkeypatch.setattr(driver, "run_streaming", fake_run)
+
+    result = runner.invoke(app, ["streaming", "run"])
+
+    assert result.exit_code == 0, result.output
+    assert seen == [True, True]
+    assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == before
+
+
+def test_streaming_run_restores_the_handlers_when_the_driver_fails(
+    streaming_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from streamhouse.streaming import driver
+
+    before = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
+
+    def fake_run(_ctx: Any, _names: Sequence[str], _stop: threading.Event) -> int:
+        raise driver.StartupError("Spark is not available after 6 attempts: boom")
+
+    monkeypatch.setattr(driver, "run_streaming", fake_run)
+
+    runner.invoke(app, ["streaming", "run"])
+
+    assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == before

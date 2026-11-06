@@ -104,3 +104,78 @@ def test_a_duckdb_failure_names_the_endpoint_and_no_credential(
     assert access not in str(error.value)
     assert secret not in str(error.value)
     assert error.value.__cause__ is None
+
+
+# --- read_log ------------------------------------------------------------------------------------
+
+
+def test_read_log_gives_the_version_and_the_legacy_protocol_of_a_spark_table(
+    spark: SparkSession, tmp_path: Path
+) -> None:
+    uri = str(tmp_path / "bronze")
+    ensure_table(spark, uri, BRONZE_EVENTS)
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=UTC)
+    spark.createDataFrame(
+        [("charging.events", 0, 1, now, 0, None, b"{}", None, now, now.date())],
+        schema=BRONZE_EVENTS.schema_ddl,
+    ).write.format("delta").mode("append").save(uri)
+    con = duck.connect()
+    try:
+        log = duck.read_log(con, uri)
+    finally:
+        con.close()
+
+    assert log == duck.DeltaLog(version=1, min_reader=1, min_writer=2, features=())
+
+
+def test_read_log_is_none_where_there_is_no_table(tmp_path: Path) -> None:
+    con = duck.connect()
+    try:
+        assert duck.read_log(con, str(tmp_path / "nothing")) is None
+        (tmp_path / "empty" / "_delta_log").mkdir(parents=True)
+        assert duck.read_log(con, str(tmp_path / "empty")) is None
+    finally:
+        con.close()
+
+
+def test_read_log_falls_back_to_the_checkpoint_when_the_commits_with_the_protocol_are_gone(
+    tmp_path: Path,
+) -> None:
+    log_dir = tmp_path / "t" / "_delta_log"
+    log_dir.mkdir(parents=True)
+    con = duck.connect()
+    try:
+        con.execute(
+            "COPY (SELECT {minReaderVersion: 3, minWriterVersion: 7, "
+            "readerFeatures: ['deletionVectors'], "
+            "writerFeatures: ['deletionVectors', 'appendOnly']} AS protocol) "
+            f"TO '{log_dir / '00000000000000000010.checkpoint.parquet'}' (FORMAT parquet)"
+        )
+        only_checkpoint = duck.read_log(con, str(tmp_path / "t"))  # every commit already cleaned
+        # A later commit without a protocol action: only the checkpoint knows it.
+        (log_dir / "00000000000000000011.json").write_text('{"commitInfo": {}}\n', encoding="utf-8")
+
+        log = duck.read_log(con, str(tmp_path / "t"))
+    finally:
+        con.close()
+
+    assert only_checkpoint == duck.DeltaLog(
+        version=10, min_reader=3, min_writer=7, features=("appendOnly", "deletionVectors")
+    )
+
+    assert log == duck.DeltaLog(
+        version=11, min_reader=3, min_writer=7, features=("appendOnly", "deletionVectors")
+    )
+
+
+def test_read_log_reports_no_protocol_when_the_log_has_none(tmp_path: Path) -> None:
+    log_dir = tmp_path / "t" / "_delta_log"
+    log_dir.mkdir(parents=True)
+    (log_dir / "00000000000000000000.json").write_text('{"commitInfo": {}}\n', encoding="utf-8")
+    con = duck.connect()
+    try:
+        log = duck.read_log(con, str(tmp_path / "t"))
+    finally:
+        con.close()
+
+    assert log == duck.DeltaLog(version=0, min_reader=None, min_writer=None, features=())

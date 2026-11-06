@@ -20,8 +20,10 @@ from streamhouse.config import (
     load_settings,
 )
 from streamhouse.contracts import export_schemas
+from streamhouse.lakehouse.cli import lakehouse_app
 from streamhouse.logging import configure_logging
 from streamhouse.producer.cli import produce, topics_app
+from streamhouse.streaming.cli import streaming_app
 
 app = typer.Typer(
     name="streamhouse",
@@ -39,6 +41,8 @@ contracts_app = typer.Typer(help="Work with the event contracts.", no_args_is_he
 app.add_typer(contracts_app, name="contracts")
 app.add_typer(topics_app, name="topics")
 app.command("produce")(produce)
+app.add_typer(streaming_app, name="streaming")
+app.add_typer(lakehouse_app, name="lakehouse")
 
 
 def _print_version(value: bool) -> None:

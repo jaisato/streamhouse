@@ -77,6 +77,10 @@ which an append-only table forbids.
 """
 
 
+#: The tables ``streamhouse lakehouse show`` lists; the next layers add theirs here.
+KNOWN_TABLES: tuple[TableSpec, ...] = (BRONZE_EVENTS,)
+
+
 def table_uri(settings: StreamingSettings, spec: TableSpec) -> str:
     """The ``s3a://`` location of ``spec`` in the lakehouse bucket."""
     return f"s3a://{settings.bucket}/{spec.path}"

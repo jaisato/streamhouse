@@ -686,7 +686,7 @@ def test_invalid_run_configurations_are_rejected(overrides: dict[str, object]) -
 
 def test_the_system_clock_is_aware_utc_and_sleeps_for_real(monkeypatch: pytest.MonkeyPatch) -> None:
     slept: list[float] = []
-    monkeypatch.setattr("streamhouse.producer.runner.time.sleep", slept.append)
+    monkeypatch.setattr("streamhouse.clock.time.sleep", slept.append)
     clock: Clock = SystemClock()
 
     assert clock.now().tzinfo is UTC
