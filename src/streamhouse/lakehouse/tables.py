@@ -51,7 +51,9 @@ from streamhouse.lakehouse.specs import (
 def ensure_table(spark: SparkSession, uri: str, spec: TableSpec) -> bool:
     """Create ``spec`` empty at ``uri`` if absent; return whether this call created it.
 
-    A second call is a no-op and does not add a table version.
+    A second call is a no-op and does not add a table version. It does not compare an existing
+    table with ``spec``: a table created before a property changed keeps its old properties, and
+    a drifted protocol is caught by :func:`assert_compatible`, not here.
     """
     if DeltaTable.isDeltaTable(spark, uri):
         return False

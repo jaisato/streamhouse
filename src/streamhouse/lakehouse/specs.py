@@ -63,8 +63,22 @@ class ProtocolInfo:
     features: tuple[str, ...]
 
 
+#: Bronze's own properties on top of :data:`COMPAT_PROPERTIES`. A micro-batch every few seconds
+#: would otherwise leave a small file per Kafka partition and table partition: optimized writes
+#: bin each batch into one file per partition, and auto compaction merges the small files of a
+#: partition after a commit (an ``OPTIMIZE`` in ``DESCRIBE HISTORY``). Neither is a table feature:
+#: the protocol stays (1, 2). The log keeps 7 days instead of 30; that only bounds time travel.
+BRONZE_PROPERTIES: Mapping[str, str] = MappingProxyType(
+    {
+        **COMPAT_PROPERTIES,
+        "delta.autoOptimize.optimizeWrite": "true",
+        "delta.autoOptimize.autoCompact": "true",
+        "delta.logRetentionDuration": "interval 7 days",
+    }
+)
+
 BRONZE_EVENTS = TableSpec(
-    "bronze_events", "bronze/events", BRONZE_DDL, ("ingest_date", "topic"), COMPAT_PROPERTIES
+    "bronze_events", "bronze/events", BRONZE_DDL, ("ingest_date", "topic"), BRONZE_PROPERTIES
 )
 """Raw Kafka records, partitioned by ingest date and topic.
 

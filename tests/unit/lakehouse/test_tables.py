@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 
@@ -44,7 +46,14 @@ def test_bronze_events_is_the_specified_table() -> None:
     assert BRONZE_EVENTS.path == "bronze/events"
     assert BRONZE_EVENTS.schema_ddl == BRONZE_DDL
     assert BRONZE_EVENTS.partition_by == ("ingest_date", "topic")
-    assert BRONZE_EVENTS.properties == COMPAT_PROPERTIES
+    # The compatibility four, plus fewer small files (optimized writes and auto compaction) and a
+    # transaction log kept 7 days: it only bounds time travel; the data stays 30 days.
+    assert dict(BRONZE_EVENTS.properties) == {
+        **COMPAT_PROPERTIES,
+        "delta.autoOptimize.optimizeWrite": "true",
+        "delta.autoOptimize.autoCompact": "true",
+        "delta.logRetentionDuration": "interval 7 days",
+    }
     assert BRONZE_EVENTS.z_order == ()
     # Retention deletes whole partitions, so appendOnly would forbid it.
     assert "delta.appendOnly" not in BRONZE_EVENTS.properties
@@ -84,7 +93,7 @@ def test_the_created_table_has_the_schema_and_partitions_of_the_spec(
     assert detail is not None
     assert table.schema == StructType.fromDDL(BRONZE_DDL)
     assert detail.partitionColumns == ["ingest_date", "topic"]
-    assert detail.properties == dict(COMPAT_PROPERTIES)
+    assert detail.properties == dict(BRONZE_EVENTS.properties)
     assert table.count() == 0
 
 
@@ -171,3 +180,73 @@ def test_read_protocol_tolerates_a_missing_features_column(
     monkeypatch.setattr(spark, "sql", sql_without_features)
 
     assert read_protocol(spark, uri) == ProtocolInfo(1, 2, ())
+
+
+def _bronze_rows(topic: str, offsets: range) -> list[tuple]:  # type: ignore[type-arg]
+    now = datetime(2026, 11, 6, 10, 0, tzinfo=UTC)
+    return [(topic, 0, offset, now, 0, None, b"{}", None, now, now.date()) for offset in offsets]
+
+
+def _data_files(table: Path, topic: str) -> list[Path]:
+    return sorted(table.glob(f"ingest_date=*/topic={topic}/*.parquet"))
+
+
+@pytest.fixture
+def few_files_compact(spark: SparkSession) -> Iterator[None]:
+    """Auto compaction from 3 small files on (the default waits for 50), only for one test."""
+    key = "spark.databricks.delta.autoCompact.minNumFiles"
+    saved = spark.conf.get(key, None)
+    spark.conf.set(key, "3")
+    yield
+    if saved is None:
+        spark.conf.unset(key)
+    else:
+        spark.conf.set(key, saved)
+
+
+def test_an_optimized_write_leaves_one_file_per_partition(
+    spark: SparkSession, tmp_path: Path
+) -> None:
+    uri = str(tmp_path / "bronze")
+    ensure_table(spark, uri, BRONZE_EVENTS)
+    rows = _bronze_rows("a", range(20)) + _bronze_rows("b", range(20))
+
+    # Eight tasks, each holding rows of both topics: without optimized writes, up to 8 files each.
+    df = spark.createDataFrame(rows, schema=BRONZE_EVENTS.schema_ddl).repartition(8)
+    df.write.format("delta").mode("append").save(uri)
+
+    assert len(_data_files(tmp_path / "bronze", "a")) == 1
+    assert len(_data_files(tmp_path / "bronze", "b")) == 1
+
+
+def test_auto_compaction_keeps_the_legacy_protocol_duckdb_reads(
+    spark: SparkSession, tmp_path: Path, few_files_compact: None
+) -> None:
+    uri = str(tmp_path / "bronze")
+    ensure_table(spark, uri, BRONZE_EVENTS)
+    before = read_protocol(spark, uri)
+
+    for batch in range(4):
+        spark.createDataFrame(
+            _bronze_rows("a", range(batch * 10, batch * 10 + 10)), schema=BRONZE_EVENTS.schema_ddl
+        ).write.format("delta").mode("append").save(uri)
+
+    history = spark.sql(f"DESCRIBE HISTORY delta.`{uri}`").collect()
+    compactions = [row for row in history if row.operation == "OPTIMIZE"]
+    assert compactions, [row.operation for row in history]
+    assert all(row.operationParameters.get("auto") == "true" for row in compactions)
+    assert read_protocol(spark, uri) == before == ProtocolInfo(1, 2, LEGACY_FEATURES)
+    assert assert_compatible(spark, uri) == before
+    assert spark.read.format("delta").load(uri).count() == 40
+
+
+def test_a_timestamp_ntz_column_raises_the_protocol_and_the_guard_names_the_feature(
+    spark: SparkSession, tmp_path: Path
+) -> None:
+    uri = str(tmp_path / "ntz")
+    ensure_table(spark, uri, TableSpec("ntz", "ntz", "at TIMESTAMP_NTZ", (), COMPAT_PROPERTIES))
+
+    protocol = read_protocol(spark, uri)
+    assert (protocol.min_reader, protocol.min_writer) == (3, 7)
+    with pytest.raises(ProtocolError, match="timestampNtz"):
+        assert_compatible(spark, uri)

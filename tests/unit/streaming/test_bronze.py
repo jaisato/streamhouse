@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from unittest.mock import MagicMock
 
 import pytest
 from pyspark.sql import SparkSession
@@ -10,7 +11,8 @@ from pyspark.sql.types import StructType
 
 from streamhouse.config import KafkaSettings, S3Settings, StreamingSettings
 from streamhouse.contracts.topics import TOPICS
-from streamhouse.lakehouse.tables import BRONZE_DDL
+from streamhouse.lakehouse.tables import BRONZE_DDL, BRONZE_EVENTS
+from streamhouse.streaming import bronze
 from streamhouse.streaming.bronze import bronze_stream, kafka_options, read_kafka_schema, to_bronze
 from streamhouse.streaming.context import StreamingContext
 
@@ -129,3 +131,30 @@ def test_bronze_stream_is_a_streaming_dataframe_with_the_bronze_columns(
     assert [f.name for f in stream.schema.fields] == [
         f.name for f in StructType.fromDDL(BRONZE_DDL).fields
     ]
+
+
+def test_start_bronze_groups_each_batch_by_table_partition_before_the_delta_sink(
+    ctx: StreamingContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One task per Kafka partition would write one file per table partition each; grouped by
+    # (ingest_date, topic), a batch writes one file per topic even before auto compaction.
+    stream = MagicMock(name="bronze_stream")
+    monkeypatch.setattr(bronze, "bronze_stream", lambda _spark, _ctx: stream)
+
+    query = bronze.start_bronze(MagicMock(name="spark"), ctx)
+
+    stream.repartition.assert_called_once_with("ingest_date", "topic")
+    writer = stream.repartition.return_value.writeStream
+    writer.format.assert_called_once_with("delta")
+    chain = writer.format.return_value.outputMode
+    chain.assert_called_once_with("append")
+    chain = chain.return_value.queryName
+    chain.assert_called_once_with("bronze")
+    chain = chain.return_value.option
+    chain.assert_called_once_with("checkpointLocation", ctx.checkpoint("bronze"))
+    chain = chain.return_value.trigger
+    chain.assert_called_once_with(processingTime=f"{ctx.settings.trigger_seconds} seconds")
+    chain = chain.return_value.partitionBy
+    chain.assert_called_once_with(*BRONZE_EVENTS.partition_by)
+    chain.return_value.start.assert_called_once_with(ctx.uri(BRONZE_EVENTS))
+    assert query is chain.return_value.start.return_value

@@ -70,7 +70,8 @@ def to_bronze(df: DataFrame) -> DataFrame:
     """Select the Kafka columns as the Bronze table stores them (``BRONZE_DDL``, same order).
 
     ``value`` is kept as bytes. The key and the header values are text by contract, so they are
-    decoded as UTF-8. ``ingested_at`` is the processing time of the micro-batch.
+    decoded as UTF-8. ``ingested_at`` is the processing time of the micro-batch
+    (``current_timestamp()`` is fixed per batch): a batch replayed after a restart gets a new one.
     """
     return df.select(
         "topic",
@@ -100,10 +101,13 @@ def start_bronze(spark: SparkSession, ctx: StreamingContext) -> StreamingQuery:
     """Start the Kafka to Delta query.
 
     The Delta table must exist: the caller runs ``ensure_table`` and ``assert_compatible`` first.
-    The checkpoint makes a restart resume at the next offset, so no record is read twice.
+    The checkpoint makes a restart resume at the next offset, so no record is written twice.
+    Each batch is grouped by the table partitions before the sink: a task per Kafka partition
+    would write one small file per table partition each, grouped it is one file per topic.
     """
-    return (  # pragma: no cover - starting needs a broker; the integration test runs it
+    return (
         bronze_stream(spark, ctx)
+        .repartition(*BRONZE_EVENTS.partition_by)
         .writeStream.format("delta")
         .outputMode("append")
         .queryName(QUERY_NAME)
