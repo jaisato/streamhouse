@@ -1,7 +1,8 @@
 # Tests de integración contra Kafka, SeaweedFS y Postgres reales (Testcontainers). Solo corre en
 # main, cuando cambia algo que puede afectarles (también este fichero), y a mano: en un repositorio
 # privado cada minuto de Actions se paga, así que las PR no lo ejecutan (ADR-0002). Ejecuta lo mismo
-# que `make test-integration` y construye la imagen de la aplicación (lo que `make docker-build`).
+# que `make test-integration` y construye las imágenes de la aplicación y de Spark (lo que
+# `make docker-build` y `make docker-build-spark`).
 name: Integración
 
 on:
@@ -14,6 +15,7 @@ on:
       - "uv.lock"
       - "compose*.yaml"
       - "deploy/**"
+      - "docker/**"
       - "Dockerfile"
       - ".dockerignore"
       - "config/**"
@@ -33,7 +35,7 @@ jobs:
   integration:
     name: Integración
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 40
     permissions:
       contents: read
     steps:
@@ -43,13 +45,27 @@ jobs:
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          version: "0.13.6"
+          version: "0.13.7"
           python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: uv.lock
 
       - name: Instalar dependencias (uv.lock)
         run: uv sync --locked --all-extras
+
+      # Los tests de Spark resuelven los jars (Kafka, S3A, Delta) con Ivy; la caché evita bajarlos en cada run.
+      - name: Caché de Ivy (jars de Spark)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.ivy2
+          key: ivy-${{ hashFiles('src/streamhouse/streaming/versions.py') }}
+          restore-keys: ivy-
+
+      # La misma JVM (Java 21) que la imagen de Spark; JAVA_HOME_21_X64 solo existe en el runner.
+      - name: Java 21 para Spark
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
 
       # Las mismas imágenes que compose.yaml (lo comprueba tests/unit/test_workflows.py). Descargadas de
       # antemano, los tests no esperan al pull y no queda una descarga larga entre que se elige el puerto
@@ -69,3 +85,14 @@ jobs:
         run: |
           docker build -t streamhouse-app:ci .
           docker run --rm streamhouse-app:ci --version
+
+      # Los jars de Kafka, S3A y Delta se hornean al construir (Ivy); dentro, la CLI arranca con el
+      # Python del entorno virtual y spark-submit dice la versión de la distribución.
+      - name: Imagen de Spark (construir y arrancar)
+        run: |
+          . docker/versions.env
+          docker build -f docker/spark/Dockerfile \
+            --build-arg "SPARK_IMAGE_TAG=$SPARK_IMAGE_TAG" --build-arg "UV_VERSION=$UV_VERSION" \
+            -t streamhouse-spark:ci .
+          docker run --rm streamhouse-spark:ci driver --version
+          docker run --rm --entrypoint /opt/spark/bin/spark-submit streamhouse-spark:ci --version

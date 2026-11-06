@@ -17,7 +17,8 @@ import typer.main
 import yaml
 
 from streamhouse.cli import app
-from streamhouse.config import S3Settings
+from streamhouse.config import S3Settings, StreamingSettings
+from streamhouse.streaming import versions
 from tests.integration import containers
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,6 +29,7 @@ SECRET_VARIABLES = (
     "STREAMHOUSE_S3_ACCESS_KEY",
     "STREAMHOUSE_S3_SECRET_KEY",
     "STREAMHOUSE_PRODUCER_PEPPER",
+    "STREAMHOUSE_STREAMING_CONTROL_TOKEN",
 )
 
 
@@ -327,8 +329,8 @@ def test_producer_command_uses_options_the_cli_has() -> None:
 HEARTBEAT = "/tmp/heartbeat"  # noqa: S108 - the path inside the container's tmpfs
 
 
-def _heartbeat_check(tmp_path: Path, age_s: int | None) -> bool:
-    test = _load("compose.yaml")["services"]["producer"]["healthcheck"]["test"]
+def _heartbeat_check(tmp_path: Path, age_s: int | None, service: str = "producer") -> bool:
+    test = _load("compose.yaml")["services"][service]["healthcheck"]["test"]
     assert test[0] == "CMD-SHELL"
     heartbeat = tmp_path / "heartbeat"
     if age_s is not None:
@@ -397,3 +399,195 @@ def test_the_dummy_values_that_validate_compose_cover_every_required_variable() 
 def _load_workflow(name: str) -> dict[str, Any]:
     data: dict[str, Any] = yaml.safe_load((ROOT / ".github" / "workflows" / name).read_text())
     return data
+
+
+# --- The Spark image: master, worker and the streaming driver (profile streaming) ---------------
+
+SPARK_SERVICES = ("spark-master", "spark-worker", "streaming")
+SPARK_IMAGE = "${STREAMHOUSE_SPARK_IMAGE:-streamhouse-spark}:${IMAGE_TAG:-local}"
+
+
+@pytest.mark.parametrize("name", SPARK_SERVICES)
+def test_the_spark_services_share_one_locally_built_image_in_the_streaming_profile(
+    name: str,
+) -> None:
+    service = _load("compose.yaml")["services"][name]
+
+    assert service["image"] == SPARK_IMAGE
+    assert service["build"]["context"] == "."
+    assert service["build"]["dockerfile"] == "docker/spark/Dockerfile"
+    assert service["profiles"] == ["streaming"]
+    assert service["restart"] == "unless-stopped"
+    assert service["security_opt"] == ["no-new-privileges:true"]
+
+
+def test_the_spark_build_args_are_the_ones_of_versions_env() -> None:
+    for name in SPARK_SERVICES:
+        args = _load("compose.yaml")["services"][name]["build"]["args"]
+        assert args == {
+            key: versions.versions_env()[key] for key in ("SPARK_IMAGE_TAG", "UV_VERSION")
+        }
+
+
+@pytest.mark.parametrize(
+    ("name", "limit"), [("spark-master", "768M"), ("spark-worker", "3G"), ("streaming", "2G")]
+)
+def test_the_spark_services_have_a_memory_limit(name: str, limit: str) -> None:
+    service = _load("compose.yaml")["services"][name]
+
+    assert service["deploy"]["resources"]["limits"]["memory"] == limit
+
+
+def test_the_master_and_the_worker_answer_on_their_web_ui() -> None:
+    services = _load("compose.yaml")["services"]
+
+    assert services["spark-master"]["command"] == ["master"]
+    assert services["spark-worker"]["command"] == ["worker"]
+    for name, port in (("spark-master", 8080), ("spark-worker", 8081)):
+        test = services[name]["healthcheck"]["test"]
+        assert test[0] == "CMD-SHELL"
+        assert test[1] == f"curl -fsS http://localhost:{port}/ >/dev/null"
+
+
+def test_the_master_keeps_nothing_on_disk() -> None:
+    service = _load("compose.yaml")["services"]["spark-master"]
+
+    assert service["read_only"] is True
+    assert service["tmpfs"] == ["/tmp"]  # noqa: S108
+
+
+def test_the_spark_daemons_keep_their_heap_below_the_container_limit() -> None:
+    # spark-class gives the master and the worker a 1 GB heap by default: above the master's limit.
+    services = _load("compose.yaml")["services"]
+
+    for name in ("spark-master", "spark-worker"):
+        assert services[name]["environment"]["SPARK_DAEMON_MEMORY"] == "512m"
+
+
+def test_the_worker_offers_two_cores_and_two_gigabytes_once_the_master_is_healthy() -> None:
+    service = _load("compose.yaml")["services"]["spark-worker"]
+
+    assert service["environment"]["SPARK_WORKER_CORES"] == 2
+    assert service["environment"]["SPARK_WORKER_MEMORY"] == "2g"
+    assert service["depends_on"] == {"spark-master": {"condition": "service_healthy"}}
+    # It writes the application directories, so it is not read-only: a named volume holds them.
+    assert "read_only" not in service
+    assert service["volumes"] == ["spark-work:/opt/spark/work"]
+
+
+def test_the_streaming_driver_runs_the_bronze_query_against_the_cluster() -> None:
+    service = _load("compose.yaml")["services"]["streaming"]
+    environment = service["environment"]
+
+    assert service["command"] == ["driver", "streaming", "run", "--queries", "bronze"]
+    assert environment["STREAMHOUSE_STREAMING_MASTER"] == "spark://spark-master:7077"
+    # The executors reach the driver by its service name.
+    assert environment["STREAMHOUSE_STREAMING_DRIVER_HOST"] == "streaming"
+    assert environment["STREAMHOUSE_KAFKA_BOOTSTRAP_SERVERS"] == "kafka:19092"
+    assert environment["STREAMHOUSE_S3_ENDPOINT"] == "http://objectstore:8333"
+    assert environment["STREAMHOUSE_LOG_LEVEL"] == "${STREAMHOUSE_LOG_LEVEL:-INFO}"
+    assert environment["STREAMHOUSE_STREAMING_UI"] == "${STREAMHOUSE_STREAMING_UI:-false}"
+    # The runbook's one restart with failOnDataLoss off comes from the shell or .env.
+    assert environment["STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS"] == (
+        "${STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS:-true}"
+    )
+    for secret in (
+        "STREAMHOUSE_STREAMING_CONTROL_TOKEN",
+        "STREAMHOUSE_S3_ACCESS_KEY",
+        "STREAMHOUSE_S3_SECRET_KEY",
+    ):
+        assert environment[secret].startswith(f"${{{secret}:?"), f"{secret} debe ser obligatorio"
+
+
+def test_the_streaming_command_uses_options_the_cli_has() -> None:
+    command = _load("compose.yaml")["services"]["streaming"]["command"]
+    streaming = typer.main.get_command(app).commands["streaming"]  # type: ignore[attr-defined]
+    run = streaming.commands["run"]
+    cli_options = {opt for param in run.params for opt in param.opts}
+
+    assert command[:3] == ["driver", "streaming", "run"]
+    assert [token for token in command if token.startswith("--")] == ["--queries"]
+    assert "--queries" in cli_options
+
+
+def test_the_streaming_driver_starts_after_the_topics_the_buckets_and_the_cluster() -> None:
+    service = _load("compose.yaml")["services"]["streaming"]
+
+    assert service["depends_on"] == {
+        "topics-init": {"condition": "service_completed_successfully"},
+        "objectstore-init": {"condition": "service_completed_successfully"},
+        "spark-master": {"condition": "service_healthy"},
+        "spark-worker": {"condition": "service_healthy"},
+    }
+    # query.stop() interrupts the micro-batch in flight, which the restart replays from the
+    # checkpoint; 60 s cover the stop of every query and of the session.
+    assert service["stop_grace_period"] == "60s"
+
+
+def test_the_streaming_driver_is_read_only_with_a_disk_volume_for_its_scratch_space() -> None:
+    # Not tmpfs: RocksDB state, shuffle spills and the heartbeat live there, and memory is counted.
+    service = _load("compose.yaml")["services"]["streaming"]
+
+    assert service["read_only"] is True
+    assert "tmpfs" not in service
+    assert service["volumes"] == ["streaming-tmp:/tmp"]
+    assert service["environment"]["SPARK_LOCAL_DIRS"] == "/tmp/spark"  # noqa: S108
+    assert {"streaming-tmp", "spark-work"} <= set(_load("compose.yaml")["volumes"])
+
+
+@pytest.mark.parametrize(
+    ("age_s", "healthy"),
+    [
+        pytest.param(2, True, id="recent-heartbeat"),
+        pytest.param(45, True, id="within-a-minute"),
+        pytest.param(90, False, id="stale-heartbeat"),
+        pytest.param(None, False, id="no-heartbeat"),
+    ],
+)
+def test_the_streaming_driver_is_healthy_only_while_every_query_progresses(
+    tmp_path: Path, age_s: int | None, healthy: bool
+) -> None:
+    # The driver touches /tmp/heartbeat every 10 s while every query reports progress.
+    assert _heartbeat_check(tmp_path, age_s, "streaming") is healthy
+
+
+def test_the_streaming_healthcheck_reads_the_heartbeat_the_driver_clears_at_start() -> None:
+    # /tmp is a named volume: the driver unlinks its default heartbeat path before starting up, so
+    # a beat left by the previous run cannot make a restarting container look healthy.
+    test = _load("compose.yaml")["services"]["streaming"]["healthcheck"]["test"]
+    default = StreamingSettings.model_fields["heartbeat_path"].default
+
+    assert str(default) in test[1]
+    assert (
+        "STREAMHOUSE_STREAMING_HEARTBEAT_PATH"
+        not in _load("compose.yaml")["services"]["streaming"]["environment"]
+    )
+
+
+def test_the_streaming_healthcheck_gives_spark_time_to_start() -> None:
+    check = _load("compose.yaml")["services"]["streaming"]["healthcheck"]
+
+    assert (check["interval"], check["timeout"], check["retries"]) == ("15s", "5s", 3)
+    assert check["start_period"] == "120s"
+
+
+def test_local_override_publishes_the_three_spark_uis_on_localhost() -> None:
+    services = _load("compose.override.yaml")["services"]
+
+    assert services["spark-master"]["ports"] == ["127.0.0.1:8080:8080"]
+    assert services["spark-worker"]["ports"] == ["127.0.0.1:8081:8081"]
+    assert services["streaming"]["ports"] == ["127.0.0.1:4040:4040"]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "# STREAMHOUSE_STREAMING_DRIVER_HOST=",
+        "# STREAMHOUSE_STREAMING_EXECUTOR_MEMORY=2g",
+        "# STREAMHOUSE_STREAMING_EXECUTOR_CORES=2",
+        "# STREAMHOUSE_STREAMING_CORES_MAX=2",
+        "# STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS=true",
+    ],
+)
+def test_env_example_documents_the_streaming_settings_commented_out(line: str) -> None:
+    assert re.search(rf"^{re.escape(line)}$", (ROOT / ".env.example").read_text(), re.MULTILINE)

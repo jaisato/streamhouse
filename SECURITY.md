@@ -28,6 +28,12 @@ impacto y cómo reproducirlo. La respuesta llega en un plazo de 72 horas.
 - Cada `SessionStarted` lleva `pepper_version`, la versión del pepper con que se calcularon sus seudónimos.
 - Rotar el pepper cambia todos los seudónimos: el mismo conductor pasa a ser otro en los datos nuevos y ya no se puede
   cruzar con lo emitido antes.
+- Streaming (fase 2): las claves S3 se fijan en la sesión de Spark ya creada, nunca como propiedades del builder, así
+  que no aparecen en la línea de órdenes de la JVM (un test lo comprueba en `/proc`); DuckDB recibe las suyas como
+  parámetros preparados de un secreto temporal y sus errores nunca repiten el texto de ese paso. La UI del driver va
+  apagada por defecto (y, encendida, solo en `127.0.0.1`), y el contenedor `streaming` es de solo lectura salvo `/tmp`.
+- `STREAMHOUSE_STREAMING_CONTROL_TOKEN` es el secreto del plano de control del job: sin valor por defecto (sin él el
+  driver no arranca), guardado como `SecretStr` (su representación lo enmascara) y nunca escrito en un log.
 
 Esta página se amplía en cada fase con las medidas que esa fase introduce: datos sintéticos y seudonimización con el
 simulador, y el modelo de amenazas de producción con la infraestructura de despliegue.

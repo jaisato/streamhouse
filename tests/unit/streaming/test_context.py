@@ -1,0 +1,35 @@
+"""The context composes the S3 locations every streaming query uses."""
+
+from __future__ import annotations
+
+import dataclasses
+
+import pytest
+
+from streamhouse.config import KafkaSettings, S3Settings, StreamingSettings
+from streamhouse.lakehouse.tables import BRONZE_EVENTS
+from streamhouse.streaming.context import StreamingContext
+
+
+@pytest.fixture
+def ctx(streaming_settings: StreamingSettings, s3_settings: S3Settings) -> StreamingContext:
+    return StreamingContext(
+        settings=streaming_settings.model_copy(
+            update={"bucket": "lake", "checkpoint_prefix": "cp"}
+        ),
+        kafka=KafkaSettings(bootstrap_servers="broker:9092", _env_file=None),
+        s3=s3_settings,
+    )
+
+
+def test_uri_is_the_table_location_in_the_bucket(ctx: StreamingContext) -> None:
+    assert ctx.uri(BRONZE_EVENTS) == "s3a://lake/bronze/events"
+
+
+def test_checkpoint_lives_under_the_checkpoint_prefix(ctx: StreamingContext) -> None:
+    assert ctx.checkpoint("bronze") == "s3a://lake/cp/bronze"
+
+
+def test_the_context_is_frozen(ctx: StreamingContext) -> None:
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        ctx.kafka = KafkaSettings(_env_file=None)  # type: ignore[misc]

@@ -7,12 +7,19 @@ and leave the working tree, so nothing here may read the environment or a ``.env
 
 from __future__ import annotations
 
+import os
+import secrets
+import uuid
 from collections.abc import Iterator
 
 import pytest
+from pydantic import SecretStr
+from pyspark.sql import SparkSession
 from testcontainers.community.postgres import PostgresContainer
 
-from streamhouse.config import DatabaseSettings, KafkaSettings, S3Settings
+from streamhouse.config import DatabaseSettings, KafkaSettings, S3Settings, StreamingSettings
+from streamhouse.streaming.session import build_spark_session
+from streamhouse.streaming.versions import SPARK_PACKAGES
 from tests.integration.containers import POSTGRES_IMAGE, ApacheKafkaContainer, SeaweedFSContainer
 
 DB_NAME = "streamhouse"
@@ -80,3 +87,29 @@ def db_settings(postgres_container: PostgresContainer) -> DatabaseSettings:
         password=DB_PASSWORD,
         _env_file=None,
     )
+
+
+@pytest.fixture(scope="session")
+def spark_s3(seaweedfs_container: SeaweedFSContainer) -> Iterator[SparkSession]:
+    """A Spark session wired to the SeaweedFS container; its jars come from Ivy (``~/.ivy2``)."""
+    previous_ip = os.environ.get("SPARK_LOCAL_IP")
+    # Loopback: a hostname that resolves to 127.0.1.1 (the Debian default) makes Spark warn.
+    os.environ["SPARK_LOCAL_IP"] = "127.0.0.1"
+    settings = StreamingSettings(
+        bucket=f"spark-{uuid.uuid4().hex[:8]}",
+        control_token=SecretStr(secrets.token_hex(10)),  # runtime secret, not a literal
+        master="local[2]",
+        _env_file=None,
+    )
+    session = build_spark_session(
+        settings,
+        seaweedfs_container.get_settings(),
+        "integration-tests",
+        packages=SPARK_PACKAGES,
+    )
+    yield session
+    session.stop()
+    if previous_ip is None:
+        os.environ.pop("SPARK_LOCAL_IP", None)
+    else:
+        os.environ["SPARK_LOCAL_IP"] = previous_ip

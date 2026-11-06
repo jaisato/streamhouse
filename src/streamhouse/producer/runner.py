@@ -34,13 +34,13 @@ from __future__ import annotations
 import math
 import random
 import threading
-import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Protocol
 
+from streamhouse.clock import Clock as Clock  # re-exported: they used to live here
+from streamhouse.clock import SystemClock as SystemClock
 from streamhouse.logging import get_logger
 from streamhouse.producer.faults import (
     BurstSchedule,
@@ -73,28 +73,6 @@ _CPS_PER_SITE = 4
 SinkFactory = Callable[[DeliveryCallback], EventSink]
 
 _log = get_logger(__name__)
-
-
-class Clock(Protocol):
-    """The source of time of the real-time loop; tests replace it with a fake."""
-
-    def now(self) -> datetime:
-        """Return the current instant as an aware UTC datetime."""
-
-    def sleep(self, seconds: float) -> None:
-        """Wait for ``seconds``."""
-
-
-class SystemClock:
-    """The real clock: ``datetime.now(UTC)`` and ``time.sleep``."""
-
-    def now(self) -> datetime:
-        """Return the current instant as an aware UTC datetime."""
-        return datetime.now(UTC)
-
-    def sleep(self, seconds: float) -> None:
-        """Wait for ``seconds``."""
-        time.sleep(seconds)
 
 
 @dataclass(frozen=True)

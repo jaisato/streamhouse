@@ -76,13 +76,13 @@ def test_fills_every_empty_secret_with_random_hex(project: Path) -> None:
 
     env = (project / ".env").read_text()
     secrets = re.findall(
-        r"^(POSTGRES_PASSWORD|STREAMHOUSE_\w+_(?:PASSWORD|KEY|PEPPER)|AIRFLOW_DB_PASSWORD)=(.*)$",
+        r"^(POSTGRES_PASSWORD|STREAMHOUSE_\w+_(?:PASSWORD|KEY|PEPPER|TOKEN)|AIRFLOW_DB_PASSWORD)=(.*)$",
         env,
         re.M,
     )
-    assert len(secrets) == 6
+    assert len(secrets) == 7
     assert all(re.fullmatch(r"[0-9a-f]{48}", value) for _, value in secrets)
-    assert len({value for _, value in secrets}) == 6
+    assert len({value for _, value in secrets}) == 7
 
 
 def test_keeps_optional_values_and_comments(project: Path) -> None:

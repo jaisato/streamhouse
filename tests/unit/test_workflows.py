@@ -11,6 +11,8 @@ from typing import Any
 import pytest
 import yaml
 
+from streamhouse.streaming import versions
+
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
 PINNED_ACTION = re.compile(r"uses:\s+[\w./-]+@[0-9a-f]{40}\s+#\s+v\d+(?:\.\d+)*\s*$")
@@ -77,6 +79,7 @@ def test_integration_runs_only_on_main_when_something_it_covers_changes_and_by_h
             "uv.lock",
             "compose*.yaml",
             "deploy/**",
+            "docker/**",
             "Dockerfile",
             ".dockerignore",
             "config/**",
@@ -89,7 +92,7 @@ def test_integration_has_a_single_job_that_runs_the_integration_tests() -> None:
     jobs = _load("integration.yml")["jobs"]
 
     assert list(jobs) == ["integration"]
-    assert jobs["integration"]["timeout-minutes"] == 25
+    assert jobs["integration"]["timeout-minutes"] == 40
     assert _index_of_tests(jobs["integration"]["steps"]) is not None
 
 
@@ -102,8 +105,8 @@ def _index_of_tests(steps: list[dict[str, Any]]) -> int | None:
     return runs[0] if len(runs) == 1 else None
 
 
-def test_integration_builds_the_app_image_and_runs_it_after_the_tests() -> None:
-    # The build is the only place the Dockerfile is exercised: PRs do not build images (cost).
+def test_integration_builds_both_images_and_runs_them_after_the_tests() -> None:
+    # The build is the only place the Dockerfiles are exercised: PRs do not build images (cost).
     steps = _load("integration.yml")["jobs"]["integration"]["steps"]
     tests = _index_of_tests(steps)
     lines = [
@@ -114,6 +117,13 @@ def test_integration_builds_the_app_image_and_runs_it_after_the_tests() -> None:
     assert lines == [
         "docker build -t streamhouse-app:ci .",
         "docker run --rm streamhouse-app:ci --version",
+        # The Spark image takes its build arguments from docker/versions.env, as the Makefile does.
+        ". docker/versions.env",
+        "docker build -f docker/spark/Dockerfile \\",
+        '--build-arg "SPARK_IMAGE_TAG=$SPARK_IMAGE_TAG" --build-arg "UV_VERSION=$UV_VERSION" \\',
+        "-t streamhouse-spark:ci .",
+        "docker run --rm streamhouse-spark:ci driver --version",
+        "docker run --rm --entrypoint /opt/spark/bin/spark-submit streamhouse-spark:ci --version",
     ]
 
 
@@ -151,6 +161,61 @@ def test_ci_lints_the_dockerfile_with_the_same_hadolint_as_the_makefile() -> Non
     assert in_makefile
     assert in_ci.group() == in_makefile.group()
     assert "< Dockerfile" in step["run"]
+    assert "< docker/spark/Dockerfile" in step["run"]
+
+
+def test_the_makefile_lints_both_dockerfiles() -> None:
+    target = re.search(r"^hadolint:.*\n((?:\t.*\n)+)", (ROOT / "Makefile").read_text(), re.M)
+
+    assert target
+    assert "< Dockerfile" in target.group(1)
+    assert "< docker/spark/Dockerfile" in target.group(1)
+
+
+def test_shellcheck_covers_the_scripts_of_the_spark_image_in_ci_and_in_the_makefile() -> None:
+    steps = _load("ci.yml")["jobs"]["repo-checks"]["steps"]
+    step = next(step for step in steps if step.get("name", "").startswith("Scripts"))
+    makefile = (ROOT / "Makefile").read_text()
+    in_makefile = next(line for line in makefile.splitlines() if "shellcheck -S warning" in line)
+
+    for globs in (step["run"], in_makefile):
+        assert "docker/spark/*.sh" in globs
+        assert "scripts/*.sh" in globs
+
+
+def test_the_makefile_builds_the_spark_image_with_the_versions_of_versions_env() -> None:
+    target = re.search(
+        r"^docker-build-spark:.*\n((?:\t.*\n)+)", (ROOT / "Makefile").read_text(), re.M
+    )
+
+    assert target
+    recipe = target.group(1)
+    assert ". docker/versions.env" in recipe
+    assert "-f docker/spark/Dockerfile" in recipe
+    assert '--build-arg "SPARK_IMAGE_TAG=$$SPARK_IMAGE_TAG"' in recipe
+    assert '--build-arg "UV_VERSION=$$UV_VERSION"' in recipe
+    assert "-t streamhouse-spark:local" in recipe
+
+
+@all_workflows
+def test_setup_uv_installs_the_uv_of_the_spark_image(path: Path) -> None:
+    steps = [step for job in _load(path.name)["jobs"].values() for step in job["steps"]]
+    setups = [step for step in steps if step.get("uses", "").startswith("astral-sh/setup-uv@")]
+
+    assert [step["with"]["version"] for step in setups] == [versions.UV_VERSION] * len(setups)
+
+
+def _recipe(target: str) -> str:
+    found = re.search(rf"^{target}:.*\n((?:\t.*\n)+)", (ROOT / "Makefile").read_text(), re.M)
+    assert found, target
+    return found.group(1)
+
+
+def test_streaming_logs_finds_the_driver_whatever_compose_profiles_says() -> None:
+    # Without --profile '*', `COMPOSE_PROFILES=core make streaming-logs` finds no such service.
+    assert _recipe("logs").split("logs -f")[0] == _recipe("streaming-logs").split("logs -f")[0]
+    assert "--profile '*'" in _recipe("streaming-logs")
+    assert _recipe("streaming-logs").rstrip().endswith("streaming")
 
 
 def test_ci_does_not_build_images() -> None:
@@ -158,3 +223,49 @@ def test_ci_does_not_build_images() -> None:
     text = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
 
     assert "docker build" not in text
+
+
+ACTIONS_CACHE = "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+SPARK_JOBS = [("ci.yml", "quality", 25), ("integration.yml", "integration", 40)]
+
+
+def _spark_job(workflow: str, job: str) -> dict[str, Any]:
+    return _load(workflow)["jobs"][job]  # type: ignore[no-any-return]
+
+
+@pytest.mark.parametrize(("workflow", "job", "minutes"), SPARK_JOBS)
+def test_jobs_that_run_spark_have_room_for_the_first_jar_download(
+    workflow: str, job: str, minutes: int
+) -> None:
+    assert _spark_job(workflow, job)["timeout-minutes"] == minutes
+
+
+@pytest.mark.parametrize(("workflow", "job", "minutes"), SPARK_JOBS)
+def test_jobs_that_run_spark_cache_ivy_before_the_tests(
+    workflow: str, job: str, minutes: int
+) -> None:
+    steps = _spark_job(workflow, job)["steps"]
+    cache = next(
+        i for i, step in enumerate(steps) if step.get("uses", "").startswith(ACTIONS_CACHE)
+    )
+    tests = next(i for i, step in enumerate(steps) if "pytest" in step.get("run", ""))
+
+    assert cache < tests
+    assert steps[cache]["with"] == {
+        "path": "~/.ivy2",
+        "key": "ivy-${{ hashFiles('src/streamhouse/streaming/versions.py') }}",
+        "restore-keys": "ivy-",
+    }
+
+
+@pytest.mark.parametrize(("workflow", "job", "minutes"), SPARK_JOBS)
+def test_jobs_that_run_spark_select_java_21_before_the_tests(
+    workflow: str, job: str, minutes: int
+) -> None:
+    steps = _spark_job(workflow, job)["steps"]
+    java = next(i for i, step in enumerate(steps) if "JAVA_HOME_21_X64" in step.get("run", ""))
+    tests = next(i for i, step in enumerate(steps) if "pytest" in step.get("run", ""))
+
+    assert java < tests
+    assert 'echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"' in steps[java]["run"]
+    assert 'echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"' in steps[java]["run"]
