@@ -208,7 +208,7 @@ def _start_up(
         service = "Spark" if spark is None else "S3"
         try:
             if spark is None:
-                spark = session_factory(ctx.settings, ctx.s3, APP_NAME)
+                spark = session_factory(ctx.settings, ctx.s3, APP_NAME, ui=ctx.settings.ui)
             service = "S3"
             for spec in specs:
                 uri = ctx.uri(spec)

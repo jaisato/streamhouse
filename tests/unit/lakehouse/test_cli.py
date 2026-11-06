@@ -11,7 +11,7 @@ from pyspark.sql import SparkSession
 from typer.testing import CliRunner
 
 from streamhouse.cli import app
-from streamhouse.lakehouse import duck, tables
+from streamhouse.lakehouse import duck, specs
 from streamhouse.lakehouse.tables import BRONZE_EVENTS, TableSpec, ensure_table
 
 runner = CliRunner()
@@ -39,8 +39,8 @@ def tables_on_disk(spark: SparkSession, tmp_path_factory: pytest.TempPathFactory
 @pytest.fixture
 def lakehouse(tables_on_disk: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     """The environment of the command, pointed at the local tables."""
-    monkeypatch.setattr(tables, "KNOWN_TABLES", (BRONZE_EVENTS, MISSING))
-    monkeypatch.setattr(tables, "table_uri", lambda _settings, spec: tables_on_disk[spec.name])
+    monkeypatch.setattr(specs, "KNOWN_TABLES", (BRONZE_EVENTS, MISSING))
+    monkeypatch.setattr(specs, "table_uri", lambda _settings, spec: tables_on_disk[spec.name])
     real_connect = duck.connect
     monkeypatch.setattr(duck, "connect", lambda _s3=None: real_connect(None))
     monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))

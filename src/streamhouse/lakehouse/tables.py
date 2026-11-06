@@ -1,89 +1,51 @@
-"""Delta table specifications, idempotent creation and the protocol guard.
+"""Idempotent creation of the Delta tables and the protocol guard (the Spark side).
 
-Every table keeps the legacy Delta protocol (reader 1, writer 2) so that DuckDB's ``delta``
-extension can read it: deletion vectors, column mapping, v2 checkpoints and in-commit timestamps
-all raise the protocol, so :data:`COMPAT_PROPERTIES` pins them off and :func:`assert_compatible`
-fails loudly if a table drifted.
+The specifications are in :mod:`streamhouse.lakehouse.specs` and re-exported here.
+:func:`assert_compatible` fails loudly if a table drifted from the legacy protocol DuckDB reads.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
-from types import MappingProxyType
 from typing import cast
 
 from delta.tables import DeltaTable
 from pyspark.sql import SparkSession
 from pyspark.sql.types import StructType
 
-from streamhouse.config import StreamingSettings
-
-COMPAT_PROPERTIES: Mapping[str, str] = MappingProxyType(
-    {
-        "delta.enableDeletionVectors": "false",
-        "delta.columnMapping.mode": "none",
-        "delta.checkpointPolicy": "classic",
-        "delta.enableInCommitTimestamps": "false",
-    }
+from streamhouse.lakehouse.specs import (
+    BRONZE_DDL as BRONZE_DDL,
 )
-
-# Delta 4.4 reports these two features for every plain (1, 2) table: they are implied by writer
-# version 2 (append-only and invariants), not extra capabilities. Anything else is a violation.
-LEGACY_FEATURES: tuple[str, ...] = ("appendOnly", "invariants")
-
-SUPPORTED_READER = 1
-SUPPORTED_WRITER = 2
-
-BRONZE_DDL = (
-    "topic STRING, partition INT, offset BIGINT, kafka_timestamp TIMESTAMP, "
-    "timestamp_type INT, key STRING, value BINARY, "
-    "headers ARRAY<STRUCT<key: STRING, value: STRING>>, ingested_at TIMESTAMP, ingest_date DATE"
+from streamhouse.lakehouse.specs import (
+    BRONZE_EVENTS as BRONZE_EVENTS,
 )
-
-
-class ProtocolError(ValueError):
-    """A Delta table whose protocol or properties DuckDB could not read."""
-
-
-@dataclass(frozen=True)
-class TableSpec:
-    """A lakehouse table: where it lives, its schema, partitioning and table properties."""
-
-    name: str
-    path: str
-    schema_ddl: str
-    partition_by: tuple[str, ...]
-    properties: Mapping[str, str]
-    z_order: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class ProtocolInfo:
-    """The protocol a Delta table requires of its readers and writers."""
-
-    min_reader: int
-    min_writer: int
-    features: tuple[str, ...]
-
-
-BRONZE_EVENTS = TableSpec(
-    "bronze_events", "bronze/events", BRONZE_DDL, ("ingest_date", "topic"), COMPAT_PROPERTIES
+from streamhouse.lakehouse.specs import (
+    COMPAT_PROPERTIES as COMPAT_PROPERTIES,
 )
-"""Raw Kafka records, partitioned by ingest date and topic.
-
-Bronze has no ``delta.appendOnly``: the retention job deletes whole partitions with ``DELETE``,
-which an append-only table forbids.
-"""
-
-
-#: The tables ``streamhouse lakehouse show`` lists; the next layers add theirs here.
-KNOWN_TABLES: tuple[TableSpec, ...] = (BRONZE_EVENTS,)
-
-
-def table_uri(settings: StreamingSettings, spec: TableSpec) -> str:
-    """The ``s3a://`` location of ``spec`` in the lakehouse bucket."""
-    return f"s3a://{settings.bucket}/{spec.path}"
+from streamhouse.lakehouse.specs import (
+    KNOWN_TABLES as KNOWN_TABLES,
+)
+from streamhouse.lakehouse.specs import (
+    LEGACY_FEATURES as LEGACY_FEATURES,
+)
+from streamhouse.lakehouse.specs import (
+    SUPPORTED_READER as SUPPORTED_READER,
+)
+from streamhouse.lakehouse.specs import (
+    SUPPORTED_WRITER as SUPPORTED_WRITER,
+)
+from streamhouse.lakehouse.specs import (
+    ProtocolError as ProtocolError,
+)
+from streamhouse.lakehouse.specs import (
+    ProtocolInfo,
+)
+from streamhouse.lakehouse.specs import (
+    TableSpec as TableSpec,
+)
+from streamhouse.lakehouse.specs import (
+    table_uri as table_uri,
+)
 
 
 def ensure_table(spark: SparkSession, uri: str, spec: TableSpec) -> bool:

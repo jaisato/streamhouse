@@ -1,7 +1,7 @@
 """``streamhouse lakehouse show``: what each known Delta table holds, read through DuckDB.
 
-DuckDB (and the table specifications, which import Delta) are imported inside the command so that
-importing the CLI works without the optional extras.
+DuckDB is imported inside the command so that importing the CLI works without the optional
+extras; the table specifications need neither PySpark nor Delta.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ def show(
     import duckdb
 
     from streamhouse.lakehouse import duck
-    from streamhouse.lakehouse.tables import KNOWN_TABLES, table_uri
+    from streamhouse.lakehouse.specs import KNOWN_TABLES, table_uri
 
     entries: list[dict[str, Any]] = []
     try:

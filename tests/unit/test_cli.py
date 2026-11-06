@@ -723,3 +723,18 @@ def test_streaming_run_restores_the_handlers_when_the_driver_fails(
     runner.invoke(app, ["streaming", "run"])
 
     assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == before
+
+
+def test_the_lakehouse_specs_and_show_help_import_neither_pyspark_nor_delta() -> None:
+    code = (
+        "import sys\n"
+        "import streamhouse.lakehouse.specs\n"
+        "from typer.testing import CliRunner\n"
+        "from streamhouse.cli import app\n"
+        "result = CliRunner().invoke(app, ['lakehouse', 'show', '--help'])\n"
+        "assert result.exit_code == 0, result.output\n"
+        "loaded = {'pyspark', 'delta'} & set(sys.modules)\n"
+        "assert not loaded, loaded\n"
+    )
+
+    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)

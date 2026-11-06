@@ -162,6 +162,30 @@ def test_no_query_at_all_is_refused_before_any_spark_work(ctx: StreamingContext)
 # --- start-up ------------------------------------------------------------------------------------
 
 
+def test_the_session_factory_receives_the_ui_flag_of_the_settings(ctx: StreamingContext) -> None:
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    query = FakeQuery("q")
+    query.stop()
+
+    def factory(*args: Any, **kwargs: Any) -> Any:
+        calls.append((args, kwargs))
+        return fake_session()
+
+    for ui in (False, True):
+        with_ui = StreamingContext(ctx.settings.model_copy(update={"ui": ui}), ctx.kafka, ctx.s3)
+        run_streaming(
+            with_ui,
+            ["q"],
+            threading.Event(),
+            session_factory=factory,
+            clock=FakeClock(),
+            queries={"q": fake_starter(query)},
+        )
+
+    assert [kwargs for _args, kwargs in calls] == [{"ui": False}, {"ui": True}]
+    assert calls[0][0][2] == "streamhouse-streaming"
+
+
 def test_a_session_that_never_starts_is_tried_six_times_and_the_error_names_spark(
     ctx: StreamingContext,
 ) -> None:

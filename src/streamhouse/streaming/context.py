@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from streamhouse.config import KafkaSettings, S3Settings, StreamingSettings
-from streamhouse.lakehouse.tables import TableSpec, table_uri
+from streamhouse.lakehouse.specs import TableSpec, table_uri
 
 
 @dataclass(frozen=True)

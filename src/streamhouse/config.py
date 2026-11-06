@@ -163,6 +163,7 @@ class StreamingSettings(BaseSettings):
     control_token: SecretStr
     driver_memory: str = "1500m"
     shuffle_partitions: int = 4
+    ui: bool = False
     # The container's own filesystem: the file only has to be touched, never read back elsewhere.
     heartbeat_path: Path | None = Path("/tmp/heartbeat")  # noqa: S108
 
