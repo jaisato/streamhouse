@@ -8,6 +8,12 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
+- Fase 2 (streaming), primer paso: extra `streaming` (`pyspark==4.1.4`, `delta-spark==4.4.1`, `duckdb>=1.5.6,<2`),
+  versiones de la pila en un solo sitio (`streamhouse.streaming.versions`, repetidas en `docker/versions.env` y
+  comprobadas por un test), `StreamingSettings` (`STREAMHOUSE_STREAMING_*`) y `build_spark_session`. **Variable nueva y
+  obligatoria: `STREAMHOUSE_STREAMING_CONTROL_TOKEN`** (`make env` la genera en los `.env` nuevos; uno anterior tiene que
+  añadirla a mano con `openssl rand -hex 24`). Los tests de Spark necesitan Java 17 o 21 y descargan los jars la primera vez
+  (`~/.ivy2`).
 - Simulador de la red de carga, red, tarifas y seudonimización (`streamhouse.producer`): una red reproducible de
   emplazamientos y puntos de carga (`build_network`, con la misma semilla sale la misma red), las tarifas con su IVA y
   la seudonimización de los conductores, un HMAC-SHA256 con un *pepper* secreto que se lee de

@@ -20,7 +20,7 @@ jobs:
   quality:
     name: Calidad
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
@@ -37,6 +37,20 @@ jobs:
 
       - name: Instalar dependencias (uv.lock)
         run: uv sync --locked --all-extras
+
+      # Los tests de Spark resuelven los jars (Kafka, S3A, Delta) con Ivy; la caché evita bajarlos en cada run.
+      - name: Caché de Ivy (jars de Spark)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.ivy2
+          key: ivy-${{ hashFiles('src/streamhouse/streaming/versions.py') }}
+          restore-keys: ivy-
+
+      # La misma JVM (Java 21) que la imagen de Spark; JAVA_HOME_21_X64 solo existe en el runner.
+      - name: Java 21 para Spark
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
 
       - name: Lint (ruff)
         run: uv run ruff check --output-format=github .

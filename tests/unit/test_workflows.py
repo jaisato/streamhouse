@@ -89,7 +89,7 @@ def test_integration_has_a_single_job_that_runs_the_integration_tests() -> None:
     jobs = _load("integration.yml")["jobs"]
 
     assert list(jobs) == ["integration"]
-    assert jobs["integration"]["timeout-minutes"] == 25
+    assert jobs["integration"]["timeout-minutes"] == 40
     assert _index_of_tests(jobs["integration"]["steps"]) is not None
 
 
@@ -158,3 +158,49 @@ def test_ci_does_not_build_images() -> None:
     text = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
 
     assert "docker build" not in text
+
+
+ACTIONS_CACHE = "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+SPARK_JOBS = [("ci.yml", "quality", 25), ("integration.yml", "integration", 40)]
+
+
+def _spark_job(workflow: str, job: str) -> dict[str, Any]:
+    return _load(workflow)["jobs"][job]  # type: ignore[no-any-return]
+
+
+@pytest.mark.parametrize(("workflow", "job", "minutes"), SPARK_JOBS)
+def test_jobs_that_run_spark_have_room_for_the_first_jar_download(
+    workflow: str, job: str, minutes: int
+) -> None:
+    assert _spark_job(workflow, job)["timeout-minutes"] == minutes
+
+
+@pytest.mark.parametrize(("workflow", "job", "minutes"), SPARK_JOBS)
+def test_jobs_that_run_spark_cache_ivy_before_the_tests(
+    workflow: str, job: str, minutes: int
+) -> None:
+    steps = _spark_job(workflow, job)["steps"]
+    cache = next(
+        i for i, step in enumerate(steps) if step.get("uses", "").startswith(ACTIONS_CACHE)
+    )
+    tests = next(i for i, step in enumerate(steps) if "pytest" in step.get("run", ""))
+
+    assert cache < tests
+    assert steps[cache]["with"] == {
+        "path": "~/.ivy2",
+        "key": "ivy-${{ hashFiles('src/streamhouse/streaming/versions.py') }}",
+        "restore-keys": "ivy-",
+    }
+
+
+@pytest.mark.parametrize(("workflow", "job", "minutes"), SPARK_JOBS)
+def test_jobs_that_run_spark_select_java_21_before_the_tests(
+    workflow: str, job: str, minutes: int
+) -> None:
+    steps = _spark_job(workflow, job)["steps"]
+    java = next(i for i, step in enumerate(steps) if "JAVA_HOME_21_X64" in step.get("run", ""))
+    tests = next(i for i, step in enumerate(steps) if "pytest" in step.get("run", ""))
+
+    assert java < tests
+    assert 'echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"' in steps[java]["run"]
+    assert 'echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"' in steps[java]["run"]

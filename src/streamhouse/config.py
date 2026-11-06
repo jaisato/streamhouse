@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote, urlsplit
 
@@ -138,6 +139,32 @@ class S3Settings(BaseSettings):
     def buckets(self) -> tuple[str, ...]:
         """Every bucket the platform expects to find in the store."""
         return (self.lakehouse_bucket, self.exports_bucket, self.quality_bucket)
+
+
+class StreamingSettings(BaseSettings):
+    """The Spark streaming job and its control plane (``STREAMHOUSE_STREAMING_*``).
+
+    ``control_token`` has no default, so the job refuses to start without it even though the
+    control plane that checks it arrives later. ``driver_memory`` only takes effect when the
+    session starts the JVM (see :func:`streamhouse.streaming.session.build_spark_session`).
+    """
+
+    model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_STREAMING_")
+
+    master: str = "local[2]"
+    bucket: str = "lakehouse"
+    checkpoint_prefix: str = "_checkpoints"
+    trigger_seconds: int = 5
+    max_offsets_per_trigger: int = 50_000
+    watermark: str = "1 hour"
+    bronze_retention_days: int = 30
+    quarantine_retention_days: int = 90
+    control_port: int = 8090
+    control_token: SecretStr
+    driver_memory: str = "1500m"
+    shuffle_partitions: int = 4
+    # The container's own filesystem: the file only has to be touched, never read back elsewhere.
+    heartbeat_path: Path | None = Path("/tmp/heartbeat")  # noqa: S108
 
 
 class DatabaseSettings(BaseSettings):

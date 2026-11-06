@@ -1,5 +1,6 @@
 """Per-component settings: each process only has to provide the secrets it actually uses."""
 
+import secrets
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -12,6 +13,7 @@ from streamhouse.config import (
     KafkaSettings,
     ProducerSettings,
     S3Settings,
+    StreamingSettings,
     describe_settings_error,
 )
 
@@ -371,3 +373,56 @@ def test_producer_settings_read_the_producer_id(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setenv("STREAMHOUSE_PRODUCER_PRODUCER_ID", "simulador-2")
 
     assert ProducerSettings().producer_id == "simulador-2"
+
+
+def test_streaming_settings_defaults_and_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    token = secrets.token_hex(8)
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", token)
+
+    settings = StreamingSettings()
+
+    assert settings.master == "local[2]"
+    assert settings.bucket == "lakehouse"
+    assert settings.checkpoint_prefix == "_checkpoints"
+    assert settings.trigger_seconds == 5
+    assert settings.max_offsets_per_trigger == 50_000
+    assert settings.watermark == "1 hour"
+    assert settings.bronze_retention_days == 30
+    assert settings.quarantine_retention_days == 90
+    assert settings.control_port == 8090
+    assert settings.driver_memory == "1500m"
+    assert settings.shuffle_partitions == 4
+    assert settings.heartbeat_path == Path("/tmp/heartbeat")  # noqa: S108
+    assert settings.control_token.get_secret_value() == token
+
+
+def test_streaming_settings_read_the_prefixed_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_MASTER", "local[4]")
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_TRIGGER_SECONDS", "10")
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_HEARTBEAT_PATH", "/run/heartbeat")
+
+    settings = StreamingSettings()
+
+    assert settings.master == "local[4]"
+    assert settings.trigger_seconds == 10
+    assert settings.heartbeat_path == Path("/run/heartbeat")
+
+
+def test_streaming_settings_need_the_control_token_and_name_the_variable() -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        StreamingSettings()  # type: ignore[call-arg]
+
+    assert describe_settings_error(excinfo.value, StreamingSettings) == [
+        "Falta la variable STREAMHOUSE_STREAMING_CONTROL_TOKEN"
+    ]
+
+
+def test_streaming_settings_hide_the_token_in_their_repr(monkeypatch: pytest.MonkeyPatch) -> None:
+    token = secrets.token_hex(8)
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", token)
+
+    settings = StreamingSettings()
+
+    assert token not in repr(settings)
+    assert token not in str(settings)

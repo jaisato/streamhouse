@@ -1,0 +1,91 @@
+"""The configured Spark session: Delta, S3A against the object store, and the streaming defaults."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from pyspark.sql import SparkSession
+
+from streamhouse.config import S3Settings, StreamingSettings
+
+#: Table features that DuckDB and other Delta readers cannot handle. Delta's own defaults already
+#: leave them off; the session says so explicitly so a Delta upgrade cannot switch one on silently.
+DELTA_COMPATIBILITY_DEFAULTS: Mapping[str, str] = {
+    "spark.databricks.delta.properties.defaults.enableDeletionVectors": "false",
+    "spark.databricks.delta.properties.defaults.columnMapping.mode": "none",
+    "spark.databricks.delta.properties.defaults.checkpointPolicy": "classic",
+    "spark.databricks.delta.properties.defaults.enableInCommitTimestamps": "false",
+}
+
+ROCKSDB_PROVIDER = "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider"
+
+
+def spark_conf(
+    settings: StreamingSettings,
+    s3: S3Settings,
+    *,
+    packages: Sequence[str] = (),
+    ui: bool = False,
+    warehouse: Path | None = None,
+) -> dict[str, str]:
+    """Return the Spark properties of the session.
+
+    The result carries the S3 credentials in clear: pass it to Spark and drop it, never log it.
+    """
+    tls = urlsplit(s3.endpoint).scheme == "https"
+    conf = {
+        "spark.sql.session.timeZone": "UTC",
+        "spark.sql.extensions": "io.delta.sql.DeltaSparkSessionExtension",
+        "spark.sql.catalog.spark_catalog": "org.apache.spark.sql.delta.catalog.DeltaCatalog",
+        "spark.hadoop.fs.s3a.endpoint": s3.endpoint,
+        "spark.hadoop.fs.s3a.endpoint.region": s3.region,
+        "spark.hadoop.fs.s3a.path.style.access": "true",
+        "spark.hadoop.fs.s3a.connection.ssl.enabled": str(tls).lower(),
+        "spark.hadoop.fs.s3a.aws.credentials.provider": (
+            "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider"
+        ),
+        "spark.hadoop.fs.s3a.access.key": s3.access_key.get_secret_value(),
+        "spark.hadoop.fs.s3a.secret.key": s3.secret_key.get_secret_value(),
+        "spark.sql.shuffle.partitions": str(settings.shuffle_partitions),
+        "spark.driver.memory": settings.driver_memory,
+        **DELTA_COMPATIBILITY_DEFAULTS,
+        "spark.scheduler.mode": "FAIR",
+        "spark.sql.streaming.stateStore.providerClass": ROCKSDB_PROVIDER,
+        "spark.sql.streaming.stateStore.rocksdb.changelogCheckpointing.enabled": "true",
+    }
+    if not ui:
+        conf["spark.ui.enabled"] = "false"
+        conf["spark.ui.showConsoleProgress"] = "false"
+    if packages:
+        conf["spark.jars.packages"] = ",".join(packages)
+        conf["spark.jars.ivy"] = str(Path.home() / ".ivy2")
+    if warehouse is not None:
+        conf["spark.sql.warehouse.dir"] = str(warehouse)
+    return conf
+
+
+def build_spark_session(
+    settings: StreamingSettings,
+    s3: S3Settings,
+    app_name: str,
+    *,
+    packages: Sequence[str] = (),
+    ui: bool = False,
+    warehouse: Path | None = None,
+) -> SparkSession:
+    """Create (or reuse) the session; it starts no streaming query.
+
+    ``packages`` are Maven coordinates resolved through Ivy into ``~/.ivy2`` (the first run
+    downloads them); the container image bakes the jars in and passes none. ``ui`` turns the web UI
+    and the console progress bar back on; they are off by default because the job runs headless.
+    ``spark.driver.memory`` only counts when this call starts the JVM: once a session exists in
+    the process, ``getOrCreate`` returns it and the memory it started with stays.
+    """
+    builder = SparkSession.builder.master(settings.master).appName(app_name)
+    for key, value in spark_conf(
+        settings, s3, packages=packages, ui=ui, warehouse=warehouse
+    ).items():
+        builder = builder.config(key, value)
+    return builder.getOrCreate()
