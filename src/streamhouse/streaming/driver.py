@@ -32,7 +32,13 @@ from pyspark.sql.streaming.listener import (
 from pyspark.sql.streaming.query import StreamingQuery
 
 from streamhouse.clock import Clock, SystemClock
-from streamhouse.lakehouse.tables import BRONZE_EVENTS, TableSpec, assert_compatible, ensure_table
+from streamhouse.lakehouse.tables import (
+    BRONZE_EVENTS,
+    ProtocolError,
+    TableSpec,
+    assert_compatible,
+    ensure_table,
+)
 from streamhouse.logging import get_logger
 from streamhouse.streaming.bronze import start_bronze
 from streamhouse.streaming.context import StreamingContext
@@ -54,7 +60,8 @@ STARTUP_WAITS_S: tuple[float, ...] = (5, 10, 20, 40, 60)
 STARTUP_ATTEMPTS = len(STARTUP_WAITS_S) + 1
 #: A query is stuck when it has not reported progress for this many trigger intervals.
 _STALE_TRIGGERS = 3
-#: Pause of the supervision loop: how long a ``stop`` or a failure can go unnoticed.
+#: Pause of the supervision loop and slice of the start-up waits: how long a ``stop`` or a failure
+#: can go unnoticed.
 _TICK_S = 1.0
 #: Longest piece of an exception message that reaches the log.
 _MAX_ERROR_CHARS = 500
@@ -182,9 +189,11 @@ def run_streaming(
 
     Unknown names raise :class:`UnknownQueryError` (a ``ValueError``) before any Spark work. A
     Spark or object-store outage that outlasts :data:`STARTUP_WAITS_S` raises
-    :class:`StartupError`. A query that fails ends the run with 1 after the others are stopped;
-    one that finishes on its own (a bounded trigger) just leaves the supervision, and the run ends
-    with 0 when none is left.
+    :class:`StartupError`, and so does, at once, a table that cannot be used (a ``ValueError`` such
+    as :class:`ProtocolError`: retrying would not change it). A ``stop`` during the start-up waits
+    ends the run with 0. A query that fails ends the run with 1 after the others are stopped, even
+    if a ``stop`` arrived at the same time; one that finishes on its own (a bounded trigger) just
+    leaves the supervision, and the run ends with 0 when none is left.
     """
     if not names:
         raise UnknownQueryError(f"no query requested; known queries: {', '.join(sorted(queries))}")
@@ -199,7 +208,10 @@ def run_streaming(
     # healthcheck while this one is still starting: only this run's first beat may write it again.
     if ctx.settings.heartbeat_path is not None:
         ctx.settings.heartbeat_path.unlink(missing_ok=True)
-    spark = _start_up(ctx, specs, session_factory, clock)
+    spark = _start_up(ctx, specs, session_factory, clock, stop)
+    if spark is None:
+        _log.info("stop_requested_during_startup")
+        return 0
     listener = ProgressListener(clock)
     spark.streams.addListener(listener)
     try:
@@ -213,25 +225,34 @@ def _start_up(
     specs: Sequence[TableSpec],
     session_factory: SessionFactory,
     clock: Clock,
-) -> SparkSession:
+    stop: threading.Event,
+) -> SparkSession | None:
     """Create the session and check the tables, retrying; raise :class:`StartupError` at the end.
 
     The session is created once; only the table checks are repeated once it exists. The service in
     the message is ``Spark`` for the session and ``S3`` for the tables (Delta over the object
-    store). The traceback is logged at DEBUG only.
+    store). The traceback is logged at DEBUG only. A ``ValueError`` (a :class:`ProtocolError` from
+    :func:`assert_compatible`, a bad setting) is not an outage: it raises at once, naming the
+    table. The waits are slept in slices of :data:`_TICK_S`; a ``stop`` seen between two slices
+    returns ``None``.
     """
     spark: SparkSession | None = None
     for attempt in range(1, STARTUP_ATTEMPTS + 1):
         service = "Spark" if spark is None else "S3"
+        what = "Spark cannot start"
         try:
             if spark is None:
                 spark = session_factory(ctx.settings, ctx.s3, APP_NAME, ui=ctx.settings.ui)
             service = "S3"
             for spec in specs:
+                what = f"table {spec.name} cannot be used"
                 uri = ctx.uri(spec)
                 ensure_table(spark, uri, spec)
                 assert_compatible(spark, uri)
             return spark
+        except (ProtocolError, ValueError) as error:
+            _log.debug("startup_failure_detail", service=service, exc_info=True)
+            raise StartupError(f"{what}: {_short(error)}") from None
         except Exception as error:
             _log.debug("startup_failure_detail", service=service, exc_info=True)
             if attempt == STARTUP_ATTEMPTS:
@@ -242,8 +263,19 @@ def _start_up(
             _log.warning(
                 "startup_retry", service=service, attempt=attempt, wait_s=wait, error=_short(error)
             )
-            clock.sleep(wait)
+            if _wait(clock, wait, stop):
+                return None
     raise AssertionError("unreachable")  # pragma: no cover - the loop returns or raises
+
+
+def _wait(clock: Clock, seconds: float, stop: threading.Event) -> bool:
+    """Sleep ``seconds`` in slices of :data:`_TICK_S`; return whether ``stop`` was set meanwhile."""
+    remaining = seconds
+    while remaining > 0 and not stop.is_set():
+        step = min(_TICK_S, remaining)
+        clock.sleep(step)
+        remaining -= step
+    return stop.is_set()
 
 
 def _supervise(
@@ -271,24 +303,26 @@ def _supervise(
     try:
         while not stop.is_set():
             with running.lock:
-                failed = dict(running.failures)
+                failed = bool(running.failures)
                 active = [name for name in names if name not in running.finished]
-            if failed:
-                for name, error in failed.items():
-                    _log.error("query_failed", query=name, error=error)
-                return 1
-            if not active:
-                return 0
+            if failed or not active:
+                break
             now = clock.now()
             if now >= next_beat:
                 _beat(ctx, listener, active, within, now)
                 while next_beat <= now:  # after a stall, the next beat is the next one ahead
                     next_beat += every
             clock.sleep(_TICK_S)
-        _log.info("stop_requested")
-        return 0
+        else:
+            _log.info("stop_requested")
     finally:
         _shutdown(running, listener)
+    # After the shutdown every thread has ended: a failure recorded in the tick of a stop counts.
+    with running.lock:
+        failures = dict(running.failures)
+    for name, error in failures.items():
+        _log.error("query_failed", query=name, error=error)
+    return 1 if failures else 0
 
 
 def _beat(

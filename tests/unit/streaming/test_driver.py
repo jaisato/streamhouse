@@ -22,7 +22,7 @@ from pyspark.sql import DataFrame, SparkSession
 from structlog.testing import capture_logs
 
 from streamhouse.config import KafkaSettings, S3Settings, StreamingSettings
-from streamhouse.lakehouse.tables import BRONZE_EVENTS
+from streamhouse.lakehouse.tables import BRONZE_EVENTS, ProtocolError
 from streamhouse.streaming import driver
 from streamhouse.streaming.bronze import start_bronze
 from streamhouse.streaming.context import StreamingContext
@@ -189,18 +189,19 @@ def test_the_session_factory_receives_the_ui_flag_of_the_settings(ctx: Streaming
 def test_a_session_that_never_starts_is_tried_six_times_and_the_error_names_spark(
     ctx: StreamingContext,
 ) -> None:
-    calls: list[str] = []
+    clock = FakeClock()
+    attempts_at: list[float] = []
 
     def factory(*_args: Any, **_kwargs: Any) -> SparkSession:
-        calls.append("session")
+        attempts_at.append(clock.elapsed)
         raise RuntimeError("JVM did not start\n\tat org.apache.spark.Something(Foo.java:1)")
 
-    clock = FakeClock()
     with capture_logs() as logs, pytest.raises(StartupError) as raised:
         run_streaming(ctx, ["bronze"], threading.Event(), session_factory=factory, clock=clock)
 
-    assert len(calls) == 6
-    assert clock.slept == [5, 10, 20, 40, 60]
+    # Waits of 5, 10, 20, 40 and 60 s between the six attempts, slept in slices of one second.
+    assert attempts_at == [0, 5, 15, 35, 75, 135]
+    assert set(clock.slept) == {1}
     message = str(raised.value)
     assert message.startswith("Spark is not available after 6 attempts")
     assert "JVM did not start" in message
@@ -228,7 +229,70 @@ def test_a_table_check_that_keeps_failing_names_s3_and_reuses_the_session(
         run_streaming(ctx, ["bronze"], threading.Event(), session_factory=sessions, clock=clock)
 
     sessions.assert_called_once()
-    assert clock.slept == [5, 10, 20, 40, 60]
+    assert clock.elapsed == 135
+    assert set(clock.slept) == {1}
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ProtocolError("s3a://lakehouse/bronze/events is not readable by DuckDB: deletionVectors"),
+        ValueError("s3a://lakehouse/bronze/events: unexpected schema"),
+    ],
+    ids=["protocol", "value"],
+)
+def test_a_table_that_cannot_be_used_ends_the_start_up_at_once_and_names_the_table(
+    ctx: StreamingContext, monkeypatch: pytest.MonkeyPatch, error: ValueError
+) -> None:
+    # Deterministic: retrying would only report a drifted table as an S3 outage two minutes later.
+    sessions = MagicMock(return_value=fake_session())
+    monkeypatch.setattr(driver, "ensure_table", MagicMock(return_value=False))
+    check = MagicMock(side_effect=error)
+    monkeypatch.setattr(driver, "assert_compatible", check)
+    clock = FakeClock()
+
+    with capture_logs() as logs, pytest.raises(StartupError) as raised:
+        run_streaming(ctx, ["bronze"], threading.Event(), session_factory=sessions, clock=clock)
+
+    check.assert_called_once()
+    assert clock.slept == []
+    message = str(raised.value)
+    assert message.startswith("table bronze_events cannot be used: ")
+    assert str(error) in message
+    assert "not available" not in message
+    assert [log["event"] for log in logs if log["event"] == "startup_retry"] == []
+
+
+def test_a_session_factory_value_error_is_not_retried(ctx: StreamingContext) -> None:
+    factory = MagicMock(side_effect=ValueError("master URL must start with spark:// or local"))
+    clock = FakeClock()
+
+    with capture_logs(), pytest.raises(StartupError, match=r"^Spark cannot start: master URL"):
+        run_streaming(ctx, ["bronze"], threading.Event(), session_factory=factory, clock=clock)
+
+    factory.assert_called_once()
+    assert clock.slept == []
+
+
+def test_a_stop_during_the_start_up_waits_ends_the_run_with_zero_before_the_next_attempt(
+    ctx: StreamingContext,
+) -> None:
+    # SIGTERM while S3 or Spark is still coming up: compose would SIGKILL a driver deaf to it.
+    stop = threading.Event()
+    clock = FakeClock(lambda c: stop.set() if c.elapsed >= 8 else None)  # 3 s into the 2nd wait
+    attempts_at: list[float] = []
+
+    def factory(*_args: Any, **_kwargs: Any) -> SparkSession:
+        attempts_at.append(clock.elapsed)
+        raise RuntimeError("JVM did not start")
+
+    with capture_logs() as logs:
+        code = run_streaming(ctx, ["bronze"], stop, session_factory=factory, clock=clock)
+
+    assert code == 0
+    assert attempts_at == [0, 5]  # the third attempt (at 15 s) never happens
+    assert clock.elapsed == 8  # noticed within the one-second slice
+    assert "stop_requested_during_startup" in [log["event"] for log in logs]
 
 
 def test_tables_are_ensured_and_checked_before_any_query_starts(
@@ -236,9 +300,12 @@ def test_tables_are_ensured_and_checked_before_any_query_starts(
 ) -> None:
     events: list[str] = []
     attempts: list[str] = []
+    clock = FakeClock()
+    attempts_at: list[float] = []
 
     def ensure(_spark: Any, uri: str, spec: Any) -> bool:
         attempts.append(spec.name)
+        attempts_at.append(clock.elapsed)
         if len(attempts) == 1:
             raise OSError("S3 is warming up")  # the first attempt fails, the second succeeds
         events.append(f"ensure {spec.name} {uri}")
@@ -257,13 +324,12 @@ def test_tables_are_ensured_and_checked_before_any_query_starts(
     monkeypatch.setattr(driver, "ensure_table", ensure)
     monkeypatch.setattr(driver, "assert_compatible", assert_ok)
     monkeypatch.setattr(driver, "TABLES_BY_QUERY", {"fake": (BRONZE_EVENTS, BRONZE_EVENTS)})
-    clock = FakeClock()
 
     code = run_with(ctx, ["fake"], {"fake": starter}, clock, threading.Event())
 
     uri = ctx.uri(BRONZE_EVENTS)
     assert code == 0
-    assert clock.slept[0] == 5
+    assert attempts_at == [0, 5]  # the second attempt after the 5 s wait
     assert events == [f"ensure bronze_events {uri}", f"assert {uri}", "start"]  # one table, once
 
 
@@ -373,6 +439,23 @@ def test_a_query_that_cannot_start_fails_the_run_and_stops_the_others(
             "log_level": "error",
         }
     ]
+
+
+def test_a_failure_recorded_in_the_tick_of_a_stop_still_ends_the_run_with_one(
+    ctx: StreamingContext,
+) -> None:
+    def broken(_spark: Any, _ctx: Any) -> Any:
+        raise RuntimeError("Kafka unreachable")
+
+    stop = threading.Event()
+    stop.set()  # the stop and the failure land in the same tick
+
+    with capture_logs() as logs:
+        code = run_with(ctx, ["broken"], {"broken": broken}, FakeClock(), stop)
+
+    assert code == 1
+    failed = [log for log in logs if log["event"] == "query_failed"]
+    assert [(log["query"], log["error"]) for log in failed] == [("broken", "Kafka unreachable")]
 
 
 def test_a_query_that_cannot_be_stopped_does_not_keep_the_others_running(

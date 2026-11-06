@@ -7,6 +7,7 @@ works without the ``streaming`` extra.
 
 from __future__ import annotations
 
+import logging
 import signal
 import threading
 from collections.abc import Callable
@@ -49,7 +50,8 @@ def run(
     Exit code 0 after a requested stop, 1 if a query failed, the settings are incomplete, a query
     name is unknown or Spark or the object store stayed unreachable at start-up.
     """
-    names = [name.strip() for name in queries.split(",") if name.strip()]
+    # A name given twice would start the same query twice; dict.fromkeys keeps the first order.
+    names = list(dict.fromkeys(name.strip() for name in queries.split(",") if name.strip()))
     errors: list[str] = []
     streaming = load_settings(StreamingSettings, errors)
     kafka = load_settings(KafkaSettings, errors)
@@ -63,6 +65,8 @@ def run(
     from streamhouse.streaming import driver
     from streamhouse.streaming.context import StreamingContext
 
+    # py4j logs every call through the gateway at INFO, burying the driver's own lines.
+    logging.getLogger("py4j").setLevel(logging.WARNING)
     stop = threading.Event()
     restore = _stop_on_signals(stop)
     try:

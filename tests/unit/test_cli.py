@@ -635,6 +635,42 @@ def test_streaming_run_defaults_to_bronze_and_exits_zero(
     assert names == [["bronze"]]
 
 
+def test_streaming_run_drops_repeated_query_names_keeping_the_first_order(
+    streaming_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from streamhouse.streaming import driver
+
+    names: list[list[str]] = []
+    monkeypatch.setattr(
+        driver, "run_streaming", lambda _ctx, queries, _stop: names.append(list(queries)) or 0
+    )
+
+    result = runner.invoke(app, ["streaming", "run", "--queries", "bronze,silver, bronze,silver"])
+
+    assert result.exit_code == 0, result.output
+    assert names == [["bronze", "silver"]]
+
+
+def test_streaming_run_quiets_the_py4j_logger_before_the_driver_starts(
+    streaming_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import logging
+
+    from streamhouse.streaming import driver
+
+    py4j = logging.getLogger("py4j")
+    monkeypatch.setattr(py4j, "level", logging.NOTSET)  # restored after the test
+    levels: list[int] = []
+    monkeypatch.setattr(
+        driver, "run_streaming", lambda _ctx, _names, _stop: levels.append(py4j.level) or 0
+    )
+
+    result = runner.invoke(app, ["streaming", "run"])
+
+    assert result.exit_code == 0, result.output
+    assert levels == [logging.WARNING]  # py4j logs every gateway call at INFO
+
+
 def test_streaming_run_names_the_missing_variables_and_exits_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
