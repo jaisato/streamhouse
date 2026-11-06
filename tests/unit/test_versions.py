@@ -47,6 +47,11 @@ def test_the_pyproject_pins_the_same_spark_and_delta() -> None:
     assert f'"delta-spark=={versions.DELTA_VERSION}"' in text
 
 
+def test_the_pyproject_pins_duckdb_to_the_major_whose_delta_reader_was_checked() -> None:
+    # The protocol guard targets what DuckDB 1.5's `delta` extension reads.
+    assert '"duckdb>=1.5.6,<2"' in (ROOT / "pyproject.toml").read_text()
+
+
 def test_spark_packages_carry_the_pinned_versions() -> None:
     expected = (
         f"org.apache.spark:spark-sql-kafka-0-10_2.13:{versions.SPARK_VERSION}",

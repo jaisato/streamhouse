@@ -750,20 +750,29 @@ def test_a_real_query_logs_progress_refreshes_the_heartbeat_and_stops_on_request
 def test_a_batch_that_raises_ends_the_run_with_one_and_logs_the_error(
     ctx: StreamingContext, spark: SparkSession
 ) -> None:
-    # Wall time: the failure surfaces after the first micro-batch.
+    # Wall time: the failure surfaces after the first micro-batch. The watchdog bounds the test:
+    # if the failure were never noticed, it stops the run after 60 s (and the code is then 0).
     def explode(_df: DataFrame, _batch_id: int) -> None:
         raise ValueError("bad batch")
 
-    with capture_logs() as logs:
-        code = run_streaming(
-            ctx,
-            ["bad", "ok"],
-            threading.Event(),
-            session_factory=lambda *_a, **_k: spark,
-            queries={"bad": rate_query("bad", batch=explode), "ok": rate_query("ok")},
-            heartbeat_every_s=1,
-        )
+    stop = threading.Event()
+    watchdog = threading.Timer(60, stop.set)
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        with capture_logs() as logs:
+            code = run_streaming(
+                ctx,
+                ["bad", "ok"],
+                stop,
+                session_factory=lambda *_a, **_k: spark,
+                queries={"bad": rate_query("bad", batch=explode), "ok": rate_query("ok")},
+                heartbeat_every_s=1,
+            )
+    finally:
+        watchdog.cancel()
 
+    assert not stop.is_set(), "the failure was not noticed within 60 s"
     assert code == 1
     failed = [log for log in logs if log["event"] == "query_failed"]
     assert [log["query"] for log in failed] == ["bad"]

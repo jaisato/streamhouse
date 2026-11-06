@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from pathlib import Path
 
 import pyspark
@@ -99,12 +98,16 @@ def test_the_s3_keys_are_set_at_runtime_not_in_the_spark_conf(spark: SparkSessio
 
 
 def test_the_s3_keys_do_not_reach_the_jvm_launcher(spark: SparkSession) -> None:
-    submitted = repr(spark.sparkContext.getConf().getAll()) + os.environ.get(
-        "PYSPARK_SUBMIT_ARGS", ""
-    )
+    # The JVM's own command line, as the process list shows it: the launcher replaces itself with
+    # the JVM, so the gateway's pid is the java process that received every builder property.
+    pid = spark.sparkContext._gateway.proc.pid  # type: ignore[union-attr]
+    cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode()
+    conf = repr(spark.sparkContext.getConf().getAll())
 
-    assert FAKE_ACCESS_KEY not in submitted
-    assert FAKE_SECRET_KEY not in submitted
+    assert "spark.hadoop.fs.s3a.endpoint=" in cmdline  # the builder properties are there ...
+    for text in (cmdline, conf):  # ... and the keys are not
+        assert FAKE_ACCESS_KEY not in text
+        assert FAKE_SECRET_KEY not in text
 
 
 def test_the_pure_conf_has_no_credential_keys(
