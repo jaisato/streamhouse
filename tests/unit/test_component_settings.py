@@ -385,6 +385,7 @@ def test_streaming_settings_defaults_and_prefix(monkeypatch: pytest.MonkeyPatch)
     assert settings.bucket == "lakehouse"
     assert settings.checkpoint_prefix == "_checkpoints"
     assert settings.trigger_seconds == 5
+    assert settings.jars_baked is False
     assert settings.max_offsets_per_trigger == 50_000
     assert settings.watermark == "1 hour"
     assert settings.bronze_retention_days == 30
@@ -406,11 +407,13 @@ def test_streaming_settings_read_the_prefixed_variables(monkeypatch: pytest.Monk
     monkeypatch.setenv("STREAMHOUSE_STREAMING_MASTER", "local[4]")
     monkeypatch.setenv("STREAMHOUSE_STREAMING_TRIGGER_SECONDS", "10")
     monkeypatch.setenv("STREAMHOUSE_STREAMING_HEARTBEAT_PATH", "/run/heartbeat")
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_JARS_BAKED", "true")
 
     settings = StreamingSettings()
 
     assert settings.master == "local[4]"
     assert settings.trigger_seconds == 10
+    assert settings.jars_baked is True
     assert settings.heartbeat_path == Path("/run/heartbeat")
 
 

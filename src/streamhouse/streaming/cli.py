@@ -69,8 +69,19 @@ def run(
     logging.getLogger("py4j").setLevel(logging.WARNING)
     stop = threading.Event()
     restore = _stop_on_signals(stop)
+
+    def reinstall(_spark: object) -> None:
+        # SparkContext replaces the SIGINT handler while it starts: put ours back. ``restore``
+        # still returns the handlers the process had before the command.
+        _stop_on_signals(stop)
+
     try:
-        code = driver.run_streaming(StreamingContext(streaming, kafka, s3), names, stop)
+        code = driver.run_streaming(
+            StreamingContext(streaming, kafka, s3),
+            names,
+            stop,
+            after_session=reinstall,
+        )
     except (driver.StartupError, driver.UnknownQueryError) as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(code=1) from None

@@ -51,6 +51,9 @@ def spark_conf(
         "spark.driver.memory": settings.driver_memory,
         **DELTA_COMPATIBILITY_DEFAULTS,
         "spark.scheduler.mode": "FAIR",
+        # Spark reports an idle query only every 10 s by default; the driver's health window is a
+        # few triggers, so idle events must keep pace with the trigger.
+        "spark.sql.streaming.noDataProgressEventInterval": str(settings.trigger_seconds * 1000),
         "spark.sql.streaming.stateStore.providerClass": ROCKSDB_PROVIDER,
         "spark.sql.streaming.stateStore.rocksdb.changelogCheckpointing.enabled": "true",
     }

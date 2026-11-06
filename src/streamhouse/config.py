@@ -150,6 +150,11 @@ class StreamingSettings(BaseSettings):
     ``fail_on_data_loss`` is the ``failOnDataLoss`` of the Kafka source: turn it off only for the
     one restart after Kafka retention deleted offsets the job had not read (``docs/streaming.md``).
     Counts and durations must be positive, and an empty ``driver_host`` means none.
+    ``trigger_seconds`` also sets Spark's idle progress-event interval (``spark.sql.streaming.
+    noDataProgressEventInterval``), so an idle query reports at the pace of its trigger and the
+    driver's health window of ``3 x trigger_seconds`` does not flag it. ``jars_baked`` says the
+    Kafka, S3A and Delta jars are already in the Spark distribution (the container image sets it);
+    otherwise the driver resolves them through Ivy on start.
     """
 
     model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_STREAMING_")
@@ -158,6 +163,7 @@ class StreamingSettings(BaseSettings):
     bucket: str = "lakehouse"
     checkpoint_prefix: str = "_checkpoints"
     trigger_seconds: int = Field(default=5, gt=0)
+    jars_baked: bool = False
     max_offsets_per_trigger: int = Field(default=50_000, gt=0)
     watermark: str = "1 hour"
     bronze_retention_days: int = Field(default=30, gt=0)

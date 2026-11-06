@@ -601,7 +601,7 @@ def test_streaming_run_passes_the_context_the_queries_and_a_stop_event_and_exits
 
     calls: list[tuple[Any, list[str], threading.Event]] = []
 
-    def fake_run(ctx: Any, names: Sequence[str], stop: threading.Event) -> int:
+    def fake_run(ctx: Any, names: Sequence[str], stop: threading.Event, **_kw: Any) -> int:
         calls.append((ctx, list(names), stop))
         return 1
 
@@ -626,7 +626,9 @@ def test_streaming_run_defaults_to_bronze_and_exits_zero(
 
     names: list[list[str]] = []
     monkeypatch.setattr(
-        driver, "run_streaming", lambda _ctx, queries, _stop: names.append(list(queries)) or 0
+        driver,
+        "run_streaming",
+        lambda _ctx, queries, _stop, **_kw: names.append(list(queries)) or 0,
     )
 
     result = runner.invoke(app, ["streaming", "run"])
@@ -642,7 +644,9 @@ def test_streaming_run_drops_repeated_query_names_keeping_the_first_order(
 
     names: list[list[str]] = []
     monkeypatch.setattr(
-        driver, "run_streaming", lambda _ctx, queries, _stop: names.append(list(queries)) or 0
+        driver,
+        "run_streaming",
+        lambda _ctx, queries, _stop, **_kw: names.append(list(queries)) or 0,
     )
 
     result = runner.invoke(app, ["streaming", "run", "--queries", "bronze,silver, bronze,silver"])
@@ -662,7 +666,7 @@ def test_streaming_run_quiets_the_py4j_logger_before_the_driver_starts(
     monkeypatch.setattr(py4j, "level", logging.NOTSET)  # restored after the test
     levels: list[int] = []
     monkeypatch.setattr(
-        driver, "run_streaming", lambda _ctx, _names, _stop: levels.append(py4j.level) or 0
+        driver, "run_streaming", lambda _ctx, _names, _stop, **_kw: levels.append(py4j.level) or 0
     )
 
     result = runner.invoke(app, ["streaming", "run"])
@@ -697,7 +701,7 @@ def test_streaming_run_turns_startup_and_name_errors_into_exit_one_without_a_tra
 ) -> None:
     from streamhouse.streaming import driver
 
-    def fake_run(_ctx: Any, _names: Sequence[str], _stop: threading.Event) -> int:
+    def fake_run(_ctx: Any, _names: Sequence[str], _stop: threading.Event, **_kw: Any) -> int:
         raise getattr(driver, error_type)("S3 is not available after 6 attempts: boom")
 
     monkeypatch.setattr(driver, "run_streaming", fake_run)
@@ -726,10 +730,46 @@ def test_streaming_run_signals_set_the_stop_event_and_the_handlers_are_restored(
     before = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
     seen: list[bool] = []
 
-    def fake_run(_ctx: Any, _names: Sequence[str], stop: threading.Event) -> int:
+    def fake_run(_ctx: Any, _names: Sequence[str], stop: threading.Event, **_kw: Any) -> int:
         for number in (signal.SIGTERM, signal.SIGINT):
             stop.clear()
             handler = signal.getsignal(number)
+            assert callable(handler)
+            handler(number, None)
+            seen.append(stop.is_set())
+        return 0
+
+    monkeypatch.setattr(driver, "run_streaming", fake_run)
+
+    result = runner.invoke(app, ["streaming", "run"])
+
+    assert result.exit_code == 0, result.output
+    assert seen == [True, True]
+    assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == before
+
+
+def test_streaming_run_reinstalls_the_handlers_after_spark_replaces_them(
+    streaming_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from streamhouse.streaming import driver
+
+    before = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
+    seen: list[bool] = []
+
+    def fake_run(
+        _ctx: Any,
+        _names: Sequence[str],
+        stop: threading.Event,
+        *,
+        after_session: Callable[[Any], None],
+    ) -> int:
+        # PySpark's SparkContext replaces the SIGINT handler while the session starts.
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        after_session(object())
+        for number in (signal.SIGTERM, signal.SIGINT):
+            stop.clear()
+            handler = signal.getsignal(number)
+            assert handler is not signal.default_int_handler
             assert callable(handler)
             handler(number, None)
             seen.append(stop.is_set())
@@ -751,7 +791,7 @@ def test_streaming_run_restores_the_handlers_when_the_driver_fails(
 
     before = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
 
-    def fake_run(_ctx: Any, _names: Sequence[str], _stop: threading.Event) -> int:
+    def fake_run(_ctx: Any, _names: Sequence[str], _stop: threading.Event, **_kw: Any) -> int:
         raise driver.StartupError("Spark is not available after 6 attempts: boom")
 
     monkeypatch.setattr(driver, "run_streaming", fake_run)

@@ -218,7 +218,9 @@ uno por query (`bronze`), y la columna *Pool Name* de cada etapa dice a qué que
 
 Cada 10 s el driver escribe la hora en `/tmp/heartbeat`, pero solo si **cada** query activa ha emitido progreso en los
 últimos `3 × STREAMHOUSE_STREAMING_TRIGGER_SECONDS` (15 s por defecto). Un lote vacío también cuenta como progreso, así
-que un Kafka sin mensajes nuevos es sano; una query atascada o caída deja el fichero sin tocar (y el log avisa con
+que un Kafka sin mensajes nuevos es sano: Spark emite un evento de inactividad cada
+`spark.sql.streaming.noDataProgressEventInterval` (10 s por defecto), y la sesión lo fija en `TRIGGER_SECONDS × 1000` ms
+para que siga el ritmo del trigger y la ventana de `3 ×` no dé por atascada una query ociosa con triggers de 1 a 3 s; una query atascada o caída deja el fichero sin tocar (y el log avisa con
 `heartbeat_withheld`). El healthcheck exige que el latido tenga menos de 60 s, cada 15 s, con tres fallos seguidos para
 dar el servicio por `unhealthy` y un `start_period` de 120 s (arranque de la JVM, registro en el master y primer
 latido). `/tmp` es un volumen que sobrevive a los reinicios, así que el driver borra el latido anterior antes de

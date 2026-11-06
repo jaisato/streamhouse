@@ -267,3 +267,14 @@ def test_the_driver_address_is_independent_of_the_master(
     assert all(key not in local for key in CLUSTER_KEYS)
     assert "spark.driver.host" not in cluster
     assert cluster["spark.cores.max"] == "2"
+
+
+@pytest.mark.parametrize("trigger_seconds", [1, 5])
+def test_idle_progress_events_keep_pace_with_the_trigger(
+    streaming_settings: StreamingSettings, s3_settings: S3Settings, trigger_seconds: int
+) -> None:
+    settings = streaming_settings.model_copy(update={"trigger_seconds": trigger_seconds})
+
+    conf = spark_conf(settings, s3_settings)
+
+    assert conf["spark.sql.streaming.noDataProgressEventInterval"] == str(trigger_seconds * 1000)

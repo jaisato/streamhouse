@@ -80,6 +80,7 @@ RUN mkdir /opt/spark/work
 # PYTHONPATH no va aquí: lo calcula el entrypoint con el zip de py4j que traiga la distribución.
 ENV PYSPARK_PYTHON=/app/.venv/bin/python \
     PYSPARK_DRIVER_PYTHON=/app/.venv/bin/python \
+    STREAMHOUSE_STREAMING_JARS_BAKED=true \
     PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1
 

@@ -204,6 +204,9 @@ make lakehouse-show     # filas y versión de bronze_events
   con el perfil la construye (unos 2 minutos, con red: Ivy descarga los jars); después se reutiliza, y
   `make docker-build-spark` la reconstruye tras cambiar el código o `docker/versions.env`. Ocupa unos 3,3 GB en disco;
   con las imágenes de `core` y la de la aplicación, el perfil necesita unos 6 GB de imágenes.
+- **Ejecución desde el host.** `uv run streamhouse streaming run` no usa la imagen: PySpark de pip no trae los jars de
+  Kafka, S3A y Delta, así que el driver los resuelve con Ivy la primera vez (con red, en `~/.ivy2`, la misma caché que
+  usan los tests). Dentro de la imagen `STREAMHOUSE_STREAMING_JARS_BAKED=true` lo evita.
 - **Memoria.** Límites de 768 MB (master), 3 GB (worker) y 2 GB (driver); en marcha, a 50 eventos por segundo, unos
   290 MiB, 1,4 GiB y 1 GiB. Con `core` y el `producer`, unos 3,8 GiB en total.
 - **Las UIs.** Master en `127.0.0.1:8080`, worker en `127.0.0.1:8081` y driver en `127.0.0.1:4040`. La del driver va

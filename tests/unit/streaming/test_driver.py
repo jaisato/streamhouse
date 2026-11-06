@@ -27,6 +27,7 @@ from streamhouse.streaming import driver
 from streamhouse.streaming.bronze import start_bronze
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.driver import ProgressListener, QueryStarter, StartupError, run_streaming
+from streamhouse.streaming.versions import SPARK_PACKAGES
 
 T0 = datetime(2026, 11, 6, 10, 0, tzinfo=UTC)
 
@@ -182,8 +183,62 @@ def test_the_session_factory_receives_the_ui_flag_of_the_settings(ctx: Streaming
             queries={"q": fake_starter(query)},
         )
 
-    assert [kwargs for _args, kwargs in calls] == [{"ui": False}, {"ui": True}]
+    assert [kwargs["ui"] for _args, kwargs in calls] == [False, True]
     assert calls[0][0][2] == "streamhouse-streaming"
+
+
+@pytest.mark.parametrize(("baked", "expected"), [(False, SPARK_PACKAGES), (True, ())])
+def test_the_packages_are_resolved_unless_the_image_bakes_the_jars(
+    ctx: StreamingContext, baked: bool, expected: tuple[str, ...]
+) -> None:
+    packages: list[Any] = []
+    query = FakeQuery("q")
+    query.stop()
+
+    def factory(*_args: Any, **kwargs: Any) -> Any:
+        packages.append(kwargs["packages"])
+        return fake_session()
+
+    settings = ctx.settings.model_copy(update={"jars_baked": baked})
+    run_streaming(
+        StreamingContext(settings, ctx.kafka, ctx.s3),
+        ["q"],
+        threading.Event(),
+        session_factory=factory,
+        clock=FakeClock(),
+        queries={"q": fake_starter(query)},
+    )
+
+    assert packages == [tuple(expected)]
+
+
+def test_after_session_runs_once_with_the_session_before_the_tables_are_checked(
+    ctx: StreamingContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+    session = fake_session()
+    query = FakeQuery("q")
+    query.stop()
+
+    def ensure(_spark: Any, _uri: str, _spec: Any) -> bool:
+        events.append("ensure")
+        return False
+
+    monkeypatch.setattr(driver, "ensure_table", ensure)
+    monkeypatch.setattr(driver, "assert_compatible", lambda *_args: None)
+
+    run_streaming(
+        ctx,
+        ["q"],
+        threading.Event(),
+        session_factory=lambda *_a, **_k: session,
+        clock=FakeClock(),
+        queries={"q": fake_starter(query)},
+        after_session=lambda spark: events.append("after" if spark is session else "other"),
+    )
+
+    assert events[0] == "after"
+    assert events.count("after") == 1
 
 
 def test_a_session_that_never_starts_is_tried_six_times_and_the_error_names_spark(

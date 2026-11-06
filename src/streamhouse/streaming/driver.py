@@ -8,9 +8,11 @@ or one of them fails.
 
 Health. Every ``heartbeat_every_s`` the heartbeat file is written with the current ISO time, but
 only if every active query reported a progress event within the last ``3 x trigger_seconds``. A
-micro-batch with no rows still reports progress, so an idle query is healthy; a query stuck inside
-a batch stops reporting and the file goes stale, which the container healthcheck turns into
-"unhealthy". Nothing here logs a payload, a key or a credential: counters and query names only.
+micro-batch with no rows still reports progress, and Spark is told to report an idle query every
+``trigger_seconds`` (see :func:`streamhouse.streaming.session.spark_conf`), so an idle query is
+healthy; a query stuck inside a batch stops reporting and the file goes stale, which the container
+healthcheck turns into "unhealthy". Nothing here logs a payload, a key or a credential: counters
+and query names only.
 """
 
 from __future__ import annotations
@@ -43,6 +45,7 @@ from streamhouse.logging import get_logger
 from streamhouse.streaming.bronze import start_bronze
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.session import build_spark_session
+from streamhouse.streaming.versions import SPARK_PACKAGES
 
 QueryStarter = Callable[[SparkSession, StreamingContext], StreamingQuery]
 SessionFactory = Callable[..., SparkSession]
@@ -184,6 +187,7 @@ def run_streaming(
     clock: Clock = SystemClock(),  # noqa: B008 - stateless
     queries: Mapping[str, QueryStarter] = QUERIES,
     heartbeat_every_s: float = 10,
+    after_session: Callable[[SparkSession], None] | None = None,
 ) -> int:
     """Run the queries ``names`` until ``stop`` is set; return 0 if they ended cleanly, 1 if not.
 
@@ -194,6 +198,10 @@ def run_streaming(
     ends the run with 0. A query that fails ends the run with 1 after the others are stopped, even
     if a ``stop`` arrived at the same time; one that finishes on its own (a bounded trigger) just
     leaves the supervision, and the run ends with 0 when none is left.
+
+    ``after_session`` is called once with the session, right after it is created and before the
+    tables are checked: PySpark installs its own SIGINT handler while the context starts, and the
+    caller uses this hook to put its own signal handlers back.
     """
     if not names:
         raise UnknownQueryError(f"no query requested; known queries: {', '.join(sorted(queries))}")
@@ -208,7 +216,7 @@ def run_streaming(
     # healthcheck while this one is still starting: only this run's first beat may write it again.
     if ctx.settings.heartbeat_path is not None:
         ctx.settings.heartbeat_path.unlink(missing_ok=True)
-    spark = _start_up(ctx, specs, session_factory, clock, stop)
+    spark = _start_up(ctx, specs, session_factory, clock, stop, after_session)
     if spark is None:
         _log.info("stop_requested_during_startup")
         return 0
@@ -226,6 +234,7 @@ def _start_up(
     session_factory: SessionFactory,
     clock: Clock,
     stop: threading.Event,
+    after_session: Callable[[SparkSession], None] | None = None,
 ) -> SparkSession | None:
     """Create the session and check the tables, retrying; raise :class:`StartupError` at the end.
 
@@ -242,7 +251,12 @@ def _start_up(
         what = "Spark cannot start"
         try:
             if spark is None:
-                spark = session_factory(ctx.settings, ctx.s3, APP_NAME, ui=ctx.settings.ui)
+                packages = () if ctx.settings.jars_baked else SPARK_PACKAGES
+                spark = session_factory(
+                    ctx.settings, ctx.s3, APP_NAME, packages=packages, ui=ctx.settings.ui
+                )
+                if after_session is not None:
+                    after_session(spark)
             service = "S3"
             for spec in specs:
                 what = f"table {spec.name} cannot be used"

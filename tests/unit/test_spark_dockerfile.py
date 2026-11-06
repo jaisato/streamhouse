@@ -134,6 +134,12 @@ def test_python_points_spark_at_the_virtual_environment() -> None:
     assert "PYTHONPATH" not in env
 
 
+def test_the_image_tells_the_driver_that_the_jars_are_baked() -> None:
+    env = " ".join(line for line in RUNTIME if line.startswith("ENV "))
+
+    assert "STREAMHOUSE_STREAMING_JARS_BAKED=true" in env
+
+
 def test_the_entrypoint_puts_the_pyspark_and_py4j_of_the_distribution_on_the_path() -> None:
     text = ENTRYPOINT.read_text()
 
