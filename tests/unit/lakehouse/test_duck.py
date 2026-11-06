@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import secrets
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import duckdb
 import pytest
 from pydantic import SecretStr
 from pyspark.sql import SparkSession
+from structlog.testing import capture_logs
 
 from streamhouse.config import S3Settings
 from streamhouse.lakehouse import duck
@@ -220,6 +223,8 @@ def test_read_log_reads_only_the_checkpoint_and_the_commits_after_it(
     commits_read = {name for name in read if name.endswith(".json") and name[0].isdigit()}
     assert commits_read == {f"{version:020d}.json" for version in (11, 12, 13, 14)}  # 14: probe
     assert "00000000000000000010.checkpoint.parquet" in read
+    assert "_last_checkpoint" in read
+    assert "00000000000000000000.json" not in read  # nothing before the checkpoint
 
 
 def test_read_log_falls_back_to_the_listing_when_the_last_checkpoint_is_unusable(
@@ -244,3 +249,109 @@ def test_read_log_falls_back_to_the_listing_when_the_last_checkpoint_is_unusable
             assert log == duck.DeltaLog(version=2, min_reader=1, min_writer=2, features=()), name
     finally:
         con.close()
+
+
+def test_read_log_stops_probing_after_the_cap_and_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log_dir = tmp_path / "t" / "_delta_log"
+    log_dir.mkdir(parents=True)
+    (log_dir / "_last_checkpoint").write_text('{"version": 10, "size": 3}\n', encoding="utf-8")
+    for version in range(11, 21):
+        (log_dir / f"{version:020d}.json").write_text('{"commitInfo": {}}\n', encoding="utf-8")
+    monkeypatch.setattr(duck, "MAX_PROBES", 3)
+    con = duck.connect()
+    try:
+        con.execute(
+            "COPY (SELECT {minReaderVersion: 1, minWriterVersion: 2, "
+            "readerFeatures: NULL::VARCHAR[], writerFeatures: NULL::VARCHAR[]} AS protocol) "
+            f"TO '{log_dir / '00000000000000000010.checkpoint.parquet'}' (FORMAT parquet)"
+        )
+        with capture_logs() as logs:
+            log = duck.read_log(con, str(tmp_path / "t"))
+    finally:
+        con.close()
+
+    assert log == duck.DeltaLog(version=13, min_reader=1, min_writer=2, features=())
+    assert [(entry["event"], entry["limit"]) for entry in logs] == [("delta_log_probe_capped", 3)]
+
+
+class FailingConnection:
+    """A connection whose ``execute`` answers from a table of canned results or errors."""
+
+    def __init__(self, answers: dict[str, object]) -> None:
+        self._answers = answers
+
+    def execute(self, sql: str, params: list[object] | None = None) -> Any:
+        for fragment, answer in self._answers.items():
+            if fragment in sql:
+                if isinstance(answer, Exception):
+                    raise answer
+                return SimpleNamespace(fetchall=lambda rows=answer: rows)
+        raise AssertionError(sql)
+
+
+def test_a_404_over_http_means_the_file_does_not_exist_and_other_errors_propagate() -> None:
+    not_found = FailingConnection(
+        {
+            "read_text": duckdb.HTTPException(
+                "HTTP GET error reading 's3://b/k' (HTTP 404 Not Found)"
+            )
+        }
+    )
+    forbidden = FailingConnection(
+        {
+            "read_text": duckdb.HTTPException(
+                "HTTP GET error reading 's3://b/k' (HTTP 403 Forbidden)"
+            )
+        }
+    )
+
+    assert duck._read_text(cast(Any, not_found), "s3://b/k") is None
+    with pytest.raises(duckdb.HTTPException, match="403"):
+        duck._read_text(cast(Any, forbidden), "s3://b/k")
+
+
+def test_an_unreadable_checkpoint_that_is_not_a_missing_file_propagates() -> None:
+    con = FailingConnection(
+        {
+            "read_text": [('{"version": 10}',)],
+            "read_parquet": duckdb.HTTPException("HTTP GET error (HTTP 500 Internal Server Error)"),
+        }
+    )
+
+    with pytest.raises(duckdb.HTTPException, match="500"):
+        duck.read_log(cast(Any, con), "s3://lakehouse/bronze")
+
+
+def test_read_log_takes_the_protocol_from_the_newest_commit_after_the_checkpoint(
+    tmp_path: Path,
+) -> None:
+    log_dir = tmp_path / "t" / "_delta_log"
+    log_dir.mkdir(parents=True)
+    (log_dir / "_last_checkpoint").write_text('{"version": 10}\n', encoding="utf-8")
+    upgrade = {
+        "protocol": {
+            "minReaderVersion": 3,
+            "minWriterVersion": 7,
+            "readerFeatures": ["deletionVectors"],
+            "writerFeatures": ["deletionVectors"],
+        }
+    }
+    (log_dir / "00000000000000000011.json").write_text(
+        '{"commitInfo": {}}\n\n' + json.dumps(upgrade) + "\n", encoding="utf-8"
+    )
+    con = duck.connect()
+    try:
+        con.execute(
+            "COPY (SELECT {minReaderVersion: 1, minWriterVersion: 2, "
+            "readerFeatures: NULL::VARCHAR[], writerFeatures: NULL::VARCHAR[]} AS protocol) "
+            f"TO '{log_dir / '00000000000000000010.checkpoint.parquet'}' (FORMAT parquet)"
+        )
+        log = duck.read_log(con, str(tmp_path / "t"))
+    finally:
+        con.close()
+
+    assert log == duck.DeltaLog(
+        version=11, min_reader=3, min_writer=7, features=("deletionVectors",)
+    )

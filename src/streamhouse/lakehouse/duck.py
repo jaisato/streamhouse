@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -9,6 +10,7 @@ from urllib.parse import urlsplit
 import duckdb
 
 from streamhouse.config import S3Settings
+from streamhouse.logging import get_logger
 
 _LOG_FILE = re.compile(r"/(\d{20})\.(json|checkpoint\.parquet)$")
 _PROTOCOL_JSON = (
@@ -18,6 +20,11 @@ _PROTOCOL_JSON = (
     "WHERE protocol IS NOT NULL ORDER BY filename DESC LIMIT 1"
 )
 _PROTOCOL_CHECKPOINT = "SELECT protocol FROM read_parquet(?) WHERE protocol IS NOT NULL LIMIT 1"
+
+_NOT_FOUND = re.compile(r"No files found|404|NoSuchKey|Not Found", re.IGNORECASE)
+#: Most commits read after a checkpoint (a checkpoint is written every 10, so this is never near).
+MAX_PROBES = 1_000
+_log = get_logger(__name__)
 
 SECRET_NAME = "streamhouse_s3"  # noqa: S105 - the name of the DuckDB secret, not a credential
 
@@ -110,39 +117,74 @@ def _protocol(
     return None
 
 
-def _exists(con: duckdb.DuckDBPyConnection, path: str) -> bool:
-    """Whether the exact file ``path`` exists (a listing of one name, no download)."""
-    return bool(con.execute("SELECT 1 FROM glob(?)", [path]).fetchall())
+def _read_text(con: duckdb.DuckDBPyConnection, path: str) -> str | None:
+    """The content of the exact file ``path``, or ``None`` if it does not exist.
+
+    Existence is established by reading: ``glob`` of an exact key answers "found" on S3 whether
+    or not the object exists. A 404 (S3) or a missing file (local) means "does not exist"; any
+    other error (credentials, network) propagates.
+    """
+    try:
+        rows = con.execute("SELECT content FROM read_text(?)", [path]).fetchall()
+    except duckdb.IOException as error:
+        if _NOT_FOUND.search(str(error)):
+            return None
+        raise
+    return str(rows[0][0]) if rows else None
+
+
+def _protocol_action(text: str) -> tuple[int, int, tuple[str, ...]] | None:
+    """The ``protocol`` action of a commit file, if it has one."""
+    for line in text.splitlines():
+        action = json.loads(line).get("protocol") if line.strip() else None
+        if action is not None:
+            features = {
+                *(action.get("readerFeatures") or ()),
+                *(action.get("writerFeatures") or ()),
+            }
+            return action["minReaderVersion"], action["minWriterVersion"], tuple(sorted(features))
+    return None
 
 
 def _from_checkpoint(con: duckdb.DuckDBPyConnection, log_dir: str) -> DeltaLog | None:
     """Read the log from its last checkpoint without touching the commits before it.
 
     ``_last_checkpoint`` names the version ``v`` of the newest checkpoint; its parquet holds the
-    protocol, and only the commits after ``v`` (found by probing ``v+1``, ``v+2``... by exact name,
-    a handful at most) can hold a newer protocol action and say what the last version is. This
+    protocol. Only the commits after ``v`` can hold a newer protocol action and say what the last
+    version is: they are read one by one (``v+1``, ``v+2``...) by exact name, and the probing
+    stops at the first one that does not exist and, whatever happens, after
+    :data:`MAX_PROBES` versions (the result then is the last version read, with a WARNING). This
     assumes the single-part checkpoint of ``delta.checkpointPolicy=classic`` (the table
     properties pin it): a multi-part checkpoint (``parts`` in ``_last_checkpoint``) is not matched.
     Returns ``None`` when there is no usable checkpoint (a young table, under 10 commits).
     """
-    last = f"{log_dir}/_last_checkpoint"
-    if not _exists(con, last):
+    last = _read_text(con, f"{log_dir}/_last_checkpoint")
+    if last is None:
         return None
-    rows = con.execute(
-        "SELECT version, parts FROM read_json(?, columns={version: 'BIGINT', parts: 'BIGINT'})",
-        [last],
-    ).fetchall()
-    if not rows or rows[0][1] is not None:
+    try:
+        info = json.loads(last)
+    except ValueError:  # empty or half-written: Delta replaces it, but never mind, list instead
         return None
-    version = int(rows[0][0])
+    if info.get("parts") is not None or "version" not in info:
+        return None
+    version = int(info["version"])
     checkpoint = f"{log_dir}/{version:020d}.checkpoint.parquet"
-    if not _exists(con, checkpoint):
-        return None
-    commits: list[str] = []
-    while _exists(con, f"{log_dir}/{version + 1:020d}.json"):
+    try:
+        con.execute("SELECT 1 FROM read_parquet(?) LIMIT 1", [checkpoint]).fetchall()
+    except duckdb.IOException as error:
+        if _NOT_FOUND.search(str(error)):
+            return None
+        raise
+    protocol = None
+    for _ in range(MAX_PROBES):
+        text = _read_text(con, f"{log_dir}/{version + 1:020d}.json")
+        if text is None:
+            break
         version += 1
-        commits.append(f"{log_dir}/{version:020d}.json")
-    protocol = _protocol(con, commits, checkpoint)
+        protocol = _protocol_action(text) or protocol
+    else:
+        _log.warning("delta_log_probe_capped", table=log_dir, limit=MAX_PROBES, version=version)
+    protocol = protocol or _protocol(con, [], checkpoint)
     return DeltaLog(version, *protocol) if protocol else DeltaLog(version, None, None, ())
 
 
