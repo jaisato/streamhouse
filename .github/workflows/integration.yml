@@ -1,7 +1,8 @@
 # Tests de integración contra Kafka, SeaweedFS y Postgres reales (Testcontainers). Solo corre en
 # main, cuando cambia algo que puede afectarles (también este fichero), y a mano: en un repositorio
 # privado cada minuto de Actions se paga, así que las PR no lo ejecutan (ADR-0002). Ejecuta lo mismo
-# que `make test-integration` y construye la imagen de la aplicación (lo que `make docker-build`).
+# que `make test-integration` y construye las imágenes de la aplicación y de Spark (lo que
+# `make docker-build` y `make docker-build-spark`).
 name: Integración
 
 on:
@@ -14,6 +15,7 @@ on:
       - "uv.lock"
       - "compose*.yaml"
       - "deploy/**"
+      - "docker/**"
       - "Dockerfile"
       - ".dockerignore"
       - "config/**"
@@ -83,3 +85,14 @@ jobs:
         run: |
           docker build -t streamhouse-app:ci .
           docker run --rm streamhouse-app:ci --version
+
+      # Los jars de Kafka, S3A y Delta se hornean al construir (Ivy); dentro, la CLI arranca con el
+      # Python del entorno virtual y spark-submit dice la versión de la distribución.
+      - name: Imagen de Spark (construir y arrancar)
+        run: |
+          . docker/versions.env
+          docker build -f docker/spark/Dockerfile \
+            --build-arg "SPARK_IMAGE_TAG=$SPARK_IMAGE_TAG" --build-arg "UV_VERSION=$UV_VERSION" \
+            -t streamhouse-spark:ci .
+          docker run --rm streamhouse-spark:ci driver --version
+          docker run --rm --entrypoint /opt/spark/bin/spark-submit streamhouse-spark:ci --version

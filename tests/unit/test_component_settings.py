@@ -393,6 +393,10 @@ def test_streaming_settings_defaults_and_prefix(monkeypatch: pytest.MonkeyPatch)
     assert settings.driver_memory == "1500m"
     assert settings.shuffle_partitions == 4
     assert settings.heartbeat_path == Path("/tmp/heartbeat")  # noqa: S108
+    assert settings.driver_host is None
+    assert settings.executor_memory == "2g"
+    assert settings.executor_cores == 2
+    assert settings.cores_max == 2
     assert settings.control_token.get_secret_value() == token
 
 
@@ -407,6 +411,21 @@ def test_streaming_settings_read_the_prefixed_variables(monkeypatch: pytest.Monk
     assert settings.master == "local[4]"
     assert settings.trigger_seconds == 10
     assert settings.heartbeat_path == Path("/run/heartbeat")
+
+
+def test_streaming_settings_read_the_cluster_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_DRIVER_HOST", "streaming")
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_EXECUTOR_MEMORY", "3g")
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_EXECUTOR_CORES", "1")
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CORES_MAX", "4")
+
+    settings = StreamingSettings()
+
+    assert settings.driver_host == "streaming"
+    assert settings.executor_memory == "3g"
+    assert settings.executor_cores == 1
+    assert settings.cores_max == 4
 
 
 def test_streaming_settings_need_the_control_token_and_name_the_variable() -> None:

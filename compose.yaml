@@ -12,6 +12,19 @@ name: streamhouse
 x-restart: &restart
   restart: unless-stopped
 
+# Imagen de Spark (docker/spark/Dockerfile) común a spark-master, spark-worker y streaming; el
+# entrypoint elige el papel por el primer argumento. `make docker-build-spark` la construye, y
+# `compose up` también si no existe. Los argumentos son los de docker/versions.env (lo comprueba
+# tests/unit/test_compose_files.py).
+x-spark-image: &spark-image
+  image: ${STREAMHOUSE_SPARK_IMAGE:-streamhouse-spark}:${IMAGE_TAG:-local}
+  build:
+    context: .
+    dockerfile: docker/spark/Dockerfile
+    args:
+      SPARK_IMAGE_TAG: 4.1.4-scala2.13-java21-ubuntu
+      UV_VERSION: 0.13.7
+
 services:
   kafka:
     <<: *restart
@@ -159,6 +172,107 @@ services:
       retries: 3
       start_period: 90s
 
+  # Clúster standalone de Spark de una sola máquina: un master y un worker con 2 núcleos y 2 GB para
+  # los ejecutores. La UI del master (8080) lista el worker y la aplicación del driver.
+  # SPARK_DAEMON_MEMORY: spark-class da 1 GB de heap a cada demonio, más que el límite del master.
+  spark-master:
+    <<: [*restart, *spark-image]
+    profiles: [streaming]
+    command: ["master"]
+    environment:
+      SPARK_DAEMON_MEMORY: 512m
+    read_only: true
+    tmpfs: ["/tmp"]
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/ >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  # No es de solo lectura: escribe en /opt/spark/work los directorios de cada aplicación (el volumen
+  # spark-work) y los ejecutores derraman en su /tmp. El límite cubre el heap del demonio y el de un
+  # ejecutor de 2 GB (STREAMHOUSE_STREAMING_EXECUTOR_MEMORY) con su memoria fuera del heap.
+  spark-worker:
+    <<: [*restart, *spark-image]
+    profiles: [streaming]
+    command: ["worker"]
+    environment:
+      SPARK_MASTER_URL: spark://spark-master:7077
+      SPARK_WORKER_CORES: 2
+      SPARK_WORKER_MEMORY: 2g
+      SPARK_DAEMON_MEMORY: 512m
+    volumes:
+      - spark-work:/opt/spark/work
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources:
+        limits:
+          memory: 3G
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8081/ >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  # Driver único de streaming (ADR-0005): todas las queries en una JVM, contra el clúster. Al
+  # pararse (SIGTERM) detiene cada query: el micro-lote en curso se interrumpe y, al volver a
+  # arrancar, se repite desde el checkpoint sin duplicar filas (el sink de Delta reconoce el lote).
+  # stop_grace_period le deja 60 s (medido: 5 s). Sale con 1 si una query falla y compose lo reinicia.
+  # De solo lectura, salvo /tmp: un volumen con nombre en disco, no tmpfs, porque ahí van el estado
+  # de RocksDB, los derrames (SPARK_LOCAL_DIRS) y el latido, y un tmpfs contaría contra la memoria.
+  streaming:
+    <<: [*restart, *spark-image]
+    profiles: [streaming]
+    command: ["driver", "streaming", "run", "--queries", "bronze"]
+    environment:
+      STREAMHOUSE_STREAMING_MASTER: spark://spark-master:7077
+      STREAMHOUSE_STREAMING_DRIVER_HOST: streaming
+      STREAMHOUSE_STREAMING_CONTROL_TOKEN: ${STREAMHOUSE_STREAMING_CONTROL_TOKEN:?define STREAMHOUSE_STREAMING_CONTROL_TOKEN en .env (make env)}
+      STREAMHOUSE_STREAMING_UI: ${STREAMHOUSE_STREAMING_UI:-false}
+      STREAMHOUSE_KAFKA_BOOTSTRAP_SERVERS: kafka:19092
+      STREAMHOUSE_S3_ENDPOINT: http://objectstore:8333
+      STREAMHOUSE_S3_ACCESS_KEY: ${STREAMHOUSE_S3_ACCESS_KEY:?define STREAMHOUSE_S3_ACCESS_KEY en .env (make env)}
+      STREAMHOUSE_S3_SECRET_KEY: ${STREAMHOUSE_S3_SECRET_KEY:?define STREAMHOUSE_S3_SECRET_KEY en .env (make env)}
+      STREAMHOUSE_LOG_LEVEL: ${STREAMHOUSE_LOG_LEVEL:-INFO}
+      SPARK_LOCAL_DIRS: /tmp/spark
+    volumes:
+      - streaming-tmp:/tmp
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    depends_on:
+      topics-init:
+        condition: service_completed_successfully
+      objectstore-init:
+        condition: service_completed_successfully
+      spark-master:
+        condition: service_healthy
+      spark-worker:
+        condition: service_healthy
+    stop_grace_period: 60s
+    healthcheck:
+      # El driver toca /tmp/heartbeat cada 10 s mientras todas las queries emiten progreso (un lote
+      # vacío también cuenta); una query atascada o caída deja el latido viejo. Sano con menos de
+      # 60 s. start_period amplio: arranque de la JVM, registro en el master y primer latido.
+      test: ["CMD-SHELL", "test $(( $(date +%s) - $(stat -c %Y /tmp/heartbeat) )) -lt 60"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+
   postgres:
     <<: *restart
     image: postgres:17-alpine
@@ -201,3 +315,5 @@ volumes:
   kafka-data:
   objectstore-data:
   postgres-data:
+  spark-work:
+  streaming-tmp:

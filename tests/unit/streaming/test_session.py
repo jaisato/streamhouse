@@ -213,3 +213,54 @@ def test_the_settings_never_show_the_secrets(
     shown = [repr(streaming_settings), repr(s3_settings), caplog.text]
     for secret in (FAKE_ACCESS_KEY, FAKE_SECRET_KEY, FAKE_TOKEN):
         assert all(secret not in text for text in shown)
+
+
+# --- Cluster mode: the driver in its own container, the executors on a standalone worker -------
+
+CLUSTER_KEYS = ("spark.executor.memory", "spark.executor.cores", "spark.cores.max")
+
+
+def test_a_local_master_gets_neither_executor_sizes_nor_a_driver_address(
+    s3_settings: S3Settings, streaming_settings: StreamingSettings
+) -> None:
+    conf = spark_conf(streaming_settings, s3_settings)
+
+    for key in (*CLUSTER_KEYS, "spark.driver.host", "spark.driver.bindAddress"):
+        assert key not in conf
+
+
+def test_a_standalone_master_sizes_the_executors_and_advertises_the_driver_host(
+    s3_settings: S3Settings, streaming_settings: StreamingSettings
+) -> None:
+    settings = streaming_settings.model_copy(
+        update={
+            "master": "spark://spark-master:7077",
+            "driver_host": "streaming",
+            "executor_memory": "3g",
+            "executor_cores": 1,
+            "cores_max": 4,
+        }
+    )
+
+    conf = spark_conf(settings, s3_settings)
+
+    assert conf["spark.executor.memory"] == "3g"
+    assert conf["spark.executor.cores"] == "1"
+    assert conf["spark.cores.max"] == "4"
+    # The executors connect back to the driver by its compose name; it listens on every interface.
+    assert conf["spark.driver.host"] == "streaming"
+    assert conf["spark.driver.bindAddress"] == "0.0.0.0"  # noqa: S104
+
+
+def test_the_driver_address_is_independent_of_the_master(
+    s3_settings: S3Settings, streaming_settings: StreamingSettings
+) -> None:
+    local = spark_conf(streaming_settings.model_copy(update={"driver_host": "h"}), s3_settings)
+    cluster = spark_conf(
+        streaming_settings.model_copy(update={"master": "spark://m:7077"}), s3_settings
+    )
+
+    assert local["spark.driver.host"] == "h"
+    assert all(key not in local for key in CLUSTER_KEYS)
+    assert "spark.driver.host" not in cluster
+    assert cluster["spark.cores.max"] == "2"

@@ -13,6 +13,16 @@ services:
     # Edita config/faults.yaml y reinicia el servicio (`docker compose restart producer`).
     volumes:
       - ./config/faults.yaml:/app/config/faults.yaml:ro
+  # UIs de Spark: master (8080), worker (8081) y driver (4040, solo con STREAMHOUSE_STREAMING_UI=true).
+  spark-master:
+    ports:
+      - "127.0.0.1:8080:8080"
+  spark-worker:
+    ports:
+      - "127.0.0.1:8081:8081"
+  streaming:
+    ports:
+      - "127.0.0.1:4040:4040"
   kafka-ui:
     ports:
       - "127.0.0.1:8089:8080"

@@ -77,6 +77,7 @@ def test_integration_runs_only_on_main_when_something_it_covers_changes_and_by_h
             "uv.lock",
             "compose*.yaml",
             "deploy/**",
+            "docker/**",
             "Dockerfile",
             ".dockerignore",
             "config/**",
@@ -102,8 +103,8 @@ def _index_of_tests(steps: list[dict[str, Any]]) -> int | None:
     return runs[0] if len(runs) == 1 else None
 
 
-def test_integration_builds_the_app_image_and_runs_it_after_the_tests() -> None:
-    # The build is the only place the Dockerfile is exercised: PRs do not build images (cost).
+def test_integration_builds_both_images_and_runs_them_after_the_tests() -> None:
+    # The build is the only place the Dockerfiles are exercised: PRs do not build images (cost).
     steps = _load("integration.yml")["jobs"]["integration"]["steps"]
     tests = _index_of_tests(steps)
     lines = [
@@ -114,6 +115,13 @@ def test_integration_builds_the_app_image_and_runs_it_after_the_tests() -> None:
     assert lines == [
         "docker build -t streamhouse-app:ci .",
         "docker run --rm streamhouse-app:ci --version",
+        # The Spark image takes its build arguments from docker/versions.env, as the Makefile does.
+        ". docker/versions.env",
+        "docker build -f docker/spark/Dockerfile \\",
+        '--build-arg "SPARK_IMAGE_TAG=$SPARK_IMAGE_TAG" --build-arg "UV_VERSION=$UV_VERSION" \\',
+        "-t streamhouse-spark:ci .",
+        "docker run --rm streamhouse-spark:ci driver --version",
+        "docker run --rm --entrypoint /opt/spark/bin/spark-submit streamhouse-spark:ci --version",
     ]
 
 
@@ -151,6 +159,40 @@ def test_ci_lints_the_dockerfile_with_the_same_hadolint_as_the_makefile() -> Non
     assert in_makefile
     assert in_ci.group() == in_makefile.group()
     assert "< Dockerfile" in step["run"]
+    assert "< docker/spark/Dockerfile" in step["run"]
+
+
+def test_the_makefile_lints_both_dockerfiles() -> None:
+    target = re.search(r"^hadolint:.*\n((?:\t.*\n)+)", (ROOT / "Makefile").read_text(), re.M)
+
+    assert target
+    assert "< Dockerfile" in target.group(1)
+    assert "< docker/spark/Dockerfile" in target.group(1)
+
+
+def test_shellcheck_covers_the_scripts_of_the_spark_image_in_ci_and_in_the_makefile() -> None:
+    steps = _load("ci.yml")["jobs"]["repo-checks"]["steps"]
+    step = next(step for step in steps if step.get("name", "").startswith("Scripts"))
+    makefile = (ROOT / "Makefile").read_text()
+    in_makefile = next(line for line in makefile.splitlines() if "shellcheck -S warning" in line)
+
+    for globs in (step["run"], in_makefile):
+        assert "docker/spark/*.sh" in globs
+        assert "scripts/*.sh" in globs
+
+
+def test_the_makefile_builds_the_spark_image_with_the_versions_of_versions_env() -> None:
+    target = re.search(
+        r"^docker-build-spark:.*\n((?:\t.*\n)+)", (ROOT / "Makefile").read_text(), re.M
+    )
+
+    assert target
+    recipe = target.group(1)
+    assert ". docker/versions.env" in recipe
+    assert "-f docker/spark/Dockerfile" in recipe
+    assert '--build-arg "SPARK_IMAGE_TAG=$$SPARK_IMAGE_TAG"' in recipe
+    assert '--build-arg "UV_VERSION=$$UV_VERSION"' in recipe
+    assert "-t streamhouse-spark:local" in recipe
 
 
 def test_ci_does_not_build_images() -> None:

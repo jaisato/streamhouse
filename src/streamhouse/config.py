@@ -164,6 +164,12 @@ class StreamingSettings(BaseSettings):
     driver_memory: str = "1500m"
     shuffle_partitions: int = 4
     ui: bool = False
+    # Cluster mode (a ``spark://`` master): the name the executors use to reach the driver, and the
+    # size of the executors. Ignored, except ``driver_host``, with a ``local[*]`` master.
+    driver_host: str | None = None
+    executor_memory: str = "2g"
+    executor_cores: int = 2
+    cores_max: int = 2
     # The container's own filesystem: the file only has to be touched, never read back elsewhere.
     heartbeat_path: Path | None = Path("/tmp/heartbeat")  # noqa: S108
 

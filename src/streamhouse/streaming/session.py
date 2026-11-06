@@ -54,6 +54,15 @@ def spark_conf(
         "spark.sql.streaming.stateStore.providerClass": ROCKSDB_PROVIDER,
         "spark.sql.streaming.stateStore.rocksdb.changelogCheckpointing.enabled": "true",
     }
+    if settings.driver_host is not None:
+        # In a container the executors cannot reach the driver through the hostname the JVM picks
+        # for itself; they use this one, and the driver listens on every interface.
+        conf["spark.driver.host"] = settings.driver_host
+        conf["spark.driver.bindAddress"] = "0.0.0.0"  # noqa: S104
+    if not settings.master.startswith("local"):
+        conf["spark.executor.memory"] = settings.executor_memory
+        conf["spark.executor.cores"] = str(settings.executor_cores)
+        conf["spark.cores.max"] = str(settings.cores_max)
     if not ui:
         conf["spark.ui.enabled"] = "false"
         conf["spark.ui.showConsoleProgress"] = "false"

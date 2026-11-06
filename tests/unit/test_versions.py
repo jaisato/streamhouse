@@ -15,6 +15,7 @@ KEYS = {
     "AWS_SDK_BUNDLE_VERSION",
     "KAFKA_CLIENTS_VERSION",
     "UV_VERSION",
+    "SPARK_PACKAGES",
 }
 
 
@@ -27,7 +28,7 @@ def _parse(path: Path) -> dict[str, str]:
     return {key: value for key, value in pairs}
 
 
-def test_versions_env_has_the_seven_keys() -> None:
+def test_versions_env_has_the_eight_keys() -> None:
     assert set(versions.versions_env()) == KEYS
 
 
@@ -55,3 +56,8 @@ def test_spark_packages_carry_the_pinned_versions() -> None:
         f"io.delta:delta-storage:{versions.DELTA_VERSION}",
     )
     assert expected == versions.SPARK_PACKAGES
+
+
+def test_versions_env_carries_the_packages_comma_joined() -> None:
+    # The Spark image resolves them with `spark-submit --packages "$SPARK_PACKAGES"`.
+    assert versions.versions_env()["SPARK_PACKAGES"] == ",".join(versions.SPARK_PACKAGES)

@@ -29,9 +29,12 @@ make up         # Kafka, SeaweedFS (almacén S3) y Postgres en local, y espera a
 make smoke      # comprueba que los tres responden
 make down       # los para y conserva los datos
 
-COMPOSE_PROFILES=core,streaming make up   # además, el simulador de la red de carga publicando en Kafka
+COMPOSE_PROFILES=core,streaming make up   # además, el simulador publicando en Kafka y Spark escribiendo Bronze en Delta
 make docker-build                         # construye la imagen de la aplicación (streamhouse-app:local)
+make docker-build-spark                   # construye la imagen de Spark (streamhouse-spark:local)
 make produce                              # el simulador desde el host (RATE=<eventos/s>), manifiesto en ./manifests
+make streaming-logs                       # sigue el driver de streaming (progreso de cada micro-lote)
+make lakehouse-show                       # tablas del lakehouse con sus filas y su versión (DuckDB)
 ```
 
 Puertos, perfiles, credenciales y solución de problemas de la plataforma local: [docs/local-dev.md](docs/local-dev.md).
@@ -41,6 +44,7 @@ Puertos, perfiles, credenciales y solución de problemas de la plataforma local:
 - [Especificación de diseño](docs/design/2026-11-02-streamhouse-design.md): arquitectura, decisiones, fases y riesgos.
 - [Plataforma local](docs/local-dev.md): requisitos, comandos, puertos y solución de problemas.
 - [Contratos de eventos](docs/contracts.md): campos, versionado, topics, esquemas JSON y DDL de Spark.
+- [Streaming](docs/streaming.md): el driver de Spark, la tabla Bronze, el latido y cómo inspeccionar el lakehouse.
 - [Decisiones de arquitectura (ADR)](docs/adr/README.md).
 - [Cómo contribuir](CONTRIBUTING.md) y [política de seguridad](SECURITY.md).
 - [Changelog](CHANGELOG.md).

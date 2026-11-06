@@ -92,7 +92,7 @@ jobs:
         run: pipx run --spec 'actionlint-py==1.7.12.25' actionlint -no-color
 
       - name: Scripts (shellcheck)
-        run: shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh
+        run: shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh docker/spark/*.sh
 
       - name: Ficheros compose (local, todos los perfiles)
         env:
@@ -102,15 +102,16 @@ jobs:
           STREAMHOUSE_S3_ACCESS_KEY: x
           STREAMHOUSE_S3_SECRET_KEY: x
           STREAMHOUSE_PRODUCER_PEPPER: x
+          STREAMHOUSE_STREAMING_CONTROL_TOKEN: x
         run: docker compose --profile '*' config -q
 
-      # La misma imagen de hadolint, por digest, que `make hadolint`. Las PR no construyen la imagen
-      # (coste de Actions): la construcción corre en integration.yml, al fusionar en main.
-      - name: Dockerfile (hadolint)
-        run: >-
-          docker run --rm -i
-          hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
-          < Dockerfile
+      # La misma imagen de hadolint, por digest, que `make hadolint`, sobre los dos Dockerfile. Las PR
+      # no construyen imágenes (coste de Actions): la construcción corre en integration.yml, en main.
+      - name: Dockerfiles (hadolint)
+        run: |
+          image=hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
+          docker run --rm -i "$image" < Dockerfile
+          docker run --rm -i "$image" < docker/spark/Dockerfile
 
       # --log-opts=HEAD: historial completo de la rama analizada (main o la PR), no de otras ramas.
       - name: Secretos en el historial (gitleaks)

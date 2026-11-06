@@ -7,7 +7,8 @@ COMPOSE ?= docker compose
 
 # Valores ficticios solo para validar la sintaxis de compose sin un .env real.
 COMPOSE_DUMMY_ENV := POSTGRES_PASSWORD=x STREAMHOUSE_DB_PASSWORD=x AIRFLOW_DB_PASSWORD=x \
-	STREAMHOUSE_S3_ACCESS_KEY=x STREAMHOUSE_S3_SECRET_KEY=x STREAMHOUSE_PRODUCER_PEPPER=x
+	STREAMHOUSE_S3_ACCESS_KEY=x STREAMHOUSE_S3_SECRET_KEY=x STREAMHOUSE_PRODUCER_PEPPER=x \
+	STREAMHOUSE_STREAMING_CONTROL_TOKEN=x
 
 # Imagen de hadolint fijada por digest; la usan este Makefile y el job «Repositorio» del CI.
 HADOLINT_IMAGE := hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
@@ -15,7 +16,7 @@ HADOLINT_IMAGE := hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e13
 # Eventos por segundo de `make produce`.
 RATE ?= 50
 
-.PHONY: help install lock lint format typecheck test test-integration audit repo-checks ci clean env up down down-volumes ps logs smoke s3-compat schemas docker-build hadolint topics produce
+.PHONY: help install lock lint format typecheck test test-integration audit repo-checks ci clean env up down down-volumes ps logs streaming-logs smoke s3-compat schemas docker-build docker-build-spark hadolint topics produce lakehouse-show
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -54,7 +55,7 @@ audit: ## Auditoría de vulnerabilidades de las dependencias fijadas (pip-audit)
 
 repo-checks: hadolint ## Comprobaciones de ficheros: hadolint, actionlint, shellcheck y compose (gitleaks corre en pre-commit)
 	$(UV) tool run --from 'actionlint-py==1.7.12.25' --with 'shellcheck-py==0.11.0.1' actionlint -no-color
-	$(UV) tool run --from 'shellcheck-py==0.11.0.1' shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh
+	$(UV) tool run --from 'shellcheck-py==0.11.0.1' shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh docker/spark/*.sh
 	$(COMPOSE_DUMMY_ENV) $(COMPOSE) --profile '*' config -q
 
 ci: lint typecheck test audit repo-checks ## Lo que comprueba el CI (aquí la auditoría bloquea; en el CI solo avisa)
@@ -81,17 +82,30 @@ ps: ## Estado de los servicios
 logs: ## Sigue los logs; SERVICE=<nombre> para uno solo
 	$(COMPOSE) --profile '*' logs -f --tail=100 $(SERVICE)
 
+streaming-logs: ## Sigue los logs del driver de streaming (perfil streaming)
+	$(COMPOSE) logs -f streaming
+
 docker-build: ## Construye la imagen de la aplicación (streamhouse-app:local)
 	docker build -t streamhouse-app:local .
 
-hadolint: ## Comprueba el Dockerfile con hadolint (requiere Docker)
+# Los argumentos salen de docker/versions.env (fuente: src/streamhouse/streaming/versions.py).
+docker-build-spark: ## Construye la imagen de Spark (streamhouse-spark:local): master, worker y driver
+	. docker/versions.env && docker build -f docker/spark/Dockerfile \
+		--build-arg "SPARK_IMAGE_TAG=$$SPARK_IMAGE_TAG" --build-arg "UV_VERSION=$$UV_VERSION" \
+		-t streamhouse-spark:local .
+
+hadolint: ## Comprueba los dos Dockerfile (aplicación y Spark) con hadolint (requiere Docker)
 	docker run --rm -i $(HADOLINT_IMAGE) < Dockerfile
+	docker run --rm -i $(HADOLINT_IMAGE) < docker/spark/Dockerfile
 
 topics: ## Crea los topics de Kafka desde el host (lee .env; requiere make up)
 	$(UV) run streamhouse topics init
 
 produce: ## Simula la red en tiempo real desde el host hasta Ctrl+C; RATE=<eventos/s>, manifiesto en ./manifests
 	$(UV) run streamhouse produce --rate $(RATE) --faults config/faults.yaml --manifest manifests
+
+lakehouse-show: ## Tablas del lakehouse con filas y versión (DuckDB; lee .env; requiere make up)
+	$(UV) run streamhouse lakehouse show
 
 smoke: ## Comprueba que Kafka, el almacén S3 y Postgres responden (lee .env; requiere make up)
 	$(UV) run streamhouse ops smoke

@@ -8,12 +8,35 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
-- Fase 2 (streaming), primer paso: extra `streaming` (`pyspark==4.1.4`, `delta-spark==4.4.1`, `duckdb>=1.5.6,<2`),
-  versiones de la pila en un solo sitio (`streamhouse.streaming.versions`, repetidas en `docker/versions.env` y
-  comprobadas por un test), `StreamingSettings` (`STREAMHOUSE_STREAMING_*`) y `build_spark_session`. **Variable nueva y
-  obligatoria: `STREAMHOUSE_STREAMING_CONTROL_TOKEN`** (`make env` la genera en los `.env` nuevos; uno anterior tiene que
-  añadirla a mano con `openssl rand -hex 24`). Los tests de Spark necesitan Java 17 o 21 y descargan los jars la primera vez
-  (`~/.ivy2`).
+- Fase 2 (streaming), de Kafka a Bronze ([ADR-0005](docs/adr/0005-un-solo-escritor-delta-y-driver-unico.md),
+  [docs/streaming.md](docs/streaming.md)):
+  - Extra `streaming` (`pyspark==4.1.4`, `delta-spark==4.4.1`, `duckdb>=1.5.6,<2`) y versiones de la pila en un solo
+    sitio (`streamhouse.streaming.versions`, repetidas en `docker/versions.env`, ahora también con `SPARK_PACKAGES`, y
+    comprobadas por un test). `build_spark_session` configura Delta, S3A contra el almacén (las claves se fijan en
+    tiempo de ejecución, nunca en la línea de comandos de la JVM), RocksDB y el planificador `FAIR`.
+  - Tabla `bronze_events` (`s3a://lakehouse/bronze/events`): cada registro de Kafka con su topic, partición, offset,
+    marca de tiempo, clave, valor sin decodificar y cabeceras, particionada por `ingest_date` y `topic` y con el
+    protocolo Delta (1, 2) que DuckDB lee; el driver se niega a escribir en una tabla con un protocolo mayor.
+  - Driver único: `streamhouse streaming run --queries bronze` ejecuta todas las queries en una sesión, cada una en su
+    pool, con checkpoint en `s3a://lakehouse/_checkpoints/<query>`, latido en `/tmp/heartbeat` mientras todas
+    progresan y parada limpia con SIGTERM (código 0; 1 si una query falla). `streamhouse lakehouse show [--json]`
+    lista las tablas con sus filas, versión y protocolo leyendo con DuckDB.
+  - Imagen de Spark `streamhouse-spark:local` (`docker/spark/Dockerfile`, `make docker-build-spark`): la imagen oficial
+    de Spark 4.1.4 con Java 21, Python 3.12, el proyecto sin `pyspark` (sale de la distribución) y los jars de Kafka,
+    S3A y Delta horneados sin duplicar los de la distribución; sin Ivy ni red en ejecución, usuario `spark` (uid 185).
+  - Compose, perfil `streaming`: `spark-master`, `spark-worker` (2 núcleos y 2 GB para los ejecutores) y `streaming`
+    (el driver, de solo lectura con un volumen en `/tmp`), con límites de memoria de 768 MB, 3 GB y 2 GB; UIs en
+    `127.0.0.1:8080`, `:8081` y `:4040`. Objetivos nuevos: `make docker-build-spark`, `make streaming-logs` y
+    `make lakehouse-show`; `make hadolint` y el CI comprueban los dos Dockerfile, e `integration.yml` construye la
+    imagen de Spark y ejecuta dentro `driver --version` y `spark-submit --version`.
+  - **Variable nueva y obligatoria para el perfil `streaming`: `STREAMHOUSE_STREAMING_CONTROL_TOKEN`** (`make env` la
+    genera en los `.env` nuevos; uno anterior tiene que añadirla a mano con `openssl rand -hex 24`, o `make up` con el
+    perfil `streaming` se niega a arrancar). Variables opcionales nuevas, comentadas en `.env.example`:
+    `STREAMHOUSE_STREAMING_*` (`MASTER`, `BUCKET`, `CHECKPOINT_PREFIX`, `TRIGGER_SECONDS`, `MAX_OFFSETS_PER_TRIGGER`,
+    `WATERMARK`, `BRONZE_RETENTION_DAYS`, `QUARANTINE_RETENTION_DAYS`, `CONTROL_PORT`, `DRIVER_MEMORY`,
+    `SHUFFLE_PARTITIONS`, `UI`, `HEARTBEAT_PATH`, `DRIVER_HOST`, `EXECUTOR_MEMORY`, `EXECUTOR_CORES` y `CORES_MAX`).
+  - Los tests de Spark necesitan Java 17 o 21 y descargan los jars la primera vez (`~/.ivy2`); el CI usa Java 21 y
+    guarda esa caché.
 - Simulador de la red de carga, red, tarifas y seudonimización (`streamhouse.producer`): una red reproducible de
   emplazamientos y puntos de carga (`build_network`, con la misma semilla sale la misma red), las tarifas con su IVA y
   la seudonimización de los conductores, un HMAC-SHA256 con un *pepper* secreto que se lee de

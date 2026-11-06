@@ -1,8 +1,8 @@
 """Single source of the versions of the streaming stack.
 
-``docker/versions.env`` repeats these values for the Dockerfile and compose (which cannot import
-Python); ``tests/unit/test_versions.py`` fails when the two drift. ``pyproject.toml`` pins PySpark
-and delta-spark to the same numbers, and that test checks it too.
+``docker/versions.env`` repeats these values for the Spark Dockerfile, the Makefile and CI (which
+cannot import Python); ``tests/unit/test_versions.py`` fails when the two drift. ``pyproject.toml``
+pins PySpark and delta-spark to the same numbers, and that test checks it too.
 """
 
 from __future__ import annotations
@@ -35,4 +35,5 @@ def versions_env() -> dict[str, str]:
         "AWS_SDK_BUNDLE_VERSION": AWS_SDK_BUNDLE_VERSION,
         "KAFKA_CLIENTS_VERSION": KAFKA_CLIENTS_VERSION,
         "UV_VERSION": UV_VERSION,
+        "SPARK_PACKAGES": ",".join(SPARK_PACKAGES),
     }
