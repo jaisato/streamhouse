@@ -463,6 +463,7 @@ def test_an_idle_event_counts_as_progress_and_a_disabled_heartbeat_writes_nothin
 def test_the_listener_logs_one_info_line_per_progress_event() -> None:
     query = FakeQuery("bronze")
     listener = ProgressListener(FakeClock())
+    listener.register("bronze", str(query.id))
 
     with capture_logs() as logs:
         listener.onQueryProgress(progress_event(query))
@@ -496,6 +497,38 @@ def test_the_listener_logs_an_error_only_for_a_query_that_ended_with_an_exceptio
 
     assert logs == [
         {"event": "query_terminated", "log_level": "error", "query": "bronze", "error": "boom"}
+    ]
+
+
+def test_progress_is_resolved_by_query_id_even_if_spark_names_the_query_differently() -> None:
+    clock = FakeClock()
+    listener = ProgressListener(clock)
+    query = FakeQuery("silver_events")  # Spark's queryName, not the registry key
+    listener.register("silver", str(query.id))
+    clock.current = T0 + timedelta(seconds=10)
+    listener.onQueryProgress(progress_event(query))
+    clock.current = T0 + timedelta(seconds=20)  # 10 s since the event, 20 s since the start
+
+    assert listener.healthy(["silver"], timedelta(seconds=15))
+
+
+def test_progress_for_an_unknown_query_id_warns_once() -> None:
+    listener = ProgressListener(FakeClock())
+    stranger = FakeQuery("stranger")
+
+    with capture_logs() as logs:
+        listener.onQueryProgress(progress_event(stranger))
+        listener.onQueryProgress(progress_event(stranger))
+        listener.onQueryIdle(cast(Any, SimpleNamespace(id=stranger.id)))
+
+    warnings = [log for log in logs if log["log_level"] == "warning"]
+    assert warnings == [
+        {
+            "event": "progress_for_unknown_query",
+            "log_level": "warning",
+            "query_id": str(stranger.id),
+            "query": "stranger",
+        }
     ]
 
 

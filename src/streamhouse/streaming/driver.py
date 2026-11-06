@@ -89,6 +89,7 @@ class ProgressListener(StreamingQueryListener):
         self._lock = threading.Lock()
         self._last: dict[str, datetime] = {}
         self._names: dict[str, str] = {}
+        self._warned: set[str] = set()
 
     def register(self, name: str, query_id: str) -> None:
         """Track the query ``name``; its start counts as its first progress."""
@@ -108,10 +109,22 @@ class ProgressListener(StreamingQueryListener):
             return all(name in self._last and now - self._last[name] <= within for name in names)
 
     def _touch(self, query_id: str, name: str | None = None) -> None:
+        """Record progress of the query with id ``query_id``.
+
+        The id, filled from ``query.id`` when the driver starts each query, is what links an event
+        to the registry key: Spark's ``queryName`` is free text and may differ from it. ``name`` is
+        only the fallback for an event that beats the registration.
+        """
         with self._lock:
-            resolved = name or self._names.get(query_id)
+            resolved = self._names.get(query_id)
+            unknown = resolved is None and query_id not in self._warned
+            if unknown:
+                self._warned.add(query_id)
+            resolved = resolved or name
             if resolved is not None and resolved in self._last:
                 self._last[resolved] = self._clock.now()
+        if unknown:
+            _log.warning("progress_for_unknown_query", query_id=query_id, query=name)
 
     def onQueryStarted(self, event: QueryStartedEvent) -> None:
         """Nothing to do: the driver registers the query itself, right after ``start``."""

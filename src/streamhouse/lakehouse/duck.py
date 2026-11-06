@@ -110,14 +110,57 @@ def _protocol(
     return None
 
 
+def _exists(con: duckdb.DuckDBPyConnection, path: str) -> bool:
+    """Whether the exact file ``path`` exists (a listing of one name, no download)."""
+    return bool(con.execute("SELECT 1 FROM glob(?)", [path]).fetchall())
+
+
+def _from_checkpoint(con: duckdb.DuckDBPyConnection, log_dir: str) -> DeltaLog | None:
+    """Read the log from its last checkpoint without touching the commits before it.
+
+    ``_last_checkpoint`` names the version ``v`` of the newest checkpoint; its parquet holds the
+    protocol, and only the commits after ``v`` (found by probing ``v+1``, ``v+2``... by exact name,
+    a handful at most) can hold a newer protocol action and say what the last version is. This
+    assumes the single-part checkpoint of ``delta.checkpointPolicy=classic`` (the table
+    properties pin it): a multi-part checkpoint (``parts`` in ``_last_checkpoint``) is not matched.
+    Returns ``None`` when there is no usable checkpoint (a young table, under 10 commits).
+    """
+    last = f"{log_dir}/_last_checkpoint"
+    if not _exists(con, last):
+        return None
+    rows = con.execute(
+        "SELECT version, parts FROM read_json(?, columns={version: 'BIGINT', parts: 'BIGINT'})",
+        [last],
+    ).fetchall()
+    if not rows or rows[0][1] is not None:
+        return None
+    version = int(rows[0][0])
+    checkpoint = f"{log_dir}/{version:020d}.checkpoint.parquet"
+    if not _exists(con, checkpoint):
+        return None
+    commits: list[str] = []
+    while _exists(con, f"{log_dir}/{version + 1:020d}.json"):
+        version += 1
+        commits.append(f"{log_dir}/{version:020d}.json")
+    protocol = _protocol(con, commits, checkpoint)
+    return DeltaLog(version, *protocol) if protocol else DeltaLog(version, None, None, ())
+
+
 def read_log(con: duckdb.DuckDBPyConnection, uri: str) -> DeltaLog | None:
     """Read the last version and the protocol from ``_delta_log`` of ``uri``; ``None`` if no table.
 
-    DuckDB's ``delta_scan`` exposes no protocol, so the log is read directly: the version is the
-    highest number in the file names, the protocol comes from :func:`_protocol`.
+    DuckDB's ``delta_scan`` exposes no protocol, so the log is read directly. A table with a
+    checkpoint is read from it (:func:`_from_checkpoint`), which costs a few requests whatever the
+    log's length. Otherwise the whole directory is listed: the version is the highest number in the
+    file names and the protocol comes from :func:`_protocol` (such a log has under 10 commits).
     """
-    pattern = delta_uri(uri).rstrip("/") + "/_delta_log/*"
-    found = sorted(row[0] for row in con.execute("SELECT file FROM glob(?)", [pattern]).fetchall())
+    log_dir = delta_uri(uri).rstrip("/") + "/_delta_log"
+    from_checkpoint = _from_checkpoint(con, log_dir)
+    if from_checkpoint is not None:
+        return from_checkpoint
+    found = sorted(
+        row[0] for row in con.execute("SELECT file FROM glob(?)", [log_dir + "/*"]).fetchall()
+    )
     matches = [(m, name) for name in found if (m := _LOG_FILE.search(name))]
     if not matches:
         return None
