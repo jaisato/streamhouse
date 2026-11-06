@@ -198,8 +198,8 @@ services:
   # No es de solo lectura: escribe en /opt/spark/work los directorios de cada aplicación (el volumen
   # spark-work) y los ejecutores derraman en su /tmp, donde guardan también el estado de RocksDB de
   # las queries con estado (lo reconstruyen desde el checkpoint si el worker se recrea). El límite
-  # cubre el heap del demonio y el de un ejecutor de 2 GB (STREAMHOUSE_STREAMING_EXECUTOR_MEMORY) con
-  # su memoria fuera del heap.
+  # cubre el heap del demonio, el de un ejecutor de 1 500 MB (STREAMHOUSE_STREAMING_EXECUTOR_MEMORY), su
+  # memoria fuera del heap y los 512 MB de los trabajadores Python (EXECUTOR_PYSPARK_MEMORY).
   spark-worker:
     <<: [*restart, *spark-image]
     profiles: [streaming]
@@ -215,7 +215,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 3G
+          memory: 3.5G
     depends_on:
       spark-master:
         condition: service_healthy
@@ -257,7 +257,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 2G
+          memory: 2.5G
     depends_on:
       topics-init:
         condition: service_completed_successfully

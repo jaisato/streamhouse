@@ -177,7 +177,9 @@ class StreamingSettings(BaseSettings):
     # Cluster mode (a ``spark://`` master): the name the executors use to reach the driver, and the
     # size of the executors. Ignored, except ``driver_host``, with a ``local[*]`` master.
     driver_host: str | None = None
-    executor_memory: str = "2g"
+    executor_memory: str = "1500m"
+    # Memory of the Python workers of an executor (UDFs and ``mapInArrow``), outside the JVM heap.
+    executor_pyspark_memory: str = "512m"
     executor_cores: int = Field(default=2, gt=0)
     cores_max: int = Field(default=2, gt=0)
     # The container's own filesystem: the file only has to be touched, never read back elsewhere.

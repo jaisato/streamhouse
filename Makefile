@@ -16,7 +16,7 @@ HADOLINT_IMAGE := hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e13
 # Eventos por segundo de `make produce`.
 RATE ?= 50
 
-.PHONY: help install lock lint format typecheck test test-integration audit repo-checks ci clean env up down down-volumes ps logs streaming-logs smoke s3-compat schemas docker-build docker-build-spark hadolint topics produce lakehouse-show
+.PHONY: help install lock lint format typecheck test test-integration bench audit repo-checks ci clean env up down down-volumes ps logs streaming-logs smoke s3-compat schemas docker-build docker-build-spark hadolint topics produce lakehouse-show
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -48,6 +48,9 @@ test: ## Tests unitarios con cobertura (mínimo 85 %)
 
 test-integration: ## Tests de integración con Kafka, SeaweedFS y Postgres reales en contenedores (requiere Docker)
 	$(UV) run pytest -m integration tests/integration
+
+bench: ## Benchmarks de rendimiento (pytest-benchmark; no corren en CI)
+	$(UV) run pytest tests/perf --benchmark-only
 
 audit: ## Auditoría de vulnerabilidades de las dependencias fijadas (pip-audit)
 	$(UV) export --frozen --all-extras --all-groups --no-emit-project --format requirements-txt \

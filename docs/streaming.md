@@ -193,7 +193,7 @@ valores por defecto que sirven en local):
 | `STREAMHOUSE_STREAMING_MASTER` | `spark://spark-master:7077` | Master de Spark |
 | `STREAMHOUSE_STREAMING_DRIVER_HOST` | `streaming` | Nombre con el que los ejecutores llegan al driver |
 | `STREAMHOUSE_STREAMING_UI` | `${STREAMHOUSE_STREAMING_UI:-false}` | UI del driver en `127.0.0.1:4040` |
-| `STREAMHOUSE_STREAMING_EXECUTOR_MEMORY`, `_EXECUTOR_CORES`, `_CORES_MAX` | por defecto `2g`, `2`, `2` | Tamaño de los ejecutores (solo con un master `spark://`) |
+| `STREAMHOUSE_STREAMING_EXECUTOR_MEMORY`, `_EXECUTOR_PYSPARK_MEMORY`, `_EXECUTOR_CORES`, `_CORES_MAX` | por defecto `1500m`, `512m`, `2`, `2` | Tamaño de los ejecutores (heap de la JVM y trabajadores Python) (solo con un master `spark://`) |
 | `SPARK_LOCAL_DIRS` | `/tmp/spark` | Derrames de shuffle y bloques, en el volumen `streaming-tmp` |
 
 ### Las UIs
@@ -232,10 +232,10 @@ espera a que `streaming` esté `healthy`.
 | Servicio | Límite | Medido en marcha | Qué hay dentro |
 |---|---|---|---|
 | `spark-master` | 768 MB | ~290 MiB | El demonio del master (heap de 512 MB, `SPARK_DAEMON_MEMORY`) |
-| `spark-worker` | 3 GB | ~1,4 GiB | El demonio (512 MB) y un ejecutor de 2 GB de heap con su memoria fuera del heap |
-| `streaming` | 2 GB | ~1 GiB | El driver (heap de 1 500 MB, `STREAMHOUSE_STREAMING_DRIVER_MEMORY`) y el proceso Python |
+| `spark-worker` | 3,5 GB | ~1,4 GiB (antes de la decodificación) | El demonio (512 MB), un ejecutor de 1 500 MB de heap con su memoria fuera del heap y 512 MB para los trabajadores Python de `mapInArrow` (`STREAMHOUSE_STREAMING_EXECUTOR_PYSPARK_MEMORY`) |
+| `streaming` | 2,5 GB | ~1 GiB | El driver (heap de 1 500 MB, `STREAMHOUSE_STREAMING_DRIVER_MEMORY`) y el proceso Python |
 
-Los tres servicios de Spark suman 5,75 GB de límites. Con el perfil `core` y el `producer`, todo junto ocupó unos
+Los tres servicios de Spark suman 6,75 GB de límites. Con el perfil `core` y el `producer`, todo junto ocupó unos
 3,8 GiB en marcha a 50 eventos por segundo.
 
 El driver es de solo lectura salvo `/tmp`, que es un volumen con nombre (`streaming-tmp`) y no un `tmpfs`: ahí van el

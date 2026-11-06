@@ -10,6 +10,14 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 - Fase 2 (streaming), de Kafka a Bronze ([ADR-0005](docs/adr/0005-un-solo-escritor-delta-y-driver-unico.md),
   [docs/streaming.md](docs/streaming.md)):
+  - Decodificación con el contrato dentro de los ejecutores (`streamhouse.streaming.silver.decode`):
+    `decode_arrow_batches` valida el `value` de cada registro de Bronze con `decode_event` (nuevo
+    `decode_event_result`, sin excepción) y añade a las columnas de entrada el sobre tipado, el `payload_json`
+    canónico y, en los rechazados, `reason` y `detail`; se usa con `DataFrame.mapInArrow` y `decoded_schema()`.
+    `make bench` mide su rendimiento (`pytest-benchmark`). El extra `streaming` añade `pyarrow>=26,<27` y
+    `pandas>=2.2,<3` (PySpark lo exige para `mapInArrow`). Memoria: ejecutores de 1 500 MB más 512 MB para los
+    trabajadores Python (`STREAMHOUSE_STREAMING_EXECUTOR_PYSPARK_MEMORY`); límites de compose de 3,5 GB para
+    `spark-worker` y 2,5 GB para `streaming`.
   - Extra `streaming` (`pyspark==4.1.4`, `delta-spark==4.4.1`, `duckdb>=1.5.6,<2`) y versiones de la pila en un solo
     sitio (`streamhouse.streaming.versions`, repetidas en `docker/versions.env`, ahora también con `SPARK_PACKAGES`, y
     comprobadas por un test). `build_spark_session` configura Delta, S3A contra el almacén (las claves se fijan en

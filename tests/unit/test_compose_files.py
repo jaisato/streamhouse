@@ -430,7 +430,7 @@ def test_the_spark_build_args_are_the_ones_of_versions_env() -> None:
 
 
 @pytest.mark.parametrize(
-    ("name", "limit"), [("spark-master", "768M"), ("spark-worker", "3G"), ("streaming", "2G")]
+    ("name", "limit"), [("spark-master", "768M"), ("spark-worker", "3.5G"), ("streaming", "2.5G")]
 )
 def test_the_spark_services_have_a_memory_limit(name: str, limit: str) -> None:
     service = _load("compose.yaml")["services"][name]
@@ -583,7 +583,8 @@ def test_local_override_publishes_the_three_spark_uis_on_localhost() -> None:
     "line",
     [
         "# STREAMHOUSE_STREAMING_DRIVER_HOST=",
-        "# STREAMHOUSE_STREAMING_EXECUTOR_MEMORY=2g",
+        "# STREAMHOUSE_STREAMING_EXECUTOR_MEMORY=1500m",
+        "# STREAMHOUSE_STREAMING_EXECUTOR_PYSPARK_MEMORY=512m",
         "# STREAMHOUSE_STREAMING_EXECUTOR_CORES=2",
         "# STREAMHOUSE_STREAMING_CORES_MAX=2",
         "# STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS=true",

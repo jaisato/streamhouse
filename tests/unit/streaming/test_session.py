@@ -220,7 +220,12 @@ def test_the_settings_never_show_the_secrets(
 
 # --- Cluster mode: the driver in its own container, the executors on a standalone worker -------
 
-CLUSTER_KEYS = ("spark.executor.memory", "spark.executor.cores", "spark.cores.max")
+CLUSTER_KEYS = (
+    "spark.executor.memory",
+    "spark.executor.pyspark.memory",
+    "spark.executor.cores",
+    "spark.cores.max",
+)
 
 
 def test_a_local_master_gets_neither_executor_sizes_nor_a_driver_address(
@@ -240,6 +245,7 @@ def test_a_standalone_master_sizes_the_executors_and_advertises_the_driver_host(
             "master": "spark://spark-master:7077",
             "driver_host": "streaming",
             "executor_memory": "3g",
+            "executor_pyspark_memory": "768m",
             "executor_cores": 1,
             "cores_max": 4,
         }
@@ -248,6 +254,7 @@ def test_a_standalone_master_sizes_the_executors_and_advertises_the_driver_host(
     conf = spark_conf(settings, s3_settings)
 
     assert conf["spark.executor.memory"] == "3g"
+    assert conf["spark.executor.pyspark.memory"] == "768m"
     assert conf["spark.executor.cores"] == "1"
     assert conf["spark.cores.max"] == "4"
     # The executors connect back to the driver by its compose name; it listens on every interface.

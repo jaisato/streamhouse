@@ -64,6 +64,7 @@ def spark_conf(
         conf["spark.driver.bindAddress"] = "0.0.0.0"  # noqa: S104
     if not settings.master.startswith("local"):
         conf["spark.executor.memory"] = settings.executor_memory
+        conf["spark.executor.pyspark.memory"] = settings.executor_pyspark_memory
         conf["spark.executor.cores"] = str(settings.executor_cores)
         conf["spark.cores.max"] = str(settings.cores_max)
     if not ui:
