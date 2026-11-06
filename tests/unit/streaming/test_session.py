@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 import pyspark
@@ -87,8 +88,34 @@ def test_s3a_points_at_the_store_with_path_style_access(
     assert conf.get("spark.hadoop.fs.s3a.aws.credentials.provider") == (
         "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider"
     )
-    assert conf.get("spark.hadoop.fs.s3a.access.key") == FAKE_ACCESS_KEY
-    assert conf.get("spark.hadoop.fs.s3a.secret.key") == FAKE_SECRET_KEY
+
+
+def test_the_s3_keys_are_set_at_runtime_not_in_the_spark_conf(spark: SparkSession) -> None:
+    assert spark.conf.get("fs.s3a.access.key") == FAKE_ACCESS_KEY
+    assert spark.conf.get("fs.s3a.secret.key") == FAKE_SECRET_KEY
+    hadoop = spark.sparkContext._jsc.hadoopConfiguration()  # type: ignore[union-attr]
+    assert hadoop.get("fs.s3a.access.key") == FAKE_ACCESS_KEY
+    assert hadoop.get("fs.s3a.secret.key") == FAKE_SECRET_KEY
+
+
+def test_the_s3_keys_do_not_reach_the_jvm_launcher(spark: SparkSession) -> None:
+    submitted = repr(spark.sparkContext.getConf().getAll()) + os.environ.get(
+        "PYSPARK_SUBMIT_ARGS", ""
+    )
+
+    assert FAKE_ACCESS_KEY not in submitted
+    assert FAKE_SECRET_KEY not in submitted
+
+
+def test_the_pure_conf_has_no_credential_keys(
+    s3_settings: S3Settings, streaming_settings: StreamingSettings
+) -> None:
+    text = repr(spark_conf(streaming_settings, s3_settings))
+
+    assert "access.key" not in text
+    assert "secret.key" not in text
+    assert FAKE_ACCESS_KEY not in text
+    assert FAKE_SECRET_KEY not in text
 
 
 def test_the_streaming_defaults_are_set(

@@ -30,9 +30,10 @@ def spark_conf(
     ui: bool = False,
     warehouse: Path | None = None,
 ) -> dict[str, str]:
-    """Return the Spark properties of the session.
+    """Return the Spark properties the builder receives.
 
-    The result carries the S3 credentials in clear: pass it to Spark and drop it, never log it.
+    The S3 credentials are not among them: builder properties become ``--conf`` arguments of the
+    JVM launcher, readable in the process list. :func:`build_spark_session` sets them at runtime.
     """
     tls = urlsplit(s3.endpoint).scheme == "https"
     conf = {
@@ -46,8 +47,6 @@ def spark_conf(
         "spark.hadoop.fs.s3a.aws.credentials.provider": (
             "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider"
         ),
-        "spark.hadoop.fs.s3a.access.key": s3.access_key.get_secret_value(),
-        "spark.hadoop.fs.s3a.secret.key": s3.secret_key.get_secret_value(),
         "spark.sql.shuffle.partitions": str(settings.shuffle_partitions),
         "spark.driver.memory": settings.driver_memory,
         **DELTA_COMPATIBILITY_DEFAULTS,
@@ -80,12 +79,21 @@ def build_spark_session(
     ``packages`` are Maven coordinates resolved through Ivy into ``~/.ivy2`` (the first run
     downloads them); the container image bakes the jars in and passes none. ``ui`` turns the web UI
     and the console progress bar back on; they are off by default because the job runs headless.
-    ``spark.driver.memory`` only counts when this call starts the JVM: once a session exists in
-    the process, ``getOrCreate`` returns it and the memory it started with stays.
+    The S3 keys are set after the session exists, so they never appear in the launcher's command
+    line. ``spark.driver.memory`` only counts when this call starts the JVM: once a session
+    exists in the process, ``getOrCreate`` returns it and the memory it started with stays.
     """
     builder = SparkSession.builder.master(settings.master).appName(app_name)
     for key, value in spark_conf(
         settings, s3, packages=packages, ui=ui, warehouse=warehouse
     ).items():
         builder = builder.config(key, value)
-    return builder.getOrCreate()
+    session = builder.getOrCreate()
+    # Runtime configuration, not builder configuration: it never reaches the launcher's command
+    # line. The SQL conf feeds DataSource reads and writes, Delta and streaming checkpoints; the
+    # Hadoop configuration covers the paths that use the file system directly.
+    for name, secret in (("access.key", s3.access_key), ("secret.key", s3.secret_key)):
+        value = secret.get_secret_value()
+        session.conf.set(f"fs.s3a.{name}", value)
+        session.sparkContext._jsc.hadoopConfiguration().set(f"fs.s3a.{name}", value)
+    return session
