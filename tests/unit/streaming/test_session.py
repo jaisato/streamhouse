@@ -20,7 +20,7 @@ from streamhouse.streaming.session import (
 )
 from streamhouse.streaming.versions import SPARK_PACKAGES, SPARK_VERSION
 
-from .conftest import FAKE_ACCESS_KEY, FAKE_SECRET_KEY, FAKE_TOKEN
+from ..conftest import FAKE_ACCESS_KEY, FAKE_SECRET_KEY, FAKE_TOKEN
 
 
 def test_the_session_runs_the_pinned_spark(spark: SparkSession) -> None:
