@@ -11,6 +11,8 @@ from typing import Any
 import pytest
 import yaml
 
+from streamhouse.streaming import versions
+
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
 PINNED_ACTION = re.compile(r"uses:\s+[\w./-]+@[0-9a-f]{40}\s+#\s+v\d+(?:\.\d+)*\s*$")
@@ -193,6 +195,27 @@ def test_the_makefile_builds_the_spark_image_with_the_versions_of_versions_env()
     assert '--build-arg "SPARK_IMAGE_TAG=$$SPARK_IMAGE_TAG"' in recipe
     assert '--build-arg "UV_VERSION=$$UV_VERSION"' in recipe
     assert "-t streamhouse-spark:local" in recipe
+
+
+@all_workflows
+def test_setup_uv_installs_the_uv_of_the_spark_image(path: Path) -> None:
+    steps = [step for job in _load(path.name)["jobs"].values() for step in job["steps"]]
+    setups = [step for step in steps if step.get("uses", "").startswith("astral-sh/setup-uv@")]
+
+    assert [step["with"]["version"] for step in setups] == [versions.UV_VERSION] * len(setups)
+
+
+def _recipe(target: str) -> str:
+    found = re.search(rf"^{target}:.*\n((?:\t.*\n)+)", (ROOT / "Makefile").read_text(), re.M)
+    assert found, target
+    return found.group(1)
+
+
+def test_streaming_logs_finds_the_driver_whatever_compose_profiles_says() -> None:
+    # Without --profile '*', `COMPOSE_PROFILES=core make streaming-logs` finds no such service.
+    assert _recipe("logs").split("logs -f")[0] == _recipe("streaming-logs").split("logs -f")[0]
+    assert "--profile '*'" in _recipe("streaming-logs")
+    assert _recipe("streaming-logs").rstrip().endswith("streaming")
 
 
 def test_ci_does_not_build_images() -> None:

@@ -82,8 +82,8 @@ ps: ## Estado de los servicios
 logs: ## Sigue los logs; SERVICE=<nombre> para uno solo
 	$(COMPOSE) --profile '*' logs -f --tail=100 $(SERVICE)
 
-streaming-logs: ## Sigue los logs del driver de streaming (perfil streaming)
-	$(COMPOSE) logs -f streaming
+streaming-logs: ## Sigue los logs del driver de streaming (perfil streaming), sea cual sea COMPOSE_PROFILES
+	$(COMPOSE) --profile '*' logs -f --tail=100 streaming
 
 docker-build: ## Construye la imagen de la aplicación (streamhouse-app:local)
 	docker build -t streamhouse-app:local .
