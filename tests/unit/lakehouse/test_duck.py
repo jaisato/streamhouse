@@ -98,16 +98,51 @@ def test_a_duckdb_failure_names_the_endpoint_and_no_credential(
     )
 
     def failing(_con: duckdb.DuckDBPyConnection, _settings: S3Settings) -> None:
-        raise duckdb.Error(f"boom {access} {secret}")
+        raise duckdb.InvalidInputException(f"boom {access} {secret}")
 
     monkeypatch.setattr(duck, "_create_secret", failing)
 
-    with pytest.raises(RuntimeError, match=r"store\.example\.test:9000") as error:
+    with (
+        capture_logs() as logs,
+        pytest.raises(RuntimeError, match=r"store\.example\.test:9000") as error,
+    ):
         duck.connect(settings)
 
+    assert "InvalidInputException" in str(error.value)  # the kind of failure, never its text
     assert access not in str(error.value)
     assert secret not in str(error.value)
     assert error.value.__cause__ is None
+    assert all(access not in repr(entry) and secret not in repr(entry) for entry in logs)
+
+
+class BrokenConnection:
+    """A DuckDB connection whose first statement fails, like an extension that cannot download."""
+
+    def __init__(self, error: duckdb.Error) -> None:
+        self._error = error
+        self.closed = False
+
+    def execute(self, _sql: str, _params: object = None) -> None:
+        raise self._error
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_an_extension_that_cannot_load_names_the_error_type_and_logs_its_text_at_debug(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broken = BrokenConnection(duckdb.IOException("Failed to download extension delta: no network"))
+    monkeypatch.setattr(duck.duckdb, "connect", lambda: broken)
+
+    with capture_logs() as logs, pytest.raises(RuntimeError) as error:
+        duck.connect()
+
+    assert str(error.value) == "DuckDB could not be set up for local: IOException"
+    assert broken.closed
+    [entry] = [entry for entry in logs if entry["event"] == "duckdb_setup_failed"]
+    assert entry["log_level"] == "debug"
+    assert "no network" in entry["error"]
 
 
 # --- read_log ------------------------------------------------------------------------------------
@@ -289,6 +324,56 @@ class FailingConnection:
                     raise answer
                 return SimpleNamespace(fetchall=lambda rows=answer: rows)
         raise AssertionError(sql)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "HTTP GET error reading 's3://b/k' (HTTP 404)",
+        "Unable to connect (404)",
+        "Request failed: 404 Not Found",
+        'IO Error: No files found that match the pattern "/tmp/x"',
+        "S3 error: NoSuchKey",
+    ],
+)
+def test_the_messages_of_a_missing_file_mean_it_does_not_exist(message: str) -> None:
+    con = FailingConnection({"read_text": duckdb.IOException(message)})
+
+    assert duck._read_text(cast(Any, con), "s3://b/k") is None
+
+
+def test_a_404_inside_another_error_is_not_a_missing_file() -> None:
+    # A request id or a byte count can contain "404"; only the phrases of a missing file count.
+    con = FailingConnection(
+        {"read_text": duckdb.HTTPException("HTTP 500 Internal Server Error (request 7F404AB)")}
+    )
+
+    with pytest.raises(duckdb.HTTPException, match="500"):
+        duck._read_text(cast(Any, con), "s3://b/k")
+
+
+def test_the_listing_fallback_reads_only_the_newest_commits(tmp_path: Path) -> None:
+    # No usable checkpoint (here: none at all) and a long log: only the newest names are read.
+    log_dir = tmp_path / "t" / "_delta_log"
+    log_dir.mkdir(parents=True)
+    for version in range(duck.MAX_LISTED_COMMITS + 10):
+        action = (
+            {"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}
+            if version == duck.MAX_LISTED_COMMITS + 5
+            else {"commitInfo": {}}
+        )
+        (log_dir / f"{version:020d}.json").write_text(json.dumps(action) + "\n", encoding="utf-8")
+    con = duck.connect()
+    recording = RecordingConnection(con)
+    try:
+        log = duck.read_log(cast(Any, recording), str(tmp_path / "t"))
+    finally:
+        con.close()
+
+    newest = duck.MAX_LISTED_COMMITS + 9
+    assert log == duck.DeltaLog(version=newest, min_reader=1, min_writer=2, features=())
+    read = {Path(path).name for path in recording.paths if path.endswith(".json")}
+    assert read == {f"{version:020d}.json" for version in range(10, newest + 1)}
 
 
 def test_a_404_over_http_means_the_file_does_not_exist_and_other_errors_propagate() -> None:

@@ -21,9 +21,14 @@ _PROTOCOL_JSON = (
 )
 _PROTOCOL_CHECKPOINT = "SELECT protocol FROM read_parquet(?) WHERE protocol IS NOT NULL LIMIT 1"
 
-_NOT_FOUND = re.compile(r"No files found|404|NoSuchKey|Not Found", re.IGNORECASE)
+#: The phrases of a missing file: httpfs (S3) answers with a 404, the local file system with "No
+#: files found". A bare "404" is not enough: a request id or a byte count may contain one.
+_NOT_FOUND = re.compile(r"HTTP 404|\(404\)|404 Not Found|No files found|NoSuchKey", re.IGNORECASE)
 #: Most commits read after a checkpoint (a checkpoint is written every 10, so this is never near).
 MAX_PROBES = 1_000
+#: Most commit files the listing fallback reads, the newest ones: without a usable checkpoint a
+#: table normally has fewer than 10 commits, but a long log must not turn into one huge read.
+MAX_LISTED_COMMITS = 50
 _log = get_logger(__name__)
 
 SECRET_NAME = "streamhouse_s3"  # noqa: S105 - the name of the DuckDB secret, not a credential
@@ -54,8 +59,11 @@ def connect(s3: S3Settings | None = None) -> duckdb.DuckDBPyConnection:
     """An in-memory connection with ``delta`` loaded, and ``httpfs`` plus an S3 secret if ``s3``.
 
     The first ``INSTALL`` of an extension downloads it (later ones use DuckDB's cache). Errors
-    name the endpoint only: the DuckDB message could echo the credentials.
+    name the endpoint and the type of the DuckDB error. The text of an ``INSTALL`` or ``LOAD``
+    error is logged at DEBUG; that of the secret's creation never is, as it could echo the
+    credentials.
     """
+    where = urlsplit(s3.endpoint).netloc if s3 is not None else "local"
     con = duckdb.connect()
     try:
         con.execute("INSTALL delta")
@@ -63,11 +71,20 @@ def connect(s3: S3Settings | None = None) -> duckdb.DuckDBPyConnection:
         if s3 is not None:
             con.execute("INSTALL httpfs")
             con.execute("LOAD httpfs")
-            _create_secret(con, s3)
-    except duckdb.Error:
+    except duckdb.Error as error:
         con.close()
-        where = urlsplit(s3.endpoint).netloc if s3 is not None else "local"
-        raise RuntimeError(f"DuckDB could not be set up for {where}") from None
+        _log.debug("duckdb_setup_failed", where=where, error=str(error))
+        raise RuntimeError(
+            f"DuckDB could not be set up for {where}: {type(error).__name__}"
+        ) from None
+    if s3 is not None:
+        try:
+            _create_secret(con, s3)
+        except duckdb.Error as error:
+            con.close()
+            raise RuntimeError(
+                f"DuckDB could not be set up for {where}: {type(error).__name__}"
+            ) from None
     return con
 
 
@@ -194,7 +211,8 @@ def read_log(con: duckdb.DuckDBPyConnection, uri: str) -> DeltaLog | None:
     DuckDB's ``delta_scan`` exposes no protocol, so the log is read directly. A table with a
     checkpoint is read from it (:func:`_from_checkpoint`), which costs a few requests whatever the
     log's length. Otherwise the whole directory is listed: the version is the highest number in the
-    file names and the protocol comes from :func:`_protocol` (such a log has under 10 commits).
+    file names and the protocol comes from :func:`_protocol` over the newest
+    :data:`MAX_LISTED_COMMITS` commits (such a log normally has under 10).
     """
     log_dir = delta_uri(uri).rstrip("/") + "/_delta_log"
     from_checkpoint = _from_checkpoint(con, log_dir)
@@ -207,7 +225,7 @@ def read_log(con: duckdb.DuckDBPyConnection, uri: str) -> DeltaLog | None:
     if not matches:
         return None
     version = max(int(m.group(1)) for m, _ in matches)
-    commits = [name for m, name in matches if m.group(2) == "json"]
+    commits = [name for m, name in matches if m.group(2) == "json"][-MAX_LISTED_COMMITS:]
     checkpoints = [name for m, name in matches if m.group(2) != "json"]
     protocol = _protocol(con, commits, checkpoints[-1] if checkpoints else None)
     if protocol is None:
