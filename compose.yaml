@@ -196,8 +196,10 @@ services:
       start_period: 15s
 
   # No es de solo lectura: escribe en /opt/spark/work los directorios de cada aplicación (el volumen
-  # spark-work) y los ejecutores derraman en su /tmp. El límite cubre el heap del demonio y el de un
-  # ejecutor de 2 GB (STREAMHOUSE_STREAMING_EXECUTOR_MEMORY) con su memoria fuera del heap.
+  # spark-work) y los ejecutores derraman en su /tmp, donde guardan también el estado de RocksDB de
+  # las queries con estado (lo reconstruyen desde el checkpoint si el worker se recrea). El límite
+  # cubre el heap del demonio y el de un ejecutor de 2 GB (STREAMHOUSE_STREAMING_EXECUTOR_MEMORY) con
+  # su memoria fuera del heap.
   spark-worker:
     <<: [*restart, *spark-image]
     profiles: [streaming]
@@ -228,8 +230,9 @@ services:
   # pararse (SIGTERM) detiene cada query: el micro-lote en curso se interrumpe y, al volver a
   # arrancar, se repite desde el checkpoint sin duplicar filas (el sink de Delta reconoce el lote).
   # stop_grace_period le deja 60 s (medido: 5 s). Sale con 1 si una query falla y compose lo reinicia.
-  # De solo lectura, salvo /tmp: un volumen con nombre en disco, no tmpfs, porque ahí van el estado
-  # de RocksDB, los derrames (SPARK_LOCAL_DIRS) y el latido, y un tmpfs contaría contra la memoria.
+  # De solo lectura, salvo /tmp: un volumen con nombre en disco, no tmpfs, porque ahí van el latido,
+  # los directorios locales del driver (SPARK_LOCAL_DIRS) y, solo con un master local[*], el estado
+  # de RocksDB; un tmpfs contaría contra la memoria. Con el clúster, el estado vive en los ejecutores.
   streaming:
     <<: [*restart, *spark-image]
     profiles: [streaming]

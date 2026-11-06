@@ -45,11 +45,43 @@ siguiente al último lote confirmado; la primera vez lee desde el principio de c
 (medido: 5 s, dentro de los 60 s de `stop_grace_period`). El micro-lote que estaba en curso se interrumpe; al volver a
 arrancar se repite desde el checkpoint, y el sink de Delta reconoce el número de lote, así que no deja filas repetidas
 (comprobado: tras parar a mitad de un lote y arrancar de nuevo, `count(*)` y `count(DISTINCT (topic, partition,
-offset))` coinciden). Si una query falla, el driver sale con 1 y compose lo reinicia (`restart: unless-stopped`).
+offset))` coinciden). Si una query falla, el driver sale con 1 y compose lo reinicia (`restart: unless-stopped`); si el
+fallo y la parada llegan a la vez, también sale con 1.
 
-La fuente de Kafka usa `failOnDataLoss=true`: si la retención de Kafka borra offsets que la query aún no había leído, la
-query se para en vez de saltárselos. Kafka se lee una sola vez; las capas siguientes leen Bronze, que hace de búfer de
-reproceso.
+SIGTERM también se atiende durante el arranque, mientras el driver reintenta crear la sesión o comprobar las tablas
+(seis intentos con esperas de 5, 10, 20, 40 y 60 s): las esperas se duermen en tramos de 1 s, y una parada en medio
+registra `stop_requested_during_startup` y sale con 0 sin hacer el intento siguiente.
+
+La fuente de Kafka usa `failOnDataLoss=true` (`STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS`): si la retención de Kafka
+borra offsets que la query aún no había leído, la query se para en vez de saltárselos. Kafka se lee una sola vez; las
+capas siguientes leen Bronze, que hace de búfer de reproceso.
+
+### Runbook: el driver estuvo parado más que la retención del topic
+
+Síntoma: la query `bronze` termina nada más arrancar con un error de Kafka que habla de datos perdidos (offsets que ya
+no están disponibles), el driver sale con 1 y compose lo reinicia en bucle. Ocurre cuando el driver estuvo parado más
+tiempo que la retención del topic más corto (7 días los de telemetría): el checkpoint apunta a offsets que Kafka ya
+borró.
+
+1. Arranca **una vez** saltándote el hueco:
+
+   ```bash
+   STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS=false COMPOSE_PROFILES=core,streaming docker compose up -d streaming
+   ```
+
+   La query sigue en el offset más antiguo que Kafka conserva. Espera a que el servicio esté `healthy` y a la primera
+   línea `query_progress` (`make streaming-logs`).
+2. Vuelve a dejarlo en `true` recreando el servicio sin la variable (y quítala de `.env` si la pusiste ahí):
+
+   ```bash
+   COMPOSE_PROFILES=core,streaming docker compose up -d streaming
+   ```
+
+   Con `false` permanente, una caída larga futura perdería datos sin que nadie se enterase.
+3. Anota la ventana (cuándo se paró y cuándo volvió). Los registros que la retención borró no están en Bronze ni se
+   pueden recuperar de Kafka: hay un hueco de offsets por `(topic, partition)`. El reconciliador (PR 9), que compara el
+   manifiesto del simulador con Silver y exige cero pérdidas, los contará como perdidos: es correcto, y la ventana
+   anotada es lo que explica ese fallo.
 
 ## La tabla Bronze
 
@@ -70,8 +102,56 @@ reproceso.
 
 Está particionada por `ingest_date` y `topic`, y conserva el protocolo Delta (1, 2), sin *deletion vectors*, *column
 mapping*, checkpoints v2 ni *in-commit timestamps*, para que DuckDB la pueda leer: el driver lo comprueba al arrancar y
-se niega a seguir si la tabla pide más. No es `appendOnly` porque la retención (30 días,
+se niega a seguir si la tabla pide más, al primer intento y con un error que nombra la tabla (no es una caída de S3:
+reintentar no lo arreglaría). No es `appendOnly` porque la retención (30 días,
 `STREAMHOUSE_STREAMING_BRONZE_RETENTION_DAYS`) borra particiones enteras.
+
+### Ficheros pequeños y compactación
+
+Un micro-lote cada 5 s, leído con una tarea por partición de Kafka (33 entre los cinco topics), escribiría un fichero
+Parquet pequeño por tarea y partición de la tabla: unos 30 por lote, medio millón al día, y cada checkpoint del log
+Delta (cada 10 commits) crece con el número de ficheros vivos. Para evitarlo:
+
+- `start_bronze` reparte cada lote por `(ingest_date, topic)` antes de escribir: un fichero por topic y lote.
+- La tabla lleva `delta.autoOptimize.optimizeWrite=true` (cada escritura se agrupa en un fichero por partición) y
+  `delta.autoOptimize.autoCompact=true`: tras un commit, Delta junta los ficheros pequeños de las particiones que
+  acaba de tocar cuando una acumula bastantes (50 por defecto, `spark.databricks.delta.autoCompact.minNumFiles`).
+- `delta.logRetentionDuration=interval 7 days`: el log guarda una semana en vez de 30 días. Solo limita el viaje en el
+  tiempo (`VERSION AS OF`); los datos siguen 30 días.
+
+Ninguna de las tres es una *table feature*: el protocolo sigue en (1, 2). En `DESCRIBE HISTORY` cada lote aparece como
+`STREAMING UPDATE` y, de vez en cuando, una compactación como `OPTIMIZE` con `operationParameters.auto = true`. Los
+ficheros que la compactación sustituye dejan de estar vivos, pero siguen en el almacén hasta un `VACUUM`.
+
+Medido en local (compose, unos 50 eventos por segundo): antes, cada lote añadía unos 20 ficheros vivos (≈ 200 por
+minuto); ahora la tabla se queda en 5 ficheros vivos, uno por topic, y el almacén crece unos 10 ficheros por lote (los 5
+nuevos y los 5 compactados). La compactación automática se dispara tras casi cada lote y reescribe la partición del día
+entera de cada topic (unos 14 MB a esa hora), y los lotes pasan de unos 5 s a 7–13 s: vigila `batch_duration_ms` a
+medida que crece la partición del día.
+
+Una tabla creada antes de este cambio no recibe las propiedades nuevas (`ensure_table` no toca una tabla que ya
+existe). En desarrollo basta `make down-volumes`, que lo borra todo; para conservarla, con el driver parado (un solo
+escritor) se añaden con un `ALTER TABLE` desde un contenedor de usar y tirar. Solo las tres nuevas: volver a fijar
+`delta.columnMapping.mode=none` en una tabla que ya lo tiene hace que Delta la reescriba entera (`REMOVE COLUMN
+MAPPING` en el historial).
+
+```bash
+export COMPOSE_PROFILES=core,streaming
+docker compose stop streaming
+docker compose run --rm --no-deps -T -e 'STREAMHOUSE_STREAMING_MASTER=local[1]' --entrypoint bash streaming \
+  -c 'PYTHONPATH=/opt/spark/python/lib/pyspark.zip:$(echo /opt/spark/python/lib/py4j-*-src.zip) exec /app/.venv/bin/python -' <<'EOF'
+from streamhouse.config import S3Settings, StreamingSettings
+from streamhouse.lakehouse.specs import BRONZE_EVENTS, COMPAT_PROPERTIES, table_uri
+from streamhouse.streaming.session import build_spark_session
+
+settings = StreamingSettings()
+spark = build_spark_session(settings, S3Settings(), "alter-bronze")
+new = {k: v for k, v in BRONZE_EVENTS.properties.items() if k not in COMPAT_PROPERTIES}
+properties = ", ".join(f"'{key}' = '{value}'" for key, value in new.items())
+spark.sql(f"ALTER TABLE delta.`{table_uri(settings, BRONZE_EVENTS)}` SET TBLPROPERTIES ({properties})")
+EOF
+docker compose up -d streaming
+```
 
 ## Levantarlo en local
 
@@ -83,6 +163,11 @@ make streaming-logs                        # o make logs SERVICE=streaming
 
 `make docker-build-spark` reconstruye la imagen de Spark (`streamhouse-spark:local`) tras cambiar el código o las
 versiones; `compose up` solo la construye si no existe. Las versiones salen de `docker/versions.env`.
+
+PySpark sale de la distribución de Spark de la imagen, y el `PYTHONPATH` que lo encuentra lo pone el entrypoint (papel
+`driver`). `docker compose exec streaming python` no pasa por él y no puede importar `pyspark`; hay que pasárselo, como
+en el `ALTER TABLE` de [Ficheros pequeños y compactación](#ficheros-pequeños-y-compactación):
+`PYTHONPATH=/opt/spark/python/lib/pyspark.zip:$(echo /opt/spark/python/lib/py4j-*-src.zip)`.
 
 El driver registra en JSON una línea `query_progress` por micro-lote con datos, sin contenidos de los mensajes:
 
@@ -143,8 +228,9 @@ Los tres servicios de Spark suman 5,75 GB de límites. Con el perfil `core` y el
 3,8 GiB en marcha a 50 eventos por segundo.
 
 El driver es de solo lectura salvo `/tmp`, que es un volumen con nombre (`streaming-tmp`) y no un `tmpfs`: ahí van el
-estado de RocksDB de las queries con estado, los derrames y el latido, y un `tmpfs` contaría contra el límite de
-memoria. El volumen sobrevive a los reinicios y acumula algún directorio temporal de Spark de arranques anteriores;
+latido, los directorios locales del driver y, solo con un master `local[*]`, el estado de RocksDB, y un `tmpfs`
+contaría contra el límite de memoria. Con el clúster de compose, el estado de RocksDB de las queries con estado vive en
+los ejecutores (el `/tmp` del worker) y se reconstruye desde el checkpoint si el worker se recrea. El volumen sobrevive a los reinicios y acumula algún directorio temporal de Spark de arranques anteriores;
 `make down-volumes` lo vacía. El worker no es de solo lectura: escribe los directorios de cada aplicación en
 `/opt/spark/work` (volumen `spark-work`).
 

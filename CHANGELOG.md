@@ -16,14 +16,18 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     tiempo de ejecución, nunca en la línea de comandos de la JVM), RocksDB y el planificador `FAIR`.
   - Tabla `bronze_events` (`s3a://lakehouse/bronze/events`): cada registro de Kafka con su topic, partición, offset,
     marca de tiempo, clave, valor sin decodificar y cabeceras, particionada por `ingest_date` y `topic` y con el
-    protocolo Delta (1, 2) que DuckDB lee; el driver se niega a escribir en una tabla con un protocolo mayor.
+    protocolo Delta (1, 2) que DuckDB lee; el driver se niega a escribir en una tabla con un protocolo mayor (lo dice
+    al primer intento, nombrando la tabla). Escrituras optimizadas, compactación automática y log de 7 días
+    (`delta.autoOptimize.*`, `delta.logRetentionDuration`), y cada lote repartido por `(ingest_date, topic)`: un
+    fichero por topic y lote en vez de uno por partición de Kafka.
   - Driver único: `streamhouse streaming run --queries bronze` ejecuta todas las queries en una sesión, cada una en su
     pool, con checkpoint en `s3a://lakehouse/_checkpoints/<query>`, latido en `/tmp/heartbeat` mientras todas
-    progresan y parada limpia con SIGTERM (código 0; 1 si una query falla). `streamhouse lakehouse show [--json]`
+    progresan y parada limpia con SIGTERM (código 0; 1 si una query falla), también durante los reintentos del
+    arranque. `streamhouse lakehouse show [--json]`
     lista las tablas con sus filas, versión y protocolo leyendo con DuckDB.
   - Imagen de Spark `streamhouse-spark:local` (`docker/spark/Dockerfile`, `make docker-build-spark`): la imagen oficial
     de Spark 4.1.4 con Java 21, Python 3.12, el proyecto sin `pyspark` (sale de la distribución) y los jars de Kafka,
-    S3A y Delta horneados sin duplicar los de la distribución; sin Ivy ni red en ejecución, usuario `spark` (uid 185).
+    S3A y Delta horneados sin duplicar los de la distribución; sin Ivy ni red para arrancar Spark, usuario `spark` (uid 185).
   - Compose, perfil `streaming`: `spark-master`, `spark-worker` (2 núcleos y 2 GB para los ejecutores) y `streaming`
     (el driver, de solo lectura con un volumen en `/tmp`), con límites de memoria de 768 MB, 3 GB y 2 GB; UIs en
     `127.0.0.1:8080`, `:8081` y `:4040`. Objetivos nuevos: `make docker-build-spark`, `make streaming-logs` y
@@ -34,7 +38,9 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     perfil `streaming` se niega a arrancar). Variables opcionales nuevas, comentadas en `.env.example`:
     `STREAMHOUSE_STREAMING_*` (`MASTER`, `BUCKET`, `CHECKPOINT_PREFIX`, `TRIGGER_SECONDS`, `MAX_OFFSETS_PER_TRIGGER`,
     `WATERMARK`, `BRONZE_RETENTION_DAYS`, `QUARANTINE_RETENTION_DAYS`, `CONTROL_PORT`, `DRIVER_MEMORY`,
-    `SHUFFLE_PARTITIONS`, `UI`, `HEARTBEAT_PATH`, `DRIVER_HOST`, `EXECUTOR_MEMORY`, `EXECUTOR_CORES` y `CORES_MAX`).
+    `SHUFFLE_PARTITIONS`, `UI`, `HEARTBEAT_PATH`, `DRIVER_HOST`, `EXECUTOR_MEMORY`, `EXECUTOR_CORES`, `CORES_MAX` y
+    `FAIL_ON_DATA_LOSS`, la salida del operador cuando la retención de Kafka borró offsets sin leer). Los contadores y
+    duraciones tienen que ser positivos y `CONTROL_PORT`, un puerto TCP.
   - Los tests de Spark necesitan Java 17 o 21 y descargan los jars la primera vez (`~/.ivy2`); el CI usa Java 21 y
     guarda esa caché.
 - Simulador de la red de carga, red, tarifas y seudonimización (`streamhouse.producer`): una red reproducible de
