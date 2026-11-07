@@ -8,7 +8,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
-- Fase 2 (streaming), de Kafka a Bronze, Silver y los agregados ([ADR-0005](docs/adr/0005-un-solo-escritor-delta-y-driver-unico.md),
+- Fase 2 (streaming), de Kafka a Bronze, Silver y los agregados
+  ([ADR-0005](docs/adr/0005-un-solo-escritor-delta-y-driver-unico.md),
   [ADR-0006](docs/adr/0006-silver-valida-con-el-decodificador-del-contrato.md),
   [ADR-0007](docs/adr/0007-ventanas-sesiones-y-backfill.md), [docs/streaming.md](docs/streaming.md)):
   - Agregados, sesiones y plano de control ([ADR-0007](docs/adr/0007-ventanas-sesiones-y-backfill.md)). Compose
@@ -37,9 +38,10 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
         cada 10 s); arrastrar la lectura previa más de un minuto quedaría para una constante futura. La ventana y la
         marca de agua van sobre el menor de `event_time` y `kafka_timestamp`: un reloj adelantado no cierra ventanas antes
         de tiempo ni se descarta. Marca de agua propia, `STREAMHOUSE_STREAMING_WINDOW_WATERMARK` (10 minutos): una lectura
-        con ese retraso aún entra en su minuto, y una más tardía queda fuera de su cubo (si el siguiente sigue abierto,
-        entra en él como lectura anterior y se pierde el incremento de una lectura; Gold lo recalcula). Cada minuto se
-        escribe una vez, cuando la marca de agua pasa su final (unos 10 minutos después).
+        con ese retraso aún entra en su minuto. Más tarde que la marca de agua más 1 minuto no se pierde nada; con un
+        retraso entre los dos, la última lectura de su minuto entra en el siguiente como lectura anterior y se pierde un
+        intervalo de muestreo (las dos copias de cada lectura están separadas 60 s; Gold recalcula desde Silver). Cada
+        minuto se escribe una vez, cuando la marca de agua pasa su final (unos 10 minutos después).
       - `site_power_15m` (`aggregates/site_power_15m`): lee `cp_metrics_1m` como fuente Delta, la une con la referencia
         `charge_points` (`STREAMHOUSE_STREAMING_REFERENCE_PREFIX`, `reference`) y escribe por sitio ventanas de 15
         minutos que se deslizan cada 5 con `active_connectors`, la potencia media ponderada por muestras y la energía
@@ -90,7 +92,7 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
       token. CLI `streamhouse streaming control <optimize|vacuum|retention|backfill|health|queries>` (`--hours`,
       `--retain-hours`, `--url`) y objetivos `make optimize`, `vacuum`, `retention`, `backfill` (`HOURS=24`) y
       `streaming-health`.
-  - Capa Silver (`streamhouse.streaming.silver`), en compose con `streamhouse streaming run --queries bronze,silver`:
+  - Capa Silver (`streamhouse.streaming.silver`), query `silver` de `streamhouse streaming run --queries`:
     - Lee Bronze como fuente Delta (`ignoreDeletes`, como mucho `STREAMHOUSE_STREAMING_SILVER_MAX_FILES_PER_TRIGGER`
       ficheros por lote, 200 por defecto) y valida cada registro con el contrato dentro de los ejecutores:
       `decode_arrow_batches` (con `DataFrame.mapInArrow` y `decoded_schema()`) pasa cada `value` por el nuevo
@@ -108,11 +110,12 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
       `silver_quarantine` (particionada por `ingest_date`), de forma idempotente (`txnAppId` ligado al checkpoint y
       `txnVersion`). Los rechazados van también a `ev.dlq` con su clave, su valor, sus cabeceras, `x-dlq-reason` y
       `x-dlq-source` (`topic/partición/offset` del original, con la que un consumidor quita las copias del reenvío),
-      al menos una vez. `streamhouse lakehouse show` lista las ocho tablas.
+      al menos una vez. `streamhouse lakehouse show` lista sus siete tablas junto a Bronze y los agregados.
     - El extra `streaming` añade `pyarrow>=26,<27` y `pandas>=2.2,<3` (PySpark lo exige para `mapInArrow`), también en
       la imagen de Spark. Memoria: ejecutores de 1 500 MB y trabajadores Python sin `spark.executor.pyspark.memory`
       (PySpark la convierte en un límite de espacio de direcciones que no deja ni importar pyarrow y pydantic_core);
-      límites de compose de 3,5 GB para `spark-worker` y 2,5 GB para `streaming`.
+      límites de compose de 3,5 GB para `spark-worker` y 3 GB para `streaming` (con el master, 7,25 GB:
+      0,75 + 3,5 + 3; el driver con las cinco queries llegó a 2,36 GiB en compose).
     - `STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME` (`silver`): el checkpoint y el `txnAppId` de Silver llevan ese
       nombre bajo el prefijo, así que Silver se reinicia sola (con sus tablas vacías) sin tocar Bronze; `bronze`, el
       nombre del checkpoint de Bronze, se rechaza al arrancar. Compose pasa
@@ -148,7 +151,7 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     S3A y Delta horneados sin duplicar los de la distribución; sin Ivy ni red para arrancar Spark, usuario `spark` (uid 185).
   - Compose, perfil `streaming`: `spark-master`, `spark-worker` (ofrece 2 núcleos y 2 GB; su ejecutor toma 1 500 MB) y
     `streaming` (el driver, de solo lectura con un volumen en `/tmp`), con límites de memoria de 768 MB, 3,5 GB y
-    2,5 GB; UIs en `127.0.0.1:8080`, `:8081` y `:4040`. Objetivos nuevos: `make docker-build-spark`,
+    3 GB; UIs en `127.0.0.1:8080`, `:8081` y `:4040`. Objetivos nuevos: `make docker-build-spark`,
     `make streaming-logs` y `make lakehouse-show`; `make hadolint` y el CI comprueban los dos Dockerfile, e
     `integration.yml` construye la imagen de Spark y ejecuta dentro `driver --version` y `spark-submit --version`.
   - **Variable nueva y obligatoria para el perfil `streaming`: `STREAMHOUSE_STREAMING_CONTROL_TOKEN`** (`make env` la

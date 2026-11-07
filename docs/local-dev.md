@@ -258,9 +258,9 @@ vuelva a dar 200 y compara `count(*)` con el recuento distinto de la clave de ca
 - **Ejecución desde el host.** `uv run streamhouse streaming run` no usa la imagen: PySpark de pip no trae los jars de
   Kafka, S3A y Delta, así que el driver los resuelve con Ivy la primera vez (con red, en `~/.ivy2`, la misma caché que
   usan los tests). Dentro de la imagen `STREAMHOUSE_STREAMING_JARS_BAKED=true` lo evita.
-- **Memoria.** Límites de 768 MB (master), 3,5 GB (worker) y 2,5 GB (driver); en marcha con las cinco queries, a 50
-  eventos por segundo, unos 250–280 MiB, 2,2–3,0 GiB y 1,3–2,4 GiB: el driver llegó al 94 % de su límite a los 24
-  minutos ([streaming.md](streaming.md#memoria)).
+- **Memoria.** Límites de 768 MB (master), 3,5 GB (worker) y 3 GB (driver); en marcha con las cinco queries, a 50
+  eventos por segundo, unos 250–280 MiB, 1,5–2,6 GiB (2,9–3,0 GiB durante el `OPTIMIZE` y el `VACUUM`) y 1,3–2,4 GiB:
+  el driver llegó a 2,36 GiB a los 24 minutos, un 79 % de su límite ([streaming.md](streaming.md#memoria)).
 - **Las UIs.** Master en `127.0.0.1:8080`, worker en `127.0.0.1:8081` y driver en `127.0.0.1:4040`. La del driver va
   apagada; `STREAMHOUSE_STREAMING_UI=true COMPOSE_PROFILES=core,streaming docker compose up -d streaming` la enciende.
 - **Variables.** `STREAMHOUSE_STREAMING_CONTROL_TOKEN` es obligatoria (compose no arranca sin ella; `make env` la genera
@@ -413,12 +413,14 @@ docker compose exec postgres psql -U streamhouse -d streamhouse
   espacio o mueve los datos de Docker.
 - **`Falta la variable STREAMHOUSE_S3_ACCESS_KEY`** (u otra): no hay `.env`. Ejecuta `make env`.
 - **`address already in use`** (o `port is already allocated`). Otro proceso tiene el 9092, el 8333, el 5432, el 8089
-  o, con el perfil `streaming`, el 8080, el 8081, el 4040 o el 8090 (`ss -ltnp | grep 5432` dice cuál). Si es el 8090,
-  publica el plano de control en otro puerto del host en `compose.override.yaml` (`127.0.0.1:18090:8090`) y pon
-  `STREAMHOUSE_STREAMING_CONTROL_PORT=18090` en el shell o en `.env`: la CLI y los objetivos de `make` lo usan para la
-  URL, y compose no se lo pasa al contenedor, que sigue escuchando en el 8090. Páralo, o cambia el puerto del host en `compose.override.yaml` y la variable del cliente que corresponda
-  (`STREAMHOUSE_DB_PORT`, `STREAMHOUSE_S3_ENDPOINT`...). Dos copias del repositorio tampoco pueden levantar la
-  plataforma a la vez: comparten el nombre de proyecto de compose (`streamhouse`), los volúmenes y los puertos.
+  o, con el perfil `streaming`, el 8080, el 8081, el 4040 o el 8090 (`ss -ltnp | grep 5432` dice cuál). Páralo, o
+  cambia el puerto del host en `compose.override.yaml` y la variable del cliente que corresponda
+  (`STREAMHOUSE_DB_PORT`, `STREAMHOUSE_S3_ENDPOINT`...). Para el 8090, la variable es
+  `STREAMHOUSE_STREAMING_CONTROL_PORT` (por ejemplo, `127.0.0.1:18090:8090` en el override y
+  `STREAMHOUSE_STREAMING_CONTROL_PORT=18090` en el shell o en `.env`): la CLI y los objetivos de `make` la usan para la
+  URL, y compose no se la pasa al contenedor, que sigue escuchando en el 8090. Dos copias del repositorio tampoco
+  pueden levantar la plataforma a la vez: comparten el nombre de proyecto de compose (`streamhouse`), los volúmenes y
+  los puertos.
 - **`localhost:9092` o `kafka:19092`.** Kafka anuncia dos direcciones. Un cliente que corre en el host usa
   `localhost:9092` (`STREAMHOUSE_KAFKA_BOOTSTRAP_SERVERS`, y `KAFKA_HOST_ADVERTISED` en `.env` es lo que anuncia el
   broker); uno que corre en un contenedor de la red de compose usa `kafka:19092`. Al revés no funciona: `kafka` no se

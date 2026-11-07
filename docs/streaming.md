@@ -27,9 +27,9 @@ Delta en s3a://lakehouse/, checkpoints en _checkpoints/ y plano de control del d
   del [plano de control](#plano-de-control), en el pool `maintenance`.
 - **Clúster standalone**: `spark-master` y `spark-worker` corren en la misma imagen que el driver
   (`streamhouse-spark:local`, [`docker/spark/Dockerfile`](../docker/spark/Dockerfile)). El driver se conecta a
-  `spark://spark-master:7077` en modo cliente y anuncia su nombre de servicio (`STREAMHOUSE_STREAMING_DRIVER_HOST=streaming`)
-  para que el ejecutor del worker le pueda hablar. Fuera de compose (tests, `uv run` en el host) el master por defecto
-  es `local[2]` y no hace falta clúster.
+  `spark://spark-master:7077` en modo cliente y anuncia su nombre de servicio
+  (`STREAMHOUSE_STREAMING_DRIVER_HOST=streaming`) para que el ejecutor del worker le pueda hablar. Fuera de compose
+  (tests, `uv run` en el host) el master por defecto es `local[2]` y no hace falta clúster.
 - **La imagen** parte de `apache/spark` (Java 21, sin Python), le añade Python 3.12 y un entorno virtual con el
   proyecto (sin el paquete `pyspark`: PySpark sale de la distribución, así que no puede desviarse de los jars) y
   hornea los jars de Kafka, S3A y Delta al construirla. En ejecución no resuelve nada con Ivy ni necesita red para
@@ -322,11 +322,11 @@ Bronze:
    entera, 200 ficheros por lote, en `_checkpoints/silver-2`; el checkpoint de Bronze no cambia. El viejo
    `_checkpoints/silver` se puede borrar después: ya nadie lo usa.
 
-Este mismo procedimiento sirve tras un cambio de esquema de Silver: `silver_session_started.pepper_version` pasó de `INT` a
-`BIGINT` y la ampliación de tipo de Delta está desactivada (compatibilidad con DuckDB), así que una tabla local creada por
-una ejecución anterior de esta rama debe recrearse borrando los prefijos `silver/`. No hay datos de producción. El
-síntoma: Silver falla en su primer lote con `DELTA_FAILED_TO_MERGE_FIELDS` (`Failed to merge fields 'pepper_version'
-and 'pepper_version'`), el driver sale con 1 y compose lo reinicia en bucle.
+Este mismo procedimiento sirve tras un cambio de esquema de Silver: `silver_session_started.pepper_version` pasó de
+`INT` a `BIGINT` y la ampliación de tipo de Delta está desactivada (compatibilidad con DuckDB), así que una tabla local
+creada por una ejecución anterior de esta rama debe recrearse borrando los prefijos `silver/`. No hay datos de
+producción. El síntoma: Silver falla en su primer lote con `DELTA_FAILED_TO_MERGE_FIELDS` (`Failed to merge fields
+'pepper_version' and 'pepper_version'`), el driver sale con 1 y compose lo reinicia en bucle.
 
 Al releer Bronze, Silver vuelve a publicar en `ev.dlq` cada rechazado que Bronze conserva (la cuarentena, vacía, los
 recibe una sola vez): la DLQ es al menos una vez, y un consumidor que ya los había leído los verá de nuevo, con el mismo
@@ -335,9 +335,9 @@ recibe una sola vez): la DLQ es al menos una vez, y un consumidor que ya los hab
 Si no vacías las tablas, el nombre nuevo trae un `txnAppId` nuevo y Silver vuelve a añadir todo lo que Bronze tiene:
 cada evento quedaría dos veces.
 
-**Reiniciar todo.** Con el driver parado, vacía las once tablas (los prefijos `bronze/`, `silver/` y `aggregates/`), cambia
-`STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX` (por ejemplo, `_checkpoints-2`) y arranca. Bronze vuelve a leer Kafka desde
-`earliest`: solo recupera lo que la retención de cada topic conserva (2 días los latidos, 7 la telemetría, 30 las
+**Reiniciar todo.** Con el driver parado, vacía las once tablas (los prefijos `bronze/`, `silver/` y `aggregates/`),
+cambia `STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX` (por ejemplo, `_checkpoints-2`) y arranca. Bronze vuelve a leer Kafka
+desde `earliest`: solo recupera lo que la retención de cada topic conserva (2 días los latidos, 7 la telemetría, 30 las
 transacciones), y lo anterior se pierde. En local, `make down-volumes` es más sencillo: lo borra todo, Kafka incluido.
 
 ### La DLQ
@@ -462,13 +462,14 @@ conector y minuto cerrado:
 El minuto y la marca de agua van sobre `min(event_time, kafka_timestamp)`, como en Silver: un punto de carga con el
 reloj adelantado no cierra ventanas antes de tiempo ni cae en un minuto futuro; cuenta en el minuto en que se ingirió.
 
-**La energía es exacta, con doble asignación.** El contador es acumulado y se lee cada 10 s, así que la energía de un
-minuto es su última lectura menos la última del minuto anterior. Restar solo las lecturas de dentro del minuto (máximo
-menos mínimo) perdería el tramo entre la última lectura de un minuto y la primera del siguiente: alrededor de una
-sexta parte. Por eso cada lectura se asigna dos veces antes de agrupar: a su propio minuto y, como lectura anterior, al
-minuto siguiente. `energy_wh` es la última lectura propia del cubo menos la última lectura «anterior» que recibió. Si
-cada minuto de una sesión tiene al menos una lectura, la suma de sus cubos es la última lectura menos la primera:
-nada se cuenta dos veces y nada se pierde. Los casos de reserva:
+**La energía es exacta, con doble asignación, salvo un caso de lectura tardía.** El contador es acumulado y se lee cada
+10 s, así que la energía de un minuto es su última lectura menos la última del minuto anterior. Restar solo las lecturas
+de dentro del minuto (máximo menos mínimo) perdería el tramo entre la última lectura de un minuto y la primera del
+siguiente: alrededor de una sexta parte. Por eso cada lectura se asigna dos veces antes de agrupar: a su propio minuto
+y, como lectura anterior, al minuto siguiente. `energy_wh` es la última lectura propia del cubo menos la última lectura
+«anterior» que recibió. Si cada minuto de una sesión tiene al menos una lectura, la suma de sus cubos es la última
+lectura menos la primera: nada se cuenta dos veces y nada se pierde, salvo en el caso de [una lectura
+tardía](#una-lectura-tardía-y-la-energía) que se describe más abajo. Los casos de reserva:
 
 - **El primer minuto de una sesión** no tiene lectura anterior: cuenta dentro del minuto, de su primera lectura a la
   última.
@@ -480,21 +481,36 @@ nada se cuenta dos veces y nada se pierde. Los casos de reserva:
 
 **Cuándo aparece un cubo.** Cada minuto se escribe una vez, cuando la marca de agua pasa su final:
 `STREAMHOUSE_STREAMING_WINDOW_WATERMARK` (10 minutos) más un disparador después. Medido en compose: en régimen, cada
-cubo apareció entre 11,5 y 12,5 minutos después del final de su minuto (los 10 de la marca de agua más el retraso de
-Silver, de uno a dos minutos). El primero de un stack nuevo apareció a los 15,5 minutos de arrancar el productor, porque
-el corte del productor retrasó las lecturas que mueven la marca de agua. Los cortes del simulador (`burst` de
-`config/faults.yaml`: 4,5 minutos sin emitir cada 10, y después la ráfaga) caben de sobra en esos 10 minutos.
+cubo apareció entre 11,5 y 12,5 minutos después del final de su minuto: los 10 de la marca de agua y de 1,5 a 2,5
+minutos más, el retraso de Silver y los disparadores (y la medida, que se tomaba cada 33 s). La query suma un minuto a
+la marca de agua de `withWatermark` porque las copias «anteriores» van un minuto por delante: así la tolerancia es
+exactamente la del ajuste, y ese minuto no retrasa nada. El primero de un stack nuevo apareció a los 15,5 minutos de
+arrancar el productor, porque el corte del productor retrasó las lecturas que mueven la marca de agua. Los cortes del
+simulador (`burst` de `config/faults.yaml`: 4,5 minutos sin emitir cada 10, y después la ráfaga) caben de sobra en esos
+10 minutos.
 
-**Una lectura más tardía que la marca de agua.** Una lectura con hasta 10 minutos de retraso aún entra en su minuto.
-Una más tardía queda fuera de su cubo, que ya está escrito; pero si el cubo siguiente aún está abierto, su copia
-«anterior» sí entra en él, y ese cubo cuenta desde ella. El incremento entre la última lectura del cubo ya escrito y la
-tardía se pierde: una lectura de unos 10 s. Gold (PR 10) lo recalcula desde Silver, que sí tiene la lectura.
+#### Una lectura tardía y la energía
+
+Con W = `STREAMHOUSE_STREAMING_WINDOW_WATERMARK` (10 minutos), una lectura con un retraso de hasta W aún entra en su
+minuto, y la energía es exacta. Las dos copias de una lectura van separadas 60 s en el tiempo asignado, así que sus
+umbrales de retraso también: es inherente a la doble asignación.
+
+- **Más tarde que W + 1 minuto:** las dos copias se descartan y no se pierde nada. El cubo siguiente sigue restando
+  la última lectura vista.
+- **Entre W y W + 1 minuto, si es la última lectura de su minuto:** su copia propia ya no entra en su minuto, que está
+  cerrado, pero su copia «anterior» todavía entra en el minuto siguiente, que sigue abierto, y ese cubo cuenta desde
+  ella. Se pierde un intervalo de muestreo de energía: lo que subió el contador entre la última lectura del cubo ya
+  escrito y la tardía, unos 10 s de carga.
+- **Entre W y W + 1 minuto, si no es la última de su minuto:** no se pierde nada, porque su minuto ya cuenta hasta su
+  última lectura.
+
+Gold (PR 10) recalcula la energía exacta desde Silver, que sí tiene la lectura.
 
 **Medido en compose.** De las 489 series de al menos 5 cubos seguidos por conector, en 483 la suma de `energy_wh` era
 exactamente la última lectura menos la primera, y coincidía con Silver. En las 6 restantes faltaban unos 50 Wh, siempre
-por una lectura tardía de las que inyecta el simulador (`late_rate`), que llegó 13 minutos tarde, como explica el párrafo
-anterior. Restar solo dentro de cada minuto habría dado un 16–17 % menos (5 658 Wh frente a 6 774 en una serie de 15
-minutos).
+por una lectura tardía de las que inyecta el simulador (`late_rate`), que llegó cuando la marca de agua ya había cerrado
+su minuto pero no el siguiente: el caso del apartado anterior. Restar solo dentro de cada minuto habría dado un 16–17 %
+menos (5 658 Wh frente a 6 774 en una serie de 15 minutos).
 
 **Estado.** RocksDB, en los ejecutores, guarda los cubos abiertos de cada conector activo mientras dura la marca de
 agua: unos once o doce por conector. Cada lectura alimenta dos de ellos.
@@ -570,7 +586,8 @@ de mediana (p90 9,5 s)), con el final y el recibo a NULL hasta que llegan.
 **Filas parciales**, que se completan cuando llega lo que falta:
 
 - **Un final antes que su inicio**, o un final cuyo inicio no llegará nunca (es anterior a un arranque en caliente del
-  stack): la fila toma `started_at` del propio final, y `pepper_version`, `id_tag_type` y `meter_start_wh` quedan a NULL.
+  stack): la fila toma `started_at` del propio final, y `pepper_version`, `id_tag_type` y `meter_start_wh` quedan a
+  NULL.
 - **Un recibo que llega el primero** (las tres tablas son flujos distintos): la fila lleva el punto de carga, el
   conector, la región, el sitio y el pago, pero no `started_at`, y vive en la partición `start_date` NULL
   (`__HIVE_DEFAULT_PARTITION__`, que DuckDB lee como NULL). Cuando llega el inicio o el final, `start_date` se rellena
@@ -717,7 +734,7 @@ sesiones de hoy son las que el `MERGE` reescribe en cada lote. Si aun así se cr
 `merge_conflict_retry`, normales durante un `OPTIMIZE`) y el `OPTIMIZE` de esa tabla, tras un reintento, queda
 `skipped`. Lánzalo como mucho una vez al día, nunca en bucle.
 
-Medido en compose a los 19 minutos de un stack vacío: 55 s para las once tablas. Bronze pasó de 272 ficheros a 5, cada
+Medido en compose, sobre un stack recién creado: 55 s para las once tablas. Bronze pasó de 272 ficheros a 5, cada
 tabla de Silver y la cuarentena de 54–68 a 1, `cp_metrics_1m` de 20 a 1 y `site_power_15m` de 4 a 1;
 `charging_sessions` no tocó nada (0 y 0), porque todas sus sesiones eran de hoy.
 
@@ -728,7 +745,7 @@ sustituyeron hace más de 7 días. 168 horas es el valor por defecto y el mínim
 que la retención de la tabla, y no hay que bajar esa comprobación. **Acota el viaje en el tiempo**: tras un `VACUUM`, un
 `VERSION AS OF` de más de 7 días puede pedir ficheros que ya no existen. Una query que vaya más de 7 días por detrás de
 una tabla compactada también podría perder ficheros. Una vez por semana basta. Es la operación más lenta: 224 s para las
-once tablas en compose, aunque no había nada que borrar, porque Delta lista cada tabla entera.
+once tablas en compose, sobre un stack recién creado.
 
 ### Retención
 
@@ -757,7 +774,7 @@ Solo relee lo que Silver ya ha consumido, y solo por debajo de su marca de agua,
 cualquier copia de esos eventos, o la descartará, así que el stream no puede volver a insertar lo que el backfill
 añade. Lo que está por encima de W, o en versiones de Bronze que Silver aún no ha leído, lo recoge una ejecución
 posterior. Una fila espera más o menos una marca de agua (1 hora) antes de poder entrar. Es idempotente: una segunda
-ejecución inserta 0. En compose, `make backfill HOURS=1` a los 18 minutos de un stack vacío leyó 54 091 filas de
+ejecución inserta 0. En compose, `make backfill HOURS=1`, sobre un stack recién creado, leyó 54 091 filas de
 Bronze en 14,5 s y no insertó ninguna (nada llevaba aún una hora de retraso); la segunda ejecución, igual, en 7,5 s:
 
 ```json
@@ -895,18 +912,18 @@ la de 15 s, así que el primer lote tras arrancar, que se lleva el atraso, retie
 El latido solo dice «todas sanas o no», y es lo que mira el healthcheck de compose. Para saber cuál falla, o desde un
 orquestador, está `GET /health` del plano de control (`make streaming-health`): misma ventana por query, el estado de
 cada una y el mantenimiento en curso ([`/health` y el latido](#health-y-el-latido)). Con las cinco queries,
-el latido se retuvo de vez en cuando sin que el servicio dejara de estar `healthy`: en 27 minutos de la
-verificación de la PR 8, seis avisos sueltos `heartbeat_withheld` fuera de los arranques, en el primer lote de cada
-ráfaga del productor y durante el `OPTIMIZE` y el `VACUUM`, nunca dos seguidos más allá de 20 s. `/health` respondió
-200 cada vez que se le preguntó.
+el latido se retuvo de vez en cuando sin que el servicio dejara de estar `healthy`. En los 27 minutos de la
+verificación de la PR 8 hubo ocho avisos `heartbeat_withheld`: los dos de los arranques, uno en el primer lote tras el
+reinicio, y los demás en el primer lote de una ráfaga del productor y durante el `OPTIMIZE` y el `VACUUM`. `/health`
+respondió 200 cada vez que se le preguntó.
 
 ## Memoria
 
 | Servicio | Límite | Medido con las cinco queries | Qué hay dentro |
 |---|---|---|---|
 | `spark-master` | 768 MB | 250–280 MiB | El demonio del master (heap de 512 MB, `SPARK_DAEMON_MEMORY`) |
-| `spark-worker` | 3,5 GB | 2,2–2,6 GiB; hasta 3,0 GiB durante el `OPTIMIZE` y el `VACUUM` | El demonio (512 MB), un ejecutor de 1 500 MB de heap con su memoria fuera del heap, el estado de RocksDB de las queries con estado y los trabajadores Python de `mapInArrow` (uno por núcleo), sin límite propio |
-| `streaming` | 2,5 GB | de 1,3–1,4 GiB al arrancar a 2,36 GiB a los 24 minutos | El driver (heap de 1 500 MB, `STREAMHOUSE_STREAMING_DRIVER_MEMORY`), el proceso Python y el plano de control |
+| `spark-worker` | 3,5 GB | 1,5–2,6 GiB; 2,9–3,0 GiB solo durante el `OPTIMIZE` y el `VACUUM` | El demonio (512 MB), un ejecutor de 1 500 MB de heap con su memoria fuera del heap, el estado de RocksDB de las queries con estado y los trabajadores Python de `mapInArrow` (uno por núcleo), sin límite propio |
+| `streaming` | 3 GB | de 1,3–1,4 GiB al arrancar a 2,36 GiB a los 24 minutos | El driver (heap de 1 500 MB, `STREAMHOUSE_STREAMING_DRIVER_MEMORY`), el proceso Python y el plano de control |
 
 Los trabajadores Python no llevan `spark.executor.pyspark.memory`, a propósito. PySpark lo convierte en un `RLIMIT_AS`
 (espacio de direcciones virtual, no memoria residente) de valor ÷ núcleos del ejecutor en cada trabajador, y solo
@@ -916,19 +933,20 @@ from shared object`); con `local[2]`, el de los tests, la opción no se aplica y
 más con 2 núcleos) ya pasa del límite del contenedor, así que no protege nada: lo que acota a los trabajadores es el
 límite de `spark-worker`. Más en el [ADR-0006](adr/0006-silver-valida-con-el-decodificador-del-contrato.md).
 
-Los tres servicios de Spark suman 6,75 GB de límites. Medido en la verificación de la PR 8, con las cinco queries a 50
-eventos por segundo (`docker stats --no-stream` cada 100 s durante 25 minutos, con las ráfagas del productor y las
-cuatro operaciones del plano de control). Con Bronze y Silver solas (PR 7) eran 270–380 MiB, 2,0–2,4 GiB y
-1,5–1,6 GiB. **El driver crece despacio y llegó al 94 % de su límite** (2,36 de 2,5 GiB, casi todo memoria anónima, sin
-ningún OOM); tras el reinicio volvió a 1,6 GiB. Una ejecución de horas no se ha medido: vigílalo con
-`docker stats` hasta que la PR 9 dimensione la memoria con `make perf`.
+Los tres servicios de Spark suman 7,25 GB de límites (0,75 + 3,5 + 3). Medido en la verificación de la PR 8, con las
+cinco queries a 50 eventos por segundo (`docker stats --no-stream` cada 100 s durante 25 minutos, con las ráfagas del
+productor y las cuatro operaciones del plano de control). Con Bronze y Silver solas (PR 7) eran 270–380 MiB, 2,0–2,4 GiB
+y 1,5–1,6 GiB. **El driver crece despacio:** llegó a 2,36 GiB a los 24 minutos, casi todo memoria anónima y sin ningún
+OOM. Eso era el 94 % del límite de entonces, 2,5 GB, así que el límite pasó a 3 GB, donde es un 79 %. Tras el reinicio
+volvió a 1,6 GiB. Una ejecución de horas no se ha medido: vigílalo con `docker stats` hasta que la PR 9 dimensione la
+memoria con `make perf`.
 
 El driver es de solo lectura salvo `/tmp`, que es un volumen con nombre (`streaming-tmp`) y no un `tmpfs`: ahí van el
-latido, los directorios locales del driver y, solo con un master `local[*]`, el estado de RocksDB, y un `tmpfs`
-contaría contra el límite de memoria. Con el clúster de compose, el estado de RocksDB de las queries con estado vive en
-los ejecutores (el `/tmp` del worker) y se reconstruye desde el checkpoint si el worker se recrea. El volumen sobrevive a los reinicios y acumula algún directorio temporal de Spark de arranques anteriores;
-`make down-volumes` lo vacía. El worker no es de solo lectura: escribe los directorios de cada aplicación en
-`/opt/spark/work` (volumen `spark-work`).
+latido, los directorios locales del driver y, solo con un master `local[*]`, el estado de RocksDB, y un `tmpfs` contaría
+contra el límite de memoria. Con el clúster de compose, el estado de RocksDB de las queries con estado vive en los
+ejecutores (el `/tmp` del worker) y se reconstruye desde el checkpoint si el worker se recrea. El volumen sobrevive a
+los reinicios y acumula algún directorio temporal de Spark de arranques anteriores; `make down-volumes` lo vacía. El
+worker no es de solo lectura: escribe los directorios de cada aplicación en `/opt/spark/work` (volumen `spark-work`).
 
 ## Inspeccionar el lakehouse
 
@@ -1019,7 +1037,7 @@ EOF
 ```
 
 Comprobado en compose con las cinco queries (PR 8): `docker compose restart streaming` con el productor en marcha
-paró el driver en menos de un segundo, a mitad de un lote de Silver, y a los 36 s `make streaming-health` volvía a dar
+volvió en unos 2 s, a mitad de un lote de Silver, y 37 s después de lanzarlo `make streaming-health` volvía a dar
 200. Cada query siguió desde su checkpoint: Bronze en su lote 64, Silver repitió el 23 (el interrumpido, 628 filas),
 `cp_metrics_1m` en el 40 y `charging_sessions` en el 58, y `site_power_15m` escribió su siguiente ventana. Después, la
 clave de cada tabla seguía siendo única: 83 910 registros en Bronze, 60 809 en `silver_meter_values`, 363 en la
