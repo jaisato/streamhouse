@@ -48,7 +48,7 @@ OK     postgres       6 ms  postgres localhost:5432/streamhouse: PostgreSQL 17.1
 | `make test-integration` | Tests de integración contra Kafka, SeaweedFS y Postgres reales, en contenedores propios de Testcontainers. Necesita Docker, pero no `make up` ni `.env`: usan puertos aleatorios y credenciales de prueba, y tardan unos 23 s. El workflow `integration.yml` (con un push a `main` que toque algo que les afecte, y a mano) ejecuta `uv run pytest -m integration tests/integration`, el mismo comando que este objetivo. |
 | `make s3-compat` | Prueba de compatibilidad S3: Spark con Delta por S3A, DuckDB y una URL firmada, contra el almacén de `.env`. Necesita `make up` y Java 17 o 21 (ver [más abajo](#compatibilidad-s3-make-s3-compat)). |
 | `make topics` | Crea los topics de Kafka desde el host (`streamhouse topics init` con el `.env`). Necesita `make up`. |
-| `make produce` | Ejecuta el simulador desde el host (`streamhouse produce`) hasta Ctrl+C: `RATE=100 make produce` cambia los eventos por segundo (50 por defecto) y el manifiesto queda en `./manifests/`. Necesita `make up`. |
+| `make produce` | Ejecuta el simulador desde el host (`streamhouse produce`) hasta Ctrl+C: `RATE=100 make produce` cambia los eventos por segundo (50 por defecto) y el manifiesto queda en `./manifests/` y las tablas de referencia en `./reference/`. Necesita `make up`. |
 | `make docker-build` | Construye la imagen de la aplicación, `streamhouse-app:local`. |
 | `make docker-build-spark` | Construye la imagen de Spark, `streamhouse-spark:local` (master, worker y driver), con las versiones de `docker/versions.env`. Ver [Streaming](#streaming-perfil-streaming). |
 | `make hadolint` | Comprueba los dos Dockerfile (`Dockerfile` y `docker/spark/Dockerfile`) con hadolint (imagen fijada por digest). Forma parte de `make repo-checks`. |
@@ -163,6 +163,16 @@ productores arrancados en el mismo segundo no coincidan); `--run-id` solo admite
 simulador se niega a arrancar (salida 1, antes de producir nada) y nunca borra ni renumera lo que hay. Es lo que un
 reconciliador compara con el lakehouse para demostrar cero pérdidas y cero duplicados. Desde el host, con `make produce`,
 va a `./manifests/` (ignorado por git).
+
+### Las tablas de referencia
+
+Al arrancar, y antes de producir, el simulador escribe las tablas de referencia de la red que simula, porque los eventos
+no llevan el sitio ni el modelo del punto de carga y las agregaciones las necesitan: `charge_points`, `sites` y
+`tariffs`, un Parquet por tabla en `s3://lakehouse/reference/<tabla>/part-00000.parquet` (desde el host, en
+`./reference/`, ignorado por git). Son Parquet plano, sin log de Delta, porque el driver de streaming es el único
+escritor de Delta ([ADR-0005](adr/0005-un-solo-escritor-delta-y-driver-unico.md)); Spark y DuckDB las leen como tablas
+estáticas. Con la misma semilla salen los mismos bytes, y cada ejecución las sobrescribe. Nunca se exportan los
+conductores. Cambia el destino con `--reference` o desactiva la exportación con `--no-reference`.
 
 ### Backfill
 

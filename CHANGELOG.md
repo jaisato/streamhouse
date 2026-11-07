@@ -10,6 +10,13 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 - Fase 2 (streaming), de Kafka a Bronze y Silver ([ADR-0005](docs/adr/0005-un-solo-escritor-delta-y-driver-unico.md),
   [ADR-0006](docs/adr/0006-silver-valida-con-el-decodificador-del-contrato.md), [docs/streaming.md](docs/streaming.md)):
+  - Tablas de referencia de la red (`streamhouse.producer.reference`): al arrancar, y antes de producir,
+    `streamhouse produce` escribe `charge_points`, `sites` y `tariffs` como Parquet plano, sin log de Delta
+    (`<destino>/<tabla>/part-00000.parquet`, filas ordenadas por id: misma semilla, mismos bytes; cada ejecución
+    sobrescribe las partes anteriores), para que las agregaciones unan el sitio y el modelo del punto de carga que los
+    eventos no llevan. Nunca se exportan los conductores. `--reference` elige el destino (por defecto
+    `s3://<bucket del manifiesto>/reference` o `./reference`) y `--no-reference` desactiva la exportación; compose lo
+    pasa explícitamente. `RunConfig` gana `reference_uri` y `reference_filesystem`.
   - Capa Silver (`streamhouse.streaming.silver`), en compose con `streamhouse streaming run --queries bronze,silver`:
     - Lee Bronze como fuente Delta (`ignoreDeletes`, como mucho `STREAMHOUSE_STREAMING_SILVER_MAX_FILES_PER_TRIGGER`
       ficheros por lote, 200 por defecto) y valida cada registro con el contrato dentro de los ejecutores:

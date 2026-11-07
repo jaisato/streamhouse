@@ -557,6 +557,96 @@ def test_produce_with_an_s3_manifest_uses_the_s3_filesystem_and_bucket_path(
     assert ManifestSpy.instances[0].base_uri == "quality"
 
 
+def _s3_env(monkeypatch: pytest.MonkeyPatch) -> list[S3Settings]:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "clave-de-acceso")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "clave-secreta")
+    built: list[S3Settings] = []
+    sentinel = object()
+
+    def fake_s3_filesystem(settings: S3Settings) -> object:
+        built.append(settings)
+        return sentinel
+
+    monkeypatch.setattr(manifest_module, "s3_filesystem", fake_s3_filesystem)
+    return built
+
+
+def test_produce_exports_the_reference_next_to_the_local_manifest_by_default(
+    produce_env: RunSpy, tmp_path: Path
+) -> None:
+    assert runner.invoke(app, ["produce"]).exit_code == 0
+
+    [(config, *_)] = produce_env.calls
+    assert config.reference_uri == str(tmp_path / "reference")
+    assert config.reference_filesystem is None
+
+
+def test_produce_exports_the_reference_to_the_bucket_of_an_s3_manifest_by_default(
+    produce_env: RunSpy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _s3_env(monkeypatch)
+
+    result = runner.invoke(app, ["produce", "--manifest", "s3://quality/manifests/prod"])
+
+    assert result.exit_code == 0, result.output
+    [(config, *_)] = produce_env.calls
+    assert config.reference_uri == "quality/reference"
+    assert config.reference_filesystem is ManifestSpy.instances[0].filesystem
+    assert config.reference_filesystem is not None
+
+
+def test_produce_takes_the_reference_location_from_the_option(
+    produce_env: RunSpy, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    result = runner.invoke(app, ["produce", "--reference", "tablas"])
+    assert result.exit_code == 0, result.output
+    assert produce_env.calls[0][0].reference_uri == str(tmp_path / "tablas")
+
+    # An S3 reference with a local manifest builds the S3 filesystem for the reference only.
+    built = _s3_env(monkeypatch)
+    result = runner.invoke(app, ["produce", "--reference", "s3://quality/ref/"])
+    assert result.exit_code == 0, result.output
+    config = produce_env.calls[1][0]
+    assert config.reference_uri == "quality/ref"
+    assert config.reference_filesystem is not None
+    assert ManifestSpy.instances[1].filesystem is None
+    assert len(built) == 1
+
+
+def test_produce_without_s3_settings_refuses_an_s3_reference(produce_env: RunSpy) -> None:
+    result = runner.invoke(app, ["produce", "--reference", "s3://quality/ref"])
+
+    assert result.exit_code == 1
+    assert "STREAMHOUSE_S3_ACCESS_KEY" in result.output
+    assert produce_env.calls == []
+
+
+def test_produce_with_no_reference_does_not_export(produce_env: RunSpy) -> None:
+    result = runner.invoke(app, ["produce", "--no-reference"])
+
+    assert result.exit_code == 0, result.output
+    [(config, *_)] = produce_env.calls
+    assert config.reference_uri is None
+    assert config.reference_filesystem is None
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--reference", "x", "--no-reference"], "excluyentes"),
+        (["--reference", ""], "--no-reference"),
+    ],
+)
+def test_produce_rejects_a_contradictory_or_empty_reference(
+    produce_env: RunSpy, args: list[str], message: str
+) -> None:
+    result = runner.invoke(app, ["produce", *args])
+
+    assert result.exit_code == 1
+    assert message in result.output
+    assert produce_env.calls == []
+
+
 def test_produce_with_an_s3_manifest_and_no_s3_settings_names_the_variables(
     produce_env: RunSpy,
 ) -> None:

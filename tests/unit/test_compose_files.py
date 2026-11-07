@@ -316,13 +316,17 @@ def test_producer_command_uses_options_the_cli_has() -> None:
 
     options = [token for token in command if token.startswith("--")]
     assert command[0] == "produce"
-    assert {"--rate", "--faults", "--manifest"} <= set(options)
+    assert {"--rate", "--faults", "--manifest", "--reference"} <= set(options)
     for option in options:
         assert option in cli_options, f"streamhouse produce no tiene {option}"
     # The manifest goes to the object store, so that it outlives the container, and to the
     # lakehouse bucket the clients are configured with.
     assert command[command.index("--manifest") + 1] == (
         "s3://${STREAMHOUSE_S3_LAKEHOUSE_BUCKET:-lakehouse}/manifests"
+    )
+    # The reference tables of the network go to the same bucket, for the aggregations to read.
+    assert command[command.index("--reference") + 1] == (
+        "s3://${STREAMHOUSE_S3_LAKEHOUSE_BUCKET:-lakehouse}/reference"
     )
 
 

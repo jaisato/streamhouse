@@ -130,6 +130,22 @@ def produce(
             help="Where to write the manifest: a directory, a URI or s3://bucket/path.",
         ),
     ] = "manifests",
+    reference: Annotated[
+        str | None,
+        typer.Option(
+            "--reference",
+            help=(
+                "Where to write the reference tables of the network (charge_points, sites, "
+                "tariffs) as Parquet: a directory, a URI or s3://bucket/path. Default: "
+                "s3://<bucket of the manifest>/reference when the manifest is on S3, else "
+                "./reference."
+            ),
+        ),
+    ] = None,
+    no_reference: Annotated[
+        bool,
+        typer.Option("--no-reference", help="Do not export the reference tables."),
+    ] = False,
     run_id: Annotated[
         str | None,
         typer.Option(
@@ -149,8 +165,9 @@ def produce(
     """Simulate the charging network and publish its events to Kafka; print the totals as JSON.
 
     Real time by default, until --duration or SIGTERM/SIGINT; with --backfill-from and
-    --backfill-to, that interval as fast as Kafka accepts it. Exit code 1 if any record was not
-    delivered.
+    --backfill-to, that interval as fast as Kafka accepts it. Before producing, the reference tables
+    of the network are written as Parquet (see --reference, --no-reference). Exit code 1 if any
+    record was not delivered.
     """
     import yaml
 
@@ -183,14 +200,26 @@ def produce(
         raise _fail([f"{faults}: {error}"]) from None
 
     base_uri, on_s3 = _manifest_target(manifest)
+    if no_reference and reference is not None:
+        raise _fail(["--reference y --no-reference son excluyentes"])
+    if reference == "":
+        raise _fail(["--reference: la ruta está vacía; usa --no-reference para no exportar"])
+    reference_base: str | None = None
+    reference_on_s3 = False
+    if not no_reference:
+        # By default the tables go next to the manifest: the same bucket on S3, else ./reference.
+        default = f"s3://{base_uri.split('/')[0]}/reference" if on_s3 else "reference"
+        reference_base, reference_on_s3 = _manifest_target(reference or default)
     errors: list[str] = []
     kafka = load_settings(KafkaSettings, errors)
     producer = load_settings(ProducerSettings, errors)
-    s3 = load_settings(S3Settings, errors) if on_s3 else None
-    if kafka is None or producer is None or (on_s3 and s3 is None):
+    needs_s3 = on_s3 or reference_on_s3
+    s3 = load_settings(S3Settings, errors) if needs_s3 else None
+    if kafka is None or producer is None or (needs_s3 and s3 is None):
         raise _fail(errors)
 
     # The suffix only makes two producers started in the same second differ; it is not a secret.
+    filesystem = None if s3 is None else s3_filesystem(s3)
     run_id = run_id or f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
     try:
         config = RunConfig(
@@ -204,6 +233,8 @@ def produce(
             run_id=run_id,
             producer_id=producer.producer_id,
             pepper=producer.pepper.get_secret_value().encode(),
+            reference_uri=reference_base,
+            reference_filesystem=filesystem if reference_on_s3 else None,
         )
     except ValueError as error:
         raise _fail([str(error)]) from None
@@ -222,7 +253,7 @@ def produce(
         client = kafka_producer_config(kafka.bootstrap_servers, producer.producer_id)
         return KafkaSink(client, on_delivery, should_stop=stop.is_set)
 
-    writer = ManifestWriter(run_id, base_uri, None if s3 is None else s3_filesystem(s3))
+    writer = ManifestWriter(run_id, base_uri, filesystem if on_s3 else None)
     try:
         writer.ensure_unused()  # fail before producing anything
     except ManifestExistsError as error:

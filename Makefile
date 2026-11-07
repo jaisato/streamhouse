@@ -104,7 +104,7 @@ hadolint: ## Comprueba los dos Dockerfile (aplicación y Spark) con hadolint (re
 topics: ## Crea los topics de Kafka desde el host (lee .env; requiere make up)
 	$(UV) run streamhouse topics init
 
-produce: ## Simula la red en tiempo real desde el host hasta Ctrl+C; RATE=<eventos/s>, manifiesto en ./manifests
+produce: ## Simula la red en tiempo real desde el host hasta Ctrl+C; RATE=<eventos/s>, manifiesto en ./manifests y tablas de referencia en ./reference
 	$(UV) run streamhouse produce --rate $(RATE) --faults config/faults.yaml --manifest manifests
 
 lakehouse-show: ## Tablas del lakehouse con filas y versión (DuckDB; lee .env; requiere make up)
