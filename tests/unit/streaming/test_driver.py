@@ -81,15 +81,17 @@ def fake_starter(query: FakeQuery) -> QueryStarter:
     return lambda _spark, _ctx: cast(Any, query)
 
 
-def progress_event(query: FakeQuery, *, sink_rows: int = 7) -> Any:
+def progress_event(
+    query: FakeQuery, *, sink_rows: int = 7, batch_ms: int = 120, rows: int = 7
+) -> Any:
     return SimpleNamespace(
         progress=SimpleNamespace(
             id=query.id,
             name=query.name,
             batchId=3,
-            numInputRows=7,
+            numInputRows=rows,
             inputRowsPerSecond=1.5,
-            batchDuration=120,
+            batchDuration=batch_ms,
             sink=SimpleNamespace(numOutputRows=sink_rows),
         )
     )
@@ -735,6 +737,54 @@ def test_health_needs_every_query_registered_and_recent() -> None:
     listener.forget("a")
     listener._touch("id-a")  # an event of a forgotten query is ignored
     assert not listener.healthy(["a"], within)
+
+
+def test_a_slow_last_batch_widens_the_health_window_of_its_own_query_only() -> None:
+    clock = FakeClock()
+    listener = ProgressListener(clock)
+    within = timedelta(seconds=15)
+    slow, fast = FakeQuery("silver"), FakeQuery("bronze")
+    listener.register("silver", str(slow.id))
+    listener.register("bronze", str(fast.id))
+    listener.onQueryProgress(progress_event(slow, batch_ms=30_000))
+    listener.onQueryProgress(progress_event(fast, batch_ms=8_000))
+
+    # A batch can take as long as the last one: three of them, 90 s, before silver is stuck.
+    clock.current = T0 + timedelta(seconds=90)
+    assert listener.healthy(["silver"], within)
+    # 3 x 8 s is 24 s: bronze's window grows too, but not to silver's.
+    assert not listener.healthy(["bronze"], within)
+    clock.current = T0 + timedelta(seconds=24)
+    assert listener.healthy(["silver", "bronze"], within)
+    clock.current = T0 + timedelta(seconds=90, milliseconds=1)
+    assert not listener.healthy(["silver"], within)
+
+
+def test_short_batches_keep_the_window_and_a_short_batch_shrinks_it_again() -> None:
+    clock = FakeClock()
+    listener = ProgressListener(clock)
+    within = timedelta(seconds=15)
+    query = FakeQuery("silver")
+    listener.register("silver", str(query.id))
+    listener.onQueryProgress(progress_event(query, batch_ms=30_000))
+    listener.onQueryProgress(progress_event(query, batch_ms=120))  # only the last batch counts
+
+    clock.current = T0 + timedelta(seconds=15)
+    assert listener.healthy(["silver"], within)
+    clock.current = T0 + timedelta(seconds=16)
+    assert not listener.healthy(["silver"], within)
+    # An idle event and a batch without input rows (the one that only moves the watermark) are
+    # progress, but say nothing of how long the next batch with data takes: the duration stays.
+    listener.onQueryProgress(progress_event(query, batch_ms=10_000))
+    listener.onQueryIdle(cast(Any, SimpleNamespace(id=query.id)))
+    listener.onQueryProgress(progress_event(query, batch_ms=500, rows=0))
+    clock.current = T0 + timedelta(seconds=16 + 30)
+    assert listener.healthy(["silver"], within)
+    # A forgotten query starts again from the plain window.
+    listener.forget("silver")
+    listener.register("silver", str(query.id))
+    clock.current = T0 + timedelta(seconds=46 + 16)
+    assert not listener.healthy(["silver"], within)
 
 
 # --- real Spark ----------------------------------------------------------------------------------

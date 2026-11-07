@@ -475,11 +475,11 @@ def test_the_worker_offers_two_cores_and_two_gigabytes_once_the_master_is_health
     assert service["volumes"] == ["spark-work:/opt/spark/work"]
 
 
-def test_the_streaming_driver_runs_the_bronze_query_against_the_cluster() -> None:
+def test_the_streaming_driver_runs_bronze_and_silver_against_the_cluster() -> None:
     service = _load("compose.yaml")["services"]["streaming"]
     environment = service["environment"]
 
-    assert service["command"] == ["driver", "streaming", "run", "--queries", "bronze"]
+    assert service["command"] == ["driver", "streaming", "run", "--queries", "bronze,silver"]
     assert environment["STREAMHOUSE_STREAMING_MASTER"] == "spark://spark-master:7077"
     # The executors reach the driver by its service name.
     assert environment["STREAMHOUSE_STREAMING_DRIVER_HOST"] == "streaming"
