@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import MagicMock
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from delta.tables import DeltaTable
 from pyspark.errors import AnalysisException
@@ -44,6 +46,7 @@ from streamhouse.streaming.aggregations.site_power_15m import (
     check_reference,
     metrics_source,
     site_power,
+    site_rows,
     start_site_power,
     write_site_power_batch,
 )
@@ -336,7 +339,7 @@ def test_site_power_of_the_buckets_is_the_exact_energy_of_its_connectors(
     two = ten_second_series(50_000, 2, connector=2, first=1)
     buckets = cp_metrics(meter_rows(spark, one + two), "1 hour")
 
-    rows = site_power(buckets, reference_frame(spark), "1 minute").collect()
+    rows = site_rows(site_power(buckets, "1 minute"), reference_frame(spark)).collect()
 
     window = next(r for r in rows if utc(r.window_start) == at(0))
     exact = (one[-1].meter_wh - one[0].meter_wh) + (two[-1].meter_wh - two[0].meter_wh)
@@ -379,7 +382,7 @@ def cp_stream(
     streaming_settings: StreamingSettings,
     tmp_path_factory: pytest.TempPathFactory,
 ) -> CpStream:
-    """Four commits, watermark 1 hour, one commit per micro-batch.
+    """Seven commits, watermark 1 hour, one commit per micro-batch.
 
     Each reading also feeds the next minute (as its previous reading), one minute later; the
     query adds that minute back to the watermark delay, so the watermark is the latest reading
@@ -392,6 +395,19 @@ def cp_stream(
     3. a reading at 11:01:30: the watermark reaches 10:01:30 and minute 10:00 closes (10:01 holds
        only the previous reading of 10:00: no row);
     4. a reading at 12:02: minutes 11:00 (with the reading from the clock ahead) and 11:01 close.
+
+    The same commit starts the hole of the double assignment, on connector 2 (CP2's readings only
+    move the watermark; their minutes never close):
+
+    4. connector 2 reads at 11:10:05 and 11:10:50 (100 and 120 Wh), 11:11:10 and 11:11:40 (140,
+       160 Wh);
+    5. CP2 at 12:11:35: the watermark reaches 11:11:35 and minute 11:10 closes;
+    6. CP2 at 12:11:36: one more batch, because Spark filters late rows with the watermark of the
+       batch before (and evicts with the current one);
+    7. connector 2's late reading at 11:10:55 (130 Wh), with the watermark in [11:11, 11:12), the
+       end of its minute plus a minute: its own copy is dropped and its previous-reading copy
+       enters minute 11:11, which counts from it (160 - 130 instead of 160 - 120); and CP2 at
+       12:13, which closes minute 11:11.
     """
     ctx = one_file_ctx(tmp_path_factory.mktemp("cp-stream"), streaming_settings)
     silver = ctx.uri(SILVER_METER_VALUES)
@@ -404,7 +420,19 @@ def cp_stream(
         ],
         [Reading(CP1, 1, at(65) + seconds(20), 500, 7_000.0, kafka_timestamp=at(60) + seconds(20))],
         [Reading(CP1, 1, at(61) + timedelta(seconds=30), 520, 7_000.0)],
-        [Reading(CP1, 1, at(122), 900, 7_000.0)],
+        [
+            Reading(CP1, 1, at(122), 900, 7_000.0),
+            Reading(CP1, 2, at(70) + seconds(5), 100, 7_000.0),
+            Reading(CP1, 2, at(70) + seconds(50), 120, 7_000.0),
+            Reading(CP1, 2, at(71) + seconds(10), 140, 7_000.0),
+            Reading(CP1, 2, at(71) + seconds(40), 160, 7_000.0),
+        ],
+        [Reading(CP2, 1, at(131) + seconds(35), 10, 7_000.0)],
+        [Reading(CP2, 1, at(131) + seconds(36), 11, 7_000.0)],
+        [
+            Reading(CP1, 2, at(70) + seconds(55), 130, 7_000.0),
+            Reading(CP2, 1, at(133), 12, 7_000.0),
+        ],
     ]
     for readings in commits:
         meter_rows(spark, readings).coalesce(1).write.format("delta").mode("append").save(silver)
@@ -438,7 +466,7 @@ def test_the_clock_ahead_neither_advances_the_watermark_nor_closes_windows_nor_i
 ) -> None:
     by_batch = {p["batchId"]: p for p in cp_stream.progress}
     inputs = [p["numInputRows"] for p in cp_stream.progress if p["numInputRows"] > 0]
-    assert inputs == [2, 1, 1, 1]
+    assert inputs == [2, 1, 1, 5, 1, 1, 2]
     second = next(p for p in cp_stream.progress if p["numInputRows"] == 1)
     # After the batch with the reading from the clock ahead, the watermark is its ingestion time
     # minus one hour; the progress of the next batch reports it.
@@ -447,18 +475,40 @@ def test_the_clock_ahead_neither_advances_the_watermark_nor_closes_windows_nor_i
     emitted = {batch_id: starts for batch_id, starts in cp_stream.written.items() if starts}
     # minute 10:00 is not written by (or right after) the batch of the clock ahead
     assert min(emitted) > second["batchId"] + 1
-    assert list(emitted.values()) == [[at(0)], [at(60), at(61)]]
+    assert list(emitted.values()) == [[at(0)], [at(60), at(61)], [at(70)], [at(71)]]
     # the reading from the clock ahead is counted, in the bucket of its ingestion time, and the
     # next minute counts from it
-    ahead = next(row for row in cp_stream.table if row[2] == at(60))
+    ahead = next(row for row in cp_stream.table if row[1] == 1 and row[2] == at(60))
     assert (ahead[4], ahead[7]) == (1, 0)
-    assert cp_stream.table[-1][5:8] == (520, 520, 20)
+    after_ahead = next(row for row in cp_stream.table if row[1] == 1 and row[2] == at(61))
+    assert after_ahead[5:8] == (520, 520, 20)
+
+
+def test_a_late_reading_in_the_band_after_its_minute_loses_one_sample_interval(
+    cp_stream: CpStream,
+) -> None:
+    # Connector 2 (commits 4 to 7 of the fixture): the reading at 11:10:55 arrived with the
+    # watermark at 11:11:35, within [end of its minute, end + 1 minute). Its minute was already
+    # written without it; the next one counts from it. 10 Wh, one sample interval, are lost.
+    rows = [row for row in cp_stream.table if row[1] == 2]
+    assert [row[2:8] for row in rows] == [
+        (at(70), at(71), 2, 100, 120, 20),
+        (at(71), at(72), 2, 140, 160, 30),  # 160 - 130, not 160 - 120
+    ]
+    received = 160 - 100
+    assert received - sum(row[7] for row in rows) == 10
 
 
 def test_each_window_is_written_once_and_empty_batches_add_no_commit(
     cp_stream: CpStream,
 ) -> None:
-    assert [row[2] for row in cp_stream.table] == [at(0), at(60), at(61)]
+    assert [row[1:3] for row in cp_stream.table] == [
+        (1, at(0)),
+        (1, at(60)),
+        (1, at(61)),
+        (2, at(70)),
+        (2, at(71)),
+    ]
     assert cp_stream.table[0] == (
         CP1,
         1,
@@ -530,27 +580,107 @@ def site_tuples(rows: list[Any]) -> list[tuple[Any, ...]]:
     )
 
 
-def test_site_power_sums_per_site_with_a_sample_weighted_average(spark: SparkSession) -> None:
-    result = site_power(metric_rows(spark, BUCKETS), reference_frame(spark), "1 minute")
+def test_site_power_keeps_per_charge_point_sums_and_its_set_of_connectors(
+    spark: SparkSession,
+) -> None:
+    # The streaming stage: no reference, one row per charge point and window. CP1's two
+    # connectors read in minute 0, which falls in the windows from 9:50, 9:55 and 10:00.
+    result = site_power(metric_rows(spark, BUCKETS[:2] + BUCKETS[3:4]), "1 minute")
+
+    rows = sorted(
+        (
+            r.charge_point_id,
+            utc(r.window_start),
+            utc(r.window_end),
+            r.energy_wh,
+            r.power_num,
+            r.samples,
+            sorted(r.connectors),
+        )
+        for r in result.collect()
+    )
+    assert rows == [
+        (CP1, at(-10), at(5), 80, 3 * 7_200.0 + 11_000.0, 4, [1, 2]),
+        (CP1, at(-5), at(10), 110, 3 * 7_200.0 + 11_000.0 + 6_000.0, 5, [1, 2]),
+        (CP1, at(0), at(15), 110, 3 * 7_200.0 + 11_000.0 + 6_000.0, 5, [1, 2]),
+        (CP1, at(5), at(20), 30, 6_000.0, 1, [1]),
+    ]
+    assert shape(result.schema) == [
+        ("charge_point_id", "string"),
+        ("window_start", "timestamp"),
+        ("window_end", "timestamp"),
+        ("energy_wh", "bigint"),
+        ("power_num", "double"),
+        ("samples", "bigint"),
+        ("connectors", "array<int>"),
+    ]
+
+
+def test_site_rows_sum_per_site_with_a_sample_weighted_average_and_exact_connectors(
+    spark: SparkSession,
+) -> None:
+    # The batch stage: CP9 is not in the reference and counts for no site; MAD's three
+    # connectors (two of CP1, one of CP2) are counted exactly.
+    per_cp = site_power(metric_rows(spark, BUCKETS), "1 minute")
+
+    result = site_rows(per_cp, reference_frame(spark))
 
     rows = result.collect()
     assert site_tuples(rows) == SITE_WINDOWS
     assert {r.event_date for r in rows} == {date(2026, 11, 6)}
-
-
-def test_site_power_has_the_schema_of_the_table(spark: SparkSession) -> None:
-    result = site_power(metric_rows(spark, BUCKETS[:1]), reference_frame(spark), "1 minute")
-
     assert shape(result.schema) == spec_shape(SITE_POWER_15M)
+
+
+def test_a_reference_listing_a_charge_point_twice_counts_it_once(spark: SparkSession) -> None:
+    per_cp = site_power(metric_rows(spark, BUCKETS[:1]), "1 minute")
+
+    rows = site_rows(per_cp, reference_frame(spark).unionAll(reference_frame(spark))).collect()
+
+    assert {(r.active_connectors, r.energy_wh) for r in rows} == {(1, 80)}
 
 
 # --- site_power as a stream ------------------------------------------------------------------
 
 
+#: The reference the producer exports after a restart with a higher ``--rate``: the same three
+#: charge points, CP9 at a new site and a larger fleet, in a file of the same name, larger.
+GROWN_REFERENCE = [
+    *REFERENCE,
+    (CP9, "SITE-MAD-02", "MAD", "Vendor", 22.0),
+    *((f"CP-ES-ZZZ-{i:04d}", f"SITE-ZZZ-{i % 40:02d}", "ZZZ", "Vendor", 7.4) for i in range(3_000)),
+]
+MAD2 = "SITE-MAD-02"
+#: What the stream below writes up to 10:45 (the windows whose closing a data batch guarantees):
+#: the windows of ``BUCKETS`` without CP9, those of CP3's bucket at 10:25 and those of CP9's bucket
+#: at 10:30, which closes after the reference gained CP9.
+STREAM_WINDOWS = sorted(
+    [
+        *SITE_WINDOWS,
+        *((BCN, "BCN", at(s), at(s + 15), 1, 1.0, 10) for s in (15, 20, 25)),
+        *((MAD2, "MAD", at(s), at(s + 15), 1, 2_000.0, 60) for s in (20, 25, 30)),
+    ]
+)
+
+
+def export_reference(ctx: FakeContext, rows: list[tuple[Any, ...]]) -> Path:
+    """Write ``rows`` as the producer does: one file, always ``part-00000.parquet``, replaced."""
+    names = [f.name for f in cast(StructType, StructType.fromDDL(REFERENCE_DDL)).fields]
+    table = pa.table({name: [row[i] for row in rows] for i, name in enumerate(names)})
+    directory = Path(ctx.reference_uri("charge_points"))
+    directory.mkdir(parents=True, exist_ok=True)
+    part = directory / "part-00000.parquet"
+    pq.write_table(table, directory / ".part.tmp", compression="zstd")
+    (directory / ".part.tmp").replace(part)
+    return part
+
+
 @dataclass
 class SiteStream:
     ctx: FakeContext
-    written: dict[int, int] = field(default_factory=dict)
+    name: str | None = None
+    active: bool = False
+    exception: Any = None
+    sizes: tuple[int, int] = (0, 0)
     rows: list[Any] = field(default_factory=list)
 
 
@@ -560,44 +690,70 @@ def site_stream(
     streaming_settings: StreamingSettings,
     tmp_path_factory: pytest.TempPathFactory,
 ) -> SiteStream:
-    """Two ``cp_metrics_1m`` commits read with the short watermark (1 minute).
+    """``start_site_power`` over five ``cp_metrics_1m`` commits, the reference growing in between.
 
-    The second commit, a bucket at 10:25, moves the watermark to 10:24: the windows ending by then
-    (from 9:50, 9:55, 10:00 and 10:05) close; those holding 10:25 stay open.
+    The query runs with a 1-second trigger and the short watermark (1 minute). The first two
+    commits (``BUCKETS`` without CP9, then CP3's bucket at 10:25) are processed with the original
+    reference; then the producer re-exports a larger one under the same file name, with CP9 in
+    it; then CP9's bucket at 10:30 and two buckets at 10:50 and 11:10 that move the watermark to
+    10:49 and close every window up to it. The windows of CP9's bucket close after the re-export:
+    they must count it.
     """
-    ctx = one_file_ctx(tmp_path_factory.mktemp("site-stream"), streaming_settings)
+    settings = streaming_settings.model_copy(update={"trigger_seconds": 1})
+    ctx = FakeContext(tmp_path_factory.mktemp("site-stream"), settings)
     metrics = ctx.uri(CP_METRICS_1M)
     ensure_table(spark, metrics, CP_METRICS_1M)
     ensure_table(spark, ctx.uri(SITE_POWER_15M), SITE_POWER_15M)
-    write_reference(spark, ctx)
-    for buckets in (BUCKETS, [Bucket(CP3, 1, 25, samples=1, energy_wh=10, avg_power_w=1.0)]):
+    part = export_reference(ctx, REFERENCE)
+    small = part.stat().st_size
+
+    def commit(buckets: list[Bucket]) -> None:
         metric_rows(spark, buckets).coalesce(1).write.format("delta").mode("append").save(metrics)
+
+    commit([b for b in BUCKETS if b.charge_point_id != CP9])
+    commit([Bucket(CP3, 1, 25, samples=1, energy_wh=10, avg_power_w=1.0)])
     run = SiteStream(ctx)
-
-    def write(batch: DataFrame, batch_id: int) -> None:
-        run.written[batch_id] = batch.count()
-        write_site_power_batch(batch, batch_id, as_context(ctx))
-
-    reference = charge_points_reference(spark, as_context(ctx))
-    query = (
-        site_power(metrics_source(spark, as_context(ctx)), reference, "1 minute")
-        .writeStream.outputMode("append")
-        .foreachBatch(write)
-        .option("checkpointLocation", ctx.checkpoint("site-stream"))
-        .trigger(availableNow=True)
-        .start()
-    )
+    query = start_site_power(spark, as_context(ctx))
     try:
-        assert query.awaitTermination(120)
+        query.processAllAvailable()
+        export_reference(ctx, GROWN_REFERENCE)
+        run.sizes = (small, part.stat().st_size)
+        for buckets in (
+            [Bucket(CP9, 1, 30, samples=2, energy_wh=60, avg_power_w=2_000.0)],
+            [Bucket(CP1, 1, 50, samples=1, energy_wh=5, avg_power_w=1.0)],
+            [Bucket(CP1, 1, 70, samples=1, energy_wh=5, avg_power_w=1.0)],
+        ):
+            commit(buckets)
+            query.processAllAvailable()
+        run.name, run.active = query.name, query.isActive
     finally:
         query.stop()
+    run.exception = query.exception()
     run.rows = spark.read.format("delta").load(ctx.uri(SITE_POWER_15M)).collect()
     return run
 
 
 def test_the_site_stream_emits_the_closed_15_minute_windows_once(site_stream: SiteStream) -> None:
-    assert site_tuples(site_stream.rows) == SITE_WINDOWS
-    assert sum(site_stream.written.values()) == len(SITE_WINDOWS)
+    closed = [r for r in site_stream.rows if utc(r.window_end) <= at(45)]
+    assert site_tuples(closed) == STREAM_WINDOWS
+    assert len({(r.site_id, r.window_start) for r in site_stream.rows}) == len(site_stream.rows)
+
+
+def test_a_charge_point_the_reference_gains_counts_from_the_next_batch(
+    site_stream: SiteStream,
+) -> None:
+    # The producer re-exported a larger reference under the same name while the query ran: the
+    # windows that close afterwards count CP9 at its new site (the I1 regression).
+    assert site_stream.sizes[1] > 4 * site_stream.sizes[0]  # same name, a larger file
+    assert site_stream.exception is None
+    assert site_stream.active
+    mad2 = [r for r in site_stream.rows if r.site_id == MAD2]
+    assert sorted(utc(r.window_start) for r in mad2) == [at(20), at(25), at(30)]
+
+
+def test_start_site_power_runs_the_named_query_on_its_checkpoint(site_stream: SiteStream) -> None:
+    assert site_stream.name == site_power_15m.QUERY_NAME == "site_power_15m"
+    assert (Path(site_stream.ctx.checkpoint("site_power_15m")) / "metadata").is_file()
 
 
 def test_the_site_power_table_stays_readable_by_duckdb(
@@ -614,7 +770,7 @@ def test_the_reference_keeps_only_the_join_columns(
     reference = charge_points_reference(spark, as_context(site_stream.ctx))
 
     assert reference.columns == ["charge_point_id", "site_id", "region"]
-    assert reference.count() == len(REFERENCE)
+    assert reference.count() == len(GROWN_REFERENCE)  # as the stream left it
 
 
 # --- idempotent writes -----------------------------------------------------------------------
@@ -641,9 +797,12 @@ def test_a_replayed_batch_id_adds_nothing_the_next_adds_and_an_empty_batch_no_co
     ensure_table(spark, uri, spec)
     if frame == "metrics":
         batch = metric_rows(spark, BUCKETS[:2])
+        expected = batch.count()
     else:
-        batch = site_power(metric_rows(spark, BUCKETS[:2]), reference_frame(spark), "1 minute")
-    expected = batch.count()
+        # The per-charge-point windows; the write reads the reference itself (written here).
+        write_reference(spark, ctx)
+        batch = site_power(metric_rows(spark, BUCKETS[:2]), "1 minute")
+        expected = 3  # one site, three windows
 
     def count() -> int:
         return spark.read.format("delta").load(uri).count()
@@ -715,46 +874,43 @@ def test_start_cp_metrics_runs_the_named_query_on_its_checkpoint_with_the_window
     assert query.exception() is None
 
 
-def test_start_site_power_runs_the_named_query_on_its_checkpoint(
-    spark: SparkSession, tmp_path: Path, streaming_settings: StreamingSettings
-) -> None:
-    ctx = FakeContext(tmp_path, streaming_settings)
-    for spec in (CP_METRICS_1M, SITE_POWER_15M):
-        ensure_table(spark, ctx.uri(spec), spec)
-    write_reference(spark, ctx)
-
-    query = start_site_power(spark, as_context(ctx))
-    try:
-        query.processAllAvailable()
-        assert query.name == site_power_15m.QUERY_NAME == "site_power_15m"
-        assert query.isActive
-    finally:
-        query.stop()
-
-    assert (Path(ctx.checkpoint("site_power_15m")) / "metadata").is_file()
-    assert query.exception() is None
-
-
 @pytest.mark.parametrize("empty_dir", [False, True], ids=["absent", "empty-directory"])
-def test_a_missing_reference_fails_start_site_power_naming_the_uri_and_the_producer(
+def test_a_missing_reference_fails_the_check_and_the_batch_naming_the_uri_and_the_producer(
     spark: SparkSession, tmp_path: Path, streaming_settings: StreamingSettings, empty_dir: bool
 ) -> None:
+    # The driver's start-up check waits for it; one that vanishes while the query runs fails the
+    # batch that closes windows (the query, then the driver, which restarts and waits again).
     ctx = FakeContext(tmp_path, streaming_settings)
-    for spec in (CP_METRICS_1M, SITE_POWER_15M):
-        ensure_table(spark, ctx.uri(spec), spec)
+    ensure_table(spark, ctx.uri(SITE_POWER_15M), SITE_POWER_15M)
     uri = ctx.reference_uri("charge_points")
     if empty_dir:
         Path(uri).mkdir(parents=True)
+    batch = site_power(metric_rows(spark, BUCKETS[:1]), "1 minute")
 
     with pytest.raises(MissingReferenceError) as raised:
-        start_site_power(spark, as_context(ctx))
-    with pytest.raises(MissingReferenceError):
         check_reference(spark, as_context(ctx))
+    with pytest.raises(MissingReferenceError):
+        write_site_power_batch(batch, 0, as_context(ctx))
 
     message = str(raised.value)
     assert uri in message
     assert "producer" in message
-    assert not spark.streams.active
+    assert version(spark, ctx.uri(SITE_POWER_15M)) == 0
+    # A reference given to the batch is used as it is (no read).
+    write_site_power_batch(batch, 0, as_context(ctx), reference_frame(spark))
+    assert spark.read.format("delta").load(ctx.uri(SITE_POWER_15M)).count() == 3
+
+
+@pytest.mark.usefixtures("spark")  # the column functions need a session
+def test_start_site_power_does_not_read_the_reference(
+    tmp_path: Path, streaming_settings: StreamingSettings
+) -> None:
+    # The driver checks it before the start; the query reads it per batch, never at the start.
+    spark = MagicMock()
+
+    start_site_power(spark, as_context(FakeContext(tmp_path, streaming_settings)))
+
+    spark.read.parquet.assert_not_called()
 
 
 # --- the table specs -------------------------------------------------------------------------

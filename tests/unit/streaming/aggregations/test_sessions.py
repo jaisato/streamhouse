@@ -66,7 +66,7 @@ DAY = date(2026, 11, 6)
 CP1 = "CP-ES-MAD-0001"
 CP2 = "CP-ES-MAD-0002"
 CP9 = "CP-ES-MAD-0099"  # not in the reference
-S1, S2, S3, S4, S5, S6, S7 = (f"00000000-0000-4000-8000-00000000000{i}" for i in range(1, 8))
+S1, S2, S3, S4, S5, S6, S7, S8 = (f"00000000-0000-4000-8000-00000000000{i}" for i in range(1, 9))
 
 
 @dataclass(frozen=True)
@@ -245,6 +245,8 @@ class Merged:
     ctx: FakeContext
     after: list[dict[str, dict[str, Any]]] = field(default_factory=list)
     versions: list[int] = field(default_factory=list)
+    replayed: tuple[int, dict[str, dict[str, Any]]] | None = None
+    after_empty: int | None = None
 
 
 @pytest.fixture(scope="module")
@@ -296,6 +298,13 @@ def merged(
         merge_sessions(batch, batch_id, as_context(ctx), reference)
         run.after.append(table_rows(spark, uri))
         run.versions.append(version(spark, uri))
+    # The replay of the last batch after a crash may even carry more rows: Delta skips it as
+    # already committed. Then an empty batch, which commits nothing.
+    replay = batches[-1].unionByName(batch_of(spark, starts=[started(S8, CP1, at(2))]))
+    merge_sessions(replay, len(batches) - 1, as_context(ctx), reference)
+    run.replayed = (version(spark, uri), table_rows(spark, uri))
+    merge_sessions(batches[0].limit(0), len(batches), as_context(ctx), reference)
+    run.after_empty = version(spark, uri)
     return run
 
 
@@ -524,30 +533,11 @@ def test_a_reference_listing_a_charge_point_twice_does_not_duplicate_the_session
 # --- idempotency -----------------------------------------------------------------------------
 
 
-def test_a_replayed_batch_id_changes_nothing_and_the_next_one_merges(
-    spark: SparkSession, tmp_path: Path, streaming_settings: StreamingSettings
-) -> None:
-    ctx = FakeContext(tmp_path, streaming_settings)
-    uri = ctx.uri(CHARGING_SESSIONS)
-    ensure_table(spark, uri, CHARGING_SESSIONS)
-    reference = reference_frame(spark)
-    first = batch_of(spark, starts=[started(S1, CP1, at(0))])
-
-    merge_sessions(first, 0, as_context(ctx), reference)
-    before = (version(spark, uri), table_rows(spark, uri))
-    # the replay of batch 0 may even carry more rows: Delta skips it as already committed
-    replay = batch_of(spark, starts=[started(S1, CP1, at(0)), started(S2, CP2, at(1))])
-    merge_sessions(replay, 0, as_context(ctx), reference)
-    assert (version(spark, uri), table_rows(spark, uri)) == before
-
-    merge_sessions(
-        batch_of(spark, ends=[ended(S1, CP1, at(9), at(0))]), 1, as_context(ctx), reference
-    )
-    assert version(spark, uri) == before[0] + 1
-    assert table_rows(spark, uri)[S1]["ended_at"] == at(9)
-
-    merge_sessions(first.limit(0), 2, as_context(ctx), reference)  # an empty batch: no commit
-    assert version(spark, uri) == before[0] + 1
+def test_a_replayed_batch_id_changes_nothing_and_the_next_one_merges(merged: Merged) -> None:
+    # each batch of the fixture adds one commit; the replay of the last one and an empty batch none
+    assert merged.versions == [1, 2, 3, 4]
+    assert merged.replayed == (merged.versions[-1], merged.after[-1])
+    assert merged.after_empty == merged.versions[-1]
 
 
 # --- the confs and the retry, with a fake DeltaTable -----------------------------------------
@@ -826,34 +816,32 @@ def test_the_stream_merges_the_three_tables_into_one_row_per_session(
     assert [n for n in session_stream.batches.values() if n] == [4, 1]
 
 
+@pytest.mark.usefixtures("spark")  # the column functions of the source need a session
 def test_start_sessions_runs_the_named_query_on_its_checkpoint(
-    spark: SparkSession, tmp_path: Path, streaming_settings: StreamingSettings
+    tmp_path: Path, streaming_settings: StreamingSettings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ctx = FakeContext(tmp_path, streaming_settings)
-    for spec in (
-        SILVER_SESSION_STARTED,
-        SILVER_SESSION_ENDED,
-        SILVER_PAYMENT_RECEIPTS,
-        CHARGING_SESSIONS,
-    ):
-        ensure_table(spark, ctx.uri(spec), spec)
-    write_reference(spark, ctx)
-    rows = [started(S1, CP1, at(0))]
-    spark.createDataFrame(rows, schema_of(SILVER_SESSION_STARTED)).write.format("delta").mode(
-        "append"
-    ).save(ctx.uri(SILVER_SESSION_STARTED))
+    # The builder chain, on a mock session (the stream itself runs in ``session_stream``).
+    spark = MagicMock()
+    ctx = FakeContext(tmp_path, streaming_settings.model_copy(update={"trigger_seconds": 7}))
+    merges: list[tuple[Any, int, Any]] = []
+    monkeypatch.setattr(sessions, "merge_sessions", lambda b, i, c: merges.append((b, i, c)))
 
-    query = start_sessions(spark, as_context(ctx))
-    try:
-        query.processAllAvailable()
-        assert query.name == sessions.QUERY_NAME == "charging_sessions"
-        assert query.isActive
-    finally:
-        query.stop()
+    start_sessions(spark, as_context(ctx))
 
-    assert (Path(ctx.checkpoint("charging_sessions")) / "metadata").is_file()
-    assert query.exception() is None
-    assert sorted(table_rows(spark, ctx.uri(CHARGING_SESSIONS))) == [S1]
+    calls = [str(c) for c in spark.readStream.mock_calls]
+    writer = next(c for c in spark.readStream.mock_calls if "writeStream.outputMode" in str(c))
+    assert "outputMode('append')" in str(writer)
+    assert any("queryName('charging_sessions')" in c for c in calls)
+    checkpoint = ctx.checkpoint("charging_sessions")
+    assert any(f"option('checkpointLocation', '{checkpoint}')" in c for c in calls)
+    assert any("trigger(processingTime='7 seconds')" in c for c in calls)
+    assert any(c.endswith(".start()") for c in calls)
+    (each_batch,) = (
+        call.args[0] for call in spark.readStream.mock_calls if call[0].endswith(".foreachBatch")
+    )
+    each_batch("batch", 3)
+    assert merges == [("batch", 3, ctx)]
+    assert sessions.QUERY_NAME == "charging_sessions"
 
 
 # --- the spec and the registries -------------------------------------------------------------

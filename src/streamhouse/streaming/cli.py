@@ -9,6 +9,7 @@ plane (:mod:`streamhouse.streaming.control`) with the standard library only.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import signal
@@ -26,6 +27,9 @@ import typer
 from streamhouse.config import KafkaSettings, S3Settings, StreamingSettings, load_settings
 
 streaming_app = typer.Typer(help="Run the Spark streaming job.", no_args_is_help=True)
+
+#: What binding the control plane's port raises when it is taken or not available on this host.
+_PORT_ERRNOS = frozenset({errno.EADDRINUSE, errno.EADDRNOTAVAIL})
 
 
 def _stop_on_signals(stop: threading.Event) -> Callable[[], None]:
@@ -55,7 +59,8 @@ def run(
     """Run the streaming queries in one Spark driver until SIGTERM or SIGINT.
 
     Exit code 0 after a requested stop, 1 if a query failed, the settings are incomplete, a query
-    name is unknown or Spark or the object store stayed unreachable at start-up.
+    name is unknown, Spark or the object store stayed unreachable at start-up or the control port
+    is taken.
     """
     # A name given twice would start the same query twice; dict.fromkeys keeps the first order.
     names = list(dict.fromkeys(name.strip() for name in queries.split(",") if name.strip()))
@@ -91,6 +96,16 @@ def run(
         )
     except (driver.StartupError, driver.UnknownQueryError) as error:
         typer.echo(str(error), err=True)
+        raise typer.Exit(code=1) from None
+    except OSError as error:
+        # The control plane binds its port once the queries start; another process may hold it.
+        if error.errno not in _PORT_ERRNOS:
+            raise
+        typer.echo(
+            f"the control plane cannot listen on control port {streaming.control_port} "
+            f"({error.strerror or error}): free it or set STREAMHOUSE_STREAMING_CONTROL_PORT",
+            err=True,
+        )
         raise typer.Exit(code=1) from None
     finally:
         restore()

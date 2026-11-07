@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import re
 import shutil
@@ -818,6 +819,42 @@ def test_streaming_run_turns_startup_and_name_errors_into_exit_one_without_a_tra
     assert result.exit_code == 1
     assert "S3 is not available after 6 attempts: boom" in result.output
     assert "Traceback" not in result.output
+
+
+def test_streaming_run_with_the_control_port_taken_names_the_port_without_a_traceback(
+    streaming_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from streamhouse.streaming import driver
+
+    def fake_run(_ctx: Any, _names: Sequence[str], _stop: threading.Event, **_kw: Any) -> int:
+        raise OSError(errno.EADDRINUSE, "Address already in use")
+
+    monkeypatch.setattr(driver, "run_streaming", fake_run)
+
+    result = runner.invoke(app, ["streaming", "run"])
+
+    assert result.exit_code == 1
+    assert "control port 8090" in result.output
+    assert "STREAMHOUSE_STREAMING_CONTROL_PORT" in result.output
+    assert "Address already in use" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_streaming_run_lets_any_other_os_error_through(
+    streaming_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from streamhouse.streaming import driver
+
+    def fake_run(_ctx: Any, _names: Sequence[str], _stop: threading.Event, **_kw: Any) -> int:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(driver, "run_streaming", fake_run)
+
+    result = runner.invoke(app, ["streaming", "run"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, OSError)
+    assert result.exception.errno == errno.ENOSPC
 
 
 def test_streaming_run_with_an_unknown_query_lists_the_known_ones(

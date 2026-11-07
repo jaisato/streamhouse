@@ -15,16 +15,17 @@ not exist yet is skipped as ``"missing"``. Any other error fails the operation.
 
 - ``optimize``: compaction, or Z-order by ``spec.z_order`` where the spec has one. Its commits are
   ``dataChange=false``, so the Delta streams that read the tables ignore them. ``charging_sessions``
-  is only compacted before today (``start_date < current_date()``): today's sessions are the ones
-  the MERGE keeps rewriting, and an OPTIMIZE that loses a conflict to it is skipped, not retried
-  in a loop (the MERGE itself retries three times).
+  is only compacted before today (``start_date`` before the clock's UTC date): today's sessions
+  are the ones the MERGE keeps rewriting, and an OPTIMIZE that loses a conflict to it is skipped,
+  not retried in a loop (the MERGE itself retries three times).
 - ``vacuum``: deletes the files no version within ``retain_hours`` (7 days by default) needs. Delta
   refuses less than the table's retention (7 days) unless its check is turned off, which only the
   tests do, on their own session: time travel and a lagging stream need those files.
 - ``retention``: ``DELETE`` of the ``ingest_date`` partitions of ``bronze_events`` and
-  ``silver_quarantine`` older than ``bronze_retention_days``/``quarantine_retention_days``. A
-  predicate on the partition column alone removes whole files (a metadata delete: no rewrite, no
-  deletion vector), which the Silver stream skips (``ignoreDeletes``).
+  ``silver_quarantine`` older than ``bronze_retention_days``/``quarantine_retention_days``, counted
+  from the clock's UTC date. A predicate on the partition column alone removes whole files (a
+  metadata delete: no rewrite, no deletion vector), which the Silver stream skips
+  (``ignoreDeletes``).
 - ``backfill``: recovers the events Silver dropped as late, and only what Silver has already
   consumed, so that the stream can never insert a backfilled row again. It reads Silver's
   checkpoint (:func:`read_silver_position`): the Bronze version ``V`` its last committed batch
@@ -39,12 +40,14 @@ not exist yet is skipped as ``"missing"``. Any other error fails the operation.
   event above ``W`` is left for a later run. Before Silver's first commit, or while it still reads
   Bronze's initial snapshot, there is nothing to backfill (``scanned`` 0 and a ``note``); a version
   Bronze no longer keeps (Silver lagging beyond the log or VACUUM retention) fails with
-  :class:`BackfillPositionError`. The appends carry ``txnAppId=backfill`` and ``txnVersion`` =
-  epoch milliseconds, strictly increasing between calls; an append Delta skips anyway (a clock
-  set back across a restart) is logged as an error and counted in ``skipped_by_txn``. It never
-  publishes to Kafka (a backfilled reject reaches the quarantine only, not the dead-letter topic),
-  never writes an aggregate table and never writes a checkpoint: the aggregation streams read the
-  new Silver rows as late input like any other.
+  :class:`BackfillPositionError`. The appends carry ``txnAppId=backfill``, ``txnVersion`` = epoch
+  milliseconds, strictly increasing between calls, and ``userMetadata=backfill:<txnVersion>``. An
+  append Delta skips anyway (a clock set back across a restart), told by the absence of a commit
+  with that tag and not by the table version (a stream may commit meanwhile), is logged as an
+  error and counted in ``skipped_by_txn``. It never publishes to Kafka (a backfilled reject
+  reaches the quarantine only, not the dead-letter topic), never writes an aggregate table and
+  never writes a checkpoint: the aggregation streams read the new Silver rows as late input like
+  any other.
 """
 
 from __future__ import annotations
@@ -54,11 +57,13 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import MappingProxyType
 from typing import Any, Protocol, TypeVar
 
 from delta.tables import DeltaTable
+from py4j.protocol import Py4JJavaError  # type: ignore[import-untyped]  # no stubs
+from pyspark.errors import AnalysisException
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
@@ -88,14 +93,22 @@ BACKFILL_APP_ID = "backfill"
 DEFAULT_RETAIN_HOURS = 168
 #: The ``OPTIMIZE`` restriction of a table that a query keeps rewriting: ``charging_sessions``
 #: (:data:`~streamhouse.lakehouse.specs.CHARGING_SESSIONS`), whose MERGE rewrites today's sessions
-#: on every batch. Keyed by table name because specs are not hashable.
+#: on every batch. ``{today}`` is the clock's UTC date (the session's time zone is UTC, so it is
+#: ``current_date()``, but one date for the whole operation and one the tests can set). Keyed by
+#: table name because specs are not hashable.
 OPTIMIZE_WHERE: Mapping[str, str] = MappingProxyType(
-    {CHARGING_SESSIONS.name: "start_date < current_date()"}
+    {CHARGING_SESSIONS.name: "start_date < DATE'{today}'"}
 )
 #: Seconds before the one retry of a table whose commit lost a conflict.
 _CONFLICT_WAIT_S = 1.0
 _POOL_PROPERTY = "spark.scheduler.pool"
 _COORDINATES = ["topic", "partition", "offset"]
+#: The error conditions of a Bronze version the log no longer has.
+_VERSION_GONE_CONDITIONS = frozenset(
+    {"DELTA_VERSION_NOT_FOUND", "DELTA_NO_RECREATABLE_HISTORY_FOUND"}
+)
+#: The error condition of a scan whose files were deleted (VACUUM), inside a ``Py4JJavaError``.
+_FILE_GONE_CONDITION = "FAILED_READ_FILE.FILE_NOT_EXIST"
 #: Longest piece of an exception message that is recorded.
 _MAX_ERROR_CHARS = 500
 
@@ -298,11 +311,13 @@ class MaintenanceOps:
             SILVER_QUARANTINE.name: self.ctx.settings.quarantine_retention_days,
         }
 
+        today = self._today()
+
         def delete(spec: TableSpec, uri: str) -> TableResult:
-            # Both values come from the settings (a URI and an int), never from a request.
+            # The values come from the settings (a URI and an int) and the clock, never a request.
             statement = (
                 f"DELETE FROM delta.`{uri}` "  # noqa: S608
-                f"WHERE ingest_date < date_sub(current_date(), {int(days[spec.name])})"
+                f"WHERE ingest_date < date_sub(DATE'{today}', {int(days[spec.name])})"
             )
             return {"rows_deleted": int(self.spark.sql(statement).first()[0])}  # type: ignore[index]
 
@@ -370,7 +385,7 @@ class MaintenanceOps:
     def _optimize(self, spec: TableSpec, uri: str) -> TableResult:
         builder = self._delta.forPath(self.spark, uri).optimize()
         if spec.name in OPTIMIZE_WHERE:
-            builder = builder.where(OPTIMIZE_WHERE[spec.name])
+            builder = builder.where(OPTIMIZE_WHERE[spec.name].format(today=self._today()))
         done = (
             builder.executeZOrderBy(*spec.z_order) if spec.z_order else builder.executeCompaction()
         )
@@ -379,6 +394,10 @@ class MaintenanceOps:
             "files_added": int(metrics["numFilesAdded"]),
             "files_removed": int(metrics["numFilesRemoved"]),
         }
+
+    def _today(self) -> date:
+        """The clock's UTC date: "today" for the retention and the ``OPTIMIZE`` restriction."""
+        return self._clock.now().astimezone(UTC).date()
 
     def _next_version(self, now: datetime) -> int:
         """Epoch milliseconds of ``now``, but always above the last one handed out."""
@@ -402,23 +421,23 @@ class MaintenanceOps:
         since = now - timedelta(hours=hours)
         snapshot = position.consumed
         try:
-            candidates = (
+            decoded = (
                 self.spark.read.format("delta")
                 .option("versionAsOf", snapshot)
                 .load(self.ctx.uri(BRONZE_EVENTS))
                 .filter(F.col("ingest_date") >= F.lit(since.date()))  # partition pruning
                 .filter(F.col("ingested_at") >= F.lit(since))
+                .mapInArrow(decode_arrow_batches, decoded_schema())
+                .persist()
             )
-            decoded = candidates.mapInArrow(decode_arrow_batches, decoded_schema()).persist()
-            scanned = decoded.count()
-        except Exception as error:
-            raise BackfillPositionError(
-                f"Bronze version {snapshot}, the last one Silver consumed (batch "
-                f"{position.batch}), cannot be read: {short_error(error)}. Silver lags beyond "
-                "Bronze's log or VACUUM retention; there is nothing safe to backfill from"
-            ) from None
+        except (AnalysisException, Py4JJavaError) as error:  # the log lacks the version
+            raise _unreadable(error, position) from None
         skipped: dict[str, int] = {}
         try:
+            try:
+                scanned = decoded.count()
+            except (AnalysisException, Py4JJavaError) as error:  # VACUUM deleted its files
+                raise _unreadable(error, position) from None
             version = self._next_version(now)
             valid = decoded.filter(
                 F.col("reason").isNull() & (F.col("event_time") < F.lit(position.watermark))
@@ -480,8 +499,11 @@ class MaintenanceOps:
         """Append ``rows`` tagged with the backfill's txn; return how many Delta committed.
 
         Nothing (no commit) if there are none. Delta skips, without an error, an append whose
-        ``txnVersion`` is not above the last one of ``txnAppId``: the table version then stays
-        the same, which is logged as an error and counted in ``skipped[key]``.
+        ``txnVersion`` is not above the last one of ``txnAppId``. The commit carries
+        ``userMetadata`` ``backfill:<txnVersion>``, so it is told apart from any other commit made
+        meanwhile (a Silver stream's): no commit with that tag after the version read before the
+        write means the append was skipped, which is logged as an error and counted in
+        ``skipped[key]``.
         """
         rows = rows.persist()
         try:
@@ -489,15 +511,17 @@ class MaintenanceOps:
             if not count:
                 return 0
             uri = self.ctx.uri(spec)
+            tag = f"{BACKFILL_APP_ID}:{version}"
             before = self._table_version(uri)
             (
                 rows.write.format("delta")
                 .mode("append")
                 .option("txnAppId", BACKFILL_APP_ID)
                 .option("txnVersion", version)
+                .option("userMetadata", tag)
                 .save(uri)
             )
-            if self._table_version(uri) == before:
+            if not self._committed_since(uri, before, tag):
                 _log.error(
                     "backfill_skipped_by_txn",
                     table=spec.name,
@@ -516,6 +540,42 @@ class MaintenanceOps:
     def _table_version(self, uri: str) -> int:
         history = DeltaTable.forPath(self.spark, uri).history(1).first()
         return int(history["version"])  # type: ignore[index]
+
+    def _committed_since(self, uri: str, before: int, tag: str) -> bool:
+        """Whether a commit after version ``before`` carries ``userMetadata`` ``tag``."""
+        table = DeltaTable.forPath(self.spark, uri)
+        latest = int(table.history(1).first()["version"])  # type: ignore[index]
+        if latest == before:
+            return False
+        commits = table.history(latest - before).select("userMetadata").collect()
+        return any(commit["userMetadata"] == tag for commit in commits)
+
+
+def _unreadable(error: Exception, position: SilverPosition) -> BackfillPositionError:
+    """The :class:`BackfillPositionError` for ``error`` if it says the version is gone.
+
+    Any other error is raised as it is (from the ``except`` that calls this).
+    """
+    if not _version_gone(error):
+        raise error
+    return BackfillPositionError(
+        f"Bronze version {position.consumed}, the last one Silver consumed (batch "
+        f"{position.batch}), cannot be read: {short_error(error)}. Silver lags beyond "
+        "Bronze's log or VACUUM retention; there is nothing safe to backfill from"
+    )
+
+
+def _version_gone(error: Exception) -> bool:
+    """Whether ``error`` says a Bronze version is no longer kept (its log entry or its files).
+
+    Delta raises ``DELTA_VERSION_NOT_FOUND`` for a version outside the log (or
+    ``DELTA_NO_RECREATABLE_HISTORY_FOUND`` when none is left) as an ``AnalysisException``; a
+    version whose files VACUUM deleted fails the scan with ``FAILED_READ_FILE.FILE_NOT_EXIST``,
+    which reaches Python as a ``Py4JJavaError`` (probed on Spark 4.1.4 and Delta 4.4.1).
+    """
+    if isinstance(error, AnalysisException):
+        return error.getCondition() in _VERSION_GONE_CONDITIONS
+    return _FILE_GONE_CONDITION in str(error)
 
 
 def _ms_since(start: float) -> int:

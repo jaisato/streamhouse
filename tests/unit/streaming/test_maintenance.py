@@ -15,10 +15,11 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
+import pyarrow as pa
 import pytest
 from delta.exceptions import ConcurrentAppendException, ConcurrentDeleteReadException
 from delta.tables import DeltaTable
-from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import DataFrame, DataFrameWriter, SparkSession
 from pyspark.sql.types import StructType
 
 from streamhouse.config import StreamingSettings
@@ -58,6 +59,8 @@ from streamhouse.streaming.silver.decode import decode_arrow_batches, decoded_sc
 from streamhouse.streaming.silver.tables import typed_payload
 from tests.unit.contracts.factories import ALL_EVENTS, EVENT_TIME
 
+#: Where the ops' FakeClock stands: "today" for the retention and the OPTIMIZE restriction is its
+#: date, not Spark's current_date(), so a run that crosses midnight changes nothing.
 NOW = datetime.now(UTC).replace(microsecond=0)
 TODAY = NOW.date()
 BY_TYPE: dict[EventType, Event] = {event.event_type: event for event in ALL_EVENTS}
@@ -232,10 +235,13 @@ def test_retention_follows_the_configured_days_and_skips_a_missing_table(
     settings = ctx.settings.model_copy(update={"bronze_retention_days": 2})
     ctx = FakeContext(ctx.root, settings)
     ensure_table(spark, ctx.uri(BRONZE_EVENTS), BRONZE_EVENTS)
-    rows = [bronze_row(b"x", NOW - timedelta(days=d)) for d in (2, 3)]
+    # "Today" is the clock's date, not Spark's current_date(): a run that crosses midnight (or this
+    # clock, ten days back) still deletes exactly what is older than the days configured.
+    clock = FakeClock(NOW - timedelta(days=10))
+    rows = [bronze_row(b"x", clock.current - timedelta(days=d)) for d in (2, 3)]
     append(spark, ctx, BRONZE_EVENTS, bronze_frame(spark, rows))
 
-    result = ops_for(spark, ctx).retention()
+    result = ops_for(spark, ctx, clock).retention()
 
     assert result == {
         "bronze_events": {"rows_deleted": 1},
@@ -297,6 +303,7 @@ class Backfilled:
     heartbeat_txn: dict[str, Any] | None
     quarantine_txn: dict[str, Any] | None
     third_txn: dict[str, Any] | None
+    heartbeat_metadata: str | None
     versions_before: dict[str, int]
     versions_after: dict[str, int]
     silver_versions_after_first: dict[str, int]
@@ -352,9 +359,7 @@ def backfilled(
         bronze_frame(spark, [bronze_row(encode_event(waiting), hour_ago)]),
     )
     # Silver already has ``present``: the stream wrote it in time.
-    decoded = bronze_frame(spark, [bronze_row(encode_event(present), hour_ago)]).mapInArrow(
-        decode_arrow_batches, decoded_schema()
-    )
+    decoded = decoded_frame(spark, [bronze_row(encode_event(present), hour_ago)])
     append(spark, ctx, SILVER_METER_VALUES, typed_payload(decoded, EventType.MeterValues))
     # Silver's batch 0 ended at version 2, index -1: versions 0 and 1 are consumed.
     checkpoint = write_position(ctx, 0, 2, watermark=watermark)
@@ -368,6 +373,7 @@ def backfilled(
     first = ops.backfill(24)
     files_after = snapshot_files(checkpoint)
     heartbeat_txn = txn_of_last_commit(ctx.uri(SILVER_HEARTBEATS))
+    heartbeat_metadata = last_commit(spark, ctx.uri(SILVER_HEARTBEATS))["userMetadata"]
     quarantine_txn = txn_of_last_commit(ctx.uri(SILVER_QUARANTINE))
     after_first = {s.name: version(spark, ctx.uri(s)) for s in watched}
     second = ops.backfill(24)
@@ -381,7 +387,20 @@ def backfilled(
         spark, ctx, BRONZE_EVENTS, bronze_frame(spark, [bronze_row(encode_event(rolled), hour_ago)])
     )
     write_position(ctx, 2, 4, watermark=watermark)
-    rolled_back = ops_for(spark, ctx, FakeClock(NOW - timedelta(hours=1))).backfill(24)
+    # And Silver's stream commits to silver_heartbeats right after the skipped append: the table
+    # version moves anyway, which must not pass for the backfill's commit.
+    concurrent = typed_rows(spark, EventType.Heartbeat)
+    heartbeats_uri = ctx.uri(SILVER_HEARTBEATS)
+    original_save = DataFrameWriter.save
+
+    def save_then_commit_concurrently(writer: DataFrameWriter, path: str, **kwargs: Any) -> None:
+        original_save(writer, path, **kwargs)
+        if path == heartbeats_uri:
+            original_save(concurrent.write.format("delta").mode("append"), heartbeats_uri)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(DataFrameWriter, "save", save_then_commit_concurrently)
+        rolled_back = ops_for(spark, ctx, FakeClock(NOW - timedelta(hours=1))).backfill(24)
     after = {s.name: version(spark, ctx.uri(s)) for s in AGGREGATE_TABLES}
     heartbeats = spark.read.format("delta").load(ctx.uri(SILVER_HEARTBEATS)).collect()
     quarantined = spark.read.format("delta").load(ctx.uri(SILVER_QUARANTINE)).collect()
@@ -394,6 +413,7 @@ def backfilled(
         heartbeat_txn,
         quarantine_txn,
         third_txn,
+        heartbeat_metadata,
         before,
         after,
         after_first,
@@ -455,6 +475,8 @@ def test_backfill_tags_its_appends_with_its_own_app_id_and_a_growing_version(
     # The clock did not move, but the version must: Delta would skip a repeated one. Each call
     # takes the next one, the second (which wrote nothing) too.
     assert txn(backfilled.third_txn) == (BACKFILL_APP_ID, epoch_ms + 2)
+    # The commit says it is the backfill's, which is how a skipped append is told apart.
+    assert backfilled.heartbeat_metadata == f"backfill:{epoch_ms}"
 
 
 def test_an_append_delta_skips_for_its_txn_version_is_reported_not_counted(
@@ -462,9 +484,10 @@ def test_an_append_delta_skips_for_its_txn_version_is_reported_not_counted(
 ) -> None:
     rolled = backfilled.rolled_back
     assert rolled.inserted_by_type == {"Heartbeat": 0, "MeterValues": 0}
+    # reported although a concurrent commit moved the table version (see the fixture)
     assert rolled.skipped_by_txn == {"Heartbeat": 1}
     assert str(backfilled.rolled.event_id) not in backfilled.heartbeat_ids
-    assert len(backfilled.heartbeat_ids) == 2  # late and waiting
+    assert len(backfilled.heartbeat_ids) == 3  # late, waiting and the concurrent commit's event
 
 
 def test_backfill_writes_no_aggregate_and_no_checkpoint(backfilled: Backfilled) -> None:
@@ -563,6 +586,66 @@ def test_a_bronze_version_no_longer_kept_fails_naming_it(
         ops_for(spark, ctx).backfill(24)
 
 
+class PersistCounter:
+    """Counts ``DataFrame.persist`` and ``unpersist`` calls: the backfill must release its cache."""
+
+    def __init__(self, spark: SparkSession, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.persisted = 0
+        self.released = 0
+        frames = type(spark.range(1))  # the classic DataFrame, which defines both
+        persist, unpersist = frames.persist, frames.unpersist
+
+        def counted_persist(frame: DataFrame, *args: Any) -> DataFrame:
+            self.persisted += 1
+            return persist(frame, *args)
+
+        def counted_unpersist(frame: DataFrame, *args: Any) -> DataFrame:
+            self.released += 1
+            return unpersist(frame, *args)
+
+        monkeypatch.setattr(frames, "persist", counted_persist)
+        monkeypatch.setattr(frames, "unpersist", counted_unpersist)
+
+
+def test_a_bronze_version_whose_files_were_vacuumed_fails_naming_it_and_releases_the_cache(
+    spark: SparkSession, ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bronze = ctx.uri(BRONZE_EVENTS)
+    ensure_table(spark, bronze, BRONZE_EVENTS)
+    append(spark, ctx, BRONZE_EVENTS, bronze_frame(spark, [bronze_row(b"x", NOW)]))  # version 1
+    for part in Path(bronze).rglob("*.parquet"):
+        part.unlink()  # as a VACUUM past Silver's position would leave it
+    write_position(ctx, 0, 2, watermark=NOW)  # version 1 consumed
+    counter = PersistCounter(spark, monkeypatch)
+
+    with pytest.raises(BackfillPositionError, match=r"Bronze version 1.*batch 0.*retention"):
+        ops_for(spark, ctx).backfill(24)
+
+    assert counter.persisted == counter.released == 1
+
+
+def test_any_other_error_reading_bronze_is_raised_as_it_is(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    # No Bronze table at all is not "Silver lags beyond the retention": its own error, not ours.
+    write_position(ctx, 0, 2, watermark=NOW)
+
+    with pytest.raises(Exception, match="bronze_events") as raised:
+        ops_for(spark, ctx).backfill(24)
+
+    assert not isinstance(raised.value, BackfillPositionError)
+
+
+def test_no_commit_since_the_version_read_before_is_a_skipped_append(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    # What Delta leaves when it skips an append for its txnVersion and nothing else commits.
+    uri = ctx.uri(SILVER_HEARTBEATS)
+    ensure_table(spark, uri, SILVER_HEARTBEATS)
+
+    assert not ops_for(spark, ctx)._committed_since(uri, version(spark, uri), "backfill:1")
+
+
 def test_backfill_needs_a_positive_number_of_hours(spark: SparkSession, ctx: FakeContext) -> None:
     with pytest.raises(ValueError, match="hours"):
         ops_for(spark, ctx).backfill(0)
@@ -571,15 +654,21 @@ def test_backfill_needs_a_positive_number_of_hours(spark: SparkSession, ctx: Fak
 # --- optimize and vacuum ---------------------------------------------------------------------
 
 
+def decoded_frame(spark: SparkSession, rows: list[tuple[Any, ...]]) -> DataFrame:
+    """Bronze ``rows`` decoded as ``mapInArrow`` would, but in this process: no Python worker."""
+    bronze = bronze_frame(spark, rows).toArrow()
+    decoded = pa.Table.from_batches(list(decode_arrow_batches(bronze.to_batches())))
+    return spark.createDataFrame(decoded, decoded_schema())
+
+
 def typed_rows(spark: SparkSession, event_type: EventType) -> DataFrame:
     """One event of ``event_type`` as its Silver table stores it (``EVENT_TIME``'s date).
 
-    Decoded once and then held as local rows, so that each small append needs no Python worker.
+    Decoded in this process and then held as local rows, so that each small append needs no
+    Python worker.
     """
     rows = [bronze_row(encode_event(event(event_type)), NOW - timedelta(hours=1))]
-    typed = typed_payload(
-        bronze_frame(spark, rows).mapInArrow(decode_arrow_batches, decoded_schema()), event_type
-    )
+    typed = typed_payload(decoded_frame(spark, rows), event_type)
     return spark.createDataFrame(typed.collect(), typed.schema)
 
 
@@ -606,12 +695,12 @@ def test_optimize_compacts_small_files_zorders_where_set_and_spares_the_live_ses
 ) -> None:
     heartbeat = typed_rows(spark, EventType.Heartbeat)
     started = typed_rows(spark, EventType.SessionStarted)
-    small_appends(spark, ctx, SILVER_HEARTBEATS, lambda: heartbeat, 4)
-    small_appends(spark, ctx, SILVER_SESSION_STARTED, lambda: started, 3)
-    yesterday = TODAY - timedelta(days=1)
+    small_appends(spark, ctx, SILVER_HEARTBEATS, lambda: heartbeat, 2)
+    small_appends(spark, ctx, SILVER_SESSION_STARTED, lambda: started, 2)
+    yesterday = TODAY - timedelta(days=1)  # TODAY is the date of the ops' clock (FakeClock)
     old, live = session_rows(spark, yesterday), session_rows(spark, TODAY)
-    small_appends(spark, ctx, CHARGING_SESSIONS, lambda: old, 3)
-    small_appends(spark, ctx, CHARGING_SESSIONS, lambda: live, 3)
+    small_appends(spark, ctx, CHARGING_SESSIONS, lambda: old, 2)
+    small_appends(spark, ctx, CHARGING_SESSIONS, lambda: live, 2)
     sessions = ctx.uri(CHARGING_SESSIONS)
     today_files = files_in_partition(sessions, f"start_date={TODAY}")
     specs = (SILVER_HEARTBEATS, SILVER_SESSION_STARTED, CHARGING_SESSIONS, SILVER_QUARANTINE)
@@ -620,10 +709,10 @@ def test_optimize_compacts_small_files_zorders_where_set_and_spares_the_live_ses
     result = ops.optimize(specs)
 
     assert result == {
-        "silver_heartbeats": {"files_added": 1, "files_removed": 4},
-        "silver_session_started": {"files_added": 1, "files_removed": 3},
+        "silver_heartbeats": {"files_added": 1, "files_removed": 2},
+        "silver_session_started": {"files_added": 1, "files_removed": 2},
         # only yesterday's partition: today's is the one the MERGE keeps rewriting
-        "charging_sessions": {"files_added": 1, "files_removed": 3},
+        "charging_sessions": {"files_added": 1, "files_removed": 2},
         "silver_quarantine": {"skipped": "missing"},
     }
     assert active_files(spark, ctx.uri(SILVER_HEARTBEATS)) == 1
@@ -644,7 +733,7 @@ def test_optimize_compacts_small_files_zorders_where_set_and_spares_the_live_ses
     uri = ctx.uri(SILVER_HEARTBEATS)
     orphan = Path(uri) / f"event_date={EVENT_TIME.date()}" / "part-orphan.snappy.parquet"
     orphan.write_bytes(b"not referenced by the log")
-    assert len(data_files(uri)) == 4 + 1 + 1
+    assert len(data_files(uri)) == 2 + 1 + 1
     spark.conf.set("spark.databricks.delta.retentionDurationCheck.enabled", "false")
     try:
         vacuumed = ops.vacuum((SILVER_HEARTBEATS, SILVER_QUARANTINE), retain_hours=0)
@@ -656,7 +745,7 @@ def test_optimize_compacts_small_files_zorders_where_set_and_spares_the_live_ses
         "silver_quarantine": {"skipped": "missing"},
     }
     assert len(data_files(uri)) == 1
-    assert spark.read.format("delta").load(uri).count() == 4
+    assert spark.read.format("delta").load(uri).count() == 2
     assert_compatible(spark, uri)
 
 

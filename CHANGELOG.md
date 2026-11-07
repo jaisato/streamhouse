@@ -42,13 +42,17 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
         retraso entre los dos, la última lectura de su minuto entra en el siguiente como lectura anterior y se pierde un
         intervalo de muestreo (las dos copias de cada lectura están separadas 60 s; Gold recalcula desde Silver). Cada
         minuto se escribe una vez, cuando la marca de agua pasa su final (unos 10 minutos después).
-      - `site_power_15m` (`aggregates/site_power_15m`): lee `cp_metrics_1m` como fuente Delta, la une con la referencia
-        `charge_points` (`STREAMHOUSE_STREAMING_REFERENCE_PREFIX`, `reference`) y escribe por sitio ventanas de 15
-        minutos que se deslizan cada 5 con `active_connectors`, la potencia media ponderada por muestras y la energía
-        sumada; marca de agua `STREAMHOUSE_STREAMING_AGGREGATION_WATERMARK` (1 minuto) y lotes de commits enteros de hasta
-        10 000 ficheros (Delta parte un commit mayor). Un punto de carga que no está en la referencia no cuenta; una
-        referencia sin alguna de las columnas del join falla al arrancar sin reintentos. Si la referencia aún no existe, el driver lo reintenta como una caída (`Reference
-        data`), hasta que el productor la exporta al arrancar.
+      - `site_power_15m` (`aggregates/site_power_15m`): lee `cp_metrics_1m` como fuente Delta y escribe por sitio
+        ventanas de 15 minutos que se deslizan cada 5 con `active_connectors` (cuenta exacta), la potencia media
+        ponderada por muestras y la energía sumada; marca de agua `STREAMHOUSE_STREAMING_AGGREGATION_WATERMARK`
+        (1 minuto) y lotes de commits enteros de hasta 10 000 ficheros (Delta parte un commit mayor). En dos etapas: el
+        stream agrega por punto de carga (sumas y el conjunto de sus conectores) y cada lote que cierra ventanas, en
+        `foreachBatch`, vuelve a leer la referencia `charge_points` (`STREAMHOUSE_STREAMING_REFERENCE_PREFIX`,
+        `reference`), la une y suma por sitio: una referencia reexportada más grande con el mismo nombre (el productor
+        con otra `--rate`) cuenta desde el lote siguiente, sin reiniciar el driver. Un punto de carga que no está en la
+        referencia no cuenta; una referencia sin alguna de las columnas del join falla sin reintentos. Si la referencia
+        aún no existe, el driver lo reintenta al arrancar como una caída (`Reference data`), hasta que el productor la
+        exporta; si desaparece con el driver en marcha, falla el lote y el driver sale y vuelve a esperarla al arrancar.
       - `charging_sessions` (`aggregates/charging_sessions`, particionada por `start_date`, Z-order previsto por
         `driver_pseudo_id`), query `charging_sessions`: une como flujos `silver_session_started`, `silver_session_ended` y
         `silver_payment_receipts`, sin estado ni marca de agua, y cada micro-batch hace un `MERGE` por `session_id` con una
@@ -77,19 +81,23 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
       /maintenance/optimize` (compactación, o Z-order donde la tabla lo declara; `charging_sessions` solo antes de hoy,
       para no pelear con su `MERGE`), `POST /maintenance/vacuum[?retain_hours=168]` (nunca menos de 7 días),
       `POST /maintenance/retention` (borra las particiones `ingest_date` de Bronze y de cuarentena más antiguas que
-      `BRONZE_RETENTION_DAYS`/`QUARANTINE_RETENTION_DAYS`: borrado de metadatos, sin deletion vectors, y Silver lo ignora)
+      `BRONZE_RETENTION_DAYS`/`QUARANTINE_RETENTION_DAYS`, contadas desde la fecha UTC del reloj del driver, la misma
+      «hoy» que la restricción del `OPTIMIZE`: borrado de metadatos, sin deletion vectors, y Silver lo ignora)
       y `POST /backfill?hours=24` (solo relee lo que Silver ya consumió: del checkpoint de Silver toma la versión de
       Bronze de su último lote confirmado y la marca de agua de ese lote, lee Bronze en la versión anterior a esa
       (`versionAsOf`) lo ingerido en esas horas, lo valida con el contrato y añade a cada tabla Silver los eventos con
       `event_time` por debajo de esa marca de agua cuyo `event_id` no tiene, y a la cuarentena los rechazos que no tiene,
-      con `txnAppId=backfill` y `txnVersion` en milisegundos; antes del primer lote de Silver no hace nada y lo dice en
-      `note`, una versión de Bronze que ya no existe es un error claro, y una escritura que Delta salta por su
-      `txnVersion` se registra como error y se cuenta en `skipped_by_txn`; nunca publica en Kafka ni escribe en las
+      con `txnAppId=backfill`, `txnVersion` en milisegundos y `userMetadata=backfill:<txnVersion>`; antes del primer
+      lote de Silver no hace nada y lo dice en `note`, una versión de Bronze que ya no existe (fuera del log o con sus
+      ficheros borrados por `VACUUM`) es un error claro y cualquier otro error de lectura se propaga tal cual, y una
+      escritura que Delta salta por su `txnVersion` (no hay commit con su `userMetadata`, aunque otro commit haya movido
+      la versión de la tabla) se registra como error y se cuenta en `skipped_by_txn`; nunca publica en Kafka ni escribe en las
       agregaciones ni en los checkpoints) responden con los recuentos por tabla y la duración, 409 si ya hay otra operación en curso y 400 con
       un parámetro no válido. Cada operación corre en el pool FAIR `maintenance`; un conflicto de commit de Delta se
       reintenta una vez por tabla y, si se repite, esa tabla queda `skipped`. El esquema `Bearer` no distingue mayúsculas; HEAD, OPTIONS y las
       peticiones mal formadas también responden JSON, y la CLI no sigue redirecciones. Una línea de log por petición, nunca el
-      token. CLI `streamhouse streaming control <optimize|vacuum|retention|backfill|health|queries>` (`--hours`,
+      token. Si el puerto del plano de control está ocupado, `streamhouse streaming run` sale con código 1 y un mensaje
+      que nombra el puerto, sin traza. CLI `streamhouse streaming control <optimize|vacuum|retention|backfill|health|queries>` (`--hours`,
       `--retain-hours`, `--url`) y objetivos `make optimize`, `vacuum`, `retention`, `backfill` (`HOURS=24`) y
       `streaming-health`.
   - Capa Silver (`streamhouse.streaming.silver`), query `silver` de `streamhouse streaming run --queries`:
