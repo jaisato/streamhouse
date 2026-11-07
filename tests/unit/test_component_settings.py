@@ -390,6 +390,8 @@ def test_streaming_settings_defaults_and_prefix(monkeypatch: pytest.MonkeyPatch)
     assert settings.silver_max_files_per_trigger == 200
     assert settings.silver_checkpoint_name == "silver"
     assert settings.watermark == "1 hour"
+    assert settings.aggregation_watermark == "1 minute"
+    assert settings.reference_prefix == "reference"
     assert settings.bronze_retention_days == 30
     assert settings.quarantine_retention_days == 90
     assert settings.control_port == 8090
@@ -473,12 +475,14 @@ def test_the_silver_checkpoint_name_is_one_path_segment(
     assert "silver_checkpoint_name" in str(excinfo.value)
 
 
+@pytest.mark.parametrize("name", ["bronze", "cp_metrics_1m", "site_power_15m"])
 def test_the_silver_checkpoint_name_cannot_be_another_querys(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
-    # `bronze` would point Silver at Bronze's checkpoint, under the same prefix.
+    # `bronze` would point Silver at Bronze's checkpoint, under the same prefix; so would the
+    # names of the aggregations.
     monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
-    monkeypatch.setenv("STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME", "bronze")
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME", name)
 
     with pytest.raises(ValidationError) as excinfo:
         StreamingSettings()
@@ -486,34 +490,63 @@ def test_the_silver_checkpoint_name_cannot_be_another_querys(
     [line] = describe_settings_error(excinfo.value, StreamingSettings)
     assert line.startswith("Valor no válido en STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME: ")
     assert "STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME" in line.split(": ", 1)[1]
-    assert "bronze" in line
+    assert name in line
 
 
+WATERMARK_FIELDS = ["watermark", "aggregation_watermark"]
+
+
+@pytest.mark.parametrize("name", WATERMARK_FIELDS)
 @pytest.mark.parametrize("value", ["1 hour", "30 minutes", "45 second", "2 days"])
 def test_the_watermark_accepts_a_count_and_a_unit(
-    monkeypatch: pytest.MonkeyPatch, value: str
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
 ) -> None:
     monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
-    monkeypatch.setenv("STREAMHOUSE_STREAMING_WATERMARK", value)
+    monkeypatch.setenv(f"STREAMHOUSE_STREAMING_{name.upper()}", value)
 
-    assert StreamingSettings().watermark == value
+    assert getattr(StreamingSettings(), name) == value
 
 
+@pytest.mark.parametrize("name", WATERMARK_FIELDS)
 @pytest.mark.parametrize("value", ["1h", "", "hour", "1 week", "-1 hour", " 1 hour"])
 def test_a_watermark_spark_would_reject_fails_at_start_up_naming_the_variable(
-    monkeypatch: pytest.MonkeyPatch, value: str
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
 ) -> None:
     # Without the check, `1h` only fails inside `withWatermark`: the query dies and restarts.
+    variable = f"STREAMHOUSE_STREAMING_{name.upper()}"
     monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
-    monkeypatch.setenv("STREAMHOUSE_STREAMING_WATERMARK", value)
+    monkeypatch.setenv(variable, value)
 
     with pytest.raises(ValidationError) as excinfo:
         StreamingSettings()
 
     [line] = describe_settings_error(excinfo.value, StreamingSettings)
-    assert line.startswith("Valor no válido en STREAMHOUSE_STREAMING_WATERMARK: ")
-    assert "STREAMHOUSE_STREAMING_WATERMARK" in line.split(": ", 1)[1]
+    assert line.startswith(f"Valor no válido en {variable}: ")
+    assert variable in line.split(": ", 1)[1]
     assert "'1 hour'" in line
+
+
+@pytest.mark.parametrize("prefix", ["reference", "ref-2.b_c"])
+def test_the_reference_prefix_is_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch, prefix: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_REFERENCE_PREFIX", prefix)
+
+    assert StreamingSettings().reference_prefix == prefix
+
+
+@pytest.mark.parametrize("prefix", ["", ".", "..", "ref/2", "../bronze", "ref 2", "référence"])
+def test_the_reference_prefix_is_one_path_segment(
+    monkeypatch: pytest.MonkeyPatch, prefix: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_REFERENCE_PREFIX", prefix)
+
+    with pytest.raises(ValidationError) as excinfo:
+        StreamingSettings()
+
+    assert "reference_prefix" in str(excinfo.value)
 
 
 POSITIVE_STREAMING_FIELDS = [

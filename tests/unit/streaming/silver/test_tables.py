@@ -23,9 +23,11 @@ from streamhouse.contracts.serde import encode_event
 from streamhouse.contracts.spark_ddl import payload_ddl
 from streamhouse.lakehouse import duck
 from streamhouse.lakehouse.specs import (
+    AGGREGATE_TABLES,
     BRONZE_DDL,
     BRONZE_EVENTS,
     COMPAT_PROPERTIES,
+    CP_METRICS_1M,
     KNOWN_TABLES,
     SILVER_BY_TYPE,
     SILVER_ENVELOPE_DDL,
@@ -38,6 +40,7 @@ from streamhouse.lakehouse.specs import (
     SILVER_SESSION_STARTED,
     SILVER_STATUS_NOTIFICATIONS,
     SILVER_TABLES,
+    SITE_POWER_15M,
 )
 from streamhouse.lakehouse.tables import ProtocolInfo, assert_compatible, ensure_table
 from streamhouse.streaming.silver.decode import decode_arrow_batches, decoded_schema
@@ -174,10 +177,11 @@ def test_silver_by_type_maps_each_event_type_to_its_table_in_contract_order() ->
     assert SILVER_BY_TYPE[EventType.Heartbeat] is SILVER_HEARTBEATS
 
 
-def test_the_known_tables_are_bronze_the_six_typed_tables_and_the_quarantine() -> None:
-    assert (BRONZE_EVENTS, *SILVER_TABLES, SILVER_QUARANTINE) == KNOWN_TABLES
-    assert len({spec.name for spec in KNOWN_TABLES}) == 8
-    assert len({spec.path for spec in KNOWN_TABLES}) == 8
+def test_the_known_tables_are_bronze_silver_the_quarantine_and_the_aggregates() -> None:
+    assert (BRONZE_EVENTS, *SILVER_TABLES, SILVER_QUARANTINE, *AGGREGATE_TABLES) == KNOWN_TABLES
+    assert AGGREGATE_TABLES == (CP_METRICS_1M, SITE_POWER_15M)
+    assert len({spec.name for spec in KNOWN_TABLES}) == 10
+    assert len({spec.path for spec in KNOWN_TABLES}) == 10
 
 
 def test_every_payload_field_of_the_contract_is_a_silver_column_in_order() -> None:

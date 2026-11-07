@@ -17,6 +17,23 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     eventos no llevan. Nunca se exportan los conductores. `--reference` elige el destino (por defecto
     `s3://<bucket del manifiesto>/reference` o `./reference`) y `--no-reference` desactiva la exportación; compose lo
     pasa explícitamente. `RunConfig` gana `reference_uri` y `reference_filesystem`.
+  - Agregaciones con ventana (`streamhouse.streaming.aggregations`), queries `cp_metrics_1m` y `site_power_15m` de
+    `streamhouse streaming run --queries` (compose sigue con `bronze,silver`):
+    - `cp_metrics_1m` (`aggregates/cp_metrics_1m`, particionada por `event_date`): lee `silver_meter_values` como fuente
+      Delta y escribe una fila por conector y minuto cerrado con `samples`, `energy_wh` (diferencia del contador en el
+      minuto, nunca suma de potencias), `avg_power_w`, `max_power_w` y `last_soc_pct` (el último SOC no nulo). La
+      ventana y la marca de agua (`STREAMHOUSE_STREAMING_WATERMARK`, 1 hora) van sobre el menor de `event_time` y
+      `kafka_timestamp`: un reloj adelantado no cierra ventanas antes de tiempo ni se descarta. Cada minuto se escribe
+      una vez, cuando la marca de agua pasa su final (una hora después).
+    - `site_power_15m` (`aggregates/site_power_15m`): lee `cp_metrics_1m` como fuente Delta, la une con la referencia
+      `charge_points` (`STREAMHOUSE_STREAMING_REFERENCE_PREFIX`, `reference`) y escribe por sitio ventanas de 15
+      minutos que se deslizan cada 5 con `active_connectors`, la potencia media ponderada por muestras y la energía
+      sumada; marca de agua `STREAMHOUSE_STREAMING_AGGREGATION_WATERMARK` (1 minuto). Un punto de carga que no está en
+      la referencia no cuenta. Si la referencia aún no existe, el driver lo reintenta como una caída (`Reference
+      data`), hasta que el productor la exporta al arrancar.
+    - Escritura idempotente común (`streamhouse.streaming.writes`: `txnAppId` ligado al checkpoint de cada query y
+      `txnVersion`), sin commits vacíos; `cp_metrics_1m` y `site_power_15m` son nombres de checkpoint reservados.
+      `streamhouse lakehouse show` lista las diez tablas.
   - Capa Silver (`streamhouse.streaming.silver`), en compose con `streamhouse streaming run --queries bronze,silver`:
     - Lee Bronze como fuente Delta (`ignoreDeletes`, como mucho `STREAMHOUSE_STREAMING_SILVER_MAX_FILES_PER_TRIGGER`
       ficheros por lote, 200 por defecto) y valida cada registro con el contrato dentro de los ejecutores:

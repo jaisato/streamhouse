@@ -22,9 +22,21 @@ from pyspark.sql import DataFrame, SparkSession
 from structlog.testing import capture_logs
 
 from streamhouse.config import KafkaSettings, S3Settings, StreamingSettings
-from streamhouse.lakehouse.specs import SILVER_QUARANTINE, SILVER_TABLES
+from streamhouse.lakehouse.specs import (
+    CP_METRICS_1M,
+    SILVER_METER_VALUES,
+    SILVER_QUARANTINE,
+    SILVER_TABLES,
+    SITE_POWER_15M,
+)
 from streamhouse.lakehouse.tables import BRONZE_EVENTS, ProtocolError
 from streamhouse.streaming import driver
+from streamhouse.streaming.aggregations.cp_metrics_1m import start_cp_metrics
+from streamhouse.streaming.aggregations.site_power_15m import (
+    MissingReferenceError,
+    check_reference,
+    start_site_power,
+)
 from streamhouse.streaming.bronze import start_bronze
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.driver import ProgressListener, QueryStarter, StartupError, run_streaming
@@ -140,19 +152,33 @@ def run_with(
 
 
 def test_the_known_queries_and_their_tables() -> None:
-    assert dict(driver.QUERIES) == {"bronze": start_bronze, "silver": start_silver}
+    assert dict(driver.QUERIES) == {
+        "bronze": start_bronze,
+        "silver": start_silver,
+        "cp_metrics_1m": start_cp_metrics,
+        "site_power_15m": start_site_power,
+    }
     assert dict(driver.TABLES_BY_QUERY) == {
         "bronze": (BRONZE_EVENTS,),
         "silver": (BRONZE_EVENTS, *SILVER_TABLES, SILVER_QUARANTINE),
+        # the reference the site query joins is plain Parquet, not a Delta table
+        "cp_metrics_1m": (SILVER_METER_VALUES, CP_METRICS_1M),
+        "site_power_15m": (CP_METRICS_1M, SITE_POWER_15M),
     }
+    assert dict(driver.STARTUP_CHECKS) == {"site_power_15m": (check_reference,)}
     with pytest.raises(TypeError):
         cast(Any, driver.QUERIES)["gold"] = start_bronze
+    with pytest.raises(TypeError):
+        cast(Any, driver.STARTUP_CHECKS)["gold"] = ()
 
 
 def test_an_unknown_query_name_fails_before_any_spark_work(ctx: StreamingContext) -> None:
     factory = MagicMock()
 
-    with pytest.raises(ValueError, match=r"unknown query nope.*known queries: bronze, silver"):
+    with pytest.raises(
+        ValueError,
+        match=(r"unknown query nope.*known queries: bronze, cp_metrics_1m, silver, site_power_15m"),
+    ):
         run_streaming(ctx, ["bronze", "nope"], threading.Event(), session_factory=factory)
 
     factory.assert_not_called()
@@ -393,6 +419,65 @@ def test_tables_are_ensured_and_checked_before_any_query_starts(
     assert code == 0
     assert attempts_at == [0, 5]  # the second attempt after the 5 s wait
     assert events == [f"ensure bronze_events {uri}", f"assert {uri}", "start"]  # one table, once
+
+
+def test_a_missing_reference_is_retried_like_an_outage_and_the_query_starts_once_it_appears(
+    ctx: StreamingContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The producer exports the reference when it starts: the driver may come up first.
+    clock = FakeClock()
+    checked_at: list[float] = []
+    uri = ctx.reference_uri("charge_points")
+
+    def check(_spark: Any, _ctx: Any) -> None:
+        checked_at.append(clock.elapsed)
+        if len(checked_at) < 3:
+            raise MissingReferenceError(f"the reference table {uri} does not exist")
+
+    query = FakeQuery("fake")
+    started: list[float] = []
+
+    def starter(_spark: Any, _ctx: Any) -> Any:
+        started.append(clock.elapsed)
+        query.stop()
+        return query
+
+    monkeypatch.setattr(driver, "ensure_table", MagicMock(return_value=False))
+    monkeypatch.setattr(driver, "assert_compatible", MagicMock())
+    monkeypatch.setattr(driver, "TABLES_BY_QUERY", {"fake": (BRONZE_EVENTS,)})
+    monkeypatch.setattr(driver, "STARTUP_CHECKS", {"fake": (check, check)})
+
+    with capture_logs() as logs:
+        code = run_with(ctx, ["fake"], {"fake": starter}, clock, threading.Event())
+
+    assert code == 0
+    assert checked_at == [0, 5, 15]  # once per attempt: the same check twice runs once
+    assert started == [15]
+    retries = [log for log in logs if log["event"] == "startup_retry"]
+    assert [(log["service"], log["attempt"]) for log in retries] == [
+        ("Reference data", 1),
+        ("Reference data", 2),
+    ]
+    assert all(uri in log["error"] for log in retries)
+
+
+def test_a_reference_that_never_appears_ends_the_start_up_naming_it(
+    ctx: StreamingContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = FakeClock()
+    uri = ctx.reference_uri("charge_points")
+    check = MagicMock(side_effect=MissingReferenceError(f"the reference table {uri} is missing"))
+    monkeypatch.setattr(driver, "ensure_table", MagicMock(return_value=False))
+    monkeypatch.setattr(driver, "assert_compatible", MagicMock())
+    monkeypatch.setattr(driver, "STARTUP_CHECKS", {"site_power_15m": (check,)})
+
+    with capture_logs(), pytest.raises(StartupError) as raised:
+        run_with(ctx, ["site_power_15m"], dict(driver.QUERIES), clock, threading.Event())
+
+    assert check.call_count == 6
+    assert clock.elapsed == 135
+    assert str(raised.value).startswith("Reference data is not available after 6 attempts: ")
+    assert uri in str(raised.value)
 
 
 # --- supervision ---------------------------------------------------------------------------------

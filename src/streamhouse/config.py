@@ -8,7 +8,14 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote, urlsplit
 
-from pydantic import Field, SecretBytes, SecretStr, ValidationError, field_validator
+from pydantic import (
+    Field,
+    SecretBytes,
+    SecretStr,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+)
 from pydantic_core import PydanticCustomError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -143,8 +150,9 @@ class S3Settings(BaseSettings):
 
 
 #: Checkpoint names other queries own under ``checkpoint_prefix``: Bronze's is the literal
-#: ``"bronze"`` in :func:`streamhouse.streaming.bronze.start_bronze`.
-RESERVED_CHECKPOINT_NAMES = frozenset({"bronze"})
+#: ``"bronze"`` in :func:`streamhouse.streaming.bronze.start_bronze`, the aggregations' their
+#: ``QUERY_NAME`` (:mod:`streamhouse.streaming.aggregations`).
+RESERVED_CHECKPOINT_NAMES = frozenset({"bronze", "cp_metrics_1m", "site_power_15m"})
 #: What ``withWatermark`` takes and the settings accept: ``<count> <unit>``, e.g. ``1 hour``.
 _WATERMARK_PATTERN = re.compile(r"^\d+ (second|minute|hour|day)s?$")
 
@@ -173,12 +181,18 @@ class StreamingSettings(BaseSettings):
     trigger_seconds: int = Field(default=5, gt=0)
     jars_baked: bool = False
     max_offsets_per_trigger: int = Field(default=50_000, gt=0)
-    # Bronze files the Silver query reads per micro-batch (``maxFilesPerTrigger`` of its source).
+    # Files each Delta streaming source reads per micro-batch (its ``maxFilesPerTrigger``): Bronze
+    # for Silver, ``silver_meter_values`` and ``cp_metrics_1m`` for the aggregations.
     silver_max_files_per_trigger: int = Field(default=200, gt=0)
     # Last segment of the Silver checkpoint (``<checkpoint_prefix>/<name>``) and of its txnAppId:
     # renaming it resets Silver alone, without touching Bronze's checkpoint.
     silver_checkpoint_name: str = Field(default="silver", pattern=r"^[A-Za-z0-9._-]+$")
+    # How late an event may be: Silver's dedup and the 1-minute aggregation. The 15-minute one reads
+    # the 1-minute rows, written in time order, and needs only ``aggregation_watermark``.
     watermark: str = "1 hour"
+    aggregation_watermark: str = "1 minute"
+    # Where the producer exports the reference tables in the bucket (``<prefix>/<table>``).
+    reference_prefix: str = Field(default="reference", pattern=r"^[A-Za-z0-9._-]+$")
     bronze_retention_days: int = Field(default=30, gt=0)
     quarantine_retention_days: int = Field(default=90, gt=0)
     fail_on_data_loss: bool = True
@@ -199,12 +213,18 @@ class StreamingSettings(BaseSettings):
     # The container's own filesystem: the file only has to be touched, never read back elsewhere.
     heartbeat_path: Path | None = Path("/tmp/heartbeat")  # noqa: S108
 
-    @field_validator("silver_checkpoint_name")
+    @field_validator("silver_checkpoint_name", "reference_prefix")
     @classmethod
-    def _checkpoint_name_is_not_a_relative_path(cls, value: str) -> str:
+    def _segment_is_not_a_relative_path(cls, value: str) -> str:
         """``.`` and ``..`` match the pattern but would point at the prefix or above it."""
         if set(value) == {"."}:
             raise ValueError("must not be only dots")
+        return value
+
+    @field_validator("silver_checkpoint_name")
+    @classmethod
+    def _checkpoint_name_is_not_another_querys(cls, value: str) -> str:
+        """Silver must not share a checkpoint with another query under the same prefix."""
         if value in RESERVED_CHECKPOINT_NAMES:
             raise ValueError(
                 f"STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME must not be {value!r}: "
@@ -212,13 +232,14 @@ class StreamingSettings(BaseSettings):
             )
         return value
 
-    @field_validator("watermark")
+    @field_validator("watermark", "aggregation_watermark")
     @classmethod
-    def _watermark_is_a_count_and_a_unit(cls, value: str) -> str:
+    def _watermark_is_a_count_and_a_unit(cls, value: str, info: ValidationInfo) -> str:
         """Checked here: a value ``withWatermark`` rejects would fail the query on every start."""
         if not _WATERMARK_PATTERN.fullmatch(value):
+            variable = f"STREAMHOUSE_STREAMING_{(info.field_name or '').upper()}"
             raise ValueError(
-                "STREAMHOUSE_STREAMING_WATERMARK must be '<count> <second|minute|hour|day>[s]', "
+                f"{variable} must be '<count> <second|minute|hour|day>[s]', "
                 "e.g. '1 hour' or '30 minutes'"
             )
         return value

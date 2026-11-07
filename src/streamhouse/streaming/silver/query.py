@@ -35,6 +35,9 @@ from streamhouse.lakehouse.specs import (
 from streamhouse.streaming.context import StreamingContext, kafka_client_options
 from streamhouse.streaming.silver.decode import decode_arrow_batches, decoded_schema
 from streamhouse.streaming.silver.tables import quarantine_rows, typed_payload
+from streamhouse.streaming.writes import append_idempotent
+from streamhouse.streaming.writes import checkpoint_location as _checkpoint_location
+from streamhouse.streaming.writes import txn_app_id as _txn_app_id
 
 QUERY_NAME = "silver"
 #: The header that tells a dead-letter consumer why the record was rejected.
@@ -54,7 +57,7 @@ DlqPublisher = Callable[[DataFrame, StreamingContext], None]
 def checkpoint_location(ctx: StreamingContext) -> str:
     """Where the Silver query keeps its checkpoint: ``settings.silver_checkpoint_name`` under the
     common prefix, so Silver can be reset under a new name without touching Bronze's."""
-    return ctx.checkpoint(ctx.settings.silver_checkpoint_name)
+    return _checkpoint_location(ctx, ctx.settings.silver_checkpoint_name)
 
 
 def txn_app_id(ctx: StreamingContext) -> str:
@@ -65,7 +68,7 @@ def txn_app_id(ctx: StreamingContext) -> str:
     ``silver_checkpoint_name``) restarts the batch ids at 0 and also changes the id, so Delta
     does not skip its writes as old ones.
     """
-    return f"{QUERY_NAME}@{checkpoint_location(ctx)}"
+    return _txn_app_id(ctx, QUERY_NAME, checkpoint_name=ctx.settings.silver_checkpoint_name)
 
 
 def bronze_source(spark: SparkSession, ctx: StreamingContext) -> DataFrame:
@@ -178,13 +181,7 @@ def write_silver_batch(
 
 
 def _append(rows: DataFrame, ctx: StreamingContext, spec: TableSpec, batch_id: int) -> None:
-    (
-        rows.write.format("delta")
-        .mode("append")
-        .option("txnAppId", txn_app_id(ctx))
-        .option("txnVersion", batch_id)
-        .save(ctx.uri(spec))
-    )
+    append_idempotent(rows, ctx, spec, app_id=txn_app_id(ctx), batch_id=batch_id)
 
 
 def start_silver(spark: SparkSession, ctx: StreamingContext) -> StreamingQuery:

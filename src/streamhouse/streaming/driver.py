@@ -36,7 +36,13 @@ from pyspark.sql.streaming.listener import (
 from pyspark.sql.streaming.query import StreamingQuery
 
 from streamhouse.clock import Clock, SystemClock
-from streamhouse.lakehouse.specs import SILVER_QUARANTINE, SILVER_TABLES
+from streamhouse.lakehouse.specs import (
+    CP_METRICS_1M,
+    SILVER_METER_VALUES,
+    SILVER_QUARANTINE,
+    SILVER_TABLES,
+    SITE_POWER_15M,
+)
 from streamhouse.lakehouse.tables import (
     BRONZE_EVENTS,
     ProtocolError,
@@ -45,6 +51,8 @@ from streamhouse.lakehouse.tables import (
     ensure_table,
 )
 from streamhouse.logging import get_logger
+from streamhouse.streaming.aggregations.cp_metrics_1m import start_cp_metrics
+from streamhouse.streaming.aggregations.site_power_15m import check_reference, start_site_power
 from streamhouse.streaming.bronze import start_bronze
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.session import build_spark_session
@@ -53,18 +61,34 @@ from streamhouse.streaming.versions import SPARK_PACKAGES
 
 QueryStarter = Callable[[SparkSession, StreamingContext], StreamingQuery]
 SessionFactory = Callable[..., SparkSession]
+#: A precondition of a query that is not a Delta table: raises while it does not hold.
+StartupCheck = Callable[[SparkSession, StreamingContext], None]
 
 #: The queries the driver can run, by the name given to ``--queries``.
 QUERIES: Mapping[str, QueryStarter] = MappingProxyType(
-    {"bronze": start_bronze, "silver": start_silver}
+    {
+        "bronze": start_bronze,
+        "silver": start_silver,
+        "cp_metrics_1m": start_cp_metrics,
+        "site_power_15m": start_site_power,
+    }
 )
 #: The Delta tables each query reads or writes: created (if absent) and checked before any query
-#: starts. Silver reads Bronze, so it can start before Bronze has written anything.
+#: starts. Each query reads the table of the one before it, so it can start before that one has
+#: written anything.
 TABLES_BY_QUERY: Mapping[str, tuple[TableSpec, ...]] = MappingProxyType(
     {
         "bronze": (BRONZE_EVENTS,),
         "silver": (BRONZE_EVENTS, *SILVER_TABLES, SILVER_QUARANTINE),
+        "cp_metrics_1m": (SILVER_METER_VALUES, CP_METRICS_1M),
+        "site_power_15m": (CP_METRICS_1M, SITE_POWER_15M),
     }
+)
+#: What else must exist before a query starts, checked after the tables with the same retries: the
+#: site query joins the ``charge_points`` reference (Parquet) the producer exports when it starts,
+#: and the driver may come up first.
+STARTUP_CHECKS: Mapping[str, tuple[StartupCheck, ...]] = MappingProxyType(
+    {"site_power_15m": (check_reference,)}
 )
 
 APP_NAME = "streamhouse-streaming"
@@ -250,11 +274,12 @@ def run_streaming(
         )
     by_name = {spec.name: spec for name in names for spec in TABLES_BY_QUERY.get(name, ())}
     specs = tuple(by_name.values())
+    checks = tuple(dict.fromkeys(c for name in names for c in STARTUP_CHECKS.get(name, ())))
     # A heartbeat left by the previous run (the container's /tmp outlives restarts) would pass the
     # healthcheck while this one is still starting: only this run's first beat may write it again.
     if ctx.settings.heartbeat_path is not None:
         ctx.settings.heartbeat_path.unlink(missing_ok=True)
-    spark = _start_up(ctx, specs, session_factory, clock, stop, after_session)
+    spark = _start_up(ctx, specs, session_factory, clock, stop, after_session, checks)
     if spark is None:
         _log.info("stop_requested_during_startup")
         return 0
@@ -273,15 +298,17 @@ def _start_up(
     clock: Clock,
     stop: threading.Event,
     after_session: Callable[[SparkSession], None] | None = None,
+    checks: Sequence[StartupCheck] = (),
 ) -> SparkSession | None:
     """Create the session and check the tables, retrying; raise :class:`StartupError` at the end.
 
-    The session is created once; only the table checks are repeated once it exists. The service in
-    the message is ``Spark`` for the session and ``S3`` for the tables (Delta over the object
-    store). The traceback is logged at DEBUG only. A ``ValueError`` (a :class:`ProtocolError` from
-    :func:`assert_compatible`, a bad setting) is not an outage: it raises at once, naming the
-    table. The waits are slept in slices of :data:`_TICK_S`; a ``stop`` seen between two slices
-    returns ``None``.
+    The session is created once; only the table checks and then ``checks`` are repeated once it
+    exists. The service in the message is ``Spark`` for the session, ``S3`` for the tables (Delta
+    over the object store) and ``Reference data`` for ``checks`` (a missing reference table is an
+    outage that ends when the producer starts). The traceback is logged at DEBUG only. A
+    ``ValueError`` (a :class:`ProtocolError` from :func:`assert_compatible`, a bad setting) is not
+    an outage: it raises at once, naming the table. The waits are slept in slices of
+    :data:`_TICK_S`; a ``stop`` seen between two slices returns ``None``.
     """
     spark: SparkSession | None = None
     for attempt in range(1, STARTUP_ATTEMPTS + 1):
@@ -301,6 +328,10 @@ def _start_up(
                 uri = ctx.uri(spec)
                 ensure_table(spark, uri, spec)
                 assert_compatible(spark, uri)
+            service = "Reference data"
+            for check in checks:
+                what = "reference data cannot be used"
+                check(spark, ctx)
             return spark
         except (ProtocolError, ValueError) as error:
             _log.debug("startup_failure_detail", service=service, exc_info=True)
