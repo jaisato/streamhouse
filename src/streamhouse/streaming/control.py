@@ -309,7 +309,9 @@ def _handler_for(plane: ControlServer) -> type[BaseHTTPRequestHandler]:
             except Exception as error:  # the listener, the ops' state: still a JSON answer
                 _log.error("control_request_failed", error=short_error(error))
                 status, body, headers = 500, {"error": "internal_error"}, {}
-            self._answer(status, body, headers)
+            # Logged before the answer is written, not after: once a client has the response, the
+            # request's log record already exists (a test, or an operator tailing the log, never
+            # sees the answer first). The duration therefore stops before the bytes are sent.
             _log.info(
                 "control_request",
                 method=self.command,
@@ -317,6 +319,7 @@ def _handler_for(plane: ControlServer) -> type[BaseHTTPRequestHandler]:
                 status=status,
                 duration_ms=_ms_since(start),
             )
+            self._answer(status, body, headers)
 
         def _answer(self, status: int, body: dict[str, Any], headers: Mapping[str, str]) -> None:
             payload = json.dumps(body).encode()
