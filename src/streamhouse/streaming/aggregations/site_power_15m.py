@@ -1,10 +1,14 @@
 """``site_power_15m``: power and energy per site over 15-minute windows sliding every 5 minutes.
 
 The source is ``cp_metrics_1m`` as a Delta stream, not Silver: the energy of a site is the sum of
-the counter differences of its connectors, so it needs the per-connector difference first, and two
-chained stateful aggregations in one query would be harder to reason about than reading the
-1-minute rows as Silver reads Bronze. Those rows are written when their minute closes, in time
-order, so the watermark here only has to absorb their spread across a few micro-batches:
+the exact per-connector energy of each minute, which ``cp_metrics_1m`` computes by assigning every
+reading to its own minute and, as the previous reading, to the next one (see
+:mod:`~streamhouse.streaming.aggregations.cp_metrics_1m`); summing those buckets gives the meters'
+exact increase over the window, including what straddles two minutes. Two chained stateful
+aggregations in one query would be harder to reason about than reading the 1-minute rows as
+Silver reads Bronze. Those rows are written when their minute closes, in time order, and each
+micro-batch reads whole ``cp_metrics_1m`` commits (:data:`AGGREGATION_MAX_FILES_PER_TRIGGER`), so
+the watermark here only has to absorb their spread across a few micro-batches:
 ``settings.aggregation_watermark`` (1 minute). A 15-minute window is therefore written a minute or
 two after the last of its 1-minute rows appears, which is about ``settings.watermark`` after its
 end.
@@ -26,6 +30,12 @@ from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.writes import checkpoint_location
 
 QUERY_NAME = "site_power_15m"
+#: Files of ``cp_metrics_1m`` per micro-batch, far above any commit (a few files per closed minute)
+#: or a long catch-up: a micro-batch must contain whole commits. Windows close in order, so there is
+#: no disorder across commits, and within a commit late rows are filtered with the previous batch's
+#: watermark; a commit split across two batches (as Silver's 200-file cap could do after a backlog)
+#: would let its first part advance the watermark and drop the rest as late.
+AGGREGATION_MAX_FILES_PER_TRIGGER = 10_000
 #: The reference table that maps a charge point to its site.
 CHARGE_POINTS = "charge_points"
 #: What Spark reports for a directory that does not exist, or holds no Parquet file yet.
@@ -37,8 +47,8 @@ class MissingReferenceError(FileNotFoundError):
 
 
 def metrics_source(spark: SparkSession, ctx: StreamingContext) -> DataFrame:
-    """``cp_metrics_1m`` as a Delta stream."""
-    return delta_stream(spark, ctx, CP_METRICS_1M)
+    """``cp_metrics_1m`` as a Delta stream of whole commits (no Silver file cap)."""
+    return delta_stream(spark, ctx, CP_METRICS_1M, max_files=AGGREGATION_MAX_FILES_PER_TRIGGER)
 
 
 def charge_points_reference(spark: SparkSession, ctx: StreamingContext) -> DataFrame:

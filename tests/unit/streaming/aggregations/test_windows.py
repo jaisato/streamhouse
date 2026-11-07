@@ -8,6 +8,7 @@ what it recorded.
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -49,6 +50,7 @@ from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.writes import txn_app_id
 
 T0 = datetime(2026, 11, 6, 10, 0, tzinfo=UTC)
+DAY = date(2026, 11, 6)
 CP1 = "CP-ES-MAD-0001"
 CP2 = "CP-ES-MAD-0002"
 CP3 = "CP-ES-BCN-0001"
@@ -174,6 +176,8 @@ def metric_rows(spark: SparkSession, buckets: list[Bucket]) -> DataFrame:
             at(b.minute),
             at(b.minute + 1),
             b.samples,
+            0,
+            b.energy_wh,
             b.energy_wh,
             b.avg_power_w,
             b.avg_power_w + 100,
@@ -227,15 +231,89 @@ def test_cp_metrics_buckets_two_connectors_per_minute(spark: SparkSession) -> No
     result = cp_metrics(meter_rows(spark, READINGS), "1 hour")
 
     assert rows_of(result) == [
-        # energy is the counter difference (80 Wh), not a sum of powers; the latest SOC is NULL
-        # (a SOC_NULL fault), so the last one is the latest non-null: 21 %.
-        (CP1, 1, at(0), at(1), 3, 80, 7_200.0, 7_400.0, 21.0, date(2026, 11, 6)),
-        (CP1, 1, at(1), at(2), 1, 0, 7_000.0, 7_000.0, 23.0, date(2026, 11, 6)),
-        (CP1, 1, at(2), at(3), 2, 30, 6_300.0, 6_600.0, 25.5, date(2026, 11, 6)),
-        (CP1, 2, at(0), at(1), 1, 0, 11_000.0, 11_000.0, 50.0, date(2026, 11, 6)),
+        # The first bucket has no previous one: its energy is the counter difference within it
+        # (80 Wh), not a sum of powers. The latest SOC is NULL (a SOC_NULL fault), so the last
+        # one is the latest non-null: 21 %.
+        (CP1, 1, at(0), at(1), 3, 1_000, 1_080, 80, 7_200.0, 7_400.0, 21.0, DAY),
+        # the next buckets count from the end of the previous one: 1 120 - 1 080, 1 230 - 1 120
+        (CP1, 1, at(1), at(2), 1, 1_120, 1_120, 40, 7_000.0, 7_000.0, 23.0, DAY),
+        (CP1, 1, at(2), at(3), 2, 1_200, 1_230, 110, 6_300.0, 6_600.0, 25.5, DAY),
+        # connector 2 is idle in minute 1: no row, and minute 2 counts within itself
+        (CP1, 2, at(0), at(1), 1, 5_000, 5_000, 0, 11_000.0, 11_000.0, 50.0, DAY),
         # a bucket whose only SOC is NULL has no last SOC
-        (CP1, 2, at(2), at(3), 1, 0, 10_000.0, 10_000.0, None, date(2026, 11, 6)),
+        (CP1, 2, at(2), at(3), 1, 5_090, 5_090, 0, 10_000.0, 10_000.0, None, DAY),
     ]
+
+
+def ten_second_series(
+    start_wh: int, minutes: int, *, connector: int = 1, first: int = 0
+) -> list[Reading]:
+    """A charging connector read every 10 s from minute ``first``, the meter rising unevenly."""
+    readings = []
+    meter = start_wh
+    for i in range(minutes * 6):
+        readings.append(Reading(CP1, connector, at(first) + seconds(10 * i + 3), meter, 7_000.0))
+        meter += 11 + i % 4
+    return readings
+
+
+def test_the_buckets_add_up_to_the_exact_energy_including_what_straddles_two_minutes(
+    spark: SparkSession,
+) -> None:
+    readings = ten_second_series(10_000, 4)
+
+    rows = rows_of(cp_metrics(meter_rows(spark, readings), "1 hour"))
+
+    assert [r[2] for r in rows] == [at(m) for m in range(4)]
+    assert sum(r[7] for r in rows) == readings[-1].meter_wh - readings[0].meter_wh
+    # the first bucket counts within itself; every other one from the end of the previous one
+    assert rows[0][7] == rows[0][6] - rows[0][5]
+    for previous, row in itertools.pairwise(rows):
+        assert row[7] == row[6] - previous[6]
+        assert row[7] > row[6] - row[5]  # the increment across the boundary is not lost
+    assert [r[4] for r in rows] == [6, 6, 6, 6]
+
+
+def test_an_idle_minute_has_no_row_and_the_next_session_counts_within_its_first_minute(
+    spark: SparkSession,
+) -> None:
+    before = ten_second_series(10_000, 2)
+    after = ten_second_series(before[-1].meter_wh, 1, first=4)  # idle in minutes 2 and 3
+
+    rows = rows_of(cp_metrics(meter_rows(spark, before + after), "1 hour"))
+
+    assert [r[2] for r in rows] == [at(0), at(1), at(4)]
+    assert rows[2][7] == rows[2][6] - rows[2][5]
+
+
+def test_a_counter_reset_falls_back_to_the_minute_itself_and_is_never_negative(
+    spark: SparkSession,
+) -> None:
+    readings = [
+        Reading(CP1, 1, at(0) + seconds(10), 1_000, 7_000.0),
+        Reading(CP1, 1, at(0) + seconds(50), 1_050, 7_000.0),
+        Reading(CP1, 1, at(1) + seconds(10), 10, 7_000.0),  # the meter was replaced
+        Reading(CP1, 1, at(1) + seconds(40), 30, 7_000.0),
+    ]
+
+    rows = rows_of(cp_metrics(meter_rows(spark, readings), "1 hour"))
+
+    assert [(r[2], r[7]) for r in rows] == [(at(0), 50), (at(1), 20)]
+
+
+def test_site_power_of_the_buckets_is_the_exact_energy_of_its_connectors(
+    spark: SparkSession,
+) -> None:
+    # Two connectors of one site within the window from 10:00 (and the two before it).
+    one = ten_second_series(10_000, 3)
+    two = ten_second_series(50_000, 2, connector=2, first=1)
+    buckets = cp_metrics(meter_rows(spark, one + two), "1 hour")
+
+    rows = site_power(buckets, reference_frame(spark), "1 minute").collect()
+
+    window = next(r for r in rows if utc(r.window_start) == at(0))
+    exact = (one[-1].meter_wh - one[0].meter_wh) + (two[-1].meter_wh - two[0].meter_wh)
+    assert (window.energy_wh, window.active_connectors) == (exact, 2)
 
 
 def test_cp_metrics_has_the_schema_of_the_table(spark: SparkSession) -> None:
@@ -276,12 +354,16 @@ def cp_stream(
 ) -> CpStream:
     """Four commits, watermark 1 hour, one commit per micro-batch.
 
+    Each reading also feeds the next minute (as its previous reading), one minute later, so the
+    watermark is the latest reading plus one minute, minus one hour:
+
     1. two readings at 10:00 (minute 10:00 opens);
-    2. a reading stamped 11:05:20 by a device whose clock runs 5 minutes ahead, ingested 11:00:20:
+    2. a reading stamped 11:04:20 by a device whose clock runs 5 minutes ahead, ingested 10:59:20:
        with ``event_time`` the watermark would reach 10:05:20 and close 10:00; with the ingestion
        time it reaches 10:00:20 and closes nothing;
-    3. a reading at 11:01:30: the watermark reaches 10:01:30 and minute 10:00 closes;
-    4. a reading at 12:02: minutes 11:00 (with the reading from the clock ahead) and 11:01 close.
+    3. a reading at 11:01:30: the watermark reaches 10:02:30 and minute 10:00 closes (10:01 holds
+       only the previous reading of 10:00: no row);
+    4. a reading at 12:02: minutes 10:59 (with the reading from the clock ahead) and 11:01 close.
     """
     ctx = one_file_ctx(tmp_path_factory.mktemp("cp-stream"), streaming_settings)
     silver = ctx.uri(SILVER_METER_VALUES)
@@ -292,7 +374,7 @@ def cp_stream(
             Reading(CP1, 1, at(0) + timedelta(seconds=10), 100, 7_000.0),
             Reading(CP1, 1, at(0) + timedelta(seconds=30), 130, 7_200.0),
         ],
-        [Reading(CP1, 1, at(65) + seconds(20), 500, 7_000.0, kafka_timestamp=at(60) + seconds(20))],
+        [Reading(CP1, 1, at(64) + seconds(20), 500, 7_000.0, kafka_timestamp=at(59) + seconds(20))],
         [Reading(CP1, 1, at(61) + timedelta(seconds=30), 520, 7_000.0)],
         [Reading(CP1, 1, at(122), 900, 7_000.0)],
     ]
@@ -337,22 +419,24 @@ def test_the_clock_ahead_neither_advances_the_watermark_nor_closes_windows_nor_i
     emitted = {batch_id: starts for batch_id, starts in cp_stream.written.items() if starts}
     # minute 10:00 is not written by (or right after) the batch of the clock ahead
     assert min(emitted) > second["batchId"] + 1
-    assert list(emitted.values()) == [[at(0)], [at(60), at(61)]]
+    assert list(emitted.values()) == [[at(0)], [at(59), at(61)]]
     # the reading from the clock ahead is counted, in the bucket of its ingestion time
-    eleven = next(row for row in cp_stream.table if row[2] == at(60))
-    assert eleven[4:6] == (1, 0)
+    ahead = next(row for row in cp_stream.table if row[2] == at(59))
+    assert (ahead[4], ahead[7]) == (1, 0)
 
 
 def test_each_window_is_written_once_and_empty_batches_add_no_commit(
     cp_stream: CpStream,
 ) -> None:
-    assert [row[2] for row in cp_stream.table] == [at(0), at(60), at(61)]
+    assert [row[2] for row in cp_stream.table] == [at(0), at(59), at(61)]
     assert cp_stream.table[0] == (
         CP1,
         1,
         at(0),
         at(1),
         2,
+        100,
+        130,
         30,
         7_100.0,
         7_200.0,
@@ -653,3 +737,20 @@ def test_any_other_error_reading_the_reference_is_raised_as_it_is(
         charge_points_reference(spark, as_context(FakeContext(tmp_path, streaming_settings)))
 
     assert not isinstance(raised.value, MissingReferenceError)
+
+
+def test_the_site_query_reads_whole_cp_metrics_commits(
+    tmp_path: Path, streaming_settings: StreamingSettings
+) -> None:
+    # Its own file cap, not Silver's: a micro-batch must hold whole commits (see the module).
+    spark = MagicMock()
+    ctx = FakeContext(
+        tmp_path, streaming_settings.model_copy(update={"silver_max_files_per_trigger": 1})
+    )
+
+    metrics_source(spark, as_context(ctx))
+
+    calls = [str(c) for c in spark.readStream.mock_calls]
+    assert any("option('maxFilesPerTrigger', '10000')" in c for c in calls)
+    assert any("option('ignoreDeletes', 'true')" in c for c in calls)
+    assert site_power_15m.AGGREGATION_MAX_FILES_PER_TRIGGER == 10_000

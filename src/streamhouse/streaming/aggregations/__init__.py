@@ -16,16 +16,19 @@ from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.writes import append_idempotent, txn_app_id
 
 
-def delta_stream(spark: SparkSession, ctx: StreamingContext, spec: TableSpec) -> DataFrame:
-    """The table ``spec`` as a stream, at most ``silver_max_files_per_trigger`` files per batch.
+def delta_stream(
+    spark: SparkSession, ctx: StreamingContext, spec: TableSpec, *, max_files: int | None = None
+) -> DataFrame:
+    """The table ``spec`` as a stream, at most ``max_files`` files per batch.
 
+    ``max_files`` defaults to ``settings.silver_max_files_per_trigger``.
     ``ignoreDeletes`` lets a retention job drop whole ``event_date`` partitions without stopping
     the stream, as Silver's source does with Bronze.
     """
     return (
         spark.readStream.format("delta")
         .option("ignoreDeletes", "true")
-        .option("maxFilesPerTrigger", str(ctx.settings.silver_max_files_per_trigger))
+        .option("maxFilesPerTrigger", str(max_files or ctx.settings.silver_max_files_per_trigger))
         .load(ctx.uri(spec))
     )
 

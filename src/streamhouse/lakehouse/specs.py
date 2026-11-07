@@ -178,15 +178,18 @@ CP_METRICS_1M = TableSpec(
     "cp_metrics_1m",
     "aggregates/cp_metrics_1m",
     "charge_point_id STRING, connector_id INT, window_start TIMESTAMP, window_end TIMESTAMP, "
-    "samples INT, energy_wh BIGINT, avg_power_w DOUBLE, max_power_w DOUBLE, "
+    "samples INT, meter_start_wh BIGINT, meter_end_wh BIGINT, energy_wh BIGINT, "
+    "avg_power_w DOUBLE, max_power_w DOUBLE, "
     "last_soc_pct DOUBLE, event_date DATE",
     ("event_date",),
     COMPAT_PROPERTIES,
 )
 """One row per connector and closed minute of ``silver_meter_values``.
 
-``energy_wh`` is the difference of the meter counter within the minute (never a sum of powers);
-``event_date`` is the UTC date of ``window_start``.
+``meter_start_wh``/``meter_end_wh`` are the first and last meter readings of the minute;
+``energy_wh`` is the meter's increase since the end of the previous minute (within the minute for
+the first one of a session), never a sum of powers; ``event_date`` is the UTC date of
+``window_start``.
 """
 
 SITE_POWER_15M = TableSpec(

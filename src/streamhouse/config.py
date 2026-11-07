@@ -182,7 +182,8 @@ class StreamingSettings(BaseSettings):
     jars_baked: bool = False
     max_offsets_per_trigger: int = Field(default=50_000, gt=0)
     # Files each Delta streaming source reads per micro-batch (its ``maxFilesPerTrigger``): Bronze
-    # for Silver, ``silver_meter_values`` and ``cp_metrics_1m`` for the aggregations.
+    # for Silver, ``silver_meter_values`` for ``cp_metrics_1m``. The site query reads whole
+    # ``cp_metrics_1m`` commits with its own cap (``AGGREGATION_MAX_FILES_PER_TRIGGER``).
     silver_max_files_per_trigger: int = Field(default=200, gt=0)
     # Last segment of the Silver checkpoint (``<checkpoint_prefix>/<name>``) and of its txnAppId:
     # renaming it resets Silver alone, without touching Bronze's checkpoint.

@@ -20,15 +20,19 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   - Agregaciones con ventana (`streamhouse.streaming.aggregations`), queries `cp_metrics_1m` y `site_power_15m` de
     `streamhouse streaming run --queries` (compose sigue con `bronze,silver`):
     - `cp_metrics_1m` (`aggregates/cp_metrics_1m`, particionada por `event_date`): lee `silver_meter_values` como fuente
-      Delta y escribe una fila por conector y minuto cerrado con `samples`, `energy_wh` (diferencia del contador en el
-      minuto, nunca suma de potencias), `avg_power_w`, `max_power_w` y `last_soc_pct` (el último SOC no nulo). La
-      ventana y la marca de agua (`STREAMHOUSE_STREAMING_WATERMARK`, 1 hora) van sobre el menor de `event_time` y
-      `kafka_timestamp`: un reloj adelantado no cierra ventanas antes de tiempo ni se descarta. Cada minuto se escribe
-      una vez, cuando la marca de agua pasa su final (una hora después).
+      Delta y escribe una fila por conector y minuto cerrado con `samples`, `meter_start_wh`, `meter_end_wh`,
+      `energy_wh`, `avg_power_w`, `max_power_w` y `last_soc_pct` (el último SOC no nulo). La energía es exacta y nunca
+      una suma de potencias: cada lectura se asigna a su minuto y, como lectura anterior, al siguiente, y cada cubo
+      resta a su última lectura la última del minuto previo (dentro del minuto en el primero de una sesión o tras un
+      reinicio del contador); un minuto sin lecturas propias no tiene fila. La ventana y la marca de agua
+      (`STREAMHOUSE_STREAMING_WATERMARK`, 1 hora) van sobre el menor de `event_time` y `kafka_timestamp`: un reloj
+      adelantado no cierra ventanas antes de tiempo ni se descarta. Cada minuto se escribe una vez, cuando la marca de
+      agua pasa su final (una hora después).
     - `site_power_15m` (`aggregates/site_power_15m`): lee `cp_metrics_1m` como fuente Delta, la une con la referencia
       `charge_points` (`STREAMHOUSE_STREAMING_REFERENCE_PREFIX`, `reference`) y escribe por sitio ventanas de 15
       minutos que se deslizan cada 5 con `active_connectors`, la potencia media ponderada por muestras y la energía
-      sumada; marca de agua `STREAMHOUSE_STREAMING_AGGREGATION_WATERMARK` (1 minuto). Un punto de carga que no está en
+      sumada; marca de agua `STREAMHOUSE_STREAMING_AGGREGATION_WATERMARK` (1 minuto) y lotes de commits enteros (hasta
+      10 000 ficheros). Un punto de carga que no está en
       la referencia no cuenta. Si la referencia aún no existe, el driver lo reintenta como una caída (`Reference
       data`), hasta que el productor la exporta al arrancar.
     - Escritura idempotente común (`streamhouse.streaming.writes`: `txnAppId` ligado al checkpoint de cada query y
