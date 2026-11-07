@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
@@ -141,6 +142,13 @@ class S3Settings(BaseSettings):
         return (self.lakehouse_bucket, self.exports_bucket, self.quality_bucket)
 
 
+#: Checkpoint names other queries own under ``checkpoint_prefix``: Bronze's is the literal
+#: ``"bronze"`` in :func:`streamhouse.streaming.bronze.start_bronze`.
+RESERVED_CHECKPOINT_NAMES = frozenset({"bronze"})
+#: What ``withWatermark`` takes and the settings accept: ``<count> <unit>``, e.g. ``1 hour``.
+_WATERMARK_PATTERN = re.compile(r"^\d+ (second|minute|hour|day)s?$")
+
+
 class StreamingSettings(BaseSettings):
     """The Spark streaming job and its control plane (``STREAMHOUSE_STREAMING_*``).
 
@@ -165,6 +173,11 @@ class StreamingSettings(BaseSettings):
     trigger_seconds: int = Field(default=5, gt=0)
     jars_baked: bool = False
     max_offsets_per_trigger: int = Field(default=50_000, gt=0)
+    # Bronze files the Silver query reads per micro-batch (``maxFilesPerTrigger`` of its source).
+    silver_max_files_per_trigger: int = Field(default=200, gt=0)
+    # Last segment of the Silver checkpoint (``<checkpoint_prefix>/<name>``) and of its txnAppId:
+    # renaming it resets Silver alone, without touching Bronze's checkpoint.
+    silver_checkpoint_name: str = Field(default="silver", pattern=r"^[A-Za-z0-9._-]+$")
     watermark: str = "1 hour"
     bronze_retention_days: int = Field(default=30, gt=0)
     quarantine_retention_days: int = Field(default=90, gt=0)
@@ -177,11 +190,38 @@ class StreamingSettings(BaseSettings):
     # Cluster mode (a ``spark://`` master): the name the executors use to reach the driver, and the
     # size of the executors. Ignored, except ``driver_host``, with a ``local[*]`` master.
     driver_host: str | None = None
-    executor_memory: str = "2g"
+    executor_memory: str = "1500m"
+    # No ``spark.executor.pyspark.memory``: PySpark turns it into an address-space cap on each
+    # Python worker, which breaks the imports of the decoder (ADR-0006). The worker container's
+    # memory limit bounds the Python workers instead.
     executor_cores: int = Field(default=2, gt=0)
     cores_max: int = Field(default=2, gt=0)
     # The container's own filesystem: the file only has to be touched, never read back elsewhere.
     heartbeat_path: Path | None = Path("/tmp/heartbeat")  # noqa: S108
+
+    @field_validator("silver_checkpoint_name")
+    @classmethod
+    def _checkpoint_name_is_not_a_relative_path(cls, value: str) -> str:
+        """``.`` and ``..`` match the pattern but would point at the prefix or above it."""
+        if set(value) == {"."}:
+            raise ValueError("must not be only dots")
+        if value in RESERVED_CHECKPOINT_NAMES:
+            raise ValueError(
+                f"STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME must not be {value!r}: "
+                "another query keeps its checkpoint under that name"
+            )
+        return value
+
+    @field_validator("watermark")
+    @classmethod
+    def _watermark_is_a_count_and_a_unit(cls, value: str) -> str:
+        """Checked here: a value ``withWatermark`` rejects would fail the query on every start."""
+        if not _WATERMARK_PATTERN.fullmatch(value):
+            raise ValueError(
+                "STREAMHOUSE_STREAMING_WATERMARK must be '<count> <second|minute|hour|day>[s]', "
+                "e.g. '1 hour' or '30 minutes'"
+            )
+        return value
 
     @field_validator("driver_host", mode="before")
     @classmethod

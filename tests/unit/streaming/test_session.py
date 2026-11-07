@@ -220,7 +220,11 @@ def test_the_settings_never_show_the_secrets(
 
 # --- Cluster mode: the driver in its own container, the executors on a standalone worker -------
 
-CLUSTER_KEYS = ("spark.executor.memory", "spark.executor.cores", "spark.cores.max")
+CLUSTER_KEYS = (
+    "spark.executor.memory",
+    "spark.executor.cores",
+    "spark.cores.max",
+)
 
 
 def test_a_local_master_gets_neither_executor_sizes_nor_a_driver_address(
@@ -253,6 +257,18 @@ def test_a_standalone_master_sizes_the_executors_and_advertises_the_driver_host(
     # The executors connect back to the driver by its compose name; it listens on every interface.
     assert conf["spark.driver.host"] == "streaming"
     assert conf["spark.driver.bindAddress"] == "0.0.0.0"  # noqa: S104
+
+
+def test_the_python_workers_get_no_address_space_cap(
+    s3_settings: S3Settings, streaming_settings: StreamingSettings
+) -> None:
+    # spark.executor.pyspark.memory becomes RLIMIT_AS (value / cores) in every Python worker, and
+    # pyarrow, pandas and pydantic_core need ~805 MB of address space to import: 512m broke every
+    # Silver task. Read ADR-0006 (Consecuencias) before setting it again.
+    settings = streaming_settings.model_copy(update={"master": "spark://spark-master:7077"})
+
+    assert "spark.executor.pyspark.memory" not in spark_conf(settings, s3_settings)
+    assert "executor_pyspark_memory" not in StreamingSettings.model_fields
 
 
 def test_the_driver_address_is_independent_of_the_master(

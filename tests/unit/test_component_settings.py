@@ -387,6 +387,8 @@ def test_streaming_settings_defaults_and_prefix(monkeypatch: pytest.MonkeyPatch)
     assert settings.trigger_seconds == 5
     assert settings.jars_baked is False
     assert settings.max_offsets_per_trigger == 50_000
+    assert settings.silver_max_files_per_trigger == 200
+    assert settings.silver_checkpoint_name == "silver"
     assert settings.watermark == "1 hour"
     assert settings.bronze_retention_days == 30
     assert settings.quarantine_retention_days == 90
@@ -395,7 +397,7 @@ def test_streaming_settings_defaults_and_prefix(monkeypatch: pytest.MonkeyPatch)
     assert settings.shuffle_partitions == 4
     assert settings.heartbeat_path == Path("/tmp/heartbeat")  # noqa: S108
     assert settings.driver_host is None
-    assert settings.executor_memory == "2g"
+    assert settings.executor_memory == "1500m"
     assert settings.executor_cores == 2
     assert settings.cores_max == 2
     assert settings.fail_on_data_loss is True
@@ -448,9 +450,76 @@ def test_an_empty_driver_host_means_none(monkeypatch: pytest.MonkeyPatch) -> Non
     assert StreamingSettings().driver_host is None
 
 
+def test_the_silver_checkpoint_name_is_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME", "silver-2.b_c")
+
+    assert StreamingSettings().silver_checkpoint_name == "silver-2.b_c"
+
+
+@pytest.mark.parametrize("name", ["", ".", "..", "silver/2", "../bronze", "silver 2", "sílver"])
+def test_the_silver_checkpoint_name_is_one_path_segment(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    # It is the last segment of the checkpoint URI: a slash could point Silver at Bronze's.
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME", name)
+
+    with pytest.raises(ValidationError) as excinfo:
+        StreamingSettings()
+
+    assert "silver_checkpoint_name" in str(excinfo.value)
+
+
+def test_the_silver_checkpoint_name_cannot_be_another_querys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # `bronze` would point Silver at Bronze's checkpoint, under the same prefix.
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME", "bronze")
+
+    with pytest.raises(ValidationError) as excinfo:
+        StreamingSettings()
+
+    [line] = describe_settings_error(excinfo.value, StreamingSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME: ")
+    assert "STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME" in line.split(": ", 1)[1]
+    assert "bronze" in line
+
+
+@pytest.mark.parametrize("value", ["1 hour", "30 minutes", "45 second", "2 days"])
+def test_the_watermark_accepts_a_count_and_a_unit(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_WATERMARK", value)
+
+    assert StreamingSettings().watermark == value
+
+
+@pytest.mark.parametrize("value", ["1h", "", "hour", "1 week", "-1 hour", " 1 hour"])
+def test_a_watermark_spark_would_reject_fails_at_start_up_naming_the_variable(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    # Without the check, `1h` only fails inside `withWatermark`: the query dies and restarts.
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_WATERMARK", value)
+
+    with pytest.raises(ValidationError) as excinfo:
+        StreamingSettings()
+
+    [line] = describe_settings_error(excinfo.value, StreamingSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_STREAMING_WATERMARK: ")
+    assert "STREAMHOUSE_STREAMING_WATERMARK" in line.split(": ", 1)[1]
+    assert "'1 hour'" in line
+
+
 POSITIVE_STREAMING_FIELDS = [
     "trigger_seconds",
     "max_offsets_per_trigger",
+    "silver_max_files_per_trigger",
     "shuffle_partitions",
     "executor_cores",
     "cores_max",

@@ -32,6 +32,9 @@ streaming = [
   "pyspark==4.1.4",
   "delta-spark==4.4.1",
   "duckdb>=1.5.6,<2",
+  # mapInArrow: PySpark checks for pandas (and numpy) when it builds the Arrow UDF.
+  "pandas>=2.2,<3",
+  "pyarrow>=26,<27",
 ]
 serving = [
   "boto3>=1.43,<2",
@@ -47,6 +50,7 @@ dev = [
   "pre-commit>=4.7",
   "pyarrow-stubs>=20.0.0.20260819",
   "pytest>=9.2",
+  "pytest-benchmark>=5.3.1",
   "pytest-cov>=7.1",
   "pyyaml>=6.0.3,<7",
   "ruff==0.17.3",

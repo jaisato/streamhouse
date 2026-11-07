@@ -42,7 +42,7 @@ def _stop_on_signals(stop: threading.Event) -> Callable[[], None]:
 def run(
     queries: Annotated[
         str,
-        typer.Option("--queries", help="Comma-separated queries to run, e.g. bronze."),
+        typer.Option("--queries", help="Comma-separated queries to run, e.g. bronze,silver."),
     ] = "bronze",
 ) -> None:
     """Run the streaming queries in one Spark driver until SIGTERM or SIGINT.

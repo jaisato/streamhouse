@@ -8,7 +8,7 @@ import pytest
 
 from streamhouse.config import KafkaSettings, S3Settings, StreamingSettings
 from streamhouse.lakehouse.tables import BRONZE_EVENTS
-from streamhouse.streaming.context import StreamingContext
+from streamhouse.streaming.context import StreamingContext, kafka_client_options
 
 
 @pytest.fixture
@@ -33,3 +33,9 @@ def test_checkpoint_lives_under_the_checkpoint_prefix(ctx: StreamingContext) -> 
 def test_the_context_is_frozen(ctx: StreamingContext) -> None:
     with pytest.raises(dataclasses.FrozenInstanceError):
         ctx.kafka = KafkaSettings(_env_file=None)  # type: ignore[misc]
+
+
+def test_kafka_client_options_carry_the_broker_of_the_settings(ctx: StreamingContext) -> None:
+    # Every Kafka client of the job (Bronze's source, the DLQ sink) takes these: one place for
+    # TLS/SASL once the broker needs them.
+    assert kafka_client_options(ctx) == {"kafka.bootstrap.servers": "broker:9092"}

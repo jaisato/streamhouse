@@ -7,7 +7,9 @@ query from its own thread, and then supervises them from the calling thread unti
 or one of them fails.
 
 Health. Every ``heartbeat_every_s`` the heartbeat file is written with the current ISO time, but
-only if every active query reported a progress event within the last ``3 x trigger_seconds``. A
+only if every active query reported a progress event within the last ``3 x trigger_seconds``, or
+within three times the duration of its last batch with input rows if that is longer (a Silver
+batch of up to seven Delta commits outlasts three triggers while the query is healthy). A
 micro-batch with no rows still reports progress, and Spark is told to report an idle query every
 ``trigger_seconds`` (see :func:`streamhouse.streaming.session.spark_conf`), so an idle query is
 healthy; a query stuck inside a batch stops reporting and the file goes stale, which the container
@@ -34,6 +36,7 @@ from pyspark.sql.streaming.listener import (
 from pyspark.sql.streaming.query import StreamingQuery
 
 from streamhouse.clock import Clock, SystemClock
+from streamhouse.lakehouse.specs import SILVER_QUARANTINE, SILVER_TABLES
 from streamhouse.lakehouse.tables import (
     BRONZE_EVENTS,
     ProtocolError,
@@ -45,24 +48,35 @@ from streamhouse.logging import get_logger
 from streamhouse.streaming.bronze import start_bronze
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.session import build_spark_session
+from streamhouse.streaming.silver.query import start_silver
 from streamhouse.streaming.versions import SPARK_PACKAGES
 
 QueryStarter = Callable[[SparkSession, StreamingContext], StreamingQuery]
 SessionFactory = Callable[..., SparkSession]
 
 #: The queries the driver can run, by the name given to ``--queries``.
-QUERIES: Mapping[str, QueryStarter] = MappingProxyType({"bronze": start_bronze})
-#: The Delta tables each query writes: created (if absent) and checked before any query starts.
+QUERIES: Mapping[str, QueryStarter] = MappingProxyType(
+    {"bronze": start_bronze, "silver": start_silver}
+)
+#: The Delta tables each query reads or writes: created (if absent) and checked before any query
+#: starts. Silver reads Bronze, so it can start before Bronze has written anything.
 TABLES_BY_QUERY: Mapping[str, tuple[TableSpec, ...]] = MappingProxyType(
-    {"bronze": (BRONZE_EVENTS,)}
+    {
+        "bronze": (BRONZE_EVENTS,),
+        "silver": (BRONZE_EVENTS, *SILVER_TABLES, SILVER_QUARANTINE),
+    }
 )
 
 APP_NAME = "streamhouse-streaming"
 #: Seconds to wait between the start-up attempts: six attempts, five waits (about 2 minutes).
 STARTUP_WAITS_S: tuple[float, ...] = (5, 10, 20, 40, 60)
 STARTUP_ATTEMPTS = len(STARTUP_WAITS_S) + 1
-#: A query is stuck when it has not reported progress for this many trigger intervals.
+#: A query is stuck when it has not reported progress for this many trigger intervals, or for this
+#: many times its last batch duration if that is longer.
 _STALE_TRIGGERS = 3
+#: Upper bound of the window a slow batch earns: after one long catch-up batch (10 minutes, say), a
+#: query that then gets stuck is still flagged within 10 minutes, not 3 x its duration.
+_HEALTH_WINDOW_CAP = timedelta(minutes=10)
 #: Pause of the supervision loop and slice of the start-up waits: how long a ``stop`` or a failure
 #: can go unnoticed.
 _TICK_S = 1.0
@@ -89,8 +103,10 @@ def _short(error: object) -> str:
 class ProgressListener(StreamingQueryListener):
     """Logs one INFO line per progress event and remembers when each query last made progress.
 
-    Spark calls the listener from its own threads, so the map is guarded by a lock. An idle event
-    (the query is waiting for data) counts as progress: waiting is healthy.
+    It also remembers how long each query's last batch with input rows took: the next one may take
+    as long, so a slow query gets a wider health window than the trigger alone gives. Spark calls
+    the listener from its own threads, so the maps are guarded by a lock. An idle event (the query
+    is waiting for data) counts as progress, without a batch: waiting is healthy.
     """
 
     def __init__(self, clock: Clock) -> None:
@@ -98,6 +114,7 @@ class ProgressListener(StreamingQueryListener):
         self._clock = clock
         self._lock = threading.Lock()
         self._last: dict[str, datetime] = {}
+        self._batch: dict[str, timedelta] = {}
         self._names: dict[str, str] = {}
         self._warned: set[str] = set()
 
@@ -106,24 +123,40 @@ class ProgressListener(StreamingQueryListener):
         with self._lock:
             self._names[query_id] = name
             self._last[name] = self._clock.now()
+            self._batch.pop(name, None)
 
     def forget(self, name: str) -> None:
         """Stop tracking ``name`` (the query ended)."""
         with self._lock:
             self._last.pop(name, None)
+            self._batch.pop(name, None)
 
     def healthy(self, names: Sequence[str], within: timedelta) -> bool:
-        """Whether every query of ``names`` is registered and progressed in the last ``within``."""
+        """Whether every query of ``names`` is registered and progressed recently.
+
+        Recently is within ``within`` or, for a query whose last batch with input rows took longer
+        than a third of it, within :data:`_STALE_TRIGGERS` times that batch's duration, capped at
+        :data:`_HEALTH_WINDOW_CAP`.
+        """
         now = self._clock.now()
         with self._lock:
-            return all(name in self._last and now - self._last[name] <= within for name in names)
+            return all(
+                name in self._last and now - self._last[name] <= self._window(name, within)
+                for name in names
+            )
 
-    def _touch(self, query_id: str, name: str | None = None) -> None:
+    def _window(self, name: str, within: timedelta) -> timedelta:
+        learned = _STALE_TRIGGERS * self._batch.get(name, timedelta(0))
+        return max(within, min(learned, _HEALTH_WINDOW_CAP))
+
+    def _touch(self, query_id: str, name: str | None = None, batch_ms: int | None = None) -> None:
         """Record progress of the query with id ``query_id``.
 
         The id, filled from ``query.id`` when the driver starts each query, is what links an event
         to the registry key: Spark's ``queryName`` is free text and may differ from it. ``name`` is
-        only the fallback for an event that beats the registration.
+        only the fallback for an event that beats the registration. ``batch_ms`` is the duration
+        of the batch the event reports; an idle event or a batch without input has none and keeps
+        the last one.
         """
         with self._lock:
             resolved = self._names.get(query_id)
@@ -133,6 +166,8 @@ class ProgressListener(StreamingQueryListener):
             resolved = resolved or name
             if resolved is not None and resolved in self._last:
                 self._last[resolved] = self._clock.now()
+                if batch_ms is not None:
+                    self._batch[resolved] = timedelta(milliseconds=batch_ms)
         if unknown:
             _log.warning("progress_for_unknown_query", query_id=query_id, query=name)
 
@@ -143,7 +178,10 @@ class ProgressListener(StreamingQueryListener):
         """Log the batch and record the progress."""
         progress = event.progress
         output_rows = progress.sink.numOutputRows
-        self._touch(str(progress.id), progress.name)
+        # A batch without input (Spark runs one to move the watermark) is quick and says nothing of
+        # how long the next batch with data takes.
+        batch_ms = progress.batchDuration if progress.numInputRows > 0 else None
+        self._touch(str(progress.id), progress.name, batch_ms)
         _log.info(
             "query_progress",
             query=progress.name,

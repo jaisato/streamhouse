@@ -37,7 +37,7 @@ from streamhouse.contracts.serde import (
     decode_event,
     encode_event,
 )
-from streamhouse.contracts.spark_ddl import wire_ddl
+from streamhouse.contracts.spark_ddl import payload_ddl, wire_ddl
 from streamhouse.contracts.topics import (
     ALL_TOPICS,
     DLQ_TOPIC,
@@ -84,6 +84,7 @@ __all__ = [
     "export_schemas",
     "key_for",
     "new_event_id",
+    "payload_ddl",
     "topic_for",
     "wire_ddl",
     "wire_json_schema",

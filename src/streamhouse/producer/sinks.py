@@ -6,6 +6,7 @@ what was really delivered. Sinks never log or expose the bytes of a record.
 """
 
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from confluent_kafka import KafkaError, Message, Producer
@@ -19,6 +20,18 @@ _QUEUE_FULL_POLL_S = 1.0
 _CLOSE_FLUSH_TIMEOUT_S = 30.0
 
 DeliveryCallback = Callable[[OutgoingRecord, bool], None]
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_MILLISECOND = timedelta(milliseconds=1)
+
+
+def epoch_ms(instant: datetime) -> int:
+    """Milliseconds since the Unix epoch of the aware ``instant``, truncated, without floats."""
+    return (instant - _EPOCH) // _MILLISECOND
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 class EventSink(Protocol):
@@ -66,13 +79,21 @@ class KafkaSink:
         *,
         should_stop: Callable[[], bool] | None = None,
         producer_factory: Callable[[dict[str, Any]], Producer] = Producer,
+        now: Callable[[], datetime] = _utc_now,
     ) -> None:
         self._producer = producer_factory(config)
+        self._now = now
         self._on_delivery = on_delivery
         self._should_stop = should_stop
 
     def send(self, record: OutgoingRecord) -> None:
         """Produce ``record`` and serve pending delivery callbacks.
+
+        The Kafka timestamp of the message is ``record.emit_at`` in milliseconds, not the broker's
+        clock: in a backfill it stays in the same (virtual) time as ``event_time``, which Silver's
+        watermark relies on; in real time ``emit_at`` is now anyway. It is never later than the
+        wall clock (``now``): a backfill that reaches the present stamps its tail "now", so the
+        broker's ``message.timestamp.after.max.ms`` (1 h by default in Kafka 4) never rejects it.
 
         When the local queue is full the producer is polled for up to one second and the call is
         retried, at most 30 times (about 30 s); then the ``BufferError`` propagates. It never spins
@@ -92,6 +113,7 @@ class KafkaSink:
                     key=record.key,
                     value=record.value,
                     headers=list(record.headers),
+                    timestamp=epoch_ms(min(record.emit_at, self._now())),
                     on_delivery=delivered,
                 )
                 break

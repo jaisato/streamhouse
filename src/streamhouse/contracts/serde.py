@@ -7,6 +7,7 @@ A consumer must survive whatever a device sends, so :func:`decode_event` never r
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
@@ -81,6 +82,32 @@ def decode_event(raw: bytes | str) -> Event:
         detail = _describe(error)
     # Raised outside the handler so that the pydantic error, which holds the input, is not chained.
     raise ContractError(ContractErrorReason.VALIDATION_FAILED, detail)
+
+
+@dataclass(frozen=True, slots=True)
+class DecodeResult:
+    """The outcome of :func:`decode_event_result`: the event, or why the message was rejected.
+
+    ``ok`` is true exactly when ``event`` is set; otherwise ``reason`` and ``detail`` are, with the
+    same content as the :class:`ContractError` that :func:`decode_event` would have raised.
+    """
+
+    ok: bool
+    event: Event | None
+    reason: ContractErrorReason | None
+    detail: str | None
+
+
+def decode_event_result(raw: bytes | str) -> DecodeResult:
+    """Decode one message and report the outcome as a value instead of raising.
+
+    For consumers that process batches and must not stop at a bad message; the rules are those of
+    :func:`decode_event`, and only :class:`ContractError` is caught.
+    """
+    try:
+        return DecodeResult(True, decode_event(raw), None, None)
+    except ContractError as error:
+        return DecodeResult(False, None, error.reason, error.detail)
 
 
 def _parse_object(raw: bytes | str) -> dict[str, Any]:

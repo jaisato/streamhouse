@@ -142,12 +142,13 @@ El decodificador no convierte tipos: un texto no es un entero, un número no es 
   un texto vacío no se acepta (`info` sí puede faltar o valer `null`).
 - **Las fechas tienen una sola forma**, la de RFC 3339: `2026-11-03T10:15:30.250Z` o `2026-11-03T12:15:30+02:00`, con la
   `T` y la `Z` en mayúsculas, segundos obligatorios, fracción opcional y una zona horaria obligatoria, que es `Z` o
-  `±hh:mm` hasta `±18:00`: el límite de `java.time` y de Spark, que lee como `NULL` un offset mayor (los reales van
-  de −12:00 a +14:00). Una fecha sin zona es ambigua y se rechaza, y también cualquier otra grafía que un analizador sí
+  `±hh:mm` hasta `±18:00`: el límite de `java.time` y de Spark, que no acepta un offset mayor (los reales van de
+  −12:00 a +14:00). Una fecha sin zona es ambigua y se rechaza, y también cualquier otra grafía que un analizador sí
   leería: los segundos desde la época (`1700000000`), un espacio en lugar de la `T`, sin segundos
   (`2026-11-03T10:15Z`), `+0200`, una coma para la fracción, un offset de más de 18 horas (`+23:59`) o de 60 minutos
-  o más (`+02:60`, que Python leería como `+03:00`). El esquema las rechaza (y Spark lee algunas, como la época, una
-  fecha sin segundos o un offset de más de 18 horas, como `NULL`), así que el decodificador las rechaza también. La
+  o más (`+02:60`, que Python leería como `+03:00`). El esquema las rechaza (y Spark no lee algunas, como la época, una
+  fecha sin segundos o un offset de más de 18 horas: ver [DDL de Spark](#ddl-de-spark)), así que el decodificador las
+  rechaza también. La
   fracción puede tener los dígitos que se quiera, pero el lector conserva los microsegundos y trunca el resto, igual que
   Spark. `encode_event` las escribe en UTC con `Z` y `decode_event` las normaliza a UTC; un objeto `datetime` de Python
   puede llevar cualquier offset, porque se convierte a UTC al construir el evento.
@@ -194,8 +195,12 @@ en este orden:
 ## Mensajes rechazados y DLQ
 
 Un consumidor sobrevive a lo que envíe un dispositivo: `decode_event` solo lanza `ContractError`, con un motivo
-tipificado. Según el diseño, los mensajes que incumplen el contrato no se descartan: van al topic `ev.dlq` y a la tabla
-de cuarentena de Silver, con el motivo.
+tipificado (`decode_event_result` devuelve el mismo resultado sin lanzar). Los mensajes que incumplen el contrato no se
+descartan: la query Silver los guarda en la tabla `silver_quarantine` (el registro de Kafka entero, con sus
+coordenadas, `reason`, `detail` y `quarantined_at`; una sola vez, aunque un lote se repita) y los publica en `ev.dlq`
+con su clave, su valor y sus cabeceras originales más `x-dlq-reason` con el motivo y `x-dlq-source` con las
+coordenadas del original (`topic/partition/offset`), **al menos una vez**: un lote repetido tras una caída los vuelve
+a publicar, y un consumidor quita esas copias deduplicando por `x-dlq-source` ([streaming.md](streaming.md#la-dlq)).
 
 | Motivo | Cuándo |
 |---|---|
@@ -206,7 +211,8 @@ de cuarentena de Silver, con el motivo.
 
 Se comprueban en este orden y el primero que falla decide el motivo. El `detail` lista la ruta y el problema de cada
 campo (`payload.meter_wh: Input should be a valid integer`) y nunca repite un valor recibido: los mensajes llevan datos
-personales seudonimizados y el `detail` se escribe en los logs y junto al mensaje rechazado.
+personales seudonimizados y el `detail` se escribe en los logs y en la cuarentena. La DLQ no lleva el `detail`, solo el
+motivo.
 
 ## Esquemas JSON
 
@@ -249,10 +255,10 @@ la versión de Pydantic.
 - El límite de 64 bits en un validador que lee los números como `double` (JavaScript, por ejemplo): para él 2^63 y
   2^63 − 1 son el mismo número.
 
-**Spark tampoco las comprueba.** `from_json` con el DDL solo comprueba tipos: un campo que no encaja da `NULL`, y
-ninguna de las reglas de arriba se aplica. La cuarentena de Silver debe, por tanto, aplicar las reglas del decodificador
-(la suma del recibo, `started_at`, los dígitos de los decimales y que las fechas existan) además de convertir los
-tipos.
+**Spark tampoco las comprueba.** `from_json` con el DDL solo comprueba tipos (y un miembro que no encaja deja a `NULL`
+el `STRUCT` entero, ver [DDL de Spark](#ddl-de-spark)), y ninguna de las reglas de arriba se aplica. Por eso Silver no
+valida con Spark: pasa cada mensaje por el decodificador
+([ADR-0006](adr/0006-silver-valida-con-el-decodificador-del-contrato.md)).
 
 No hay ninguna regla `produced_at ≥ event_time`, a propósito: los relojes de los puntos de carga se desvían, y esos
 desfases son válidos por contrato.
@@ -288,17 +294,33 @@ Tipa el JSON tal como se escribe, no como lo guardará el lakehouse:
 
 | En el contrato | En Spark |
 |---|---|
-| UUID, fecha y hora, decimal, enumeración y texto | `STRING` (la capa siguiente los convierte con `to_timestamp` o `CAST(... AS DECIMAL(12,2))`) |
+| UUID, fecha y hora, decimal, enumeración y texto | `STRING` (Silver los convierte con `try_to_timestamp` o `try_cast(... AS DECIMAL(12,2))`) |
 | Entero | `BIGINT` (el contrato lo acota a 64 bits) |
 | Número de medida | `DOUBLE` |
 | Booleano | `BOOLEAN` (hoy no hay ninguno) |
 | `payload` | `STRUCT<campo: TIPO, ...>` |
 
+**Un valor que no encaja no da un `NULL` limpio.** Con `from_json`, basta un miembro del `payload` que no case con su
+tipo (un `BIGINT` que llega como texto) para que todo el `STRUCT` salga `NULL`, sin decir qué campo ni por qué. Y Spark
+4 corre en modo ANSI, donde `to_timestamp` y `CAST` sobre un valor inválido no devuelven `NULL`: lanzan, y un solo
+mensaje malo haría fallar el micro-lote una y otra vez. Por eso Silver valida con el decodificador del contrato y usa
+siempre `try_to_timestamp` y `try_cast` ([ADR-0006](adr/0006-silver-valida-con-el-decodificador-del-contrato.md)).
+
 El DDL no declara `NOT NULL`: todas las columnas aceptan `null`. `connector_id` es `BIGINT` también en
 `Heartbeat`, donde siempre vale `null`, para que las siete columnas del sobre sean iguales en los seis tipos. El DDL
 sale del mismo esquema JSON que se publica, así que los dos no pueden describir mensajes distintos.
 
-PySpark todavía no es una dependencia del proyecto, así que ningún test lo ejecuta: los tests fijan la cadena exacta de
-cada tipo. Que Spark 4.1.4 la acepta y que `from_json` lee con ella los seis tipos de evento sin dejar ningún campo a
-`null` se comprobó a mano con PySpark instalado de forma efímera (`uv run --with pyspark==4.1.4 python …`, con Java 17 o
-21).
+`payload_ddl(model)` devuelve solo los campos del `payload`, escritos como columnas y salidos del mismo esquema JSON que
+`wire_ddl` (no hay una segunda fuente de verdad). La capa Silver lo usa con `from_json` sobre `payload_json`, el
+`payload` tal como viajó. Para `MeterValues`:
+
+```text
+session_id STRING, driver_pseudo_id STRING, meter_wh BIGINT, power_w DOUBLE, voltage_v DOUBLE, current_a DOUBLE,
+soc_pct DOUBLE, temperature_c DOUBLE
+```
+
+Un test comprueba que `payload_ddl` coincide con el `STRUCT` de `wire_ddl` en los seis tipos y con este ejemplo.
+
+Los tests del contrato fijan la cadena exacta de cada tipo sin Spark. Que Spark 4.1.4 la acepta lo comprueban los tests
+de Silver (`tests/unit/streaming/silver/test_tables.py`, con el extra `streaming`), que leen con `payload_ddl` un evento
+de cada uno de los seis tipos y comprueban sus valores.

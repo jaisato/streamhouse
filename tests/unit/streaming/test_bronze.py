@@ -14,7 +14,7 @@ from streamhouse.contracts.topics import TOPICS
 from streamhouse.lakehouse.tables import BRONZE_DDL, BRONZE_EVENTS
 from streamhouse.streaming import bronze
 from streamhouse.streaming.bronze import bronze_stream, kafka_options, read_kafka_schema, to_bronze
-from streamhouse.streaming.context import StreamingContext
+from streamhouse.streaming.context import StreamingContext, kafka_client_options
 
 NOT_UTF8 = b"\xff\xfe\x00{not json"
 
@@ -30,7 +30,7 @@ def ctx(streaming_settings: StreamingSettings, s3_settings: S3Settings) -> Strea
 
 def test_kafka_options_for_the_five_event_topics(ctx: StreamingContext) -> None:
     assert kafka_options(ctx, TOPICS, min_partitions=4) == {
-        "kafka.bootstrap.servers": "broker:9092",
+        **kafka_client_options(ctx),
         "subscribe": (
             "ev.telemetry.meter_values,ev.telemetry.status,ev.telemetry.heartbeat,"
             "ev.transactions.sessions,ev.transactions.payments"

@@ -14,7 +14,12 @@ from streamhouse.producer.sinks import DeliveryCallback, EventSink, KafkaSink, k
 #: Events per second of the virtual clock: a window of ``w`` seconds yields about ``20 * w``.
 TARGET_EPS = 20
 PEPPER = "-".join(["pepper", "de", "prueba", "solo", "para", "tests"]).encode()
-BACKFILL_START = datetime(2026, 11, 1, 10, 0, tzinfo=UTC)
+#: Six hours ago. The Kafka timestamp of each record is its emission time, which bounds the start
+#: on both sides: records older than the shortest topic retention (two days, heartbeats) are
+#: deleted by the broker, and records stamped more than 1 h ahead are rejected (Kafka 4's
+#: ``message.timestamp.after.max.ms``; the sink clamps to now, see ``KafkaSink.send``). Six hours
+#: keep a window plus its VERY_LATE tail (up to 3 h) in the past, so nothing here is clamped.
+BACKFILL_START = datetime.now(UTC) - timedelta(hours=6)
 
 
 def produce_backfill(

@@ -719,7 +719,7 @@ def test_streaming_run_with_an_unknown_query_lists_the_known_ones(
     result = runner.invoke(app, ["streaming", "run", "--queries", "nope"])
 
     assert result.exit_code == 1
-    assert "unknown query nope; known queries: bronze" in result.output
+    assert "unknown query nope; known queries: bronze, silver" in result.output
 
 
 def test_streaming_run_signals_set_the_stop_event_and_the_handlers_are_restored(

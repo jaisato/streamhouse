@@ -22,11 +22,13 @@ from pyspark.sql import DataFrame, SparkSession
 from structlog.testing import capture_logs
 
 from streamhouse.config import KafkaSettings, S3Settings, StreamingSettings
+from streamhouse.lakehouse.specs import SILVER_QUARANTINE, SILVER_TABLES
 from streamhouse.lakehouse.tables import BRONZE_EVENTS, ProtocolError
 from streamhouse.streaming import driver
 from streamhouse.streaming.bronze import start_bronze
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.driver import ProgressListener, QueryStarter, StartupError, run_streaming
+from streamhouse.streaming.silver.query import start_silver
 from streamhouse.streaming.versions import SPARK_PACKAGES
 
 T0 = datetime(2026, 11, 6, 10, 0, tzinfo=UTC)
@@ -79,15 +81,17 @@ def fake_starter(query: FakeQuery) -> QueryStarter:
     return lambda _spark, _ctx: cast(Any, query)
 
 
-def progress_event(query: FakeQuery, *, sink_rows: int = 7) -> Any:
+def progress_event(
+    query: FakeQuery, *, sink_rows: int = 7, batch_ms: int = 120, rows: int = 7
+) -> Any:
     return SimpleNamespace(
         progress=SimpleNamespace(
             id=query.id,
             name=query.name,
             batchId=3,
-            numInputRows=7,
+            numInputRows=rows,
             inputRowsPerSecond=1.5,
-            batchDuration=120,
+            batchDuration=batch_ms,
             sink=SimpleNamespace(numOutputRows=sink_rows),
         )
     )
@@ -136,16 +140,19 @@ def run_with(
 
 
 def test_the_known_queries_and_their_tables() -> None:
-    assert dict(driver.QUERIES) == {"bronze": start_bronze}
-    assert dict(driver.TABLES_BY_QUERY) == {"bronze": (BRONZE_EVENTS,)}
+    assert dict(driver.QUERIES) == {"bronze": start_bronze, "silver": start_silver}
+    assert dict(driver.TABLES_BY_QUERY) == {
+        "bronze": (BRONZE_EVENTS,),
+        "silver": (BRONZE_EVENTS, *SILVER_TABLES, SILVER_QUARANTINE),
+    }
     with pytest.raises(TypeError):
-        cast(Any, driver.QUERIES)["silver"] = start_bronze
+        cast(Any, driver.QUERIES)["gold"] = start_bronze
 
 
 def test_an_unknown_query_name_fails_before_any_spark_work(ctx: StreamingContext) -> None:
     factory = MagicMock()
 
-    with pytest.raises(ValueError, match=r"unknown query nope.*known queries: bronze"):
+    with pytest.raises(ValueError, match=r"unknown query nope.*known queries: bronze, silver"):
         run_streaming(ctx, ["bronze", "nope"], threading.Event(), session_factory=factory)
 
     factory.assert_not_called()
@@ -730,6 +737,71 @@ def test_health_needs_every_query_registered_and_recent() -> None:
     listener.forget("a")
     listener._touch("id-a")  # an event of a forgotten query is ignored
     assert not listener.healthy(["a"], within)
+
+
+def test_a_slow_last_batch_widens_the_health_window_of_its_own_query_only() -> None:
+    clock = FakeClock()
+    listener = ProgressListener(clock)
+    within = timedelta(seconds=15)
+    slow, fast = FakeQuery("silver"), FakeQuery("bronze")
+    listener.register("silver", str(slow.id))
+    listener.register("bronze", str(fast.id))
+    listener.onQueryProgress(progress_event(slow, batch_ms=30_000))
+    listener.onQueryProgress(progress_event(fast, batch_ms=8_000))
+
+    # A batch can take as long as the last one: three of them, 90 s, before silver is stuck.
+    clock.current = T0 + timedelta(seconds=90)
+    assert listener.healthy(["silver"], within)
+    # 3 x 8 s is 24 s: bronze's window grows too, but not to silver's.
+    assert not listener.healthy(["bronze"], within)
+    clock.current = T0 + timedelta(seconds=24)
+    assert listener.healthy(["silver", "bronze"], within)
+    clock.current = T0 + timedelta(seconds=90, milliseconds=1)
+    assert not listener.healthy(["silver"], within)
+
+
+def test_short_batches_keep_the_window_and_a_short_batch_shrinks_it_again() -> None:
+    clock = FakeClock()
+    listener = ProgressListener(clock)
+    within = timedelta(seconds=15)
+    query = FakeQuery("silver")
+    listener.register("silver", str(query.id))
+    listener.onQueryProgress(progress_event(query, batch_ms=30_000))
+    listener.onQueryProgress(progress_event(query, batch_ms=120))  # only the last batch counts
+
+    clock.current = T0 + timedelta(seconds=15)
+    assert listener.healthy(["silver"], within)
+    clock.current = T0 + timedelta(seconds=16)
+    assert not listener.healthy(["silver"], within)
+    # An idle event and a batch without input rows (the one that only moves the watermark) are
+    # progress, but say nothing of how long the next batch with data takes: the duration stays.
+    listener.onQueryProgress(progress_event(query, batch_ms=10_000))
+    listener.onQueryIdle(cast(Any, SimpleNamespace(id=query.id)))
+    listener.onQueryProgress(progress_event(query, batch_ms=500, rows=0))
+    clock.current = T0 + timedelta(seconds=16 + 30)
+    assert listener.healthy(["silver"], within)
+    # A forgotten query starts again from the plain window.
+    listener.forget("silver")
+    listener.register("silver", str(query.id))
+    clock.current = T0 + timedelta(seconds=46 + 16)
+    assert not listener.healthy(["silver"], within)
+
+
+def test_the_learned_window_is_capped_at_ten_minutes() -> None:
+    # One 10-minute catch-up batch must not hide a stuck query for 30 minutes.
+    clock = FakeClock()
+    listener = ProgressListener(clock)
+    within = timedelta(seconds=15)
+    query = FakeQuery("silver")
+    listener.register("silver", str(query.id))
+    listener.onQueryProgress(progress_event(query, batch_ms=600_000))
+
+    clock.current = T0 + timedelta(minutes=10)
+    assert listener.healthy(["silver"], within)
+    clock.current = T0 + timedelta(minutes=10, milliseconds=1)
+    assert not listener.healthy(["silver"], within)
+    # The cap never shrinks a plain window that is already longer.
+    assert listener.healthy(["silver"], timedelta(minutes=11))
 
 
 # --- real Spark ----------------------------------------------------------------------------------

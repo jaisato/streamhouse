@@ -198,8 +198,9 @@ services:
   # No es de solo lectura: escribe en /opt/spark/work los directorios de cada aplicación (el volumen
   # spark-work) y los ejecutores derraman en su /tmp, donde guardan también el estado de RocksDB de
   # las queries con estado (lo reconstruyen desde el checkpoint si el worker se recrea). El límite
-  # cubre el heap del demonio y el de un ejecutor de 2 GB (STREAMHOUSE_STREAMING_EXECUTOR_MEMORY) con
-  # su memoria fuera del heap.
+  # cubre el heap del demonio, el de un ejecutor de 1 500 MB (STREAMHOUSE_STREAMING_EXECUTOR_MEMORY), su
+  # memoria fuera del heap y los trabajadores Python de mapInArrow, que no llevan un límite propio
+  # (ADR-0006); medido con Bronze y Silver: 2,0-2,4 GiB.
   spark-worker:
     <<: [*restart, *spark-image]
     profiles: [streaming]
@@ -215,7 +216,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 3G
+          memory: 3.5G
     depends_on:
       spark-master:
         condition: service_healthy
@@ -226,9 +227,10 @@ services:
       retries: 12
       start_period: 15s
 
-  # Driver único de streaming (ADR-0005): todas las queries en una JVM, contra el clúster. Al
+  # Driver único de streaming (ADR-0005): Bronze y Silver en una JVM, contra el clúster. Al
   # pararse (SIGTERM) detiene cada query: el micro-lote en curso se interrumpe y, al volver a
-  # arrancar, se repite desde el checkpoint sin duplicar filas (el sink de Delta reconoce el lote).
+  # arrancar, se repite desde el checkpoint sin duplicar filas (el sink de Delta de Bronze y los
+  # txnAppId/txnVersion de Silver reconocen el lote; la DLQ es al menos una vez).
   # stop_grace_period le deja 60 s (medido: 5 s). Sale con 1 si una query falla y compose lo reinicia.
   # De solo lectura, salvo /tmp: un volumen con nombre en disco, no tmpfs, porque ahí van el latido,
   # los directorios locales del driver (SPARK_LOCAL_DIRS) y, solo con un master local[*], el estado
@@ -236,12 +238,15 @@ services:
   streaming:
     <<: [*restart, *spark-image]
     profiles: [streaming]
-    command: ["driver", "streaming", "run", "--queries", "bronze"]
+    command: ["driver", "streaming", "run", "--queries", "bronze,silver"]
     environment:
       STREAMHOUSE_STREAMING_MASTER: spark://spark-master:7077
       STREAMHOUSE_STREAMING_DRIVER_HOST: streaming
       STREAMHOUSE_STREAMING_CONTROL_TOKEN: ${STREAMHOUSE_STREAMING_CONTROL_TOKEN:?define STREAMHOUSE_STREAMING_CONTROL_TOKEN en .env (make env)}
       STREAMHOUSE_STREAMING_UI: ${STREAMHOUSE_STREAMING_UI:-false}
+      # Reinicio de los checkpoints (docs/streaming.md): todo cambiando el prefijo, o solo Silver con otro nombre.
+      STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX: ${STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX:-_checkpoints}
+      STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME: ${STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME:-silver}
       # false solo durante un arranque, tras perder offsets por la retención de Kafka (docs/streaming.md).
       STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS: ${STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS:-true}
       STREAMHOUSE_KAFKA_BOOTSTRAP_SERVERS: kafka:19092
@@ -257,7 +262,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 2G
+          memory: 2.5G
     depends_on:
       topics-init:
         condition: service_completed_successfully

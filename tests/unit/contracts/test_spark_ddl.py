@@ -1,8 +1,8 @@
 """Spark DDL of the wire format: the schema string that ``from_json`` needs to read an event.
 
-PySpark is not a dependency of the project yet, so these tests pin the exact strings. That Spark
-parses them, and that ``from_json`` reads the six event types with them, was checked by hand with
-``uv run --with pyspark==4.1.4`` (see docs/contracts.md).
+These tests pin the exact strings without Spark. That Spark parses them, and that ``from_json``
+reads the six event types with ``payload_ddl``, is checked by the Silver tests
+(``tests/unit/streaming/silver/test_tables.py``, with the ``streaming`` extra).
 """
 
 from __future__ import annotations
@@ -10,13 +10,14 @@ from __future__ import annotations
 import re
 from decimal import Decimal
 from enum import IntEnum, StrEnum
+from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID
 
 import pytest
 from pydantic import AwareDatetime, BaseModel, Field
 
-from streamhouse.contracts import EVENT_MODELS, BaseEvent, EventType, wire_ddl
+from streamhouse.contracts import EVENT_MODELS, BaseEvent, EventType, payload_ddl, wire_ddl
 
 #: The first seven columns, which every event type shares. A Heartbeat has no connector, but its
 #: ``connector_id`` stays a ``BIGINT`` (always null) so that these columns are the same everywhere.
@@ -164,3 +165,32 @@ class _FreeForm(BaseEvent):
 def test_a_field_with_no_spark_type_is_an_error(model: type[BaseEvent]) -> None:
     with pytest.raises(ValueError, match="Spark"):
         wire_ddl(model)
+
+
+# --- the DDL of the payload alone ------------------------------------------------------------
+
+
+def test_payload_ddl_meter_values() -> None:
+    assert payload_ddl(EVENT_MODELS[EventType.MeterValues]) == (
+        "session_id STRING, driver_pseudo_id STRING, meter_wh BIGINT, power_w DOUBLE, "
+        "voltage_v DOUBLE, current_a DOUBLE, soc_pct DOUBLE, temperature_c DOUBLE"
+    )
+
+
+@pytest.mark.parametrize("event_type", list(EventType))
+def test_payload_ddl_is_the_payload_struct_of_wire_ddl(event_type: EventType) -> None:
+    model = EVENT_MODELS[event_type]
+    struct = wire_ddl(model).partition(", payload STRUCT<")[2].removesuffix(">")
+
+    # The members of the struct are written ``name: TYPE``; the DDL of the payload ``name TYPE``.
+    assert payload_ddl(model) == struct.replace(": ", " ")
+    assert payload_ddl(model) == PAYLOADS[event_type].replace(": ", " ")
+
+
+def test_payload_ddl_is_documented_and_the_docs_do_not_drift() -> None:
+    docs = (Path(__file__).parents[3] / "docs" / "contracts.md").read_text(encoding="utf-8")
+    block = re.search(r"```text\n(session_id STRING.*?)```", docs, re.DOTALL)
+
+    assert block is not None
+    documented = " ".join(block.group(1).split())
+    assert documented == payload_ddl(EVENT_MODELS[EventType.MeterValues])

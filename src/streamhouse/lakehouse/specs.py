@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from streamhouse.config import StreamingSettings
+from streamhouse.contracts.enums import EventType
 
 COMPAT_PROPERTIES: Mapping[str, str] = MappingProxyType(
     {
@@ -87,8 +88,94 @@ which an append-only table forbids.
 """
 
 
+#: Columns every typed Silver table starts with; ``region`` is the third segment of the charge point
+#: id (``CP-ES-MAD-0001`` is in ``MAD``), ``event_date`` the UTC date of ``event_time``.
+SILVER_ENVELOPE_DDL = (
+    "event_id STRING, event_type STRING, schema_version STRING, event_time TIMESTAMP, "
+    "produced_at TIMESTAMP, charge_point_id STRING, region STRING, connector_id INT, "
+    "topic STRING, partition INT, offset BIGINT, kafka_timestamp TIMESTAMP, "
+    "ingested_at TIMESTAMP, processed_at TIMESTAMP, event_date DATE"
+)
+
+#: The payload columns of each event type, with the types the lakehouse stores (the wire format
+#: types them as text, see :func:`streamhouse.contracts.spark_ddl.payload_ddl`).
+SILVER_PAYLOAD_DDL: Mapping[EventType, str] = MappingProxyType(
+    {
+        EventType.MeterValues: (
+            "session_id STRING, driver_pseudo_id STRING, meter_wh BIGINT, power_w DOUBLE, "
+            "voltage_v DOUBLE, current_a DOUBLE, soc_pct DOUBLE, temperature_c DOUBLE"
+        ),
+        EventType.StatusNotification: "status STRING, error_code STRING, info STRING",
+        EventType.Heartbeat: "firmware_version STRING, uptime_s BIGINT, signal_dbm INT",
+        EventType.SessionStarted: (
+            "session_id STRING, driver_pseudo_id STRING, pepper_version BIGINT, "
+            "id_tag_type STRING, meter_start_wh BIGINT, tariff_id STRING"
+        ),
+        EventType.SessionEnded: (
+            "session_id STRING, driver_pseudo_id STRING, meter_stop_wh BIGINT, "
+            "stop_reason STRING, started_at TIMESTAMP"
+        ),
+        EventType.PaymentReceipt: (
+            "receipt_id STRING, session_id STRING, driver_pseudo_id STRING, "
+            "energy_kwh DECIMAL(12,3), tariff_id STRING, price_energy DECIMAL(12,2), "
+            "price_time DECIMAL(12,2), price_total DECIMAL(12,2), currency STRING, "
+            "vat_rate DECIMAL(5,4), payment_method STRING, status STRING"
+        ),
+    }
+)
+
+#: The rejected records, with the reason; ``ingest_date`` is Bronze's.
+SILVER_QUARANTINE_DDL = (
+    "topic STRING, partition INT, offset BIGINT, kafka_timestamp TIMESTAMP, key STRING, "
+    "value BINARY, headers ARRAY<STRUCT<key: STRING, value: STRING>>, reason STRING, "
+    "detail STRING, ingested_at TIMESTAMP, quarantined_at TIMESTAMP, ingest_date DATE"
+)
+
+
+def _silver(name: str, event_type: EventType) -> TableSpec:
+    payload = SILVER_PAYLOAD_DDL[event_type]
+    # The pseudonym of the driver is what the lakehouse queries filter on, where there is one.
+    z_order = ("driver_pseudo_id",) if "driver_pseudo_id" in payload else ()
+    return TableSpec(
+        name,
+        f"silver/{name.removeprefix('silver_')}",
+        f"{SILVER_ENVELOPE_DDL}, {payload}",
+        ("event_date",),
+        COMPAT_PROPERTIES,
+        z_order,
+    )
+
+
+SILVER_METER_VALUES = _silver("silver_meter_values", EventType.MeterValues)
+SILVER_STATUS_NOTIFICATIONS = _silver("silver_status_notifications", EventType.StatusNotification)
+SILVER_HEARTBEATS = _silver("silver_heartbeats", EventType.Heartbeat)
+SILVER_SESSION_STARTED = _silver("silver_session_started", EventType.SessionStarted)
+SILVER_SESSION_ENDED = _silver("silver_session_ended", EventType.SessionEnded)
+SILVER_PAYMENT_RECEIPTS = _silver("silver_payment_receipts", EventType.PaymentReceipt)
+SILVER_QUARANTINE = TableSpec(
+    "silver_quarantine",
+    "silver/quarantine",
+    SILVER_QUARANTINE_DDL,
+    ("ingest_date",),
+    COMPAT_PROPERTIES,
+)
+
+#: The six typed Silver tables, in the order of :class:`~streamhouse.contracts.enums.EventType`.
+SILVER_TABLES: tuple[TableSpec, ...] = (
+    SILVER_METER_VALUES,
+    SILVER_STATUS_NOTIFICATIONS,
+    SILVER_HEARTBEATS,
+    SILVER_SESSION_STARTED,
+    SILVER_SESSION_ENDED,
+    SILVER_PAYMENT_RECEIPTS,
+)
+
+SILVER_BY_TYPE: Mapping[EventType, TableSpec] = MappingProxyType(
+    dict(zip(EventType, SILVER_TABLES, strict=True))
+)
+
 #: The tables ``streamhouse lakehouse show`` lists; the next layers add theirs here.
-KNOWN_TABLES: tuple[TableSpec, ...] = (BRONZE_EVENTS,)
+KNOWN_TABLES: tuple[TableSpec, ...] = (BRONZE_EVENTS, *SILVER_TABLES, SILVER_QUARANTINE)
 
 
 def table_uri(settings: StreamingSettings, spec: TableSpec) -> str:
