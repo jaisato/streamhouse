@@ -47,14 +47,21 @@ DLQ_HEADERS = ArrayType(
 DlqPublisher = Callable[[DataFrame, StreamingContext], None]
 
 
+def checkpoint_location(ctx: StreamingContext) -> str:
+    """Where the Silver query keeps its checkpoint: ``settings.silver_checkpoint_name`` under the
+    common prefix, so Silver can be reset under a new name without touching Bronze's."""
+    return ctx.checkpoint(ctx.settings.silver_checkpoint_name)
+
+
 def txn_app_id(ctx: StreamingContext) -> str:
     """The ``txnAppId`` of every Silver write, tied to the query's checkpoint.
 
     With the batch id as ``txnVersion``, Delta skips a write it already committed, so a replayed
-    micro-batch adds nothing. A new checkpoint location (another ``checkpoint_prefix``) restarts
-    the batch ids at 0 and also changes the id, so Delta does not skip its writes as old ones.
+    micro-batch adds nothing. A new checkpoint location (another ``checkpoint_prefix`` or
+    ``silver_checkpoint_name``) restarts the batch ids at 0 and also changes the id, so Delta
+    does not skip its writes as old ones.
     """
-    return f"{QUERY_NAME}@{ctx.checkpoint(QUERY_NAME)}"
+    return f"{QUERY_NAME}@{checkpoint_location(ctx)}"
 
 
 def bronze_source(spark: SparkSession, ctx: StreamingContext) -> DataFrame:
@@ -173,7 +180,7 @@ def start_silver(spark: SparkSession, ctx: StreamingContext) -> StreamingQuery:
         decoded_stream(bronze_source(spark, ctx), ctx.settings.watermark)
         .writeStream.foreachBatch(lambda batch, batch_id: write_silver_batch(batch, batch_id, ctx))
         .queryName(QUERY_NAME)
-        .option("checkpointLocation", ctx.checkpoint(QUERY_NAME))
+        .option("checkpointLocation", checkpoint_location(ctx))
         .trigger(processingTime=f"{ctx.settings.trigger_seconds} seconds")
         .start()
     )

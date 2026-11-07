@@ -167,6 +167,9 @@ class StreamingSettings(BaseSettings):
     max_offsets_per_trigger: int = Field(default=50_000, gt=0)
     # Bronze files the Silver query reads per micro-batch (``maxFilesPerTrigger`` of its source).
     silver_max_files_per_trigger: int = Field(default=200, gt=0)
+    # Last segment of the Silver checkpoint (``<checkpoint_prefix>/<name>``) and of its txnAppId:
+    # renaming it resets Silver alone, without touching Bronze's checkpoint.
+    silver_checkpoint_name: str = Field(default="silver", pattern=r"^[A-Za-z0-9._-]+$")
     watermark: str = "1 hour"
     bronze_retention_days: int = Field(default=30, gt=0)
     quarantine_retention_days: int = Field(default=90, gt=0)
@@ -180,12 +183,21 @@ class StreamingSettings(BaseSettings):
     # size of the executors. Ignored, except ``driver_host``, with a ``local[*]`` master.
     driver_host: str | None = None
     executor_memory: str = "1500m"
-    # Memory of the Python workers of an executor (UDFs and ``mapInArrow``), outside the JVM heap.
-    executor_pyspark_memory: str = "512m"
+    # No ``spark.executor.pyspark.memory``: PySpark turns it into an address-space cap on each
+    # Python worker, which breaks the imports of the decoder (ADR-0006). The worker container's
+    # memory limit bounds the Python workers instead.
     executor_cores: int = Field(default=2, gt=0)
     cores_max: int = Field(default=2, gt=0)
     # The container's own filesystem: the file only has to be touched, never read back elsewhere.
     heartbeat_path: Path | None = Path("/tmp/heartbeat")  # noqa: S108
+
+    @field_validator("silver_checkpoint_name")
+    @classmethod
+    def _checkpoint_name_is_not_a_relative_path(cls, value: str) -> str:
+        """``.`` and ``..`` match the pattern but would point at the prefix or above it."""
+        if set(value) == {"."}:
+            raise ValueError("must not be only dots")
+        return value
 
     @field_validator("driver_host", mode="before")
     @classmethod

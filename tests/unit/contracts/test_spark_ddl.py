@@ -1,8 +1,8 @@
 """Spark DDL of the wire format: the schema string that ``from_json`` needs to read an event.
 
-PySpark is not a dependency of the project yet, so these tests pin the exact strings. That Spark
-parses them, and that ``from_json`` reads the six event types with them, was checked by hand with
-``uv run --with pyspark==4.1.4`` (see docs/contracts.md).
+These tests pin the exact strings without Spark. That Spark parses them, and that ``from_json``
+reads the six event types with ``payload_ddl``, is checked by the Silver tests
+(``tests/unit/streaming/silver/test_tables.py``, with the ``streaming`` extra).
 """
 
 from __future__ import annotations

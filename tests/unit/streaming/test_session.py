@@ -222,7 +222,6 @@ def test_the_settings_never_show_the_secrets(
 
 CLUSTER_KEYS = (
     "spark.executor.memory",
-    "spark.executor.pyspark.memory",
     "spark.executor.cores",
     "spark.cores.max",
 )
@@ -245,7 +244,6 @@ def test_a_standalone_master_sizes_the_executors_and_advertises_the_driver_host(
             "master": "spark://spark-master:7077",
             "driver_host": "streaming",
             "executor_memory": "3g",
-            "executor_pyspark_memory": "768m",
             "executor_cores": 1,
             "cores_max": 4,
         }
@@ -254,12 +252,23 @@ def test_a_standalone_master_sizes_the_executors_and_advertises_the_driver_host(
     conf = spark_conf(settings, s3_settings)
 
     assert conf["spark.executor.memory"] == "3g"
-    assert conf["spark.executor.pyspark.memory"] == "768m"
     assert conf["spark.executor.cores"] == "1"
     assert conf["spark.cores.max"] == "4"
     # The executors connect back to the driver by its compose name; it listens on every interface.
     assert conf["spark.driver.host"] == "streaming"
     assert conf["spark.driver.bindAddress"] == "0.0.0.0"  # noqa: S104
+
+
+def test_the_python_workers_get_no_address_space_cap(
+    s3_settings: S3Settings, streaming_settings: StreamingSettings
+) -> None:
+    # spark.executor.pyspark.memory becomes RLIMIT_AS (value / cores) in every Python worker, and
+    # pyarrow, pandas and pydantic_core need ~805 MB of address space to import: 512m broke every
+    # Silver task. Read ADR-0006 (Consecuencias) before setting it again.
+    settings = streaming_settings.model_copy(update={"master": "spark://spark-master:7077"})
+
+    assert "spark.executor.pyspark.memory" not in spark_conf(settings, s3_settings)
+    assert "executor_pyspark_memory" not in StreamingSettings.model_fields
 
 
 def test_the_driver_address_is_independent_of_the_master(

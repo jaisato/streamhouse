@@ -313,6 +313,16 @@ def test_a_new_checkpoint_location_writes_batch_ids_again(
     assert counts(spark, lake)[SILVER_QUARANTINE.name] == 2
 
 
+def test_the_txn_app_id_follows_the_silver_checkpoint_name(lake: FakeContext) -> None:
+    # Silver alone is reset by renaming its checkpoint: Bronze's (same prefix) is untouched.
+    renamed = replace(
+        lake, settings=lake.settings.model_copy(update={"silver_checkpoint_name": "silver-2"})
+    )
+
+    assert txn_app_id(as_context(lake)) == f"silver@{lake.checkpoint('silver')}"
+    assert txn_app_id(as_context(renamed)) == f"silver@{lake.checkpoint('silver-2')}"
+
+
 def test_a_batch_of_rejected_records_only_writes_the_quarantine(
     spark: SparkSession, lake: FakeContext
 ) -> None:
@@ -508,6 +518,9 @@ def test_start_silver_runs_the_named_query_on_its_checkpoint(
     spark: SparkSession, lake: FakeContext
 ) -> None:
     ensure_table(spark, lake.uri(BRONZE_EVENTS), BRONZE_EVENTS)
+    lake = replace(
+        lake, settings=lake.settings.model_copy(update={"silver_checkpoint_name": "silver-2"})
+    )
 
     query = start_silver(spark, as_context(lake))
     try:
@@ -517,5 +530,6 @@ def test_start_silver_runs_the_named_query_on_its_checkpoint(
     finally:
         query.stop()
 
-    assert (Path(lake.checkpoint("silver")) / "metadata").is_file()
+    assert (Path(lake.checkpoint("silver-2")) / "metadata").is_file()
+    assert not Path(lake.checkpoint("silver")).exists()
     assert query.exception() is None

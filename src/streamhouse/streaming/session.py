@@ -64,7 +64,8 @@ def spark_conf(
         conf["spark.driver.bindAddress"] = "0.0.0.0"  # noqa: S104
     if not settings.master.startswith("local"):
         conf["spark.executor.memory"] = settings.executor_memory
-        conf["spark.executor.pyspark.memory"] = settings.executor_pyspark_memory
+        # No spark.executor.pyspark.memory: it becomes RLIMIT_AS on every Python worker, too small
+        # for the decoder's imports (see ADR-0006, Consecuencias).
         conf["spark.executor.cores"] = str(settings.executor_cores)
         conf["spark.cores.max"] = str(settings.cores_max)
     if not ui:

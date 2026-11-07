@@ -199,7 +199,8 @@ services:
   # spark-work) y los ejecutores derraman en su /tmp, donde guardan también el estado de RocksDB de
   # las queries con estado (lo reconstruyen desde el checkpoint si el worker se recrea). El límite
   # cubre el heap del demonio, el de un ejecutor de 1 500 MB (STREAMHOUSE_STREAMING_EXECUTOR_MEMORY), su
-  # memoria fuera del heap y los 512 MB de los trabajadores Python (EXECUTOR_PYSPARK_MEMORY).
+  # memoria fuera del heap y los trabajadores Python de mapInArrow, que no llevan un límite propio
+  # (ADR-0006); medido con Bronze y Silver: 2,0-2,4 GiB.
   spark-worker:
     <<: [*restart, *spark-image]
     profiles: [streaming]
@@ -243,6 +244,9 @@ services:
       STREAMHOUSE_STREAMING_DRIVER_HOST: streaming
       STREAMHOUSE_STREAMING_CONTROL_TOKEN: ${STREAMHOUSE_STREAMING_CONTROL_TOKEN:?define STREAMHOUSE_STREAMING_CONTROL_TOKEN en .env (make env)}
       STREAMHOUSE_STREAMING_UI: ${STREAMHOUSE_STREAMING_UI:-false}
+      # Reinicio de los checkpoints (docs/streaming.md): todo cambiando el prefijo, o solo Silver con otro nombre.
+      STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX: ${STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX:-_checkpoints}
+      STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME: ${STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME:-silver}
       # false solo durante un arranque, tras perder offsets por la retención de Kafka (docs/streaming.md).
       STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS: ${STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS:-true}
       STREAMHOUSE_KAFKA_BOOTSTRAP_SERVERS: kafka:19092

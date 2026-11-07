@@ -487,6 +487,13 @@ def test_the_streaming_driver_runs_bronze_and_silver_against_the_cluster() -> No
     assert environment["STREAMHOUSE_S3_ENDPOINT"] == "http://objectstore:8333"
     assert environment["STREAMHOUSE_LOG_LEVEL"] == "${STREAMHOUSE_LOG_LEVEL:-INFO}"
     assert environment["STREAMHOUSE_STREAMING_UI"] == "${STREAMHOUSE_STREAMING_UI:-false}"
+    # The checkpoint resets of docs/streaming.md come from the shell or .env.
+    assert environment["STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX"] == (
+        "${STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX:-_checkpoints}"
+    )
+    assert environment["STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME"] == (
+        "${STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME:-silver}"
+    )
     # The runbook's one restart with failOnDataLoss off comes from the shell or .env.
     assert environment["STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS"] == (
         "${STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS:-true}"
@@ -584,10 +591,10 @@ def test_local_override_publishes_the_three_spark_uis_on_localhost() -> None:
     [
         "# STREAMHOUSE_STREAMING_DRIVER_HOST=",
         "# STREAMHOUSE_STREAMING_EXECUTOR_MEMORY=1500m",
-        "# STREAMHOUSE_STREAMING_EXECUTOR_PYSPARK_MEMORY=512m",
         "# STREAMHOUSE_STREAMING_EXECUTOR_CORES=2",
         "# STREAMHOUSE_STREAMING_CORES_MAX=2",
         "# STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS=true",
+        "# STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME=silver",
     ],
 )
 def test_env_example_documents_the_streaming_settings_commented_out(line: str) -> None:

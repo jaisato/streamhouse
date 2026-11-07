@@ -388,6 +388,7 @@ def test_streaming_settings_defaults_and_prefix(monkeypatch: pytest.MonkeyPatch)
     assert settings.jars_baked is False
     assert settings.max_offsets_per_trigger == 50_000
     assert settings.silver_max_files_per_trigger == 200
+    assert settings.silver_checkpoint_name == "silver"
     assert settings.watermark == "1 hour"
     assert settings.bronze_retention_days == 30
     assert settings.quarantine_retention_days == 90
@@ -397,7 +398,6 @@ def test_streaming_settings_defaults_and_prefix(monkeypatch: pytest.MonkeyPatch)
     assert settings.heartbeat_path == Path("/tmp/heartbeat")  # noqa: S108
     assert settings.driver_host is None
     assert settings.executor_memory == "1500m"
-    assert settings.executor_pyspark_memory == "512m"
     assert settings.executor_cores == 2
     assert settings.cores_max == 2
     assert settings.fail_on_data_loss is True
@@ -423,7 +423,6 @@ def test_streaming_settings_read_the_cluster_variables(monkeypatch: pytest.Monke
     monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
     monkeypatch.setenv("STREAMHOUSE_STREAMING_DRIVER_HOST", "streaming")
     monkeypatch.setenv("STREAMHOUSE_STREAMING_EXECUTOR_MEMORY", "3g")
-    monkeypatch.setenv("STREAMHOUSE_STREAMING_EXECUTOR_PYSPARK_MEMORY", "1g")
     monkeypatch.setenv("STREAMHOUSE_STREAMING_EXECUTOR_CORES", "1")
     monkeypatch.setenv("STREAMHOUSE_STREAMING_CORES_MAX", "4")
 
@@ -431,7 +430,6 @@ def test_streaming_settings_read_the_cluster_variables(monkeypatch: pytest.Monke
 
     assert settings.driver_host == "streaming"
     assert settings.executor_memory == "3g"
-    assert settings.executor_pyspark_memory == "1g"
     assert settings.executor_cores == 1
     assert settings.cores_max == 4
 
@@ -450,6 +448,29 @@ def test_an_empty_driver_host_means_none(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setenv("STREAMHOUSE_STREAMING_DRIVER_HOST", "")
 
     assert StreamingSettings().driver_host is None
+
+
+def test_the_silver_checkpoint_name_is_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME", "silver-2.b_c")
+
+    assert StreamingSettings().silver_checkpoint_name == "silver-2.b_c"
+
+
+@pytest.mark.parametrize("name", ["", ".", "..", "silver/2", "../bronze", "silver 2", "sílver"])
+def test_the_silver_checkpoint_name_is_one_path_segment(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    # It is the last segment of the checkpoint URI: a slash could point Silver at Bronze's.
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME", name)
+
+    with pytest.raises(ValidationError) as excinfo:
+        StreamingSettings()
+
+    assert "silver_checkpoint_name" in str(excinfo.value)
 
 
 POSITIVE_STREAMING_FIELDS = [
