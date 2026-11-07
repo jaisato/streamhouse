@@ -429,9 +429,12 @@ un segundo escritor ([Un único escritor por tabla](#un-único-escritor-por-tabl
 dejar la tabla sin fichero: escribe la parte nueva y después borra las viejas. Con la misma semilla y la misma tasa
 salen los mismos bytes. Detalles del productor, en [local-dev.md](local-dev.md#las-tablas-de-referencia).
 
-`site_power_15m` lee `charge_points` al arrancar; `charging_sessions`, en cada micro-lote con filas. Reiniciar el
-productor con otra `--rate` cambia la red, y con ella la referencia, bajo un driver que ya la está usando: mantén la
-misma tasa, o reinicia el driver después.
+`site_power_15m` y `charging_sessions` leen `charge_points` de nuevo en cada micro-lote que escribe: reiniciar el
+productor con otra `--rate` (que cambia la red, y con ella la referencia, bajo el mismo nombre de fichero) no exige
+reiniciar el driver. Un punto de carga nuevo cuenta desde el primer lote que lee la referencia que lo tiene; mientras
+falte, `site_power_15m` no lo cuenta para ningún sitio y `charging_sessions` deja su `site_id` a NULL. La referencia no
+es un DataFrame estático dentro del plan del stream a propósito: Spark guardaría el listado de ficheros (ruta y
+tamaño) del arranque, y un fichero reexportado más grande con el mismo nombre dejaría de unir nada, en silencio.
 
 Si la referencia aún no existe (el productor no ha arrancado nunca contra este bucket), el driver lo trata como una
 dependencia caída al arrancar: registra `startup_retry` con `service="Reference data"` y el error
@@ -440,7 +443,9 @@ dependencia caída al arrancar: registra `startup_retry` con `service="Reference
 available after 6 attempts`, con código 1. Compose lo vuelve a arrancar (`restart: unless-stopped`): en cuanto el
 productor exporte la referencia, el siguiente arranque la encuentra. Una referencia a la que le
 falta una de las columnas del join (`charge_point_id`, `site_id`, `region`) falla al primer intento: esperar no la
-arreglaría.
+arreglaría. Si la referencia desaparece con el driver en marcha, falla el primer lote que la lee; con él, la query y
+el driver, que sale con código 1. Compose lo vuelve a arrancar y la comprobación del arranque espera a la referencia
+como arriba.
 
 ### `cp_metrics_1m`: un cubo por conector y minuto
 
@@ -469,7 +474,7 @@ siguiente: alrededor de una sexta parte. Por eso cada lectura se asigna dos vece
 y, como lectura anterior, al minuto siguiente. `energy_wh` es la última lectura propia del cubo menos la última lectura
 «anterior» que recibió. Si cada minuto de una sesión tiene al menos una lectura, la suma de sus cubos es la última
 lectura menos la primera: nada se cuenta dos veces y nada se pierde, salvo en el caso de [una lectura
-tardía](#una-lectura-tardía-y-la-energía) que se describe más abajo. Los casos de reserva:
+tardía](#una-lectura-tardía-y-la-energía-cuenta-el-final-de-su-minuto) que se describe más abajo. Los casos de reserva:
 
 - **El primer minuto de una sesión** no tiene lectura anterior: cuenta dentro del minuto, de su primera lectura a la
   última.
@@ -489,20 +494,24 @@ arrancar el productor, porque el corte del productor retrasó las lecturas que m
 simulador (`burst` de `config/faults.yaml`: 4,5 minutos sin emitir cada 10, y después la ráfaga) caben de sobra en esos
 10 minutos.
 
-#### Una lectura tardía y la energía
+#### Una lectura tardía y la energía: cuenta el final de su minuto
 
 Con W = `STREAMHOUSE_STREAMING_WINDOW_WATERMARK` (10 minutos), una lectura con un retraso de hasta W aún entra en su
-minuto, y la energía es exacta. Las dos copias de una lectura van separadas 60 s en el tiempo asignado, así que sus
-umbrales de retraso también: es inherente a la doble asignación.
+minuto, y la energía es exacta. Spark decide si una copia llega tarde por el **final de su cubo** frente a la marca de
+agua del lote anterior, no por el retraso de la propia lectura; las dos copias de una lectura van a cubos que acaban
+con 60 s de diferencia, así que sus umbrales también: es inherente a la doble asignación.
 
-- **Más tarde que W + 1 minuto:** las dos copias se descartan y no se pierde nada. El cubo siguiente sigue restando
-  la última lectura vista.
-- **Entre W y W + 1 minuto, si es la última lectura de su minuto:** su copia propia ya no entra en su minuto, que está
-  cerrado, pero su copia «anterior» todavía entra en el minuto siguiente, que sigue abierto, y ese cubo cuenta desde
-  ella. Se pierde un intervalo de muestreo de energía: lo que subió el contador entre la última lectura del cubo ya
-  escrito y la tardía, unos 10 s de carga.
-- **Entre W y W + 1 minuto, si no es la última de su minuto:** no se pierde nada, porque su minuto ya cuenta hasta su
-  última lectura.
+- **La marca de agua, al llegar la lectura, está en [final de su minuto, final + 1 minuto), y la lectura es posterior a
+  todas las de su minuto que entraron en el cubo cerrado:** su copia propia ya no entra en su minuto, que está escrito,
+  pero su copia «anterior» todavía entra en el minuto siguiente, que sigue abierto, y ese cubo cuenta desde ella. Se
+  pierde un intervalo de muestreo de energía: lo que subió el contador entre la última lectura del cubo ya escrito y la
+  tardía, unos 10 s de carga. Medido desde la propia lectura, su retraso puede estar en cualquier punto de
+  [W, W + 2 minutos), según el segundo del minuto en que se tomó: una lectura de las 10:00:08 que llega W + 87 s tarde
+  también pierde su intervalo.
+- **En esa banda, pero anterior a alguna lectura de su minuto que entró en el cubo:** no se pierde nada, porque el cubo
+  siguiente cuenta desde esa lectura posterior.
+- **Fuera de esa banda no se pierde nada.** Antes, las dos copias entran; después (la marca de agua ya pasó el final del
+  minuto siguiente), las dos se descartan y el cubo siguiente resta la última lectura vista.
 
 Gold (PR 10) recalcula la energía exacta desde Silver, que sí tiene la lectura.
 
@@ -524,15 +533,21 @@ cada 5 (cada cubo de 1 minuto cae en tres):
 |---|---|---|
 | `site_id`, `region` | `STRING` | El sitio, de la referencia `charge_points` |
 | `window_start`, `window_end` | `TIMESTAMP` | La ventana de 15 minutos |
-| `active_connectors` | `INT` | Conectores distintos con lecturas en la ventana, **aproximado** (`approx_count_distinct`) |
+| `active_connectors` | `INT` | Conectores distintos con lecturas en la ventana (cuenta exacta) |
 | `avg_power_w` | `DOUBLE` | Potencia media de sus lecturas, cada cubo ponderado por sus `samples` |
 | `energy_wh` | `BIGINT` | Suma de la `energy_wh` de sus cubos |
 | `event_date` | `DATE` | Fecha UTC de `window_start` |
 
 Lee `cp_metrics_1m` como fuente Delta, no Silver: la energía de un sitio es la suma de la energía exacta de sus cubos,
 que ya incluye el tramo entre minutos, y dos agregaciones con estado encadenadas en una sola query serían más difíciles
-de razonar y de reiniciar. El join con la referencia es interno: un punto de carga que no está en ella no cuenta para
-ningún sitio.
+de razonar y de reiniciar.
+
+**Dos etapas.** El stream agrega las ventanas **por punto de carga**: la suma de `energy_wh`, la de
+`avg_power_w × samples`, la de `samples` y el conjunto de sus conectores con lecturas. Cada lote que cierra ventanas,
+en `foreachBatch`, lee `charge_points` tal como está ahora, la une y suma por sitio: `avg_power_w` es la suma de
+potencia por muestras entre las muestras, y `active_connectors`, la suma de los tamaños de esos conjuntos, que es
+exacta porque un conector pertenece a un solo punto de carga. El join es interno: un punto de carga que no está en la
+referencia no cuenta para ningún sitio en ese lote, y cuenta desde el primero que lee una referencia que lo tiene.
 
 Los cubos se escriben cuando se cierra su minuto, en orden, así que la marca de agua de esta query es corta:
 `STREAMHOUSE_STREAMING_AGGREGATION_WATERMARK`, 1 minuto. Para que valga, cada micro-lote lee commits **enteros** de
@@ -544,7 +559,7 @@ commit de más de 10 000 ficheros, muy por encima de los pocos ficheros de un mi
 es decir, unos 13 minutos después de su final con el retraso que añade Silver. Medido en compose: la primera ventana
 apareció 13 minutos después de su final, 1,6 minutos después de su último cubo, a los 18 minutos de arrancar el
 productor; un corte del productor retrasa la siguiente, porque sin lecturas nuevas la marca de agua no avanza. El estado
-son las tres ventanas abiertas de cada sitio.
+son las tres ventanas abiertas de cada punto de carga, con el conjunto de sus conectores (unos pocos enteros).
 
 ### Las tres marcas de agua
 
@@ -568,7 +583,7 @@ de agua. Reduce cada micro-lote a una fila por `session_id` y la funde con la ta
 |---|---|
 | `session_id`, `charge_point_id`, `connector_id`, `region` | De cualquiera de los tres eventos |
 | `site_id` | De la referencia `charge_points`; NULL si no tiene el punto de carga (lo rellena un evento posterior cuando la referencia lo tenga) |
-| `driver_pseudo_id` | El seudónimo del inicio; si no llegó, el del final y después el del recibo |
+| `driver_pseudo_id` | Dentro de un lote, el seudónimo del inicio; si no llegó, el del final y después el del recibo. Entre lotes se queda el primero que llegó (solo rellena): tras una rotación de la pimienta, un recibo que llega en un lote anterior al inicio deja su seudónimo, aunque `pepper_version` sea la del inicio |
 | `pepper_version`, `id_tag_type`, `meter_start_wh` | Del inicio |
 | `tariff_id` | Del inicio o del recibo |
 | `started_at` | El `event_time` del inicio o, sin él, el `started_at` que trae el final |

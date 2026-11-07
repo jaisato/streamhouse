@@ -29,8 +29,11 @@ Varias restricciones condicionan cómo:
 
 **La referencia de la red es Parquet plano que exporta el productor.** Al arrancar, y antes de producir,
 `streamhouse produce` escribe `charge_points`, `sites` y `tariffs` en `s3://lakehouse/reference/<tabla>/`, sin log de
-Delta. Escribe la parte nueva y después borra las viejas, así que la tabla nunca queda sin fichero. Las queries la leen
-como una tabla estática; si aún no existe, el driver lo reintenta al arrancar como cualquier otra dependencia caída.
+Delta. Escribe la parte nueva y después borra las viejas, así que la tabla nunca queda sin fichero. Las dos queries que
+la usan la vuelven a leer en cada micro-lote que escribe; si aún no existe, el driver lo reintenta al arrancar como
+cualquier otra dependencia caída. No es un DataFrame estático dentro del plan del stream: Spark guardaría el listado
+de ficheros (ruta y tamaño) del arranque, y una referencia reexportada más grande con el mismo nombre de fichero (el
+productor reiniciado con otra `--rate`) dejaría de unir nada, en silencio, desde ese momento.
 
 **Cubos de 1 minuto con doble asignación** (`cp_metrics_1m`). Cada lectura se asigna dos veces antes de la ventana: a
 su propio minuto y, como lectura anterior, al minuto siguiente (con un `explode` sobre un array de dos elementos, en
@@ -40,10 +43,14 @@ reiniciado), el cubo cuenta dentro de sí mismo, y nunca da un valor negativo. L
 `min(event_time, kafka_timestamp)`, como en Silver. La marca de agua propia es de 10 minutos
 (`STREAMHOUSE_STREAMING_WINDOW_WATERMARK`).
 
-**Ventanas de sitio a partir de los cubos** (`site_power_15m`). Una segunda query lee `cp_metrics_1m` como fuente Delta,
-la une con `charge_points` y agrega ventanas de 15 minutos que se deslizan cada 5, con una marca de agua de 1 minuto
-(`STREAMHOUSE_STREAMING_AGGREGATION_WATERMARK`). Cada micro-lote lee commits enteros de `cp_metrics_1m`, de hasta
-10 000 ficheros.
+**Ventanas de sitio a partir de los cubos** (`site_power_15m`). Una segunda query lee `cp_metrics_1m` como fuente Delta
+y agrega, en el stream, ventanas de 15 minutos que se deslizan cada 5 **por punto de carga**, con una marca de agua de
+1 minuto (`STREAMHOUSE_STREAMING_AGGREGATION_WATERMARK`): la energía, la suma de potencia por muestras, las muestras y
+el conjunto de sus conectores. En `foreachBatch`, cada lote que cierra ventanas lee `charge_points` tal como está, la
+une y suma por sitio. Cada micro-lote lee commits enteros de `cp_metrics_1m`, de hasta 10 000 ficheros. Desviación del
+plan: el plan unía la referencia dentro del stream y contaba `active_connectors` con `approx_count_distinct`; unirla
+por lote corrige la referencia congelada del arranque, y la cuenta pasa a ser exacta (los conectores son de un solo
+punto de carga, así que la suma de los conjuntos por punto de carga es la cuenta de conectores distintos del sitio).
 
 **Sesiones por `MERGE` que solo rellena** (`charging_sessions`). Una query sin estado ni marca de agua une como flujos
 las tres tablas de sesión de Silver. Reduce cada micro-lote a una fila por `session_id` y la funde con la tabla:
@@ -94,7 +101,8 @@ volverá a insertar.
   5 s después de Silver ([streaming.md](../streaming.md#agregados-y-sesiones)).
 - **Estado.** `cp_metrics_1m` guarda en RocksDB los cubos abiertos de cada conector activo durante la marca de agua,
   unos once o doce por conector (cada lectura alimenta dos). `site_power_15m` guarda las tres ventanas abiertas de cada
-  sitio. `charging_sessions` no guarda estado: el estado es la propia tabla.
+  punto de carga, con el conjunto de sus conectores (unos pocos enteros). `charging_sessions` no guarda estado: el
+  estado es la propia tabla.
 - **Once tablas.** Bronze, las seis de Silver, la cuarentena y los tres agregados (`cp_metrics_1m`, `site_power_15m` y
   `charging_sessions`), todas con el protocolo Delta (1, 2) que lee DuckDB. Cinco queries en un driver.
 - **Procedimientos.** Hay que ejecutar el mantenimiento: `OPTIMIZE` y la retención a diario, `VACUUM` cada semana y el
@@ -103,14 +111,18 @@ volverá a insertar.
   ([streaming.md](../streaming.md#checkpoints-y-reinicios)).
 - **Límites.** Un evento que llega más tarde que la marca de agua de una ventana (10 minutos los cubos, 1 minuto los
   sitios) no entra en los agregados en streaming, tampoco si lo trae el backfill. Gold (dbt, PR 10) recalcula desde
-  Silver en batch. `active_connectors` es una cuenta aproximada (`approx_count_distinct`). La energía de un cubo es
-  exacta sobre las lecturas recibidas si cada minuto tiene al menos una: un minuto sin lecturas dentro de una sesión
-  pierde el incremento a través de él. Con W la marca de agua de los cubos, una lectura con un retraso entre W y
-  W + 1 minuto que es la última de su minuto ya no entra en su cubo, cerrado, pero su copia «anterior» sí entra en el
-  siguiente, abierto: se pierde un intervalo de muestreo de energía. Es inherente a la doble asignación (las dos copias
-  van separadas 60 s, y sus umbrales de retraso también); más tarde que W + 1 minuto no se pierde nada, y Gold
+  Silver en batch. La energía de un cubo es exacta sobre las lecturas recibidas si cada minuto tiene al menos una: un
+  minuto sin lecturas dentro de una sesión pierde el incremento a través de él. Spark decide si algo llega tarde por el
+  **final de su ventana** frente a la marca de agua del lote anterior, no por el retraso de la propia lectura. Con W la
+  marca de agua de los cubos, una lectura se pierde de la energía cuando, al llegar, la marca de agua está en
+  [final de su minuto, final + 1 minuto) (su propio retraso, entonces, en cualquier punto de [W, W + 2 minutos), según
+  el segundo del minuto en que se tomó) y es posterior a todas las lecturas de su minuto que entraron en el cubo
+  cerrado: su copia propia ya no entra en su cubo, pero su copia «anterior», cuyo cubo acaba un minuto después, sí
+  entra en el siguiente, que cuenta desde ella. Se pierde un intervalo de muestreo de energía. Fuera de esa banda no se
+  pierde nada: antes entran las dos copias, después se descartan las dos. Es inherente a la doble asignación, y Gold
   recalcula la energía exacta desde Silver. En compose, 6 de 489 series de 15 minutos, unos 50 Wh cada una; las otras
-  483 cuadraban al vatio-hora con Silver.
+  483 cuadraban al vatio-hora con Silver. Un punto de carga que falta en la referencia no cuenta para ningún sitio en
+  los lotes que se escriben mientras falte; cuenta desde el primer lote que lee una referencia que lo tiene.
 - **Sesiones parciales.** Un final sin inicio (el inicio llegó después o es anterior a un arranque en caliente) deja una
   fila con `started_at` del propio final. Un recibo que llega el primero deja una fila sin `started_at`, en la
   partición `start_date` NULL, que DuckDB lee. Las dos se completan cuando llega lo que falta.

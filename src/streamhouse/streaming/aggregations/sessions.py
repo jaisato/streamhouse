@@ -137,7 +137,9 @@ def session_rows(batch: DataFrame, charge_points: DataFrame) -> DataFrame:
     envelope (charge point, connector, region) comes from any of them, a receipt included.
     ``started_at`` prefers the start's ``event_time`` to the end's copy of it, and
     ``driver_pseudo_id`` the start's pseudonym, then the end's, then the receipt's (after a pepper
-    rotation it stays the one ``pepper_version`` describes). MERGE rejects two
+    rotation it stays the one ``pepper_version`` describes). That preference holds within a
+    batch: across batches the first value merged stays (fill-only), so a receipt merged before
+    its start keeps its pseudonym while ``pepper_version`` comes from the start. MERGE rejects two
     source rows for one target row, hence the collapse and a reference with each charge point once.
     """
     collapsed = batch.groupBy("session_id").agg(
