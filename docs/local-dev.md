@@ -188,8 +188,9 @@ hace en cada PR; la imagen solo se construye en `integration.yml`, al fusionar e
 
 ## Streaming (perfil `streaming`)
 
-El perfil `streaming` levanta también Spark: un clúster standalone de una máquina (`spark-master` y `spark-worker`, con
-2 núcleos y 2 GB para los ejecutores) y el driver `streaming`, que ejecuta
+El perfil `streaming` levanta también Spark: un clúster standalone de una máquina (`spark-master` y `spark-worker`, que
+ofrece 2 núcleos y 2 GB, `SPARK_WORKER_MEMORY: 2g`, de los que su ejecutor toma 1 500 MB) y el driver `streaming`, que
+ejecuta
 `streamhouse streaming run --queries bronze,silver`: escribe los registros de Kafka en la tabla Delta `bronze_events`
 del bucket `lakehouse` y, desde ella, los eventos validados en las seis tablas de Silver, y los rechazados en
 `silver_quarantine` y en el topic `ev.dlq`. La arquitectura, las tablas, el latido y cómo inspeccionarlas están en
@@ -334,8 +335,8 @@ OK     limpieza           93 ms  borrados 53 objeto(s) en lakehouse y 1 en expor
 3/3 OK
 ```
 
-- PySpark, delta-spark y DuckDB todavía no son dependencias del proyecto (llegan con la fase de streaming): `uv run
-  --with` los instala en un entorno efímero, con las versiones del diseño.
+- PySpark, delta-spark y DuckDB son el extra `streaming` del proyecto; `make s3-compat` los fija además con `uv run
+  --with` a las versiones con las que se midió esta prueba (DuckDB 1.5.5; el extra pide 1.5.6 o posterior).
 - La primera ejecución necesita red y tarda algo más de 3 minutos: uv construye antes PySpark a partir de su sdist
   (1 min 30 s, una sola vez y fuera del tiempo del script) y el script tarda unos 110 s más, porque Spark resuelve y
   descarga 37 jars de Maven (70 s; unos 700 MB de descarga que ocupan 1,4 GB en disco, en `~/.ivy2.5.2`) y DuckDB baja

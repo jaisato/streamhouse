@@ -26,8 +26,10 @@ Había además que decidir cómo deduplicar válidos y rechazados, que no tienen
 
 **Silver decodifica con el contrato dentro de los ejecutores.** `decoded_stream` aplica `mapInArrow` con
 `decode_arrow_batches` sobre los lotes Arrow de Bronze: cada `value` pasa por `decode_event_result` (Pydantic), que
-nunca lanza, y la fila sale con el sobre tipado y `payload_json` (el `payload` canónico tal como viajó) o con
-`reason` (un `ContractErrorReason`) y `detail`. La JVM no analiza el JSON para validar.
+nunca lanza, y la fila sale con el sobre tipado y `payload_json` (el `payload` validado, re-serializado de forma
+canónica por Pydantic: claves en el orden del modelo, sin espacios y horas en UTC con `Z`; la entrada exacta que espera
+`from_json`, no los bytes que viajaron) o con `reason` (un `ContractErrorReason`) y `detail`. La JVM no analiza el
+JSON para validar.
 
 **Las columnas tipadas salen de `payload_json` con `from_json` y conversiones `try_*`.** `typed_payload` lee
 `payload_json` con `payload_ddl(modelo)`, derivado del mismo JSON Schema, y convierte cada columna a su tipo del

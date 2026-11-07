@@ -13,7 +13,7 @@ producer ──► Kafka (5 topics) ──► streaming (driver) ──► bronz
                  ▲                     │   ▲              (Delta en s3a://lakehouse/, checkpoints en _checkpoints/)
                  └──── ev.dlq ◄────────┤   │
                                        ▼   │
-                         spark-master ◄── spark-worker (ejecutor: 2 núcleos, 2 GB)
+                         spark-master ◄── spark-worker (ofrece 2 núcleos y 2 GB; el ejecutor toma 1 500 MB)
 ```
 
 - **Un solo driver** (`streamhouse streaming run`, servicio `streaming`) arranca una sesión de Spark y, en ella, todas
@@ -183,8 +183,10 @@ qué valida con el decodificador del contrato y no con `from_json`, en el
    sin parar el flujo; un borrado que no siga las particiones sí lo para) y como mucho
    `STREAMHOUSE_STREAMING_SILVER_MAX_FILES_PER_TRIGGER` ficheros por lote (200).
 2. **Decodificación en los ejecutores.** `mapInArrow` pasa cada lote Arrow de Bronze por el decodificador del contrato
-   (`decode_arrow_batches`): a cada fila le añade el sobre tipado y `payload_json` (el `payload` tal como viajó) o, si
-   la rechaza, `reason` y `detail`. Nunca lanza, lleguen los bytes que lleguen.
+   (`decode_arrow_batches`): a cada fila le añade el sobre tipado y `payload_json` (el `payload` validado,
+   re-serializado de forma canónica por Pydantic: claves en el orden del modelo, sin espacios y horas en UTC con `Z`;
+   justo lo que espera `from_json`, no los bytes que viajaron) o, si la rechaza, `reason` y `detail`. Nunca lanza,
+   lleguen los bytes que lleguen.
 3. **Deduplicación.** Una sola rama para válidos y rechazados: `dedup_key` es el `event_id`, o `topic/partition/offset`
    en un rechazado (que puede no tener `event_id`, y dos rechazados distintos no deben colapsar), y `watermark_ts` es
    el menor de `event_time` y la marca de tiempo de Kafka (en un rechazado, sin `event_time`, la de Kafka): un evento
@@ -230,6 +232,26 @@ se lo hubiera saltado.
   abajo, lo que es más antiguo que la retención del topic más corto (2 días el de `Heartbeat`) lo borra el broker; por
   arriba, Kafka 4 rechaza lo que va más de 1 hora por delante (`message.timestamp.after.max.ms`), y el `min` lo evita:
   la cola de un backfill que llega al presente se sella «ahora», con un `kafka_timestamp` distinto de su `emit_at`.
+- **Cómo saber que Silver va al día.** En `make streaming-logs`, las líneas `query_progress` de `silver` pasan a tener
+  `num_input_rows=0` o dejan de salir (una query que espera datos emite eventos de inactividad, que cuentan para el
+  latido pero no se escriben en el log); mientras se pone al día, cada lote trae cientos o miles de filas. Para
+  comprobarlo sin logs, compara la última versión de Bronze (`make lakehouse-show`) con el último fichero de
+  `_checkpoints/silver/offsets/` (el de número más alto): su última línea es el offset de la fuente Delta, y Silver ha
+  leído todo cuando su `reservoirVersion` es la versión de Bronze o la siguiente (Delta apunta a la versión siguiente
+  cuando ha leído entera la anterior).
+- **Cuándo preocuparse por la cuarentena.** El simulador inyecta a propósito alrededor de un 0,5 % de mensajes
+  malformados (`malformed_rate`), así que la cuarentena crece siempre a ese ritmo: unos 5 de cada 1 000 registros de
+  Bronze. Un salto sobre ese ritmo es un dispositivo que envía mal o un productor con otra versión del contrato. Para
+  encontrarlo, agrupa la cuarentena por `key` (el id del punto de carga; en un recibo de pago, el de la sesión),
+  `reason` y `detail` (DuckDB sobre `delta_scan`, como en [Inspeccionar el lakehouse](#inspeccionar-el-lakehouse)): un
+  solo `key` con muchas filas es un dispositivo; muchos con el mismo `UNSUPPORTED_SCHEMA_VERSION`, una versión nueva del
+  contrato.
+- **Un rechazado tardío no lo recupera nadie.** Un rechazado que llega más tarde que la marca de agua (por su
+  `kafka_timestamp`) se descarta como cualquier tardío, y el backfill de la PR 8 no lo trae de vuelta: cruza Bronze con
+  Silver por `event_id`, y un rechazado no lo tiene. Sigue en Bronze, pero ni en la cuarentena ni en `ev.dlq`.
+- **Reprocesar la DLQ.** Para volver a tratar los rechazados (tras arreglar un dispositivo o el contrato), lee
+  `silver_quarantine`, que tiene cada uno una sola vez con sus coordenadas, o consume `ev.dlq` deduplicando por
+  `x-dlq-source`: la DLQ es al menos una vez y un mismo registro puede llegar más de una vez.
 
 ### Idempotencia y reinicio del checkpoint
 
@@ -246,7 +268,8 @@ deduplicación vacío, añadiría otra vez lo que sus tablas ya tienen: hay que 
 las dos variables de abajo desde el shell o desde `.env`.
 
 **Reiniciar solo Silver** (por ejemplo, para reprocesar Bronze con reglas nuevas). Bronze conserva 30 días y Kafka
-bastante menos (de 2 a 30 días según el topic), así que no hay que tocar Bronze:
+menos o igual (2 días los latidos, 7 la telemetría y 30 las transacciones, como Bronze), así que no hay que tocar
+Bronze:
 
 1. Para el driver: `docker compose stop streaming` (un solo escritor: nada más escribe en las tablas).
 2. Vacía las siete tablas de Silver borrando su prefijo `silver/` del bucket. `ensure_table` las vuelve a crear al
@@ -270,6 +293,10 @@ bastante menos (de 2 a 30 días según el topic), así que no hay que tocar Bron
    `.`, `_` y `-`) y arranca: `COMPOSE_PROFILES=core,streaming docker compose up -d streaming`. Silver relee Bronze
    entera, 200 ficheros por lote, en `_checkpoints/silver-2`; el checkpoint de Bronze no cambia. El viejo
    `_checkpoints/silver` se puede borrar después: ya nadie lo usa.
+
+Al releer Bronze, Silver vuelve a publicar en `ev.dlq` cada rechazado que Bronze conserva (la cuarentena, vacía, los
+recibe una sola vez): la DLQ es al menos una vez, y un consumidor que ya los había leído los verá de nuevo, con el mismo
+`x-dlq-source`.
 
 Si no vacías las tablas, el nombre nuevo trae un `txnAppId` nuevo y Silver vuelve a añadir todo lo que Bronze tiene:
 cada evento quedaría dos veces.
@@ -314,7 +341,8 @@ decodificación y de un par de acciones sobre el lote en caché, y cada commit c
 El tiempo del lote apenas depende de cuántas filas trae. Medido en local (compose, el productor a 50 eventos por
 segundo con sus ráfagas): el primer lote, que se llevó 115 021 filas atrasadas de Bronze, tardó 25 s; los 17 lotes
 con datos siguientes, de 11 a 42 s (mediana 29 s) con entre 65 y 17 547 filas, y uno de 13 347 filas tardó 31 s y uno
-de 1 273, 32 s.
+de 1 273, 32 s. En una segunda medición, con los valores por defecto y la carga de entonces, los lotes de 1 071 a 1 866
+filas tardaron de 10 a 19 s: el rango depende de la carga del worker y del almacén, no es fijo.
 Silver sigue el ritmo porque cada lote recoge todo lo que Bronze escribió mientras tanto, a costa de una latencia de
 Bronze a Silver de medio minuto a un minuto, y le quita núcleos a Bronze: con las dos queries en los 2 núcleos del
 worker, los lotes de Bronze pasaron de unos 6 s a entre 8 y 16 s (de 3 a 22 s en los extremos). La decodificación no
@@ -385,7 +413,8 @@ Cada 10 s el driver escribe la hora en `/tmp/heartbeat`, pero solo si **cada** q
 últimos `3 × STREAMHOUSE_STREAMING_TRIGGER_SECONDS` (15 s por defecto). Un lote vacío también cuenta como progreso, así
 que un Kafka sin mensajes nuevos es sano: Spark emite un evento de inactividad cada
 `spark.sql.streaming.noDataProgressEventInterval` (10 s por defecto), y la sesión lo fija en `TRIGGER_SECONDS × 1000` ms
-para que siga el ritmo del trigger y la ventana de `3 ×` no dé por atascada una query ociosa con triggers de 1 a 3 s;
+para que siga el ritmo del disparador y la ventana de `3 ×` no dé por atascada una query ociosa con disparadores de 1 a
+3 s;
 una query atascada o caída deja el fichero sin tocar (y el log avisa con `heartbeat_withheld`). El healthcheck exige que
 el latido tenga menos de 60 s, cada 15 s, con tres fallos seguidos para dar el servicio por `unhealthy` y un
 `start_period` de 120 s (arranque de la JVM, registro en el master y primer latido). `/tmp` es un volumen que sobrevive
@@ -393,15 +422,16 @@ a los reinicios, así que el driver borra el latido anterior antes de arrancar: 
 `healthy` hasta el primer latido de la ejecución nueva. `make up` espera a que `streaming` esté `healthy`.
 
 La ventana crece con los lotes lentos: para cada query es la de arriba o tres veces lo que tardó su último lote con
-filas, lo que sea mayor, con un tope de 10 minutos para lo aprendido (un lote de puesta al día de 10 minutos no deja
-una query atascada media hora sin detectar). Un lote de Silver hace hasta siete commits Delta y en local tarda de 11 a 42 s
-([Rendimiento](#rendimiento)), más que tres disparadores: con una ventana fija de 15 s el latido se paraba con la query
-sana (medido: `heartbeat_withheld` cada 10 a 20 s mientras Silver escribía; con la ventana por query, ninguno en 6
-minutos con una ráfaga, salvo durante el primer lote). Un lote sin filas (el que Spark lanza solo para mover la marca de
-agua) no cambia esa duración: tarda medio segundo y no dice nada del siguiente lote con datos. Si contara, tras cada
-corte del productor la ventana volvería a 15 s justo antes de la ráfaga, y el lote de la ráfaga retendría el latido
-(se vio así con la primera versión). Hasta el primer lote con filas de cada ejecución la ventana es la de 15 s, así que el
-primer lote tras arrancar, que se lleva el atraso, retiene el latido mientras dura, dentro del `start_period`.
+filas, lo que sea mayor, con un tope de 10 minutos para lo aprendido (un lote de puesta al día de 10 minutos no deja una
+query atascada media hora sin detectar). Un lote de Silver hace hasta siete commits Delta y en local ha tardado de 10 a
+42 s según la carga ([Rendimiento](#rendimiento)), más que tres disparadores: con una ventana fija de 15 s el latido se
+paraba con la query sana (medido: `heartbeat_withheld` cada 10 a 20 s mientras Silver escribía; con la ventana por
+query, ninguno en 6 minutos con una ráfaga, salvo durante el primer lote). Un lote sin filas (el que Spark lanza solo
+para mover la marca de agua) no cambia esa duración: tarda medio segundo y no dice nada del siguiente lote con datos. Si
+contara, tras cada corte del productor la ventana volvería a 15 s justo antes de la ráfaga, y el lote de la ráfaga
+retendría el latido (se vio así con la primera versión). Hasta el primer lote con filas de cada ejecución la ventana es
+la de 15 s, así que el primer lote tras arrancar, que se lleva el atraso, retiene el latido mientras dura, dentro del
+`start_period`.
 
 ## Memoria
 
@@ -497,4 +527,6 @@ Comprobado en local con el productor en marcha: tras `docker compose restart str
 (y dos recreaciones más del servicio), Bronze siguió en su lote 269 y Silver repitió el 15 desde su checkpoint, con las
 mismas 2 408 filas; al final, en las ocho tablas `count(*)` coincidía con el recuento distinto (229 454 en Bronze,
 169 739 en `silver_meter_values`, 1 036 en la cuarentena, por coordenadas), y `ev.dlq` tenía los mismos 1 036
-registros que la cuarentena.
+registros que la cuarentena. Repetido con los valores por defecto, otro reinicio a mitad de lote: Silver repitió el
+lote interrumpido (2 520 filas) y al final `count(*)` volvió a coincidir con el recuento distinto en las ocho tablas
+(248 562 en Bronze, 177 836 en `silver_meter_values`, 1 087 en la cuarentena y los mismos 1 087 en `ev.dlq`).

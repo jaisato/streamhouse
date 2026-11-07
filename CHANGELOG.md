@@ -38,8 +38,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
       nombre del checkpoint de Bronze, se rechaza al arrancar. Compose pasa
       esta variable y `STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX` desde `.env`.
   - El latido del driver da a cada query una ventana de tres veces su último lote con filas cuando es más larga que
-    tres disparadores, con un tope de 10 minutos: un lote de Silver (hasta siete commits Delta) tarda en local de 11 a 42 s y, con la ventana fija
-    de 15 s, el latido se paraba con la query sana.
+    tres disparadores, con un tope de 10 minutos: un lote de Silver (hasta siete commits Delta) ha tardado en local
+    de 10 a 42 s según la carga y, con la ventana fija de 15 s, el latido se paraba con la query sana.
   - El productor pone a cada mensaje de Kafka la marca de tiempo de su `emit_at` en vez de la del broker, sin pasar
     nunca de la hora actual (Kafka 4 rechaza las que van más de 1 h por delante); en un backfill es tiempo virtual,
     como `event_time`, y lo que sea más antiguo que la retención del topic lo borra el broker.
@@ -63,11 +63,11 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   - Imagen de Spark `streamhouse-spark:local` (`docker/spark/Dockerfile`, `make docker-build-spark`): la imagen oficial
     de Spark 4.1.4 con Java 21, Python 3.12, el proyecto sin `pyspark` (sale de la distribución) y los jars de Kafka,
     S3A y Delta horneados sin duplicar los de la distribución; sin Ivy ni red para arrancar Spark, usuario `spark` (uid 185).
-  - Compose, perfil `streaming`: `spark-master`, `spark-worker` (2 núcleos y 2 GB para los ejecutores) y `streaming`
-    (el driver, de solo lectura con un volumen en `/tmp`), con límites de memoria de 768 MB, 3,5 GB y 2,5 GB; UIs en
-    `127.0.0.1:8080`, `:8081` y `:4040`. Objetivos nuevos: `make docker-build-spark`, `make streaming-logs` y
-    `make lakehouse-show`; `make hadolint` y el CI comprueban los dos Dockerfile, e `integration.yml` construye la
-    imagen de Spark y ejecuta dentro `driver --version` y `spark-submit --version`.
+  - Compose, perfil `streaming`: `spark-master`, `spark-worker` (ofrece 2 núcleos y 2 GB; su ejecutor toma 1 500 MB) y
+    `streaming` (el driver, de solo lectura con un volumen en `/tmp`), con límites de memoria de 768 MB, 3,5 GB y
+    2,5 GB; UIs en `127.0.0.1:8080`, `:8081` y `:4040`. Objetivos nuevos: `make docker-build-spark`,
+    `make streaming-logs` y `make lakehouse-show`; `make hadolint` y el CI comprueban los dos Dockerfile, e
+    `integration.yml` construye la imagen de Spark y ejecuta dentro `driver --version` y `spark-submit --version`.
   - **Variable nueva y obligatoria para el perfil `streaming`: `STREAMHOUSE_STREAMING_CONTROL_TOKEN`** (`make env` la
     genera en los `.env` nuevos; uno anterior tiene que añadirla a mano con `openssl rand -hex 24`, o `make up` con el
     perfil `streaming` se niega a arrancar). Variables opcionales nuevas, comentadas en `.env.example`:
