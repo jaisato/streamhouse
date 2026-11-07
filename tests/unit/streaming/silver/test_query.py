@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,6 +39,7 @@ from streamhouse.streaming.silver.query import (
     dlq_rows,
     publish_dlq_kafka,
     start_silver,
+    txn_app_id,
     write_silver_batch,
 )
 from tests.unit.contracts.factories import ALL_EVENTS, EVENT_TIME
@@ -59,12 +60,13 @@ class FakeContext:
     root: Path
     settings: StreamingSettings
     kafka: Any = field(default_factory=lambda: SimpleNamespace(bootstrap_servers="nowhere:9092"))
+    checkpoint_prefix: str = "_checkpoints"
 
     def uri(self, spec: TableSpec) -> str:
         return str(self.root / spec.name)
 
     def checkpoint(self, name: str) -> str:
-        return str(self.root / "_checkpoints" / name)
+        return str(self.root / self.checkpoint_prefix / name)
 
 
 class CapturedDlq:
@@ -293,6 +295,24 @@ def test_a_batch_without_rejected_records_never_touches_the_quarantine_or_the_dl
     }
 
 
+def test_a_new_checkpoint_location_writes_batch_ids_again(
+    spark: SparkSession, lake: FakeContext
+) -> None:
+    # Resetting the checkpoint (another prefix) restarts the batch ids at 0: Delta must not skip
+    # them as replays of the old query's batches.
+    records = [Record(REJECTED[ContractErrorReason.INVALID_JSON], "k", 0)]
+    batch = decode(spark, records)
+    dlq = CapturedDlq()
+    reset = replace(lake, checkpoint_prefix="_checkpoints-2")
+
+    write_silver_batch(batch, 0, as_context(lake), publish_dlq=dlq)
+    write_silver_batch(batch, 0, as_context(lake), publish_dlq=dlq)
+    write_silver_batch(batch, 0, as_context(reset), publish_dlq=dlq)
+
+    assert txn_app_id(as_context(lake)) != txn_app_id(as_context(reset))
+    assert counts(spark, lake)[SILVER_QUARANTINE.name] == 2
+
+
 def test_a_batch_of_rejected_records_only_writes_the_quarantine(
     spark: SparkSession, lake: FakeContext
 ) -> None:
@@ -432,6 +452,7 @@ def test_duplicates_collapse_and_events_older_than_the_watermark_drop_across_mic
     early = event(EventType.Heartbeat, event_time=newest - timedelta(hours=2))
     stale = event(EventType.Heartbeat, event_time=newest - timedelta(hours=2))
     malformed = REJECTED[ContractErrorReason.INVALID_JSON]
+    unknown = REJECTED[ContractErrorReason.UNKNOWN_EVENT_TYPE]
 
     def record(e: Event, offset: int) -> Record:
         return Record(encode_event(e), str(e.event_id), offset, kafka_timestamp=e.event_time)
@@ -444,6 +465,9 @@ def test_duplicates_collapse_and_events_older_than_the_watermark_drop_across_mic
             record(first[1], 3),  # the same record again, as a duplicate fault sends it
             record(fresh, 4),
             Record(malformed, "bad", 5, kafka_timestamp=newest),
+            # Rejected records have no event_id: their dedup key are the coordinates, so two
+            # of them in one batch are both kept.
+            Record(unknown, "worse", 9, kafka_timestamp=newest),
             record(early, 6),
         ],
     )
@@ -465,7 +489,7 @@ def test_duplicates_collapse_and_events_older_than_the_watermark_drop_across_mic
         query.stop()
 
     batches = [p for p in query.recentProgress if p["numInputRows"] > 0]
-    assert [p["numInputRows"] for p in batches] == [3, 4, 2]
+    assert [p["numInputRows"] for p in batches] == [3, 5, 2]
     dropped = [p["stateOperators"][0]["numRowsDroppedByWatermark"] for p in batches]
     assert dropped == [0, 0, 1]
     heartbeats = spark.read.format("delta").load(ctx.uri(SILVER_BY_TYPE[EventType.Heartbeat]))
@@ -473,8 +497,11 @@ def test_duplicates_collapse_and_events_older_than_the_watermark_drop_across_mic
     assert sorted(ids) == sorted([*(e.event_id for e in first), fresh.event_id, early.event_id])
     assert stale.event_id not in ids
     quarantine = spark.read.format("delta").load(ctx.uri(SILVER_QUARANTINE)).collect()
-    assert [(row.key, bytes(row.value)) for row in quarantine] == [("bad", malformed)]
-    assert [(row["key"], row["value"]) for row in dlq.rows] == [("bad", malformed)]
+    rejected = {("bad", malformed), ("worse", unknown)}
+    assert {(row.key, bytes(row.value)) for row in quarantine} == rejected
+    assert len(quarantine) == 2
+    assert {(row["key"], row["value"]) for row in dlq.rows} == rejected
+    assert len(dlq.rows) == 2
 
 
 def test_start_silver_runs_the_named_query_on_its_checkpoint(

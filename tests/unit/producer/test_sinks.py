@@ -1,13 +1,19 @@
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
 import pytest
 
 from streamhouse.producer.faults import FaultKind, OutgoingRecord
-from streamhouse.producer.sinks import EventSink, KafkaSink, MemorySink, kafka_producer_config
+from streamhouse.producer.sinks import (
+    EventSink,
+    KafkaSink,
+    MemorySink,
+    epoch_ms,
+    kafka_producer_config,
+)
 
 
 def _record(topic: str = "t") -> OutgoingRecord:
@@ -88,18 +94,41 @@ def test_kafka_sink_produces_with_headers_as_list_and_reports_success() -> None:
     assert reports == [(record, True)]
 
 
+NOW = datetime(2026, 11, 7, 12, 0, 0, 999_999, tzinfo=UTC)
+
+
 def test_kafka_sink_stamps_each_record_with_its_emit_at_in_milliseconds() -> None:
     # Silver's watermark mixes event_time and the Kafka timestamp: in a backfill both must be
     # virtual time, so the record carries emit_at instead of the broker's clock.
     producer = FakeProducer({})
-    sink = KafkaSink({}, lambda r, ok: None, producer_factory=lambda config: producer)
+    sink = KafkaSink(
+        {}, lambda r, ok: None, producer_factory=lambda config: producer, now=lambda: NOW
+    )
     record = replace(_record(), emit_at=datetime(2026, 11, 1, 10, 0, 1, 234_567, tzinfo=UTC))
 
     sink.send(record)
 
     (call,) = producer.produced
     assert call["timestamp"] == 1_793_527_201_234
-    assert call["timestamp"] == int(record.emit_at.timestamp() * 1000)
+
+
+def test_kafka_sink_never_stamps_a_record_in_the_future() -> None:
+    # A backfill that reaches the present: the broker rejects a CreateTime too far ahead.
+    producer = FakeProducer({})
+    sink = KafkaSink(
+        {}, lambda r, ok: None, producer_factory=lambda config: producer, now=lambda: NOW
+    )
+
+    sink.send(replace(_record(), emit_at=NOW + timedelta(hours=2)))
+
+    (call,) = producer.produced
+    assert call["timestamp"] == 1_794_052_800_999
+
+
+def test_epoch_ms_is_exact_integer_arithmetic() -> None:
+    assert epoch_ms(datetime(1970, 1, 1, tzinfo=UTC)) == 0
+    assert epoch_ms(datetime(2026, 11, 1, 10, 0, 1, 223_999, tzinfo=UTC)) == 1_793_527_201_223
+    assert epoch_ms(datetime(1969, 12, 31, 23, 59, 59, 999_500, tzinfo=UTC)) == -1
 
 
 def test_kafka_sink_reports_delivery_error_as_not_ok() -> None:

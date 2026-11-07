@@ -36,9 +36,6 @@ from streamhouse.streaming.silver.decode import decode_arrow_batches, decoded_sc
 from streamhouse.streaming.silver.tables import quarantine_rows, typed_payload
 
 QUERY_NAME = "silver"
-#: The ``txnAppId`` of every Silver write: with the batch id as ``txnVersion``, Delta skips a
-#: write it already committed, so a replayed micro-batch adds nothing.
-TXN_APP_ID = "silver"
 #: The header that tells a dead-letter consumer why the record was rejected.
 DLQ_REASON_HEADER = "x-dlq-reason"
 
@@ -48,6 +45,16 @@ DLQ_HEADERS = ArrayType(
 )
 
 DlqPublisher = Callable[[DataFrame, StreamingContext], None]
+
+
+def txn_app_id(ctx: StreamingContext) -> str:
+    """The ``txnAppId`` of every Silver write, tied to the query's checkpoint.
+
+    With the batch id as ``txnVersion``, Delta skips a write it already committed, so a replayed
+    micro-batch adds nothing. A new checkpoint location (another ``checkpoint_prefix``) restarts
+    the batch ids at 0 and also changes the id, so Delta does not skip its writes as old ones.
+    """
+    return f"{QUERY_NAME}@{ctx.checkpoint(QUERY_NAME)}"
 
 
 def bronze_source(spark: SparkSession, ctx: StreamingContext) -> DataFrame:
@@ -122,12 +129,13 @@ def write_silver_batch(
 ) -> None:
     """Write one decoded micro-batch: typed tables, quarantine, dead-letter topic, in that order.
 
-    The batch is persisted first: it feeds up to eight sinks, and ``processed_at`` and
-    ``quarantined_at`` (``current_timestamp()``) must be the same in all of them. Only the event
-    types present are written, and the quarantine only when something was rejected, so a batch
-    never adds an empty Delta commit. Every Delta append carries ``txnAppId``/``txnVersion``
-    (``silver``/``batch_id``), so a micro-batch replayed after a failure is skipped by the tables
-    that already committed it; the dead-letter publish is at least once (a replay sends again).
+    The batch is persisted first: it feeds up to eight sinks, and the cache keeps them from
+    decoding it again each time (``processed_at`` and ``quarantined_at`` are still fixed per write,
+    so each table has its own). Only the event types present are written, and the quarantine only
+    when something was rejected, so a batch never adds an empty Delta commit. Every Delta append
+    carries ``txnAppId``/``txnVersion`` (:func:`txn_app_id`/``batch_id``), so a micro-batch
+    replayed after a failure is skipped by the tables that already committed it; the dead-letter
+    publish is at least once (a replay sends again).
     """
     batch.persist()
     try:
@@ -149,7 +157,7 @@ def _append(rows: DataFrame, ctx: StreamingContext, spec: TableSpec, batch_id: i
     (
         rows.write.format("delta")
         .mode("append")
-        .option("txnAppId", TXN_APP_ID)
+        .option("txnAppId", txn_app_id(ctx))
         .option("txnVersion", batch_id)
         .save(ctx.uri(spec))
     )

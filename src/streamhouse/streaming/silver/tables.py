@@ -39,9 +39,8 @@ def typed_payload(df: DataFrame, event_type: EventType) -> DataFrame:
 
     Every row of ``df`` must be a valid event of ``event_type``: the caller filters on
     ``reason IS NULL`` and ``event_type`` first, because other rows would yield ``NULL`` payload
-    columns without an error. ``processed_at`` is ``current_timestamp()``, evaluated on each
-    execution of the plan: a batch written to several sinks should be persisted first, or each
-    sink stamps its own time.
+    columns without an error. ``processed_at`` is ``current_timestamp()``, fixed per query
+    execution: each write of the result stamps its own time, even from a persisted input.
     """
     # from_json nulls the whole struct if a BIGINT member arrives as a JSON string (the decoder
     # never lets that through); the members below are then all NULL.
@@ -70,8 +69,8 @@ def quarantine_rows(df: DataFrame) -> DataFrame:
     ``df`` holds decoded rows the decoder rejected: they keep their Kafka coordinates, the
     original ``key``, ``value`` and ``headers``, and carry the ``reason`` and ``detail``. They
     stay in Bronze's ``ingest_date`` partition, so the retention of both tables lines up.
-    ``quarantined_at`` is ``current_timestamp()``, evaluated on each execution of the plan, so
-    persist a batch that feeds several sinks.
+    ``quarantined_at`` is ``current_timestamp()``, fixed per query execution: each write of the
+    result stamps its own time.
     """
     columns = []
     for field in _quarantine_fields():

@@ -93,10 +93,11 @@ compose construye con el `Dockerfile` si no existe; `make docker-build` la recon
   repetirlo no cambia nada. Kafka no crea topics por su cuenta.
 - **`producer`**: espera a `topics-init` y a `objectstore-init` y ejecuta `streamhouse produce --rate ${PRODUCER_RATE:-50}
   --faults /app/config/faults.yaml --manifest s3://${STREAMHOUSE_S3_LAKEHOUSE_BUCKET:-lakehouse}/manifests`. Simula la
-  red de carga en tiempo real y publica en Kafka con un productor idempotente; la marca de tiempo de cada mensaje es su
-  `emit_at` (en un backfill, tiempo virtual como `event_time`; el broker borra por retención lo que sea más antiguo que
-  la del topic). La flota arranca en su estado estacionario (`warm_start`): la tasa está en torno a la nominal (±5 %)
-  desde los primeros minutos, sin la rampa de una hora de una flota vacía. `PRODUCER_RATE` (eventos por segundo, 50 por defecto) se puede fijar en `.env` (está
+  red de carga en tiempo real y publica en Kafka con un productor idempotente; la marca de tiempo de cada mensaje
+  es su `emit_at`, nunca posterior a la hora actual (en un backfill, tiempo virtual como `event_time`; el broker
+  borra por retención lo que sea más antiguo que la del topic). La flota arranca en su estado estacionario
+  (`warm_start`): la tasa está en torno a la nominal (±5 %) desde los primeros minutos, sin la rampa de una hora de
+  una flota vacía. `PRODUCER_RATE` (eventos por segundo, 50 por defecto) se puede fijar en `.env` (está
   comentada en `.env.example`) o en la orden: `PRODUCER_RATE=200 COMPOSE_PROFILES=core,streaming make up`. El máximo
   es de unos 2 500 ev/s con la configuración por defecto: la región más poblada no puede tener más de 9 999 puntos de
   carga, y `produce` rechaza una tasa mayor antes de arrancar.

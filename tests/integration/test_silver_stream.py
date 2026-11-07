@@ -19,7 +19,6 @@ import time
 import uuid
 from collections import defaultdict
 from collections.abc import Iterator
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +41,7 @@ from streamhouse.lakehouse.specs import (
 from streamhouse.lakehouse.tables import assert_compatible, ensure_table
 from streamhouse.ops.topics import ensure_topics
 from streamhouse.producer.faults import FaultKind
+from streamhouse.producer.sinks import epoch_ms
 from streamhouse.streaming.bronze import start_bronze
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.silver.query import DLQ_REASON_HEADER, start_silver
@@ -67,11 +67,6 @@ def silver_kafka() -> Iterator[ApacheKafkaContainer]:
     must hold only what this test rejects."""
     with ApacheKafkaContainer() as container:
         yield container
-
-
-def _ms(instant: datetime) -> int:
-    """Milliseconds since the epoch, as the producer computes the Kafka timestamp."""
-    return int(instant.timestamp() * 1000)
 
 
 def _consume_dlq(bootstrap: str, expected: int) -> list[Message]:
@@ -154,7 +149,7 @@ def test_silver_matches_the_manifest_and_the_dlq_matches_the_quarantine(
     emitted: defaultdict[str, list[int]] = defaultdict(list)
     for row in delivered:
         if row["fault"] != FaultKind.MALFORMED.value:
-            emitted[str(row["event_id"])].append(_ms(row["emitted_at"]))
+            emitted[str(row["event_id"])].append(epoch_ms(row["emitted_at"]))
     assert any(len(copies) == 2 for copies in emitted.values()), "the backfill had no duplicate"
 
     for event_type, spec in SILVER_BY_TYPE.items():
@@ -173,7 +168,7 @@ def test_silver_matches_the_manifest_and_the_dlq_matches_the_quarantine(
         # The Kafka timestamp is the emission time (a duplicate's copy is a few seconds later,
         # and either copy may be the one kept).
         for row in rows:
-            assert _ms(row["kafka_timestamp"]) in emitted[row["event_id"]], row["event_id"]
+            assert epoch_ms(row["kafka_timestamp"]) in emitted[row["event_id"]], row["event_id"]
 
     malformed = sum(row["fault"] == FaultKind.MALFORMED.value for row in delivered)
     quarantine = spark_s3.read.format("delta").load(ctx.uri(SILVER_QUARANTINE))
