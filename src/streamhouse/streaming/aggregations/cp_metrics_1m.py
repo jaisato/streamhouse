@@ -27,8 +27,13 @@ Watermarks of the streaming job, all on times that ingestion bounds:
 * ``settings.watermark`` (1 hour): Silver's deduplication of events;
 * ``settings.window_watermark`` (10 minutes): this query. A reading up to that late still joins
   its minute (the query adds the minute of the ``prev`` copies, see :func:`assigned_watermark`, so
-  the tolerance is the setting); a later one is left out of the buckets, but its energy is not lost
-  while every minute keeps a reading, since the next bucket counts from the latest reading seen.
+  the tolerance is the setting). A reading later than ``W + 1 minute`` (``W`` the setting) is left
+  out of both its buckets and loses no energy: the next bucket still subtracts the latest reading
+  seen. A reading late within ``[W, W + 1 minute)`` that is the last of its minute is the one
+  exception: its ``cur`` copy no longer enters its closed minute, but its ``prev`` copy, assigned a
+  minute later, still enters the next one, which then counts from it, so one sample interval of
+  energy is lost. This is inherent to the double assignment (the two copies of a reading are 60 s
+  apart, so their lateness thresholds are too); Gold recomputes the exact energy from Silver.
   A minute is written once, when the watermark passes its end: about ``window_watermark`` after it;
 * ``settings.aggregation_watermark`` (1 minute): ``site_power_15m``, which reads these rows in time
   order.

@@ -435,7 +435,7 @@ def test_the_spark_build_args_are_the_ones_of_versions_env() -> None:
 
 
 @pytest.mark.parametrize(
-    ("name", "limit"), [("spark-master", "768M"), ("spark-worker", "3.5G"), ("streaming", "2.5G")]
+    ("name", "limit"), [("spark-master", "768M"), ("spark-worker", "3.5G"), ("streaming", "3G")]
 )
 def test_the_spark_services_have_a_memory_limit(name: str, limit: str) -> None:
     service = _load("compose.yaml")["services"][name]
