@@ -231,10 +231,13 @@ services:
       retries: 12
       start_period: 15s
 
-  # Driver único de streaming (ADR-0005): Bronze y Silver en una JVM, contra el clúster. Al
-  # pararse (SIGTERM) detiene cada query: el micro-lote en curso se interrumpe y, al volver a
-  # arrancar, se repite desde el checkpoint sin duplicar filas (el sink de Delta de Bronze y los
-  # txnAppId/txnVersion de Silver reconocen el lote; la DLQ es al menos una vez).
+  # Driver único de streaming (ADR-0005): las cinco queries en una JVM, contra el clúster: Bronze,
+  # Silver, las métricas de 1 minuto, la potencia de 15 minutos por sitio y las sesiones (ADR-0007),
+  # más el plano de control en el 8090. Las tres últimas necesitan la referencia que exporta el
+  # productor al arrancar. Al pararse (SIGTERM) detiene cada query: el micro-lote en curso se
+  # interrumpe y, al volver a arrancar, se repite desde el checkpoint sin duplicar filas (el sink de
+  # Delta de Bronze y de los agregados, los txnAppId/txnVersion de Silver y de las sesiones reconocen
+  # el lote; la DLQ es al menos una vez).
   # stop_grace_period le deja 60 s (medido: 5 s). Sale con 1 si una query falla y compose lo reinicia.
   # De solo lectura, salvo /tmp: un volumen con nombre en disco, no tmpfs, porque ahí van el latido,
   # los directorios locales del driver (SPARK_LOCAL_DIRS) y, solo con un master local[*], el estado
@@ -242,7 +245,8 @@ services:
   streaming:
     <<: [*restart, *spark-image]
     profiles: [streaming]
-    command: ["driver", "streaming", "run", "--queries", "bronze,silver"]
+    command:
+      ["driver", "streaming", "run", "--queries", "bronze,silver,cp_metrics_1m,site_power_15m,charging_sessions"]
     environment:
       STREAMHOUSE_STREAMING_MASTER: spark://spark-master:7077
       STREAMHOUSE_STREAMING_DRIVER_HOST: streaming

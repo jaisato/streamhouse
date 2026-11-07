@@ -19,6 +19,7 @@ import yaml
 from streamhouse.cli import app
 from streamhouse.config import S3Settings, StreamingSettings
 from streamhouse.streaming import versions
+from streamhouse.streaming.driver import QUERIES
 from tests.integration import containers
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -479,11 +480,17 @@ def test_the_worker_offers_two_cores_and_two_gigabytes_once_the_master_is_health
     assert service["volumes"] == ["spark-work:/opt/spark/work"]
 
 
-def test_the_streaming_driver_runs_bronze_and_silver_against_the_cluster() -> None:
+def test_the_streaming_driver_runs_the_five_queries_against_the_cluster() -> None:
     service = _load("compose.yaml")["services"]["streaming"]
     environment = service["environment"]
 
-    assert service["command"] == ["driver", "streaming", "run", "--queries", "bronze,silver"]
+    assert service["command"] == [
+        "driver",
+        "streaming",
+        "run",
+        "--queries",
+        "bronze,silver,cp_metrics_1m,site_power_15m,charging_sessions",
+    ]
     assert environment["STREAMHOUSE_STREAMING_MASTER"] == "spark://spark-master:7077"
     # The executors reach the driver by its service name.
     assert environment["STREAMHOUSE_STREAMING_DRIVER_HOST"] == "streaming"
@@ -519,6 +526,9 @@ def test_the_streaming_command_uses_options_the_cli_has() -> None:
     assert command[:3] == ["driver", "streaming", "run"]
     assert [token for token in command if token.startswith("--")] == ["--queries"]
     assert "--queries" in cli_options
+    # Every requested query is one the driver knows, so the service does not exit at start-up.
+    requested = command[command.index("--queries") + 1].split(",")
+    assert set(requested) <= set(QUERIES)
 
 
 def test_the_streaming_driver_starts_after_the_topics_the_buckets_and_the_cluster() -> None:
