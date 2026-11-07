@@ -22,11 +22,13 @@ from pyspark.sql import DataFrame, SparkSession
 from structlog.testing import capture_logs
 
 from streamhouse.config import KafkaSettings, S3Settings, StreamingSettings
+from streamhouse.lakehouse.specs import SILVER_QUARANTINE, SILVER_TABLES
 from streamhouse.lakehouse.tables import BRONZE_EVENTS, ProtocolError
 from streamhouse.streaming import driver
 from streamhouse.streaming.bronze import start_bronze
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.driver import ProgressListener, QueryStarter, StartupError, run_streaming
+from streamhouse.streaming.silver.query import start_silver
 from streamhouse.streaming.versions import SPARK_PACKAGES
 
 T0 = datetime(2026, 11, 6, 10, 0, tzinfo=UTC)
@@ -136,16 +138,19 @@ def run_with(
 
 
 def test_the_known_queries_and_their_tables() -> None:
-    assert dict(driver.QUERIES) == {"bronze": start_bronze}
-    assert dict(driver.TABLES_BY_QUERY) == {"bronze": (BRONZE_EVENTS,)}
+    assert dict(driver.QUERIES) == {"bronze": start_bronze, "silver": start_silver}
+    assert dict(driver.TABLES_BY_QUERY) == {
+        "bronze": (BRONZE_EVENTS,),
+        "silver": (BRONZE_EVENTS, *SILVER_TABLES, SILVER_QUARANTINE),
+    }
     with pytest.raises(TypeError):
-        cast(Any, driver.QUERIES)["silver"] = start_bronze
+        cast(Any, driver.QUERIES)["gold"] = start_bronze
 
 
 def test_an_unknown_query_name_fails_before_any_spark_work(ctx: StreamingContext) -> None:
     factory = MagicMock()
 
-    with pytest.raises(ValueError, match=r"unknown query nope.*known queries: bronze"):
+    with pytest.raises(ValueError, match=r"unknown query nope.*known queries: bronze, silver"):
         run_streaming(ctx, ["bronze", "nope"], threading.Event(), session_factory=factory)
 
     factory.assert_not_called()

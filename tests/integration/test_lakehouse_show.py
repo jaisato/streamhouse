@@ -23,7 +23,7 @@ from typer.testing import CliRunner
 from streamhouse.cli import app
 from streamhouse.config import S3Settings, StreamingSettings
 from streamhouse.lakehouse import duck
-from streamhouse.lakehouse.specs import BRONZE_EVENTS, table_uri
+from streamhouse.lakehouse.specs import BRONZE_EVENTS, KNOWN_TABLES, table_uri
 from streamhouse.lakehouse.tables import ensure_table
 from tests.integration.containers import SeaweedFSContainer
 
@@ -121,6 +121,18 @@ def test_the_log_is_read_over_s3_before_and_after_a_checkpoint_and_shown_by_the_
     result = bounded(lambda: CliRunner().invoke(app, ["lakehouse", "show", "--json"]))
 
     assert result.exit_code == 0, result.output
+    # Only Bronze exists in this bucket; the Silver tables are listed as not created yet.
+    absent = [
+        {
+            "name": spec.name,
+            "uri": table_uri(settings, spec),
+            "rows": None,
+            "protocol": None,
+            "version": None,
+        }
+        for spec in KNOWN_TABLES
+        if spec is not BRONZE_EVENTS
+    ]
     assert json.loads(result.stdout) == {
         "tables": [
             {
@@ -129,6 +141,7 @@ def test_the_log_is_read_over_s3_before_and_after_a_checkpoint_and_shown_by_the_
                 "rows": 14,
                 "protocol": {"min_reader": 1, "min_writer": 2, "features": []},
                 "version": 14,
-            }
+            },
+            *absent,
         ]
     }

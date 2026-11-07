@@ -165,6 +165,8 @@ class StreamingSettings(BaseSettings):
     trigger_seconds: int = Field(default=5, gt=0)
     jars_baked: bool = False
     max_offsets_per_trigger: int = Field(default=50_000, gt=0)
+    # Bronze files the Silver query reads per micro-batch (``maxFilesPerTrigger`` of its source).
+    silver_max_files_per_trigger: int = Field(default=200, gt=0)
     watermark: str = "1 hour"
     bronze_retention_days: int = Field(default=30, gt=0)
     quarantine_retention_days: int = Field(default=90, gt=0)

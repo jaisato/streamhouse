@@ -18,6 +18,16 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     `pandas>=2.2,<3` (PySpark lo exige para `mapInArrow`). Memoria: ejecutores de 1 500 MB más 512 MB para los
     trabajadores Python (`STREAMHOUSE_STREAMING_EXECUTOR_PYSPARK_MEMORY`); límites de compose de 3,5 GB para
     `spark-worker` y 2,5 GB para `streaming`.
+  - Query Silver (`streamhouse streaming run --queries bronze,silver`, `streamhouse.streaming.silver.query`): lee
+    Bronze como fuente Delta (`ignoreDeletes`, como mucho `STREAMHOUSE_STREAMING_SILVER_MAX_FILES_PER_TRIGGER`
+    ficheros por lote, 200 por defecto), valida cada registro con el contrato, quita duplicados por `event_id` con
+    `dropDuplicatesWithinWatermark` sobre `event_time` (`STREAMHOUSE_STREAMING_WATERMARK`, 1 hora) y escribe cada
+    lote en las seis tablas tipadas y en `silver_quarantine`, de forma idempotente (`txnAppId`/`txnVersion`); los
+    rechazados van también a `ev.dlq` con su clave, su valor, sus cabeceras y `x-dlq-reason` (al menos una vez). Lo
+    que llega más tarde que la marca de agua no entra en Silver: lo recupera el backfill horario de la PR 8.
+  - El productor pone a cada mensaje de Kafka la marca de tiempo de su `emit_at` en vez de la del broker; en un
+    backfill es tiempo virtual, como `event_time`, y un backfill más antiguo que la retención del topic lo borra el
+    broker.
   - Extra `streaming` (`pyspark==4.1.4`, `delta-spark==4.4.1`, `duckdb>=1.5.6,<2`) y versiones de la pila en un solo
     sitio (`streamhouse.streaming.versions`, repetidas en `docker/versions.env`, ahora también con `SPARK_PACKAGES`, y
     comprobadas por un test). `build_spark_session` configura Delta, S3A contra el almacén (las claves se fijan en

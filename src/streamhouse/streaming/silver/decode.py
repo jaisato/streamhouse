@@ -9,7 +9,7 @@ it lives in Python.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import Any, cast
 
 import pyarrow as pa
@@ -52,7 +52,7 @@ def decoded_schema() -> StructType:
     return StructType([*bronze.fields, *decoded.fields])
 
 
-def decode_arrow_batches(batches: Iterator[pa.RecordBatch]) -> Iterator[pa.RecordBatch]:
+def decode_arrow_batches(batches: Iterable[pa.RecordBatch]) -> Iterator[pa.RecordBatch]:
     """Decode the ``value`` of every Bronze row; never raises, whatever the bytes are.
 
     Valid rows get the typed envelope and ``payload_json``, the payload exactly as it appears on

@@ -387,6 +387,7 @@ def test_streaming_settings_defaults_and_prefix(monkeypatch: pytest.MonkeyPatch)
     assert settings.trigger_seconds == 5
     assert settings.jars_baked is False
     assert settings.max_offsets_per_trigger == 50_000
+    assert settings.silver_max_files_per_trigger == 200
     assert settings.watermark == "1 hour"
     assert settings.bronze_retention_days == 30
     assert settings.quarantine_retention_days == 90
@@ -454,6 +455,7 @@ def test_an_empty_driver_host_means_none(monkeypatch: pytest.MonkeyPatch) -> Non
 POSITIVE_STREAMING_FIELDS = [
     "trigger_seconds",
     "max_offsets_per_trigger",
+    "silver_max_files_per_trigger",
     "shuffle_partitions",
     "executor_cores",
     "cores_max",

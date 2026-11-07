@@ -14,7 +14,10 @@ from streamhouse.producer.sinks import DeliveryCallback, EventSink, KafkaSink, k
 #: Events per second of the virtual clock: a window of ``w`` seconds yields about ``20 * w``.
 TARGET_EPS = 20
 PEPPER = "-".join(["pepper", "de", "prueba", "solo", "para", "tests"]).encode()
-BACKFILL_START = datetime(2026, 11, 1, 10, 0, tzinfo=UTC)
+#: Two hours ago, on the hour. The Kafka timestamp of each record is its emission time, so a fixed
+#: date would fall out of the topic retention (two days for heartbeats) and the broker would
+#: delete the records while a test reads them.
+BACKFILL_START = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(hours=2)
 
 
 def produce_backfill(

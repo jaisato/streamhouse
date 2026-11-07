@@ -74,6 +74,10 @@ class KafkaSink:
     def send(self, record: OutgoingRecord) -> None:
         """Produce ``record`` and serve pending delivery callbacks.
 
+        The Kafka timestamp of the message is ``record.emit_at`` in milliseconds, not the broker's
+        clock: in a backfill it stays in the same (virtual) time as ``event_time``, which Silver's
+        watermark relies on; in real time ``emit_at`` is now anyway.
+
         When the local queue is full the producer is polled for up to one second and the call is
         retried, at most 30 times (about 30 s); then the ``BufferError`` propagates. It never spins
         without polling. If ``should_stop`` returns true while the queue is full, the record is
@@ -92,6 +96,7 @@ class KafkaSink:
                     key=record.key,
                     value=record.value,
                     headers=list(record.headers),
+                    timestamp=int(record.emit_at.timestamp() * 1000),
                     on_delivery=delivered,
                 )
                 break

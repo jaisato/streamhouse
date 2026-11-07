@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -85,6 +86,20 @@ def test_kafka_sink_produces_with_headers_as_list_and_reports_success() -> None:
     assert isinstance(call["headers"], list)
     assert producer.polls == [0]
     assert reports == [(record, True)]
+
+
+def test_kafka_sink_stamps_each_record_with_its_emit_at_in_milliseconds() -> None:
+    # Silver's watermark mixes event_time and the Kafka timestamp: in a backfill both must be
+    # virtual time, so the record carries emit_at instead of the broker's clock.
+    producer = FakeProducer({})
+    sink = KafkaSink({}, lambda r, ok: None, producer_factory=lambda config: producer)
+    record = replace(_record(), emit_at=datetime(2026, 11, 1, 10, 0, 1, 234_567, tzinfo=UTC))
+
+    sink.send(record)
+
+    (call,) = producer.produced
+    assert call["timestamp"] == 1_793_527_201_234
+    assert call["timestamp"] == int(record.emit_at.timestamp() * 1000)
 
 
 def test_kafka_sink_reports_delivery_error_as_not_ok() -> None:

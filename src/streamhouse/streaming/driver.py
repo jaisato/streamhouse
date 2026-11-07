@@ -34,6 +34,7 @@ from pyspark.sql.streaming.listener import (
 from pyspark.sql.streaming.query import StreamingQuery
 
 from streamhouse.clock import Clock, SystemClock
+from streamhouse.lakehouse.specs import SILVER_QUARANTINE, SILVER_TABLES
 from streamhouse.lakehouse.tables import (
     BRONZE_EVENTS,
     ProtocolError,
@@ -45,16 +46,23 @@ from streamhouse.logging import get_logger
 from streamhouse.streaming.bronze import start_bronze
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.session import build_spark_session
+from streamhouse.streaming.silver.query import start_silver
 from streamhouse.streaming.versions import SPARK_PACKAGES
 
 QueryStarter = Callable[[SparkSession, StreamingContext], StreamingQuery]
 SessionFactory = Callable[..., SparkSession]
 
 #: The queries the driver can run, by the name given to ``--queries``.
-QUERIES: Mapping[str, QueryStarter] = MappingProxyType({"bronze": start_bronze})
-#: The Delta tables each query writes: created (if absent) and checked before any query starts.
+QUERIES: Mapping[str, QueryStarter] = MappingProxyType(
+    {"bronze": start_bronze, "silver": start_silver}
+)
+#: The Delta tables each query reads or writes: created (if absent) and checked before any query
+#: starts. Silver reads Bronze, so it can start before Bronze has written anything.
 TABLES_BY_QUERY: Mapping[str, tuple[TableSpec, ...]] = MappingProxyType(
-    {"bronze": (BRONZE_EVENTS,)}
+    {
+        "bronze": (BRONZE_EVENTS,),
+        "silver": (BRONZE_EVENTS, *SILVER_TABLES, SILVER_QUARANTINE),
+    }
 )
 
 APP_NAME = "streamhouse-streaming"
