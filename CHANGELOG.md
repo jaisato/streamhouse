@@ -8,25 +8,32 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
-- Fase 2 (streaming), de Kafka a Bronze ([ADR-0005](docs/adr/0005-un-solo-escritor-delta-y-driver-unico.md),
-  [docs/streaming.md](docs/streaming.md)):
-  - Decodificación con el contrato dentro de los ejecutores (`streamhouse.streaming.silver.decode`):
-    `decode_arrow_batches` valida el `value` de cada registro de Bronze con `decode_event` (nuevo
-    `decode_event_result`, sin excepción) y añade a las columnas de entrada el sobre tipado, el `payload_json`
-    canónico y, en los rechazados, `reason` y `detail`; se usa con `DataFrame.mapInArrow` y `decoded_schema()`.
-    `make bench` mide su rendimiento (`pytest-benchmark`). El extra `streaming` añade `pyarrow>=26,<27` y
-    `pandas>=2.2,<3` (PySpark lo exige para `mapInArrow`). Memoria: ejecutores de 1 500 MB más 512 MB para los
-    trabajadores Python (`STREAMHOUSE_STREAMING_EXECUTOR_PYSPARK_MEMORY`); límites de compose de 3,5 GB para
-    `spark-worker` y 2,5 GB para `streaming`.
-  - Query Silver (`streamhouse streaming run --queries bronze,silver`, `streamhouse.streaming.silver.query`): lee
-    Bronze como fuente Delta (`ignoreDeletes`, como mucho `STREAMHOUSE_STREAMING_SILVER_MAX_FILES_PER_TRIGGER`
-    ficheros por lote, 200 por defecto), valida cada registro con el contrato, quita duplicados con
-    `dropDuplicatesWithinWatermark` por `event_id` (en un rechazado, por sus coordenadas de Kafka) y con la marca de
-    agua sobre `event_time` (en un rechazado, sobre `kafka_timestamp`; `STREAMHOUSE_STREAMING_WATERMARK`, 1 hora), y
-    escribe cada lote en las seis tablas tipadas y en `silver_quarantine`, de forma idempotente (`txnAppId` ligado al
-    checkpoint y `txnVersion`); los
-    rechazados van también a `ev.dlq` con su clave, su valor, sus cabeceras y `x-dlq-reason` (al menos una vez). Lo
-    que llega más tarde que la marca de agua no entra en Silver: lo recupera el backfill horario de la PR 8.
+- Fase 2 (streaming), de Kafka a Bronze y Silver ([ADR-0005](docs/adr/0005-un-solo-escritor-delta-y-driver-unico.md),
+  [ADR-0006](docs/adr/0006-silver-valida-con-el-decodificador-del-contrato.md), [docs/streaming.md](docs/streaming.md)):
+  - Capa Silver (`streamhouse.streaming.silver`), en compose con `streamhouse streaming run --queries bronze,silver`:
+    - Lee Bronze como fuente Delta (`ignoreDeletes`, como mucho `STREAMHOUSE_STREAMING_SILVER_MAX_FILES_PER_TRIGGER`
+      ficheros por lote, 200 por defecto) y valida cada registro con el contrato dentro de los ejecutores:
+      `decode_arrow_batches` (con `DataFrame.mapInArrow` y `decoded_schema()`) pasa cada `value` por el nuevo
+      `decode_event_result` (como `decode_event`, sin excepción) y añade el sobre tipado, el `payload_json` canónico y,
+      en los rechazados, `reason` y `detail`. Unos 60 000 mensajes por segundo y núcleo (`make bench`,
+      `pytest-benchmark`).
+    - Quita duplicados con `dropDuplicatesWithinWatermark` por `event_id` (en un rechazado, por sus coordenadas de
+      Kafka) con la marca de agua sobre `event_time` (en un rechazado, sobre `kafka_timestamp`;
+      `STREAMHOUSE_STREAMING_WATERMARK`, 1 hora). Lo que llega más tarde que la marca de agua no entra en Silver:
+      sigue en Bronze y lo recupera el backfill horario de la PR 8.
+    - Escribe cada lote en seis tablas tipadas (`silver_meter_values`, `silver_status_notifications`,
+      `silver_heartbeats`, `silver_session_started`, `silver_session_ended` y `silver_payment_receipts`, particionadas
+      por `event_date`, con `DECIMAL` y `TIMESTAMP` y conversiones `try_*`; `payload_ddl` sale del JSON Schema) y en
+      `silver_quarantine` (particionada por `ingest_date`), de forma idempotente (`txnAppId` ligado al checkpoint y
+      `txnVersion`). Los rechazados van también a `ev.dlq` con su clave, su valor, sus cabeceras y `x-dlq-reason`, al
+      menos una vez. `streamhouse lakehouse show` lista las ocho tablas.
+    - El extra `streaming` añade `pyarrow>=26,<27` y `pandas>=2.2,<3` (PySpark lo exige para `mapInArrow`), también en
+      la imagen de Spark. Memoria: ejecutores de 1 500 MB más memoria para los trabajadores Python
+      (`STREAMHOUSE_STREAMING_EXECUTOR_PYSPARK_MEMORY`, 512 MB por defecto); límites de compose de 3,5 GB para
+      `spark-worker` y 2,5 GB para `streaming`.
+  - El latido del driver da a cada query una ventana de tres veces su último lote con filas cuando es más larga que
+    tres disparadores: un lote de Silver (hasta siete commits Delta) tarda en local de 11 a 42 s y, con la ventana fija
+    de 15 s, el latido se paraba con la query sana.
   - El productor pone a cada mensaje de Kafka la marca de tiempo de su `emit_at` en vez de la del broker, sin pasar
     nunca de la hora actual (Kafka 4 rechaza las que van más de 1 h por delante); en un backfill es tiempo virtual,
     como `event_time`, y lo que sea más antiguo que la retención del topic lo borra el broker.
@@ -42,7 +49,7 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     `(ingest_date, topic)`: un fichero por topic y lote en vez de uno por partición de Kafka. Sin compactación
     automática (reescribía la partición del día tras casi cada lote): compacta el `OPTIMIZE` programado del plano de
     control de la PR 8, cada hora; hasta entonces, en local, unos 5 ficheros por lote (`make down-volumes` los borra).
-  - Driver único: `streamhouse streaming run --queries bronze` ejecuta todas las queries en una sesión, cada una en su
+  - Driver único: `streamhouse streaming run --queries <lista>` ejecuta todas las queries en una sesión, cada una en su
     pool, con checkpoint en `s3a://lakehouse/_checkpoints/<query>`, latido en `/tmp/heartbeat` mientras todas
     progresan y parada limpia con SIGTERM (código 0; 1 si una query falla), también durante los reintentos del
     arranque. `streamhouse lakehouse show [--json]`
@@ -51,7 +58,7 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     de Spark 4.1.4 con Java 21, Python 3.12, el proyecto sin `pyspark` (sale de la distribución) y los jars de Kafka,
     S3A y Delta horneados sin duplicar los de la distribución; sin Ivy ni red para arrancar Spark, usuario `spark` (uid 185).
   - Compose, perfil `streaming`: `spark-master`, `spark-worker` (2 núcleos y 2 GB para los ejecutores) y `streaming`
-    (el driver, de solo lectura con un volumen en `/tmp`), con límites de memoria de 768 MB, 3 GB y 2 GB; UIs en
+    (el driver, de solo lectura con un volumen en `/tmp`), con límites de memoria de 768 MB, 3,5 GB y 2,5 GB; UIs en
     `127.0.0.1:8080`, `:8081` y `:4040`. Objetivos nuevos: `make docker-build-spark`, `make streaming-logs` y
     `make lakehouse-show`; `make hadolint` y el CI comprueban los dos Dockerfile, e `integration.yml` construye la
     imagen de Spark y ejecuta dentro `driver --version` y `spark-submit --version`.
@@ -59,9 +66,9 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     genera en los `.env` nuevos; uno anterior tiene que añadirla a mano con `openssl rand -hex 24`, o `make up` con el
     perfil `streaming` se niega a arrancar). Variables opcionales nuevas, comentadas en `.env.example`:
     `STREAMHOUSE_STREAMING_*` (`MASTER`, `BUCKET`, `CHECKPOINT_PREFIX`, `TRIGGER_SECONDS`, `MAX_OFFSETS_PER_TRIGGER`,
-    `WATERMARK`, `BRONZE_RETENTION_DAYS`, `QUARANTINE_RETENTION_DAYS`, `CONTROL_PORT`, `DRIVER_MEMORY`,
-    `SHUFFLE_PARTITIONS`, `UI`, `HEARTBEAT_PATH`, `DRIVER_HOST`, `EXECUTOR_MEMORY`, `EXECUTOR_CORES`, `CORES_MAX` y
-    `FAIL_ON_DATA_LOSS`, la salida del operador cuando la retención de Kafka borró offsets sin leer). Los contadores y
+    `SILVER_MAX_FILES_PER_TRIGGER`, `WATERMARK`, `BRONZE_RETENTION_DAYS`, `QUARANTINE_RETENTION_DAYS`,
+    `CONTROL_PORT`, `DRIVER_MEMORY`, `SHUFFLE_PARTITIONS`, `UI`, `HEARTBEAT_PATH`, `DRIVER_HOST`, `EXECUTOR_MEMORY`,
+    `EXECUTOR_PYSPARK_MEMORY`, `EXECUTOR_CORES`, `CORES_MAX` y `FAIL_ON_DATA_LOSS`, la salida del operador cuando la retención de Kafka borró offsets sin leer). Los contadores y
     duraciones tienen que ser positivos y `CONTROL_PORT`, un puerto TCP.
   - Los tests de Spark necesitan Java 17 o 21 y descargan los jars la primera vez (`~/.ivy2`); el CI usa Java 21 y
     guarda esa caché.

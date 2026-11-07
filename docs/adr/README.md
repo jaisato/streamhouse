@@ -10,6 +10,7 @@ decisión cambia, se escribe uno nuevo que lo sustituye y el antiguo pasa a «su
 | [0003](0003-seaweedfs-como-almacen-s3.md) | SeaweedFS como almacén S3 | Aceptado |
 | [0004](0004-defectos-por-defecto-del-simulador.md) | Defectos por defecto del simulador | Aceptado |
 | [0005](0005-un-solo-escritor-delta-y-driver-unico.md) | Un solo escritor Delta y un driver único de streaming | Aceptado |
+| [0006](0006-silver-valida-con-el-decodificador-del-contrato.md) | Silver valida con el decodificador del contrato | Aceptado |
 
 ## Plantilla
 

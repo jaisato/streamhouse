@@ -189,17 +189,32 @@ hace en cada PR; la imagen solo se construye en `integration.yml`, al fusionar e
 ## Streaming (perfil `streaming`)
 
 El perfil `streaming` levanta también Spark: un clúster standalone de una máquina (`spark-master` y `spark-worker`, con
-2 núcleos y 2 GB para los ejecutores) y el driver `streaming`, que ejecuta `streamhouse streaming run --queries bronze`
-y escribe los registros de Kafka en la tabla Delta `bronze_events` del bucket `lakehouse`. La arquitectura, la tabla, el
-latido y cómo inspeccionarla están en [streaming.md](streaming.md); las decisiones, en el
-[ADR-0005](adr/0005-un-solo-escritor-delta-y-driver-unico.md).
+2 núcleos y 2 GB para los ejecutores) y el driver `streaming`, que ejecuta
+`streamhouse streaming run --queries bronze,silver`: escribe los registros de Kafka en la tabla Delta `bronze_events`
+del bucket `lakehouse` y, desde ella, los eventos validados en las seis tablas de Silver, y los rechazados en
+`silver_quarantine` y en el topic `ev.dlq`. La arquitectura, las tablas, el latido y cómo inspeccionarlas están en
+[streaming.md](streaming.md); las decisiones, en el [ADR-0005](adr/0005-un-solo-escritor-delta-y-driver-unico.md) y el
+[ADR-0006](adr/0006-silver-valida-con-el-decodificador-del-contrato.md).
 
 ```bash
 COMPOSE_PROFILES=core,streaming make up
 make ps                 # spark-master, spark-worker, producer y streaming en healthy
-make streaming-logs     # una línea query_progress por micro-lote
-make lakehouse-show     # filas y versión de bronze_events
+make streaming-logs     # una línea query_progress por micro-lote de cada query (bronze y silver)
+make lakehouse-show     # filas y versión de las ocho tablas: bronze_events, las seis de Silver y silver_quarantine
 ```
+
+Los defectos que el productor inyecta (`config/faults.yaml`) llegan a la cuarentena y a la DLQ. Para ver los primeros
+registros de `ev.dlq` con sus cabeceras (la última es `x-dlq-reason`):
+
+```bash
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 \
+  --topic ev.dlq --from-beginning --max-messages 5 --property print.headers=true --property print.key=true
+```
+
+Con el perfil `ui`, Kafka UI (`127.0.0.1:8089`) enseña lo mismo. Para comprobar que un reinicio no duplica nada,
+reinicia el driver con el productor en marcha (`docker compose restart streaming`), espera a que las dos queries vuelvan
+a emitir `query_progress` y compara `count(*)` con el recuento distinto de cada tabla (las consultas, en
+[streaming.md](streaming.md#inspeccionar-el-lakehouse)).
 
 - **La imagen.** Los tres servicios usan `streamhouse-spark:local` (`docker/spark/Dockerfile`: la imagen oficial de
   Spark 4.1.4 con Java 21, Python 3.12, el proyecto y los jars de Kafka, S3A y Delta horneados). El primer `make up`
@@ -209,8 +224,8 @@ make lakehouse-show     # filas y versión de bronze_events
 - **Ejecución desde el host.** `uv run streamhouse streaming run` no usa la imagen: PySpark de pip no trae los jars de
   Kafka, S3A y Delta, así que el driver los resuelve con Ivy la primera vez (con red, en `~/.ivy2`, la misma caché que
   usan los tests). Dentro de la imagen `STREAMHOUSE_STREAMING_JARS_BAKED=true` lo evita.
-- **Memoria.** Límites de 768 MB (master), 3 GB (worker) y 2 GB (driver); en marcha, a 50 eventos por segundo, unos
-  290 MiB, 1,4 GiB y 1 GiB. Con `core` y el `producer`, unos 3,8 GiB en total.
+- **Memoria.** Límites de 768 MB (master), 3,5 GB (worker) y 2,5 GB (driver); en marcha con Bronze y Silver, a 50
+  eventos por segundo, unos 270–380 MiB, 2,0–2,4 GiB y 1,5–1,6 GiB. Con `core` y el `producer`, unos 5,2 GiB en total.
 - **Las UIs.** Master en `127.0.0.1:8080`, worker en `127.0.0.1:8081` y driver en `127.0.0.1:4040`. La del driver va
   apagada; `STREAMHOUSE_STREAMING_UI=true COMPOSE_PROFILES=core,streaming docker compose up -d streaming` la enciende.
 - **Variables.** `STREAMHOUSE_STREAMING_CONTROL_TOKEN` es obligatoria (compose no arranca sin ella; `make env` la genera
@@ -218,7 +233,8 @@ make lakehouse-show     # filas y versión de bronze_events
   (`STREAMHOUSE_STREAMING_DRIVER_HOST=streaming`), Kafka (`kafka:19092`) y el almacén (`http://objectstore:8333`) de la
   red interna; el resto de `STREAMHOUSE_STREAMING_*` está comentado en `.env.example` con su valor por defecto.
 - **Parada.** `docker compose stop streaming` termina en unos segundos (plazo de 60 s); al arrancar de nuevo, cada
-  query sigue desde su checkpoint en `s3a://lakehouse/_checkpoints/` sin duplicar filas. El driver es de solo lectura
+  query sigue desde su checkpoint en `s3a://lakehouse/_checkpoints/` sin duplicar filas (la DLQ, al menos una vez,
+  puede repetir los rechazados de un lote interrumpido). El driver es de solo lectura
   salvo `/tmp` (volumen `streaming-tmp`); el worker escribe en el volumen `spark-work`.
 
 ## Puertos
