@@ -44,10 +44,10 @@ da `NULL` en vez de tumbar el lote.
 rechazado, `topic/partition/offset`; `watermark_ts` es `min(event_time, kafka_timestamp)` (en un rechazado, sin
 `event_time`, la marca de tiempo de Kafka, que el productor sella con la hora de emisión). Así la ingesta acota la marca
 de agua: un reloj de dispositivo adelantado nunca la adelanta ni hace descartar nada (con `event_time` solo, un único
-evento fechado en 2099 la llevaba a 2099 y Silver descartaba en silencio todo lo que llegaba después), y un reloj más
-de una marca de agua (1 hora) atrasado sigue contando como tardío, que recupera el backfill de la PR 8. Encima, `withWatermark` y `dropDuplicatesWithinWatermark`, y
-`foreachBatch` reparte cada lote entre las seis tablas tipadas y la cuarentena con `txnAppId = silver@<checkpoint>` y
-`txnVersion` = número de lote.
+evento fechado en 2099 la llevaba a 2099 y Silver descartaba en silencio todo lo que llegaba después), y un reloj
+atrasado más de una marca de agua (1 hora) sigue contando como tardío, que recupera el backfill de la PR 8. Encima,
+`withWatermark` y `dropDuplicatesWithinWatermark`, y `foreachBatch` reparte cada lote entre las seis tablas tipadas y la
+cuarentena con `txnAppId = silver@<checkpoint>` y `txnVersion` = número de lote.
 
 ## Alternativas consideradas
 
