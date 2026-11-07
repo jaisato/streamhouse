@@ -79,6 +79,10 @@ SinkFactory = Callable[[DeliveryCallback], EventSink]
 _log = get_logger(__name__)
 
 
+class ReferenceExportError(OSError):
+    """The reference tables could not be written; the run was aborted before producing."""
+
+
 @dataclass(frozen=True)
 class RunConfig:
     """What to simulate and how.
@@ -305,9 +309,17 @@ def _export_reference(config: RunConfig, source: RunSource) -> None:
     """Write the reference tables of the network once, if asked; a failure aborts the run."""
     if config.reference_uri is None:
         return
-    paths = export_reference(
-        source.network, tuple(TARIFFS.values()), config.reference_uri, config.reference_filesystem
-    )
+    try:
+        paths = export_reference(
+            source.network,
+            tuple(TARIFFS.values()),
+            config.reference_uri,
+            config.reference_filesystem,
+        )
+    except OSError as error:
+        raise ReferenceExportError(
+            f"no se pudo exportar la referencia a {config.reference_uri}: {error}"
+        ) from error
     _log.info("reference_exported", paths=paths)
 
 

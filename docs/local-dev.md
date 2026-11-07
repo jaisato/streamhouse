@@ -171,7 +171,9 @@ no llevan el sitio ni el modelo del punto de carga y las agregaciones las necesi
 `tariffs`, un Parquet por tabla en `s3://lakehouse/reference/<tabla>/part-00000.parquet` (desde el host, en
 `./reference/`, ignorado por git). Son Parquet plano, sin log de Delta, porque el driver de streaming es el único
 escritor de Delta ([ADR-0005](adr/0005-un-solo-escritor-delta-y-driver-unico.md)); Spark y DuckDB las leen como tablas
-estáticas. Con la misma semilla salen los mismos bytes, y cada ejecución las sobrescribe. Nunca se exportan los
+estáticas. Con la misma semilla y la misma tasa salen los mismos bytes, y cada ejecución las sobrescribe sin dejar la tabla sin
+fichero (escribe el nuevo y después borra los antiguos). Límite: reiniciar el productor con otra `--rate` cambia la red, y
+con ella el contenido de la referencia, bajo un lector que esté en marcha. Nunca se exportan los
 conductores. Cambia el destino con `--reference` o desactiva la exportación con `--no-reference`.
 
 ### Backfill

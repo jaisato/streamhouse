@@ -19,7 +19,7 @@ from streamhouse.producer.reference import (
     TARIFFS_SCHEMA,
     export_reference,
 )
-from streamhouse.producer.runner import RunConfig, RunStats, run
+from streamhouse.producer.runner import ReferenceExportError, RunConfig, RunStats, run
 from streamhouse.producer.sinks import DeliveryCallback, EventSink, MemorySink
 from streamhouse.producer.tariffs import TARIFFS
 from tests.unit.producer.test_runner import START, FakeClock, _config, _manifest
@@ -131,6 +131,32 @@ def test_a_second_export_overwrites_and_leaves_one_part_per_table(tmp_path: Path
     assert _read(paths[1]).num_rows == 2
 
 
+class _SpyFileSystem(pafs.LocalFileSystem):
+    """A local filesystem that notes, at every delete, whether the final part exists."""
+
+    def __init__(self, final: Path) -> None:
+        super().__init__()
+        self.final = final
+        self.deleted: list[tuple[str, bool]] = []
+
+    def delete_file(self, path: str) -> None:
+        self.deleted.append((path, self.final.is_file()))
+        super().delete_file(path)
+
+
+def test_the_new_part_exists_before_any_stale_part_is_deleted(tmp_path: Path) -> None:
+    export_reference(build_network(1), _TARIFFS, str(tmp_path))
+    stale = tmp_path / "sites" / "part-00001.parquet"
+    stale.write_bytes(b"stale")
+    spy = _SpyFileSystem(tmp_path / "sites" / "part-00000.parquet")
+
+    export_reference(build_network(2), _TARIFFS, str(tmp_path), spy)
+
+    assert spy.deleted == [(str(stale), True)]
+    assert not stale.exists()
+    assert sorted(p.name for p in (tmp_path / "sites").iterdir()) == ["part-00000.parquet"]
+
+
 def test_a_given_filesystem_takes_the_base_as_a_path_inside_it(tmp_path: Path) -> None:
     paths = export_reference(build_network(1), _TARIFFS, f"{tmp_path}/ref/", pafs.LocalFileSystem())
 
@@ -237,7 +263,7 @@ def test_a_failed_export_aborts_the_run_before_anything_is_sent(
         sinks.append(MemorySink(on_delivery))
         return sinks[0]
 
-    with pytest.raises(OSError, match="sin permiso"):
+    with pytest.raises(OSError, match="sin permiso") as raised:
         run(
             _config(reference_uri=str(tmp_path / "reference"), duration_s=5.0),
             factory,
@@ -246,3 +272,5 @@ def test_a_failed_export_aborts_the_run_before_anything_is_sent(
             threading.Event(),
         )
     assert sinks[0].records == []
+    assert isinstance(raised.value, ReferenceExportError)
+    assert str(tmp_path / "reference") in str(raised.value)

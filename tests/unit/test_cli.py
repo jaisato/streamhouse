@@ -621,6 +621,23 @@ def test_produce_without_s3_settings_refuses_an_s3_reference(produce_env: RunSpy
     assert produce_env.calls == []
 
 
+def test_produce_reports_a_failed_reference_export_without_a_traceback(
+    produce_env: RunSpy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*_args: object, **_kwargs: object) -> RunStats:
+        raise runner_module.ReferenceExportError(
+            "no se pudo exportar la referencia a /x: sin permiso"
+        )
+
+    monkeypatch.setattr(runner_module, "run", broken)
+
+    result = runner.invoke(app, ["produce"])
+
+    assert result.exit_code == 1
+    assert "no se pudo exportar la referencia a /x" in result.output
+    assert "Traceback" not in result.output
+
+
 def test_produce_with_no_reference_does_not_export(produce_env: RunSpy) -> None:
     result = runner.invoke(app, ["produce", "--no-reference"])
 

@@ -12,7 +12,7 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   [ADR-0006](docs/adr/0006-silver-valida-con-el-decodificador-del-contrato.md), [docs/streaming.md](docs/streaming.md)):
   - Tablas de referencia de la red (`streamhouse.producer.reference`): al arrancar, y antes de producir,
     `streamhouse produce` escribe `charge_points`, `sites` y `tariffs` como Parquet plano, sin log de Delta
-    (`<destino>/<tabla>/part-00000.parquet`, filas ordenadas por id: misma semilla, mismos bytes; cada ejecución
+    (`<destino>/<tabla>/part-00000.parquet`, filas ordenadas por id: misma semilla y misma tasa, mismos bytes; cada ejecución
     sobrescribe las partes anteriores), para que las agregaciones unan el sitio y el modelo del punto de carga que los
     eventos no llevan. Nunca se exportan los conductores. `--reference` elige el destino (por defecto
     `s3://<bucket del manifiesto>/reference` o `./reference`) y `--no-reference` desactiva la exportación; compose lo

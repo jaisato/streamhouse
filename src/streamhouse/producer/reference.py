@@ -55,8 +55,10 @@ def export_reference(
 
     Each table is one file, ``<base_uri>/<table>/part-00000.parquet``, with the fixed schemas above
     and its rows sorted by id, so the same network gives byte-identical files. The tables are
-    overwritten: any ``part-*.parquet`` already in a table directory is deleted first, so a re-run
-    never leaves a stale part. ``tariffs`` are passed in because the network does not carry them.
+    overwritten without a moment in which a table has no part: the new part is written first
+    (atomically) and only then are the other ``part-*.parquet`` of the directory deleted, so a
+    re-run never leaves a stale part. ``tariffs`` are passed in because the network does not carry
+    them.
     When ``filesystem`` is None it is resolved from ``base_uri``; when given, ``base_uri`` is the
     path inside it (``bucket/prefix`` for S3, without scheme). Drivers are not exported.
     """
@@ -102,18 +104,36 @@ def export_reference(
     paths: list[str] = []
     for name, table in tables.items():
         directory = f"{base}/{name}"
-        _clear_parts(filesystem, directory)
-        # Only a local filesystem needs the directory to exist (object stores have none).
-        if isinstance(filesystem, pafs.LocalFileSystem):
-            filesystem.create_dir(directory, recursive=True)
         path = f"{directory}/{_PART_NAME}"
-        pq.write_table(table, path, filesystem=filesystem, compression="zstd")
+        _write(filesystem, table, directory, path)
+        _remove_other_parts(filesystem, directory, path)
         paths.append(path)
     return paths
 
 
-def _clear_parts(filesystem: pafs.FileSystem, directory: str) -> None:
+def _write(filesystem: pafs.FileSystem, table: pa.Table, directory: str, path: str) -> None:
+    """Write ``table`` to ``path`` so that a reader never finds the table without a part.
+
+    An S3 PUT replaces the object atomically. A local filesystem has no such guarantee, so the
+    file is written under a temporary name (not matching ``part-*.parquet``) and renamed onto
+    ``path``. Only a local filesystem needs the directory to exist (object stores have none).
+    """
+    if not isinstance(filesystem, pafs.LocalFileSystem):
+        pq.write_table(table, path, filesystem=filesystem, compression="zstd")
+        return
+    filesystem.create_dir(directory, recursive=True)
+    temporary = f"{path}.tmp"
+    pq.write_table(table, temporary, filesystem=filesystem, compression="zstd")
+    filesystem.move(temporary, path)
+
+
+def _remove_other_parts(filesystem: pafs.FileSystem, directory: str, keep: str) -> None:
+    """Delete the ``part-*.parquet`` other than ``keep``, which must already exist."""
     selector = pafs.FileSelector(directory, allow_not_found=True)
     for info in filesystem.get_file_info(selector):
-        if info.type == pafs.FileType.File and _PART.fullmatch(info.base_name):
+        if (
+            info.type == pafs.FileType.File
+            and _PART.fullmatch(info.base_name)
+            and info.path != keep
+        ):
             filesystem.delete_file(info.path)

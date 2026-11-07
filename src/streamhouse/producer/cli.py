@@ -175,6 +175,7 @@ def produce(
     from streamhouse.producer.manifest import ManifestExistsError, ManifestWriter, s3_filesystem
     from streamhouse.producer.network import MAX_CHARGE_POINTS_PER_REGION
     from streamhouse.producer.runner import (
+        ReferenceExportError,
         RunConfig,
         SystemClock,
         charge_points_in_busiest_region,
@@ -261,7 +262,7 @@ def produce(
     restore = _stop_on_signals(stop)
     try:
         stats = run(config, sink_factory, writer, SystemClock(), stop)
-    except ManifestExistsError as error:
+    except (ManifestExistsError, ReferenceExportError) as error:
         raise _fail([str(error)]) from None
     finally:
         restore()
