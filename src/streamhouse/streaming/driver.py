@@ -74,6 +74,9 @@ STARTUP_ATTEMPTS = len(STARTUP_WAITS_S) + 1
 #: A query is stuck when it has not reported progress for this many trigger intervals, or for this
 #: many times its last batch duration if that is longer.
 _STALE_TRIGGERS = 3
+#: Upper bound of the window a slow batch earns: after one long catch-up batch (10 minutes, say), a
+#: query that then gets stuck is still flagged within 10 minutes, not 3 x its duration.
+_HEALTH_WINDOW_CAP = timedelta(minutes=10)
 #: Pause of the supervision loop and slice of the start-up waits: how long a ``stop`` or a failure
 #: can go unnoticed.
 _TICK_S = 1.0
@@ -132,16 +135,19 @@ class ProgressListener(StreamingQueryListener):
         """Whether every query of ``names`` is registered and progressed recently.
 
         Recently is within ``within`` or, for a query whose last batch with input rows took longer
-        than a third of it, within :data:`_STALE_TRIGGERS` times that batch's duration.
+        than a third of it, within :data:`_STALE_TRIGGERS` times that batch's duration, capped at
+        :data:`_HEALTH_WINDOW_CAP`.
         """
         now = self._clock.now()
         with self._lock:
             return all(
-                name in self._last
-                and now - self._last[name]
-                <= max(within, _STALE_TRIGGERS * self._batch.get(name, timedelta(0)))
+                name in self._last and now - self._last[name] <= self._window(name, within)
                 for name in names
             )
+
+    def _window(self, name: str, within: timedelta) -> timedelta:
+        learned = _STALE_TRIGGERS * self._batch.get(name, timedelta(0))
+        return max(within, min(learned, _HEALTH_WINDOW_CAP))
 
     def _touch(self, query_id: str, name: str | None = None, batch_ms: int | None = None) -> None:
         """Record progress of the query with id ``query_id``.

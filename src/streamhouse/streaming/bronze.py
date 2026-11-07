@@ -24,7 +24,7 @@ from pyspark.sql.types import (
 
 from streamhouse.contracts.topics import TOPICS, TopicSpec
 from streamhouse.lakehouse.tables import BRONZE_EVENTS
-from streamhouse.streaming.context import StreamingContext
+from streamhouse.streaming.context import StreamingContext, kafka_client_options
 
 QUERY_NAME = "bronze"
 
@@ -32,14 +32,14 @@ QUERY_NAME = "bronze"
 def kafka_options(
     ctx: StreamingContext, topics: Sequence[TopicSpec], *, min_partitions: int
 ) -> dict[str, str]:
-    """The options of the Kafka source.
+    """The options of the Kafka source: the client options shared with the DLQ sink, then its own.
 
     ``failOnDataLoss`` (``fail_on_data_loss``, on by default) makes the query stop, instead of
     skipping records, when retention deletes offsets it had not read. ``minPartitions`` splits
     large partitions so every core gets work.
     """
     return {
-        "kafka.bootstrap.servers": ctx.kafka.bootstrap_servers,
+        **kafka_client_options(ctx),
         "subscribe": ",".join(topic.name for topic in topics),
         "startingOffsets": "earliest",
         "maxOffsetsPerTrigger": str(ctx.settings.max_offsets_per_trigger),

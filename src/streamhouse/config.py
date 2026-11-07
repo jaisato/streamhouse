@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
@@ -141,6 +142,13 @@ class S3Settings(BaseSettings):
         return (self.lakehouse_bucket, self.exports_bucket, self.quality_bucket)
 
 
+#: Checkpoint names other queries own under ``checkpoint_prefix``: Bronze's is the literal
+#: ``"bronze"`` in :func:`streamhouse.streaming.bronze.start_bronze`.
+RESERVED_CHECKPOINT_NAMES = frozenset({"bronze"})
+#: What ``withWatermark`` takes and the settings accept: ``<count> <unit>``, e.g. ``1 hour``.
+_WATERMARK_PATTERN = re.compile(r"^\d+ (second|minute|hour|day)s?$")
+
+
 class StreamingSettings(BaseSettings):
     """The Spark streaming job and its control plane (``STREAMHOUSE_STREAMING_*``).
 
@@ -197,6 +205,22 @@ class StreamingSettings(BaseSettings):
         """``.`` and ``..`` match the pattern but would point at the prefix or above it."""
         if set(value) == {"."}:
             raise ValueError("must not be only dots")
+        if value in RESERVED_CHECKPOINT_NAMES:
+            raise ValueError(
+                f"STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME must not be {value!r}: "
+                "another query keeps its checkpoint under that name"
+            )
+        return value
+
+    @field_validator("watermark")
+    @classmethod
+    def _watermark_is_a_count_and_a_unit(cls, value: str) -> str:
+        """Checked here: a value ``withWatermark`` rejects would fail the query on every start."""
+        if not _WATERMARK_PATTERN.fullmatch(value):
+            raise ValueError(
+                "STREAMHOUSE_STREAMING_WATERMARK must be '<count> <second|minute|hour|day>[s]', "
+                "e.g. '1 hour' or '30 minutes'"
+            )
         return value
 
     @field_validator("driver_host", mode="before")

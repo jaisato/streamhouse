@@ -473,6 +473,49 @@ def test_the_silver_checkpoint_name_is_one_path_segment(
     assert "silver_checkpoint_name" in str(excinfo.value)
 
 
+def test_the_silver_checkpoint_name_cannot_be_another_querys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # `bronze` would point Silver at Bronze's checkpoint, under the same prefix.
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME", "bronze")
+
+    with pytest.raises(ValidationError) as excinfo:
+        StreamingSettings()
+
+    [line] = describe_settings_error(excinfo.value, StreamingSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME: ")
+    assert "STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME" in line.split(": ", 1)[1]
+    assert "bronze" in line
+
+
+@pytest.mark.parametrize("value", ["1 hour", "30 minutes", "45 second", "2 days"])
+def test_the_watermark_accepts_a_count_and_a_unit(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_WATERMARK", value)
+
+    assert StreamingSettings().watermark == value
+
+
+@pytest.mark.parametrize("value", ["1h", "", "hour", "1 week", "-1 hour", " 1 hour"])
+def test_a_watermark_spark_would_reject_fails_at_start_up_naming_the_variable(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    # Without the check, `1h` only fails inside `withWatermark`: the query dies and restarts.
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_WATERMARK", value)
+
+    with pytest.raises(ValidationError) as excinfo:
+        StreamingSettings()
+
+    [line] = describe_settings_error(excinfo.value, StreamingSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_STREAMING_WATERMARK: ")
+    assert "STREAMHOUSE_STREAMING_WATERMARK" in line.split(": ", 1)[1]
+    assert "'1 hour'" in line
+
+
 POSITIVE_STREAMING_FIELDS = [
     "trigger_seconds",
     "max_offsets_per_trigger",

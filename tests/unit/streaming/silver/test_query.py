@@ -30,7 +30,7 @@ from streamhouse.lakehouse.specs import (
     TableSpec,
 )
 from streamhouse.lakehouse.tables import ensure_table
-from streamhouse.streaming.context import StreamingContext
+from streamhouse.streaming.context import StreamingContext, kafka_client_options
 from streamhouse.streaming.silver.decode import decode_arrow_batches, decoded_schema
 from streamhouse.streaming.silver.query import (
     QUERY_NAME,
@@ -213,6 +213,7 @@ class MixedRun:
     after_next: dict[str, int]
     reasons: set[str]
     dlq: CapturedDlq
+    lake: FakeContext
 
 
 @pytest.fixture(scope="module")
@@ -241,7 +242,8 @@ def mixed(
     expected = {SILVER_BY_TYPE[t].name: n for t, n in by_type.items()} | {
         SILVER_QUARANTINE.name: len(REJECTED)
     }
-    return MixedRun(records, expected, after_first, after_replay, counts(spark, lake), reasons, dlq)
+    after_next = counts(spark, lake)
+    return MixedRun(records, expected, after_first, after_replay, after_next, reasons, dlq, lake)
 
 
 def test_a_mixed_batch_fills_the_seven_tables(mixed: MixedRun) -> None:
@@ -270,6 +272,7 @@ def test_the_dlq_gets_each_rejected_record_with_its_key_value_and_headers_plus_t
         assert row["headers"] == [
             *({"key": k, "value": v.encode()} for k, v in record.headers),
             {"key": "x-dlq-reason", "value": reason_of[record.value].value.encode()},
+            {"key": "x-dlq-source", "value": f"{record.topic}/1/{record.offset}".encode()},
         ]
     assert shape(mixed.dlq.schemas[0]) == shape(StructType.fromDDL(DLQ_SCHEMA))
 
@@ -296,21 +299,19 @@ def test_a_batch_without_rejected_records_never_touches_the_quarantine_or_the_dl
 
 
 def test_a_new_checkpoint_location_writes_batch_ids_again(
-    spark: SparkSession, lake: FakeContext
+    spark: SparkSession, mixed: MixedRun
 ) -> None:
     # Resetting the checkpoint (another prefix) restarts the batch ids at 0: Delta must not skip
-    # them as replays of the old query's batches.
+    # them as replays of the old query's batches. ``mixed`` already wrote batch 0 (and proved its
+    # replay adds nothing); batch 0 again under a new prefix must add one more record.
     records = [Record(REJECTED[ContractErrorReason.INVALID_JSON], "k", 0)]
-    batch = decode(spark, records)
-    dlq = CapturedDlq()
-    reset = replace(lake, checkpoint_prefix="_checkpoints-2")
+    reset = replace(mixed.lake, checkpoint_prefix="_checkpoints-2")
+    before = counts(spark, mixed.lake)[SILVER_QUARANTINE.name]
 
-    write_silver_batch(batch, 0, as_context(lake), publish_dlq=dlq)
-    write_silver_batch(batch, 0, as_context(lake), publish_dlq=dlq)
-    write_silver_batch(batch, 0, as_context(reset), publish_dlq=dlq)
+    write_silver_batch(decode(spark, records), 0, as_context(reset), publish_dlq=CapturedDlq())
 
-    assert txn_app_id(as_context(lake)) != txn_app_id(as_context(reset))
-    assert counts(spark, lake)[SILVER_QUARANTINE.name] == 2
+    assert txn_app_id(as_context(mixed.lake)) != txn_app_id(as_context(reset))
+    assert counts(spark, mixed.lake)[SILVER_QUARANTINE.name] == before + 1
 
 
 def test_the_txn_app_id_follows_the_silver_checkpoint_name(lake: FakeContext) -> None:
@@ -373,13 +374,20 @@ def test_dlq_rows_have_the_shape_the_kafka_sink_requires(spark: SparkSession) ->
     assert shape(dlq_rows(rejected).schema) == shape(StructType.fromDDL(DLQ_SCHEMA))
 
 
-def test_a_record_without_headers_still_gets_the_reason_header(spark: SparkSession) -> None:
+def test_a_record_without_headers_still_gets_the_reason_and_source_headers(
+    spark: SparkSession,
+) -> None:
     rejected = decode(spark, [Record(b"{", "k", 0, headers=None), Record(b"[", "j", 1, headers=())])
 
     rows = dlq_rows(rejected).toArrow().to_pylist()
 
-    reason = [{"key": "x-dlq-reason", "value": b"INVALID_JSON"}]
-    assert [row["headers"] for row in rows] == [reason, reason]
+    def added(offset: int) -> list[dict[str, Any]]:
+        return [
+            {"key": "x-dlq-reason", "value": b"INVALID_JSON"},
+            {"key": "x-dlq-source", "value": f"ev.telemetry.heartbeat/1/{offset}".encode()},
+        ]
+
+    assert [row["headers"] for row in rows] == [added(0), added(1)]
 
 
 class FakeWriter:
@@ -395,6 +403,11 @@ class FakeWriter:
 
     def option(self, key: str, value: str) -> FakeWriter:
         self.calls.append(("option", (key, value)))
+        return self
+
+    def options(self, **values: str) -> FakeWriter:
+        for item in values.items():
+            self.option(*item)
         return self
 
     def save(self) -> None:
@@ -419,7 +432,7 @@ def test_publish_dlq_kafka_writes_the_rows_to_the_dead_letter_topic(
     assert writer.rows is rows
     assert writer.calls == [
         ("format", ("kafka",)),
-        ("option", ("kafka.bootstrap.servers", "nowhere:9092")),
+        *(("option", item) for item in kafka_client_options(as_context(ctx)).items()),
         ("option", ("topic", DLQ_TOPIC.name)),
         ("save", ()),
     ]
@@ -512,6 +525,63 @@ def test_duplicates_collapse_and_events_older_than_the_watermark_drop_across_mic
     assert len(quarantine) == 2
     assert {(row["key"], row["value"]) for row in dlq.rows} == rejected
     assert len(dlq.rows) == 2
+
+
+def test_an_event_from_a_clock_in_the_future_never_advances_the_watermark(
+    spark: SparkSession, lake: FakeContext
+) -> None:
+    """A valid event stamped ten years ahead (a mis-set charge-point clock) in the second commit.
+
+    Its watermark time is its Kafka timestamp (``least`` of both), so the watermark stays with the
+    ingestion clock: the ordinary events after it still land, and so does the future event itself,
+    with its ``event_time`` untouched. Late rows are filtered with the watermark of the previous
+    micro-batch, so a watermark moved by the second batch would only drop rows from the fourth
+    one: that is why there are four commits.
+    """
+    ctx = FakeContext(
+        lake.root, lake.settings.model_copy(update={"silver_max_files_per_trigger": 1})
+    )
+    bronze_uri = ctx.uri(BRONZE_EVENTS)
+    ensure_table(spark, bronze_uri, BRONZE_EVENTS)
+    t0 = EVENT_TIME
+    first = [event(EventType.Heartbeat, event_time=t0 + timedelta(minutes=m)) for m in (0, 5)]
+    future = event(EventType.Heartbeat, event_time=t0 + timedelta(days=3653))
+    later = [event(EventType.Heartbeat, event_time=t0 + timedelta(minutes=m)) for m in (12, 13)]
+    last = [event(EventType.Heartbeat, event_time=t0 + timedelta(minutes=m)) for m in (14, 15)]
+
+    def record(e: Event, offset: int, ingested: datetime | None = None) -> Record:
+        stamp = ingested if ingested is not None else e.event_time
+        return Record(encode_event(e), str(e.event_id), offset, kafka_timestamp=stamp)
+
+    write_bronze_commit(spark, bronze_uri, [record(e, i) for i, e in enumerate(first)])
+    write_bronze_commit(spark, bronze_uri, [record(future, 2, t0 + timedelta(minutes=11))])
+    write_bronze_commit(spark, bronze_uri, [record(e, 3 + i) for i, e in enumerate(later)])
+    write_bronze_commit(spark, bronze_uri, [record(e, 5 + i) for i, e in enumerate(last)])
+    dlq = CapturedDlq()
+
+    query = (
+        decoded_stream(bronze_source(spark, as_context(ctx)), "1 hour")
+        .writeStream.foreachBatch(
+            lambda b, i: write_silver_batch(b, i, as_context(ctx), publish_dlq=dlq)
+        )
+        .option("checkpointLocation", ctx.checkpoint("future"))
+        .trigger(availableNow=True)
+        .start()
+    )
+    try:
+        assert query.awaitTermination(120)
+    finally:
+        query.stop()
+
+    batches = [p for p in query.recentProgress if p["numInputRows"] > 0]
+    assert [p["numInputRows"] for p in batches] == [2, 1, 2, 2]
+    dropped = [p["stateOperators"][0]["numRowsDroppedByWatermark"] for p in batches]
+    assert dropped == [0, 0, 0, 0]
+    heartbeats = spark.read.format("delta").load(ctx.uri(SILVER_BY_TYPE[EventType.Heartbeat]))
+    years = {UUID(row.event_id): row.event_time.year for row in heartbeats.collect()}
+    assert sorted(years) == sorted(e.event_id for e in [*first, future, *later, *last])
+    assert years[future.event_id] == future.event_time.year  # stored as sent, not clamped
+    assert dlq.calls == []
 
 
 def test_start_silver_runs_the_named_query_on_its_checkpoint(

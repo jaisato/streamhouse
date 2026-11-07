@@ -787,6 +787,23 @@ def test_short_batches_keep_the_window_and_a_short_batch_shrinks_it_again() -> N
     assert not listener.healthy(["silver"], within)
 
 
+def test_the_learned_window_is_capped_at_ten_minutes() -> None:
+    # One 10-minute catch-up batch must not hide a stuck query for 30 minutes.
+    clock = FakeClock()
+    listener = ProgressListener(clock)
+    within = timedelta(seconds=15)
+    query = FakeQuery("silver")
+    listener.register("silver", str(query.id))
+    listener.onQueryProgress(progress_event(query, batch_ms=600_000))
+
+    clock.current = T0 + timedelta(minutes=10)
+    assert listener.healthy(["silver"], within)
+    clock.current = T0 + timedelta(minutes=10, milliseconds=1)
+    assert not listener.healthy(["silver"], within)
+    # The cap never shrinks a plain window that is already longer.
+    assert listener.healthy(["silver"], timedelta(minutes=11))
+
+
 # --- real Spark ----------------------------------------------------------------------------------
 
 

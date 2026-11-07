@@ -44,7 +44,7 @@ from streamhouse.producer.faults import FaultKind
 from streamhouse.producer.sinks import epoch_ms
 from streamhouse.streaming.bronze import start_bronze
 from streamhouse.streaming.context import StreamingContext
-from streamhouse.streaming.silver.query import DLQ_REASON_HEADER, start_silver
+from streamhouse.streaming.silver.query import DLQ_REASON_HEADER, DLQ_SOURCE_HEADER, start_silver
 from tests.integration.containers import ApacheKafkaContainer, SeaweedFSContainer
 from tests.integration.producing import produce_backfill
 from tests.integration.streaming_helpers import drain, jvm_heap_mb
@@ -173,11 +173,18 @@ def test_silver_matches_the_manifest_and_the_dlq_matches_the_quarantine(
     malformed = sum(row["fault"] == FaultKind.MALFORMED.value for row in delivered)
     quarantine = spark_s3.read.format("delta").load(ctx.uri(SILVER_QUARANTINE))
     quarantined = {
-        (row["key"], row["value"], row["reason"])
-        for row in quarantine.select("key", "value", "reason").toArrow().to_pylist()
+        (
+            row["key"],
+            row["value"],
+            row["reason"],
+            f"{row['topic']}/{row['partition']}/{row['offset']}",
+        )
+        for row in quarantine.select("key", "value", "reason", "topic", "partition", "offset")
+        .toArrow()
+        .to_pylist()
     }
     assert quarantine.count() == len(quarantined) == malformed > 0
-    reasons = {reason for _, _, reason in quarantined}
+    reasons = {reason for _, _, reason, _ in quarantined}
     # Seed 42 yields 18 malformed records with all four reasons (VALIDATION_FAILED 9,
     # UNSUPPORTED_SCHEMA_VERSION 4, INVALID_JSON 3, UNKNOWN_EVENT_TYPE 2), whatever the start.
     assert reasons
@@ -194,7 +201,9 @@ def test_silver_matches_the_manifest_and_the_dlq_matches_the_quarantine(
         assert key is not None
         assert value is not None
         assert DLQ_REASON_HEADER in headers
-        dead_letters.add((key.decode(), value, headers[DLQ_REASON_HEADER].decode()))
+        assert DLQ_SOURCE_HEADER in headers
+        source = headers[DLQ_SOURCE_HEADER].decode()
+        dead_letters.add((key.decode(), value, headers[DLQ_REASON_HEADER].decode(), source))
     assert dead_letters == quarantined
 
     for spec in KNOWN_TABLES:

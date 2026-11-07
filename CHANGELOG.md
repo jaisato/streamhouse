@@ -18,24 +18,27 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
       en los rechazados, `reason` y `detail`. Unos 60 000 mensajes por segundo y núcleo (`make bench`,
       `pytest-benchmark`).
     - Quita duplicados con `dropDuplicatesWithinWatermark` por `event_id` (en un rechazado, por sus coordenadas de
-      Kafka) con la marca de agua sobre `event_time` (en un rechazado, sobre `kafka_timestamp`;
-      `STREAMHOUSE_STREAMING_WATERMARK`, 1 hora). Lo que llega más tarde que la marca de agua no entra en Silver:
-      sigue en Bronze y lo recupera el backfill horario de la PR 8.
+      Kafka) con la marca de agua sobre el menor de `event_time` y `kafka_timestamp` (en un rechazado, sobre
+      `kafka_timestamp`; `STREAMHOUSE_STREAMING_WATERMARK`, 1 hora): un punto de carga con el reloj adelantado no la
+      adelanta ni hace descartar nada. Lo que llega más tarde que la marca de agua no entra en Silver: sigue en Bronze
+      y lo recupera el backfill horario de la PR 8.
     - Escribe cada lote en seis tablas tipadas (`silver_meter_values`, `silver_status_notifications`,
       `silver_heartbeats`, `silver_session_started`, `silver_session_ended` y `silver_payment_receipts`, particionadas
       por `event_date`, con `DECIMAL` y `TIMESTAMP` y conversiones `try_*`; `payload_ddl` sale del JSON Schema) y en
       `silver_quarantine` (particionada por `ingest_date`), de forma idempotente (`txnAppId` ligado al checkpoint y
-      `txnVersion`). Los rechazados van también a `ev.dlq` con su clave, su valor, sus cabeceras y `x-dlq-reason`, al
-      menos una vez. `streamhouse lakehouse show` lista las ocho tablas.
+      `txnVersion`). Los rechazados van también a `ev.dlq` con su clave, su valor, sus cabeceras, `x-dlq-reason` y
+      `x-dlq-source` (`topic/partición/offset` del original, con la que un consumidor quita las copias del reenvío),
+      al menos una vez. `streamhouse lakehouse show` lista las ocho tablas.
     - El extra `streaming` añade `pyarrow>=26,<27` y `pandas>=2.2,<3` (PySpark lo exige para `mapInArrow`), también en
       la imagen de Spark. Memoria: ejecutores de 1 500 MB y trabajadores Python sin `spark.executor.pyspark.memory`
       (PySpark la convierte en un límite de espacio de direcciones que no deja ni importar pyarrow y pydantic_core);
       límites de compose de 3,5 GB para `spark-worker` y 2,5 GB para `streaming`.
     - `STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME` (`silver`): el checkpoint y el `txnAppId` de Silver llevan ese
-      nombre bajo el prefijo, así que Silver se reinicia sola (con sus tablas vacías) sin tocar Bronze. Compose pasa
+      nombre bajo el prefijo, así que Silver se reinicia sola (con sus tablas vacías) sin tocar Bronze; `bronze`, el
+      nombre del checkpoint de Bronze, se rechaza al arrancar. Compose pasa
       esta variable y `STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX` desde `.env`.
   - El latido del driver da a cada query una ventana de tres veces su último lote con filas cuando es más larga que
-    tres disparadores: un lote de Silver (hasta siete commits Delta) tarda en local de 11 a 42 s y, con la ventana fija
+    tres disparadores, con un tope de 10 minutos: un lote de Silver (hasta siete commits Delta) tarda en local de 11 a 42 s y, con la ventana fija
     de 15 s, el latido se paraba con la query sana.
   - El productor pone a cada mensaje de Kafka la marca de tiempo de su `emit_at` en vez de la del broker, sin pasar
     nunca de la hora actual (Kafka 4 rechaza las que van más de 1 h por delante); en un backfill es tiempo virtual,
@@ -72,7 +75,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     `SILVER_MAX_FILES_PER_TRIGGER`, `WATERMARK`, `BRONZE_RETENTION_DAYS`, `QUARANTINE_RETENTION_DAYS`,
     `CONTROL_PORT`, `DRIVER_MEMORY`, `SHUFFLE_PARTITIONS`, `UI`, `HEARTBEAT_PATH`, `DRIVER_HOST`, `EXECUTOR_MEMORY`,
     `EXECUTOR_CORES`, `CORES_MAX`, `SILVER_CHECKPOINT_NAME` y `FAIL_ON_DATA_LOSS`, la salida del operador cuando la retención de Kafka borró offsets sin leer). Los contadores y
-    duraciones tienen que ser positivos y `CONTROL_PORT`, un puerto TCP.
+    duraciones tienen que ser positivos, `CONTROL_PORT`, un puerto TCP, y `WATERMARK`, de la forma
+    `<n> <second|minute|hour|day>[s]` (`1 hour`, `30 minutes`; `1h` se rechaza al arrancar nombrando la variable).
   - Los tests de Spark necesitan Java 17 o 21 y descargan los jars la primera vez (`~/.ivy2`); el CI usa Java 21 y
     guarda esa caché.
 - Simulador de la red de carga, red, tarifas y seudonimización (`streamhouse.producer`): una red reproducible de

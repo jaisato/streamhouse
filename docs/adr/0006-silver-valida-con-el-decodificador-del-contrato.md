@@ -36,11 +36,14 @@ da `NULL` en vez de tumbar el lote.
 
 **Los rechazados llevan el motivo a la cuarentena y a la DLQ.** `silver_quarantine` guarda el registro entero con
 `reason` y `detail`, de forma idempotente, y `ev.dlq` recibe la clave, el valor y las cabeceras originales con
-`x-dlq-reason`, al menos una vez.
+`x-dlq-reason` y `x-dlq-source` (`topic/partition/offset` del original, para deduplicar el reenvío), al menos una vez.
 
 **Una sola rama con claves de reserva.** Válidos y rechazados siguen juntos: `dedup_key` es el `event_id` o, en un
-rechazado, `topic/partition/offset`; `watermark_ts` es el `event_time` o, en un rechazado, la marca de tiempo de Kafka
-(el productor la sella con la hora de emisión). Encima, `withWatermark` y `dropDuplicatesWithinWatermark`, y
+rechazado, `topic/partition/offset`; `watermark_ts` es `min(event_time, kafka_timestamp)` (en un rechazado, sin
+`event_time`, la marca de tiempo de Kafka, que el productor sella con la hora de emisión). Así la ingesta acota la marca
+de agua: un reloj de dispositivo adelantado nunca la adelanta ni hace descartar nada (con `event_time` solo, un único
+evento fechado en 2099 la llevaba a 2099 y Silver descartaba en silencio todo lo que llegaba después), y un reloj más
+de una marca de agua (1 hora) atrasado sigue contando como tardío, que recupera el backfill de la PR 8. Encima, `withWatermark` y `dropDuplicatesWithinWatermark`, y
 `foreachBatch` reparte cada lote entre las seis tablas tipadas y la cuarentena con `txnAppId = silver@<checkpoint>` y
 `txnVersion` = número de lote.
 

@@ -187,7 +187,8 @@ qué valida con el decodificador del contrato y no con `from_json`, en el
    la rechaza, `reason` y `detail`. Nunca lanza, lleguen los bytes que lleguen.
 3. **Deduplicación.** Una sola rama para válidos y rechazados: `dedup_key` es el `event_id`, o `topic/partition/offset`
    en un rechazado (que puede no tener `event_id`, y dos rechazados distintos no deben colapsar), y `watermark_ts` es
-   el `event_time`, o la marca de tiempo de Kafka en un rechazado. Después, `withWatermark("watermark_ts",
+   el menor de `event_time` y la marca de tiempo de Kafka (en un rechazado, sin `event_time`, la de Kafka): un evento
+   nunca es más nuevo que su ingesta. Después, `withWatermark("watermark_ts",
    STREAMHOUSE_STREAMING_WATERMARK)` y `dropDuplicatesWithinWatermark(["dedup_key"])`. El estado vive en RocksDB, en los
    ejecutores, con su copia en el checkpoint, y guarda cada clave más o menos una marca de agua (1 hora).
 4. **Escritura.** `foreachBatch` reparte cada micro-lote: un `append` por tipo de evento presente en su tabla, los
@@ -215,6 +216,10 @@ se lo hubiera saltado.
   marca de agua del micro-lote **anterior**, así que el corte va un lote por detrás: un tardío puede entrar si llega en
   el mismo lote que el evento que movió la marca. Lo descartado sigue en Bronze, y el backfill horario de la PR 8 lo
   recupera.
+- **Un reloj adelantado no mueve la marca de agua.** La columna de la marca de agua es
+  `min(event_time, kafka_timestamp)`: un punto de carga con la hora en el futuro (aunque sea 2099) ni adelanta la marca
+  ni hace descartar nada, y su evento entra con su `event_time` tal cual. Un reloj atrasado más de una marca de agua
+  (1 hora), en cambio, sí cuenta como tardío: se descarta y lo recupera el backfill de la PR 8.
 - **Los duplicados colapsan dentro de la marca de agua.** Dos filas con el mismo `event_id` a menos de una marca de
   agua de distancia dejan una sola; una repetición que llega más tarde ya es tardía y no entra.
 - **Motivos de la cuarentena.** Los de `ContractErrorReason`: `INVALID_JSON`, `UNSUPPORTED_SCHEMA_VERSION`,
@@ -278,9 +283,11 @@ transacciones), y lo anterior se pierde. En local, `make down-volumes` es más s
 
 Los rechazados se publican en `ev.dlq` con una escritura por lotes de Kafka, **al menos una vez**: un lote repetido
 tras una caída los vuelve a publicar (la cuarentena, en cambio, no se repite). Cada registro lleva la clave y el valor
-originales, las cabeceras originales (valores en bytes UTF-8) y, al final, `x-dlq-reason` con el motivo; su marca de
-tiempo es la de la escritura de Spark. No lleva las coordenadas originales: un consumidor que necesite exactamente una
-vez deduplica por `(key, value)` o lee `silver_quarantine`, que sí las tiene.
+originales, las cabeceras originales (valores en bytes UTF-8) y, al final, `x-dlq-reason` con el motivo y
+`x-dlq-source` con las coordenadas del registro original, `topic/partition/offset`; su marca de tiempo es la de la
+escritura de Spark. Las coordenadas son únicas por registro, así que un consumidor que necesite exactamente una vez
+quita las copias del reenvío deduplicando por `x-dlq-source` (o lee `silver_quarantine`, que tiene las mismas
+coordenadas y no se repite).
 
 ```bash
 docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 \
@@ -288,7 +295,7 @@ docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-s
 ```
 
 ```text
-schema_version:9.0,event_type:MeterValues,content_type:application/json,producer_id:streamhouse-simulator,x-dlq-reason:UNSUPPORTED_SCHEMA_VERSION	CP-ES-BCN-0139	{"event_id":"01a1a65b-…
+schema_version:9.0,event_type:MeterValues,content_type:application/json,producer_id:streamhouse-simulator,x-dlq-reason:UNSUPPORTED_SCHEMA_VERSION,x-dlq-source:ev.telemetry.meter_values/<partition>/<offset>	CP-ES-BCN-0139	{"event_id":"01a1a65b-…
 ```
 
 ### Variables
@@ -296,9 +303,9 @@ schema_version:9.0,event_type:MeterValues,content_type:application/json,producer
 | Variable | Por defecto | Para qué |
 |---|---|---|
 | `STREAMHOUSE_STREAMING_SILVER_MAX_FILES_PER_TRIGGER` | `200` | Ficheros de Bronze por micro-lote, como mucho; acota el primer lote tras una parada larga |
-| `STREAMHOUSE_STREAMING_WATERMARK` | `1 hour` | Retraso tolerado (deduplicación y descarte de tardíos) y vida del estado de cada clave |
+| `STREAMHOUSE_STREAMING_WATERMARK` | `1 hour` | Retraso tolerado (deduplicación y descarte de tardíos) y vida del estado de cada clave; de la forma `<n> <second\|minute\|hour\|day>[s]` (`30 minutes`), y otra cosa (`1h`) se rechaza al arrancar |
 | `STREAMHOUSE_STREAMING_TRIGGER_SECONDS` | `5` | Disparador, común a Bronze y Silver |
-| `STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME` | `silver` | Nombre del checkpoint de Silver bajo el prefijo; otro nombre reinicia solo Silver (con sus tablas vacías) |
+| `STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME` | `silver` | Nombre del checkpoint de Silver bajo el prefijo; otro nombre reinicia solo Silver (con sus tablas vacías). `bronze`, el de Bronze, se rechaza al arrancar |
 
 ### Rendimiento
 
@@ -386,7 +393,8 @@ a los reinicios, así que el driver borra el latido anterior antes de arrancar: 
 `healthy` hasta el primer latido de la ejecución nueva. `make up` espera a que `streaming` esté `healthy`.
 
 La ventana crece con los lotes lentos: para cada query es la de arriba o tres veces lo que tardó su último lote con
-filas, lo que sea mayor. Un lote de Silver hace hasta siete commits Delta y en local tarda de 11 a 42 s
+filas, lo que sea mayor, con un tope de 10 minutos para lo aprendido (un lote de puesta al día de 10 minutos no deja
+una query atascada media hora sin detectar). Un lote de Silver hace hasta siete commits Delta y en local tarda de 11 a 42 s
 ([Rendimiento](#rendimiento)), más que tres disparadores: con una ventana fija de 15 s el latido se paraba con la query
 sana (medido: `heartbeat_withheld` cada 10 a 20 s mientras Silver escribía; con la ventana por query, ninguno en 6
 minutos con una ráfaga, salvo durante el primer lote). Un lote sin filas (el que Spark lanza solo para mover la marca de

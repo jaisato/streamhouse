@@ -198,8 +198,9 @@ Un consumidor sobrevive a lo que envíe un dispositivo: `decode_event` solo lanz
 tipificado (`decode_event_result` devuelve el mismo resultado sin lanzar). Los mensajes que incumplen el contrato no se
 descartan: la query Silver los guarda en la tabla `silver_quarantine` (el registro de Kafka entero, con sus
 coordenadas, `reason`, `detail` y `quarantined_at`; una sola vez, aunque un lote se repita) y los publica en `ev.dlq`
-con su clave, su valor y sus cabeceras originales más `x-dlq-reason` con el motivo, **al menos una vez**: un lote
-repetido tras una caída los vuelve a publicar ([streaming.md](streaming.md#la-dlq)).
+con su clave, su valor y sus cabeceras originales más `x-dlq-reason` con el motivo y `x-dlq-source` con las
+coordenadas del original (`topic/partition/offset`), **al menos una vez**: un lote repetido tras una caída los vuelve
+a publicar, y un consumidor quita esas copias deduplicando por `x-dlq-source` ([streaming.md](streaming.md#la-dlq)).
 
 | Motivo | Cuándo |
 |---|---|

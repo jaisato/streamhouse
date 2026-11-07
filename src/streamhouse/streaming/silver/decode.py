@@ -55,9 +55,10 @@ def decoded_schema() -> StructType:
 def decode_arrow_batches(batches: Iterable[pa.RecordBatch]) -> Iterator[pa.RecordBatch]:
     """Decode the ``value`` of every Bronze row; never raises, whatever the bytes are.
 
-    Valid rows get the typed envelope and ``payload_json``, the payload exactly as it appears on
-    the wire; rejected rows get only ``reason`` (a ``ContractErrorReason``) and ``detail``. The
-    input columns are passed through untouched.
+    Valid rows get the typed envelope and ``payload_json``: Pydantic's canonical re-serialization of
+    the validated payload (key order of the model, compact, timestamps in UTC ``Z``), the exact
+    input ``from_json`` expects; not the bytes on the wire. Rejected rows get only ``reason`` (a
+    ``ContractErrorReason``) and ``detail``. The input columns are passed through untouched.
     """
     for batch in batches:
         results = [
