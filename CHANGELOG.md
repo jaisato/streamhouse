@@ -28,9 +28,12 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
       `txnVersion`). Los rechazados van también a `ev.dlq` con su clave, su valor, sus cabeceras y `x-dlq-reason`, al
       menos una vez. `streamhouse lakehouse show` lista las ocho tablas.
     - El extra `streaming` añade `pyarrow>=26,<27` y `pandas>=2.2,<3` (PySpark lo exige para `mapInArrow`), también en
-      la imagen de Spark. Memoria: ejecutores de 1 500 MB más memoria para los trabajadores Python
-      (`STREAMHOUSE_STREAMING_EXECUTOR_PYSPARK_MEMORY`, 512 MB por defecto); límites de compose de 3,5 GB para
-      `spark-worker` y 2,5 GB para `streaming`.
+      la imagen de Spark. Memoria: ejecutores de 1 500 MB y trabajadores Python sin `spark.executor.pyspark.memory`
+      (PySpark la convierte en un límite de espacio de direcciones que no deja ni importar pyarrow y pydantic_core);
+      límites de compose de 3,5 GB para `spark-worker` y 2,5 GB para `streaming`.
+    - `STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME` (`silver`): el checkpoint y el `txnAppId` de Silver llevan ese
+      nombre bajo el prefijo, así que Silver se reinicia sola (con sus tablas vacías) sin tocar Bronze. Compose pasa
+      esta variable y `STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX` desde `.env`.
   - El latido del driver da a cada query una ventana de tres veces su último lote con filas cuando es más larga que
     tres disparadores: un lote de Silver (hasta siete commits Delta) tarda en local de 11 a 42 s y, con la ventana fija
     de 15 s, el latido se paraba con la query sana.
@@ -68,7 +71,7 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     `STREAMHOUSE_STREAMING_*` (`MASTER`, `BUCKET`, `CHECKPOINT_PREFIX`, `TRIGGER_SECONDS`, `MAX_OFFSETS_PER_TRIGGER`,
     `SILVER_MAX_FILES_PER_TRIGGER`, `WATERMARK`, `BRONZE_RETENTION_DAYS`, `QUARANTINE_RETENTION_DAYS`,
     `CONTROL_PORT`, `DRIVER_MEMORY`, `SHUFFLE_PARTITIONS`, `UI`, `HEARTBEAT_PATH`, `DRIVER_HOST`, `EXECUTOR_MEMORY`,
-    `EXECUTOR_PYSPARK_MEMORY`, `EXECUTOR_CORES`, `CORES_MAX` y `FAIL_ON_DATA_LOSS`, la salida del operador cuando la retención de Kafka borró offsets sin leer). Los contadores y
+    `EXECUTOR_CORES`, `CORES_MAX`, `SILVER_CHECKPOINT_NAME` y `FAIL_ON_DATA_LOSS`, la salida del operador cuando la retención de Kafka borró offsets sin leer). Los contadores y
     duraciones tienen que ser positivos y `CONTROL_PORT`, un puerto TCP.
   - Los tests de Spark necesitan Java 17 o 21 y descargan los jars la primera vez (`~/.ivy2`); el CI usa Java 21 y
     guarda esa caché.

@@ -66,8 +66,14 @@ rechazado, `topic/partition/offset`; `watermark_ts` es el `event_time` o, en un 
   [streaming.md](../streaming.md#rendimiento)).
 - La imagen de Spark lleva pandas (PySpark lo exige para `mapInArrow`) y pyarrow en el extra `streaming`: unos 70 MB
   más.
-- Los trabajadores Python de los ejecutores necesitan memoria propia, fuera del heap de la JVM
-  (`STREAMHOUSE_STREAMING_EXECUTOR_PYSPARK_MEMORY`), y entran en el presupuesto de memoria del worker.
+- Los trabajadores Python de los ejecutores (uno por núcleo) usan memoria fuera del heap de la JVM, y **no** llevan
+  `spark.executor.pyspark.memory`. PySpark convierte esa opción en un `RLIMIT_AS` (espacio de direcciones virtual) de
+  valor ÷ núcleos del ejecutor en cada trabajador, y solo importar pyarrow, pandas y pydantic_core ocupa unos 805 MB de
+  espacio de direcciones. Con `512m` (256 MB por trabajador) cada tarea de Silver fallaba en el clúster
+  (`pydantic_core ... failed to map segment from shared object`), y con `local[2]`, donde la opción no se aplica, los
+  tests no lo veían. Un valor que sirva (4 GB o más con 2 núcleos) pasa del límite del contenedor, así que la opción no
+  protege nada: los acota el límite de memoria de `spark-worker` (3,5 GB; medido 2,0–2,4 GiB con Bronze y Silver). Un
+  test de la sesión comprueba que no vuelve.
 - La marca de agua va un micro-lote por detrás: Spark filtra los tardíos con la del lote anterior. Lo que se descarta
   por tardío sigue en Bronze y lo recupera el backfill de la PR 8.
 - Los rechazados no colapsan entre sí (cada uno tiene sus coordenadas), pero sí un mismo registro de Bronze leído dos

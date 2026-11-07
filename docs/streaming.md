@@ -41,8 +41,10 @@ réplicas del servicio `streaming`, y cualquier otro proceso (DuckDB, `lakehouse
 ### Checkpoints y reinicios
 
 Cada query guarda lo que ha leído y su estado en `s3a://lakehouse/_checkpoints/<query>` (bucket y prefijo:
-`STREAMHOUSE_STREAMING_BUCKET` y `STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX`, común a todas las queries del driver):
-`bronze`, los offsets de Kafka; `silver`, los ficheros de Bronze leídos y el estado de la deduplicación. Al arrancar,
+`STREAMHOUSE_STREAMING_BUCKET` y `STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX`, común a todas las queries del driver; el
+nombre del de Silver, `STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME`, `silver` por defecto): `bronze`, los offsets de
+Kafka; `silver`, los ficheros de Bronze leídos y el estado de la deduplicación. Cómo reiniciarlos, en
+[Idempotencia y reinicio del checkpoint](#idempotencia-y-reinicio-del-checkpoint). Al arrancar,
 cada query sigue tras el último lote confirmado; la primera vez, `bronze` lee desde el principio de cada topic
 (`earliest`) y `silver`, Bronze entera.
 
@@ -231,21 +233,46 @@ Cada `append` de Silver (las seis tablas y la cuarentena) lleva `txnAppId = silv
 volver lo repite entero, y Delta se salta las escrituras que ya había confirmado: ninguna fila se repite (comprobado con
 un reinicio en marcha, abajo).
 
-**Para reiniciar el checkpoint, cambia `STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX`; nunca borres el directorio en su
-sitio.** Con otro prefijo, los lotes vuelven a empezar en 0 y también cambia el `txnAppId`, así que Delta no los toma
-por repetidos. Si borras `_checkpoints/silver` y arrancas, el `txnAppId` es el mismo y los números de lote empiezan de
-nuevo en 0: Delta se salta **en silencio** cada escritura hasta que el número de lote supera el último confirmado, y
-esos lotes se pierden sin un error.
+**Nunca borres un checkpoint en su sitio.** Si borras `_checkpoints/silver` y arrancas, el `txnAppId` es el mismo y los
+números de lote empiezan de nuevo en 0: Delta se salta **en silencio** cada escritura hasta que el número de lote supera
+el último confirmado, y esos lotes se pierden sin un error. Un checkpoint se reinicia dándole otra ubicación, que trae
+también otro `txnAppId`. Y como entonces la query vuelve a leer su fuente desde el principio, con un estado de
+deduplicación vacío, añadiría otra vez lo que sus tablas ya tienen: hay que vaciarlas antes. Compose pasa al servicio
+las dos variables de abajo desde el shell o desde `.env`.
 
-Ten en cuenta lo que arrastra un prefijo nuevo:
+**Reiniciar solo Silver** (por ejemplo, para reprocesar Bronze con reglas nuevas). Bronze conserva 30 días y Kafka
+bastante menos (de 2 a 30 días según el topic), así que no hay que tocar Bronze:
 
-- Es de todas las queries del driver: `bronze` también empieza de cero y vuelve a leer Kafka desde `earliest` (lo que
-  la retención conserve), con lo que repite en Bronze registros que ya tenía.
-- `silver` vuelve a leer Bronze entera con un estado de deduplicación vacío, así que añade otra vez a las tablas lo que
-  ya estaba en ellas.
+1. Para el driver: `docker compose stop streaming` (un solo escritor: nada más escribe en las tablas).
+2. Vacía las siete tablas de Silver borrando su prefijo `silver/` del bucket. `ensure_table` las vuelve a crear al
+   arrancar:
 
-Es, por tanto, un reproceso desde cero: hazlo con las tablas vacías (en local, `make down-volumes`). Compose no pasa
-la variable al servicio `streaming` desde `.env`: añádela a su `environment` (o con un fichero de override) y recréalo.
+   ```bash
+   uv run python - <<'EOF'
+   from streamhouse.config import S3Settings
+   from streamhouse.storage.s3 import make_s3_client
+
+   s3 = make_s3_client(S3Settings())
+   pages = s3.get_paginator("list_objects_v2").paginate(Bucket="lakehouse", Prefix="silver/")
+   for page in pages:
+       keys = [{"Key": item["Key"]} for item in page.get("Contents", [])]
+       if keys:
+           s3.delete_objects(Bucket="lakehouse", Delete={"Objects": keys})
+   EOF
+   ```
+
+3. Pon `STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME=silver-2` en `.env` (o el siguiente nombre libre; letras, dígitos,
+   `.`, `_` y `-`) y arranca: `COMPOSE_PROFILES=core,streaming docker compose up -d streaming`. Silver relee Bronze
+   entera, 200 ficheros por lote, en `_checkpoints/silver-2`; el checkpoint de Bronze no cambia. El viejo
+   `_checkpoints/silver` se puede borrar después: ya nadie lo usa.
+
+Si no vacías las tablas, el nombre nuevo trae un `txnAppId` nuevo y Silver vuelve a añadir todo lo que Bronze tiene:
+cada evento quedaría dos veces.
+
+**Reiniciar todo.** Con el driver parado, vacía las ocho tablas (los prefijos `bronze/` y `silver/`), cambia
+`STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX` (por ejemplo, `_checkpoints-2`) y arranca. Bronze vuelve a leer Kafka desde
+`earliest`: solo recupera lo que la retención de cada topic conserva (2 días los latidos, 7 la telemetría, 30 las
+transacciones), y lo anterior se pierde. En local, `make down-volumes` es más sencillo: lo borra todo, Kafka incluido.
 
 ### La DLQ
 
@@ -271,6 +298,7 @@ schema_version:9.0,event_type:MeterValues,content_type:application/json,producer
 | `STREAMHOUSE_STREAMING_SILVER_MAX_FILES_PER_TRIGGER` | `200` | Ficheros de Bronze por micro-lote, como mucho; acota el primer lote tras una parada larga |
 | `STREAMHOUSE_STREAMING_WATERMARK` | `1 hour` | Retraso tolerado (deduplicación y descarte de tardíos) y vida del estado de cada clave |
 | `STREAMHOUSE_STREAMING_TRIGGER_SECONDS` | `5` | Disparador, común a Bronze y Silver |
+| `STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME` | `silver` | Nombre del checkpoint de Silver bajo el prefijo; otro nombre reinicia solo Silver (con sus tablas vacías) |
 
 ### Rendimiento
 
@@ -283,8 +311,8 @@ de 1 273, 32 s.
 Silver sigue el ritmo porque cada lote recoge todo lo que Bronze escribió mientras tanto, a costa de una latencia de
 Bronze a Silver de medio minuto a un minuto, y le quita núcleos a Bronze: con las dos queries en los 2 núcleos del
 worker, los lotes de Bronze pasaron de unos 6 s a entre 8 y 16 s (de 3 a 22 s en los extremos). La decodificación no
-es el cuello de botella: unos 60 000 mensajes por segundo y núcleo (`make bench`). El rendimiento se mide en serio en la
-PR 9.
+es el cuello de botella: unos 60 000 mensajes por segundo y núcleo (`make bench`). La PR 9 hace en paralelo los commits
+por tipo y mide la latencia de Kafka a Silver.
 
 ## Levantarlo en local
 
@@ -322,7 +350,8 @@ valores por defecto que sirven en local):
 | `STREAMHOUSE_STREAMING_MASTER` | `spark://spark-master:7077` | Master de Spark |
 | `STREAMHOUSE_STREAMING_DRIVER_HOST` | `streaming` | Nombre con el que los ejecutores llegan al driver |
 | `STREAMHOUSE_STREAMING_UI` | `${STREAMHOUSE_STREAMING_UI:-false}` | UI del driver en `127.0.0.1:4040` |
-| `STREAMHOUSE_STREAMING_EXECUTOR_MEMORY`, `_EXECUTOR_PYSPARK_MEMORY`, `_EXECUTOR_CORES`, `_CORES_MAX` | por defecto `1500m`, `512m`, `2`, `2` | Tamaño de los ejecutores (heap de la JVM y trabajadores Python) (solo con un master `spark://`) |
+| `STREAMHOUSE_STREAMING_EXECUTOR_MEMORY`, `_EXECUTOR_CORES`, `_CORES_MAX` | por defecto `1500m`, `2`, `2` | Tamaño de los ejecutores (heap de la JVM) (solo con un master `spark://`) |
+| `STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX`, `_SILVER_CHECKPOINT_NAME` | `${…:-_checkpoints}`, `${…:-silver}` | Ubicación de los checkpoints; cambiarla los reinicia ([cómo](#idempotencia-y-reinicio-del-checkpoint)) |
 | `SPARK_LOCAL_DIRS` | `/tmp/spark` | Derrames de shuffle y bloques, en el volumen `streaming-tmp` |
 
 ### Las UIs
@@ -361,7 +390,9 @@ filas, lo que sea mayor. Un lote de Silver hace hasta siete commits Delta y en l
 ([Rendimiento](#rendimiento)), más que tres disparadores: con una ventana fija de 15 s el latido se paraba con la query
 sana (medido: `heartbeat_withheld` cada 10 a 20 s mientras Silver escribía; con la ventana por query, ninguno en 6
 minutos con una ráfaga, salvo durante el primer lote). Un lote sin filas (el que Spark lanza solo para mover la marca de
-agua) no cambia esa duración. Hasta el primer lote con filas de cada ejecución la ventana es la de 15 s, así que el
+agua) no cambia esa duración: tarda medio segundo y no dice nada del siguiente lote con datos. Si contara, tras cada
+corte del productor la ventana volvería a 15 s justo antes de la ráfaga, y el lote de la ráfaga retendría el latido
+(se vio así con la primera versión). Hasta el primer lote con filas de cada ejecución la ventana es la de 15 s, así que el
 primer lote tras arrancar, que se lleva el atraso, retiene el latido mientras dura, dentro del `start_period`.
 
 ## Memoria
@@ -369,8 +400,16 @@ primer lote tras arrancar, que se lleva el atraso, retiene el latido mientras du
 | Servicio | Límite | Medido en marcha | Qué hay dentro |
 |---|---|---|---|
 | `spark-master` | 768 MB | 270–380 MiB | El demonio del master (heap de 512 MB, `SPARK_DAEMON_MEMORY`) |
-| `spark-worker` | 3,5 GB | 2,0–2,4 GiB | El demonio (512 MB), un ejecutor de 1 500 MB de heap con su memoria fuera del heap y 512 MB para los trabajadores Python de `mapInArrow` (`STREAMHOUSE_STREAMING_EXECUTOR_PYSPARK_MEMORY`) |
+| `spark-worker` | 3,5 GB | 2,0–2,4 GiB | El demonio (512 MB), un ejecutor de 1 500 MB de heap con su memoria fuera del heap y los trabajadores Python de `mapInArrow` (uno por núcleo), sin límite propio |
 | `streaming` | 2,5 GB | 1,5–1,6 GiB | El driver (heap de 1 500 MB, `STREAMHOUSE_STREAMING_DRIVER_MEMORY`) y el proceso Python |
+
+Los trabajadores Python no llevan `spark.executor.pyspark.memory`, a propósito. PySpark lo convierte en un `RLIMIT_AS`
+(espacio de direcciones virtual, no memoria residente) de valor ÷ núcleos del ejecutor en cada trabajador, y solo
+importar pyarrow, pandas y pydantic_core ocupa unos 805 MB de espacio de direcciones (117 MB residentes). Con `512m`
+(256 MB por trabajador) cada tarea de Silver fallaba en el clúster al cargar `pydantic_core` (`failed to map segment
+from shared object`); con `local[2]`, el de los tests, la opción no se aplica y no se veía. Un valor que sirva (4 GB o
+más con 2 núcleos) ya pasa del límite del contenedor, así que no protege nada: lo que acota a los trabajadores es el
+límite de `spark-worker`. Más en el [ADR-0006](adr/0006-silver-valida-con-el-decodificador-del-contrato.md).
 
 Los tres servicios de Spark suman 6,75 GB de límites. Medido con Bronze y Silver en marcha a 50 eventos por segundo
 (`docker stats --no-stream`, en la ráfaga y fuera de ella); con el perfil `core` y el `producer`, todo junto ocupó unos
