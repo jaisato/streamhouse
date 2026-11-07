@@ -108,7 +108,7 @@ SILVER_PAYLOAD_DDL: Mapping[EventType, str] = MappingProxyType(
         EventType.StatusNotification: "status STRING, error_code STRING, info STRING",
         EventType.Heartbeat: "firmware_version STRING, uptime_s BIGINT, signal_dbm INT",
         EventType.SessionStarted: (
-            "session_id STRING, driver_pseudo_id STRING, pepper_version INT, "
+            "session_id STRING, driver_pseudo_id STRING, pepper_version BIGINT, "
             "id_tag_type STRING, meter_start_wh BIGINT, tariff_id STRING"
         ),
         EventType.SessionEnded: (

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import typing
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
 
+import annotated_types as at
 import pytest
+from pydantic.fields import FieldInfo
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import DecimalType, StructType, TimestampType
@@ -196,7 +199,36 @@ TEXT_ON_THE_WIRE = {
     "started_at": "TIMESTAMP",
 }
 #: What the lake may store for each wire type; a wire type that is not here needs a decision.
+#: A BIGINT narrows to INT only if the contract bounds the field inside int32 (``_int32_fit``).
 ALLOWED_LAKE_TYPES = {"BIGINT": {"BIGINT", "INT"}, "DOUBLE": {"DOUBLE"}, "STRING": {"STRING"}}
+INT32_MIN, INT32_MAX = -(2**31), 2**31 - 1
+
+
+def _constraints(annotation: object, metadata: list[Any]) -> list[Any]:
+    """Every ``annotated_types`` bound on a field, also inside ``X | None`` and ``Annotated``."""
+    found = list(metadata)
+    for arg in typing.get_args(annotation):
+        if isinstance(arg, FieldInfo):
+            found += _constraints(arg.annotation, arg.metadata)
+        else:
+            found += _constraints(arg, [])
+    return found
+
+
+def _int32_fit(model: Any, name: str) -> bool:
+    """Whether the contract bounds ``name`` on both sides, inside the range of an INT."""
+    field = model.model_fields[name]
+    low = high = None
+    for bound in _constraints(field.annotation, field.metadata):
+        if isinstance(bound, at.Ge):
+            low = bound.ge
+        elif isinstance(bound, at.Gt):
+            low = bound.gt + 1
+        elif isinstance(bound, at.Le):
+            high = bound.le
+        elif isinstance(bound, at.Lt):
+            high = bound.lt - 1
+    return low is not None and high is not None and low >= INT32_MIN and high <= INT32_MAX
 
 
 def _columns_of(ddl: str) -> dict[str, str]:
@@ -218,6 +250,11 @@ def test_the_lake_type_of_each_payload_field_is_allowed_for_its_wire_type(
             assert wire_type == "STRING", f"{name}: expected a text on the wire, got {wire_type}"
             allowed = {TEXT_ON_THE_WIRE[name]}
         assert lake[name] in allowed, f"{name}: {lake[name]} is not allowed for {wire_type}"
+        if lake[name] == "INT":
+            payload_model = EVENT_MODELS[event_type].model_fields["payload"].annotation
+            assert _int32_fit(payload_model, name), (
+                f"{name}: INT narrows a BIGINT whose contract bounds are not inside int32"
+            )
 
 
 def test_the_text_on_the_wire_allowlist_has_no_stale_field() -> None:
@@ -316,6 +353,37 @@ def test_status_notification_and_heartbeat_payload_values(typed: TypedRun) -> No
         "uptime_s": 864_000,
         "signal_dbm": -67,
     }
+
+
+def test_the_bounds_of_the_contract_reach_the_columns_without_a_silent_null(
+    spark: SparkSession,
+) -> None:
+    started = BY_TYPE[EventType.SessionStarted]
+    beat = BY_TYPE[EventType.Heartbeat]
+    big = started.model_copy(
+        update={"payload": started.payload.model_copy(update={"pepper_version": 2**40})}  # type: ignore[attr-defined]
+    )
+    low = beat.model_copy(
+        update={"payload": beat.payload.model_copy(update={"signal_dbm": -120})}  # type: ignore[attr-defined]
+    )
+    decoded = decode(spark, [encode_event(big), encode_event(low)])
+
+    (started_row,) = (
+        typed_payload(
+            decoded.filter(F.col("event_type") == EventType.SessionStarted.value),
+            EventType.SessionStarted,
+        )
+        .toArrow()
+        .to_pylist()
+    )
+    beat_frame = typed_payload(
+        decoded.filter(F.col("event_type") == EventType.Heartbeat.value), EventType.Heartbeat
+    )
+    (beat_row,) = beat_frame.toArrow().to_pylist()
+
+    assert started_row["pepper_version"] == 2**40
+    assert dict(beat_frame.dtypes)["signal_dbm"] == "int"
+    assert beat_row["signal_dbm"] == -120
 
 
 def test_session_started_payload_values(typed: TypedRun) -> None:

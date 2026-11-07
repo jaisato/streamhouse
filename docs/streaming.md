@@ -294,6 +294,10 @@ Bronze:
    entera, 200 ficheros por lote, en `_checkpoints/silver-2`; el checkpoint de Bronze no cambia. El viejo
    `_checkpoints/silver` se puede borrar después: ya nadie lo usa.
 
+Este mismo procedimiento sirve tras un cambio de esquema de Silver: `silver_session_started.pepper_version` pasó de `INT` a
+`BIGINT` y la ampliación de tipo de Delta está desactivada (compatibilidad con DuckDB), así que una tabla local creada por
+una ejecución anterior de esta rama debe recrearse borrando los prefijos `silver/`. No hay datos de producción.
+
 Al releer Bronze, Silver vuelve a publicar en `ev.dlq` cada rechazado que Bronze conserva (la cuarentena, vacía, los
 recibe una sola vez): la DLQ es al menos una vez, y un consumidor que ya los había leído los verá de nuevo, con el mismo
 `x-dlq-source`.

@@ -37,6 +37,9 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
       nombre bajo el prefijo, así que Silver se reinicia sola (con sus tablas vacías) sin tocar Bronze; `bronze`, el
       nombre del checkpoint de Bronze, se rechaza al arrancar. Compose pasa
       esta variable y `STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX` desde `.env`.
+    - `silver_session_started.pepper_version` es `BIGINT` (el contrato acepta hasta 2^63 − 1): una tabla local creada por una
+      ejecución anterior de esta rama con `INT` hay que recrearla (la ampliación de tipo de Delta está desactivada por
+      compatibilidad con DuckDB), con el procedimiento «Reiniciar solo Silver» de [docs/streaming.md](docs/streaming.md).
   - El latido del driver da a cada query una ventana de tres veces su último lote con filas cuando es más larga que
     tres disparadores, con un tope de 10 minutos: un lote de Silver (hasta siete commits Delta) ha tardado en local
     de 10 a 42 s según la carga y, con la ventana fija de 15 s, el latido se paraba con la query sana.

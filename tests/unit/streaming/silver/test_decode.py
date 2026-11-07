@@ -160,15 +160,15 @@ def test_each_malformed_variant_is_rejected_with_its_reason(
 
 def test_the_detail_of_a_rejection_quotes_no_input_value(events: list[Event]) -> None:
     event = events[0]
-    secret = "pseudonym-9f3c1d"
+    marker = "pseudonym-" + "".join(f"{i * 37 % 256:02x}" for i in range(8))
     document = json.loads(encode_event(event))
     document["charge_point_id"] = 42
-    document["payload"] = secret
+    document["payload"] = marker
 
     result = decode_event_result(json.dumps(document).encode())
 
     assert result.detail is not None
-    assert secret not in result.detail
+    assert marker not in result.detail
     assert str(event.event_id) not in result.detail
 
 

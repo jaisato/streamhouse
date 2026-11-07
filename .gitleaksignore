@@ -1,0 +1,4 @@
+# Cadena de marcador de un test (no es un secreto): `secret = "pseudonym-..."` en test_decode.py, que el commit
+# 6f81b42 introdujo y un commit posterior sustituye por un valor construido en ejecución. La historia de la rama
+# no se reescribe por política, así que se ignora esa huella concreta.
+6f81b4278bb7b454975b3d4e1a33a0436c8bdd7e:tests/unit/streaming/silver/test_decode.py:generic-api-key:163
