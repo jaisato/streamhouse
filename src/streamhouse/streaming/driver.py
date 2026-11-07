@@ -15,6 +15,11 @@ micro-batch with no rows still reports progress, and Spark is told to report an 
 healthy; a query stuck inside a batch stops reporting and the file goes stale, which the container
 healthcheck turns into "unhealthy". Nothing here logs a payload, a key or a credential: counters
 and query names only.
+
+Control plane. Once the queries are starting, and if ``control_port`` is not 0, the driver also
+serves :mod:`streamhouse.streaming.control` from a daemon thread: health and last progress of
+each query (read from the listener, with the heartbeat's window) and the maintenance operations,
+which run in the request's own thread. It is stopped before the queries are.
 """
 
 from __future__ import annotations
@@ -24,6 +29,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import MappingProxyType
+from typing import Any, Protocol
 
 from pyspark.sql import SparkSession
 from pyspark.sql.streaming.listener import (
@@ -60,6 +66,7 @@ from streamhouse.streaming.aggregations.sessions import start_sessions
 from streamhouse.streaming.aggregations.site_power_15m import check_reference, start_site_power
 from streamhouse.streaming.bronze import start_bronze
 from streamhouse.streaming.context import StreamingContext
+from streamhouse.streaming.control import control_plane
 from streamhouse.streaming.session import build_spark_session
 from streamhouse.streaming.silver.query import start_silver
 from streamhouse.streaming.versions import SPARK_PACKAGES
@@ -68,6 +75,24 @@ QueryStarter = Callable[[SparkSession, StreamingContext], StreamingQuery]
 SessionFactory = Callable[..., SparkSession]
 #: A precondition of a query that is not a Delta table: raises while it does not hold.
 StartupCheck = Callable[[SparkSession, StreamingContext], None]
+
+
+class ControlPlane(Protocol):
+    """What the driver does with its control plane: start it once, stop it at the end."""
+
+    def start(self) -> None:
+        """Start serving, in the background."""
+
+    def stop(self) -> None:
+        """Stop serving; safe if it never started."""
+
+
+#: Builds the control plane from the context, the session, the listener, the live map of the
+#: started queries (filled by their threads) and the health window.
+ControlFactory = Callable[
+    [StreamingContext, SparkSession, "ProgressListener", Mapping[str, StreamingQuery], timedelta],
+    ControlPlane,
+]
 
 #: The queries the driver can run, by the name given to ``--queries``.
 QUERIES: Mapping[str, QueryStarter] = MappingProxyType(
@@ -110,6 +135,8 @@ STARTUP_ATTEMPTS = len(STARTUP_WAITS_S) + 1
 #: A query is stuck when it has not reported progress for this many trigger intervals, or for this
 #: many times its last batch duration if that is longer.
 _STALE_TRIGGERS = 3
+#: The window of :meth:`ProgressListener.last_progress` when none is given: three default triggers.
+_DEFAULT_WITHIN = timedelta(seconds=_STALE_TRIGGERS * 5)
 #: Upper bound of the window a slow batch earns: after one long catch-up batch (10 minutes, say), a
 #: query that then gets stuck is still flagged within 10 minutes, not 3 x its duration.
 _HEALTH_WINDOW_CAP = timedelta(minutes=10)
@@ -142,15 +169,20 @@ class ProgressListener(StreamingQueryListener):
     It also remembers how long each query's last batch with input rows took: the next one may take
     as long, so a slow query gets a wider health window than the trigger alone gives. Spark calls
     the listener from its own threads, so the maps are guarded by a lock. An idle event (the query
-    is waiting for data) counts as progress, without a batch: waiting is healthy.
+    is waiting for data) counts as progress, without a batch: waiting is healthy. ``within`` is the
+    health window :meth:`last_progress` uses when it is given none (the driver passes the
+    heartbeat's).
     """
 
-    def __init__(self, clock: Clock) -> None:
+    def __init__(self, clock: Clock, *, within: timedelta = _DEFAULT_WITHIN) -> None:
         super().__init__()
         self._clock = clock
+        self.within = within
         self._lock = threading.Lock()
         self._last: dict[str, datetime] = {}
         self._batch: dict[str, timedelta] = {}
+        # Of the last progress event: batch id, input rows and duration (ms), for the control plane.
+        self._report: dict[str, tuple[int, int, int]] = {}
         self._names: dict[str, str] = {}
         self._warned: set[str] = set()
 
@@ -160,12 +192,38 @@ class ProgressListener(StreamingQueryListener):
             self._names[query_id] = name
             self._last[name] = self._clock.now()
             self._batch.pop(name, None)
+            self._report.pop(name, None)
 
     def forget(self, name: str) -> None:
         """Stop tracking ``name`` (the query ended)."""
         with self._lock:
             self._last.pop(name, None)
             self._batch.pop(name, None)
+            self._report.pop(name, None)
+
+    def last_progress(self, name: str, within: timedelta | None = None) -> dict[str, Any] | None:
+        """What the control plane shows of ``name``, as JSON-ready values; ``None`` if untracked.
+
+        ``at`` is the ISO time of its last progress (its start, an idle event or a batch);
+        ``batch_id``, ``input_rows`` and ``batch_duration_ms`` are those of its last progress
+        event (``None`` before the first); ``healthy`` is :meth:`healthy` for this query alone,
+        within ``within`` or, without one, the listener's own window.
+        """
+        now = self._clock.now()
+        window = self.within if within is None else within
+        with self._lock:
+            if name not in self._last:
+                return None
+            last = self._last[name]
+            batch_id, input_rows, duration_ms = self._report.get(name, (None, None, None))
+            healthy = now - last <= self._window(name, window)
+        return {
+            "at": last.isoformat(),
+            "batch_id": batch_id,
+            "input_rows": input_rows,
+            "batch_duration_ms": duration_ms,
+            "healthy": healthy,
+        }
 
     def healthy(self, names: Sequence[str], within: timedelta) -> bool:
         """Whether every query of ``names`` is registered and progressed recently.
@@ -185,14 +243,21 @@ class ProgressListener(StreamingQueryListener):
         learned = _STALE_TRIGGERS * self._batch.get(name, timedelta(0))
         return max(within, min(learned, _HEALTH_WINDOW_CAP))
 
-    def _touch(self, query_id: str, name: str | None = None, batch_ms: int | None = None) -> None:
+    def _touch(
+        self,
+        query_id: str,
+        name: str | None = None,
+        batch_ms: int | None = None,
+        report: tuple[int, int, int] | None = None,
+    ) -> None:
         """Record progress of the query with id ``query_id``.
 
         The id, filled from ``query.id`` when the driver starts each query, is what links an event
         to the registry key: Spark's ``queryName`` is free text and may differ from it. ``name`` is
         only the fallback for an event that beats the registration. ``batch_ms`` is the duration
         of the batch the event reports; an idle event or a batch without input has none and keeps
-        the last one.
+        the last one. ``report`` (batch id, input rows, duration) is that of a progress event; an
+        idle event has none and keeps the last one.
         """
         with self._lock:
             resolved = self._names.get(query_id)
@@ -204,6 +269,8 @@ class ProgressListener(StreamingQueryListener):
                 self._last[resolved] = self._clock.now()
                 if batch_ms is not None:
                     self._batch[resolved] = timedelta(milliseconds=batch_ms)
+                if report is not None:
+                    self._report[resolved] = report
         if unknown:
             _log.warning("progress_for_unknown_query", query_id=query_id, query=name)
 
@@ -217,7 +284,8 @@ class ProgressListener(StreamingQueryListener):
         # A batch without input (Spark runs one to move the watermark) is quick and says nothing of
         # how long the next batch with data takes.
         batch_ms = progress.batchDuration if progress.numInputRows > 0 else None
-        self._touch(str(progress.id), progress.name, batch_ms)
+        report = (progress.batchId, progress.numInputRows, progress.batchDuration)
+        self._touch(str(progress.id), progress.name, batch_ms, report)
         _log.info(
             "query_progress",
             query=progress.name,
@@ -262,6 +330,7 @@ def run_streaming(
     queries: Mapping[str, QueryStarter] = QUERIES,
     heartbeat_every_s: float = 10,
     after_session: Callable[[SparkSession], None] | None = None,
+    control_factory: ControlFactory = control_plane,
 ) -> int:
     """Run the queries ``names`` until ``stop`` is set; return 0 if they ended cleanly, 1 if not.
 
@@ -276,6 +345,10 @@ def run_streaming(
     ``after_session`` is called once with the session, right after it is created and before the
     tables are checked: PySpark installs its own SIGINT handler while the context starts, and the
     caller uses this hook to put its own signal handlers back.
+
+    ``control_factory`` builds the control plane, started once the query threads are and stopped
+    before the queries; with ``control_port`` 0 none is built. One that cannot start (the port is
+    taken) stops the queries and raises.
     """
     if not names:
         raise UnknownQueryError(f"no query requested; known queries: {', '.join(sorted(queries))}")
@@ -295,10 +368,13 @@ def run_streaming(
     if spark is None:
         _log.info("stop_requested_during_startup")
         return 0
-    listener = ProgressListener(clock)
+    within = timedelta(seconds=_STALE_TRIGGERS * ctx.settings.trigger_seconds)
+    listener = ProgressListener(clock, within=within)
     spark.streams.addListener(listener)
     try:
-        return _supervise(ctx, spark, names, queries, listener, stop, clock, heartbeat_every_s)
+        return _supervise(
+            ctx, spark, names, queries, listener, stop, clock, heartbeat_every_s, control_factory
+        )
     finally:
         spark.streams.removeListener(listener)
 
@@ -382,6 +458,7 @@ def _supervise(
     stop: threading.Event,
     clock: Clock,
     heartbeat_every_s: float,
+    control_factory: ControlFactory,
 ) -> int:
     running = _Running(threading.Event(), threading.Lock(), {}, {}, set(), [])
     for name in names:
@@ -392,10 +469,15 @@ def _supervise(
         )
         running.threads.append(thread)
         thread.start()
-    within = timedelta(seconds=_STALE_TRIGGERS * ctx.settings.trigger_seconds)
+    within = listener.within
     every = timedelta(seconds=heartbeat_every_s)
     next_beat = clock.now()
+    control = None
+    if ctx.settings.control_port > 0:
+        control = control_factory(ctx, spark, listener, running.handles, within)
     try:
+        if control is not None:
+            control.start()
         while not stop.is_set():
             with running.lock:
                 failed = bool(running.failures)
@@ -411,6 +493,8 @@ def _supervise(
         else:
             _log.info("stop_requested")
     finally:
+        if control is not None:
+            control.stop()
         _shutdown(running, listener)
     # After the shutdown every thread has ended: a failure recorded in the tick of a stop counts.
     with running.lock:

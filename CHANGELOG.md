@@ -56,6 +56,27 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     - Escritura idempotente común (`streamhouse.streaming.writes`: `txnAppId` ligado al checkpoint de cada query y
       `txnVersion`), sin commits vacíos; `cp_metrics_1m`, `site_power_15m` y `charging_sessions` son nombres de
       checkpoint reservados. `streamhouse lakehouse show` lista las once tablas.
+  - Plano de control del driver (`streamhouse.streaming.control` y `streamhouse.streaming.maintenance`): un servidor
+    HTTP de la biblioteca estándar en un hilo del propio driver (el único escritor Delta), en
+    `STREAMHOUSE_STREAMING_CONTROL_PORT` (8090; 0 lo apaga; `compose.override.yaml` lo publica en `127.0.0.1:8090`).
+    Toda petición lleva `Authorization: Bearer <STREAMHOUSE_STREAMING_CONTROL_TOKEN>` (comparado en tiempo constante;
+    401 sin él; un token vacío ya no se acepta en la configuración) y toda respuesta es JSON. `GET /health` da por
+    query `healthy`, `active` y `last_progress` (hora, lote, filas de entrada y duración, de
+    `ProgressListener.last_progress`) y el mantenimiento en curso y el último, con 200 si todas las queries arrancadas
+    progresan dentro de la ventana del latido y 503 si no; `GET /queries`, el último progreso. `POST
+    /maintenance/optimize` (compactación, o Z-order donde la tabla lo declara; `charging_sessions` solo antes de hoy,
+    para no pelear con su `MERGE`), `POST /maintenance/vacuum[?retain_hours=168]` (nunca menos de 7 días),
+    `POST /maintenance/retention` (borra las particiones `ingest_date` de Bronze y de cuarentena más antiguas que
+    `BRONZE_RETENTION_DAYS`/`QUARANTINE_RETENTION_DAYS`: borrado de metadatos, sin deletion vectors, y Silver lo ignora)
+    y `POST /backfill?hours=24` (relee de Bronze lo ingerido en esas horas salvo los últimos 5 minutos, lo valida con el
+    contrato y añade a cada tabla Silver los eventos cuyo `event_id` no tiene, y a la cuarentena los rechazos que no
+    tiene, con `txnAppId=backfill` y `txnVersion` en milisegundos; nunca publica en Kafka ni escribe en las
+    agregaciones) responden con los recuentos por tabla y la duración, 409 si ya hay otra operación en curso y 400 con
+    un parámetro no válido. Cada operación corre en el pool FAIR `maintenance`; un conflicto de commit de Delta se
+    reintenta una vez por tabla y, si se repite, esa tabla queda `skipped`. Una línea de log por petición, nunca el
+    token. CLI `streamhouse streaming control <optimize|vacuum|retention|backfill|health|queries>` (`--hours`,
+    `--retain-hours`, `--url`) y objetivos `make optimize`, `vacuum`, `retention`, `backfill` (`HOURS=24`) y
+    `streaming-health`.
   - Capa Silver (`streamhouse.streaming.silver`), en compose con `streamhouse streaming run --queries bronze,silver`:
     - Lee Bronze como fuente Delta (`ignoreDeletes`, como mucho `STREAMHOUSE_STREAMING_SILVER_MAX_FILES_PER_TRIGGER`
       ficheros por lote, 200 por defecto) y valida cada registro con el contrato dentro de los ejecutores:

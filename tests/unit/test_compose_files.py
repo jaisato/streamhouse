@@ -587,7 +587,15 @@ def test_local_override_publishes_the_three_spark_uis_on_localhost() -> None:
 
     assert services["spark-master"]["ports"] == ["127.0.0.1:8080:8080"]
     assert services["spark-worker"]["ports"] == ["127.0.0.1:8081:8081"]
-    assert services["streaming"]["ports"] == ["127.0.0.1:4040:4040"]
+    assert services["streaming"]["ports"][0] == "127.0.0.1:4040:4040"
+
+
+def test_local_override_publishes_the_control_plane_of_the_driver_on_localhost() -> None:
+    services = _load("compose.override.yaml")["services"]
+
+    # The driver listens on every interface inside the container; the host sees it on loopback only.
+    assert services["streaming"]["ports"] == ["127.0.0.1:4040:4040", "127.0.0.1:8090:8090"]
+    assert "ports" not in _load("compose.yaml")["services"]["streaming"]
 
 
 @pytest.mark.parametrize(
@@ -598,6 +606,7 @@ def test_local_override_publishes_the_three_spark_uis_on_localhost() -> None:
         "# STREAMHOUSE_STREAMING_EXECUTOR_CORES=2",
         "# STREAMHOUSE_STREAMING_CORES_MAX=2",
         "# STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS=true",
+        "# STREAMHOUSE_STREAMING_CONTROL_PORT=8090",
         "# STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME=silver",
     ],
 )

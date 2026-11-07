@@ -7,6 +7,7 @@ listener receives real events and that a failing batch ends the run; those wait 
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 import uuid
@@ -119,7 +120,10 @@ def ctx(
     streaming_settings: StreamingSettings, s3_settings: S3Settings, tmp_path: Path
 ) -> StreamingContext:
     return StreamingContext(
-        settings=streaming_settings.model_copy(update={"heartbeat_path": tmp_path / "heartbeat"}),
+        # No control plane unless a test asks for one: it would bind the port.
+        settings=streaming_settings.model_copy(
+            update={"heartbeat_path": tmp_path / "heartbeat", "control_port": 0}
+        ),
         kafka=KafkaSettings(bootstrap_servers="broker:9092", _env_file=None),
         s3=s3_settings,
     )
@@ -905,6 +909,175 @@ def test_the_learned_window_is_capped_at_ten_minutes() -> None:
     assert not listener.healthy(["silver"], within)
     # The cap never shrinks a plain window that is already longer.
     assert listener.healthy(["silver"], timedelta(minutes=11))
+
+
+def test_last_progress_is_json_ready_and_follows_the_events() -> None:
+    clock = FakeClock()
+    listener = ProgressListener(clock, within=timedelta(seconds=15))
+    query = FakeQuery("silver")
+
+    assert listener.last_progress("silver") is None  # not registered
+    listener.register("silver", str(query.id))
+    assert listener.last_progress("silver") == {
+        "at": T0.isoformat(),
+        "batch_id": None,
+        "input_rows": None,
+        "batch_duration_ms": None,
+        "healthy": True,
+    }
+    clock.current = T0 + timedelta(seconds=5)
+    listener.onQueryProgress(progress_event(query, batch_ms=120, rows=7))
+    clock.current = T0 + timedelta(seconds=9)
+    listener.onQueryIdle(cast(Any, SimpleNamespace(id=query.id)))  # newer time, same batch
+    expected = {
+        "at": (T0 + timedelta(seconds=9)).isoformat(),
+        "batch_id": 3,
+        "input_rows": 7,
+        "batch_duration_ms": 120,
+        "healthy": True,
+    }
+    assert listener.last_progress("silver") == expected
+    json.dumps(expected)
+    clock.current = T0 + timedelta(seconds=25)
+    assert listener.last_progress("silver")["healthy"] is False  # type: ignore[index]
+    # an explicit window wins over the listener's own
+    assert listener.last_progress("silver", timedelta(seconds=30))["healthy"] is True  # type: ignore[index]
+    listener.forget("silver")
+    assert listener.last_progress("silver") is None
+
+
+def test_an_empty_batch_updates_the_batch_id_and_rows_but_keeps_the_duration() -> None:
+    clock = FakeClock()
+    listener = ProgressListener(clock)
+    query = FakeQuery("bronze")
+    listener.register("bronze", str(query.id))
+    listener.onQueryProgress(progress_event(query, batch_ms=900, rows=4))
+    listener.onQueryProgress(progress_event(query, batch_ms=10, rows=0))
+
+    last = listener.last_progress("bronze")
+
+    assert last is not None
+    assert (last["batch_id"], last["input_rows"], last["batch_duration_ms"]) == (3, 0, 10)
+
+
+class FakeControl:
+    """A control plane that records how it was built, started and stopped."""
+
+    def __init__(self, *args: Any) -> None:
+        self.args = args
+        self.events: list[str] = []
+
+    def start(self) -> None:
+        self.events.append("start")
+
+    def stop(self) -> None:
+        self.events.append("stop")
+
+
+def test_the_control_plane_starts_after_the_queries_and_stops_before_they_do(
+    ctx: StreamingContext,
+) -> None:
+    ctx = StreamingContext(
+        ctx.settings.model_copy(update={"control_port": 8090}), ctx.kafka, ctx.s3
+    )
+    spark = fake_session()
+    built: list[FakeControl] = []
+    query = FakeQuery("a")
+    stop = threading.Event()
+    clock = FakeClock(lambda c: stop.set() if c.elapsed >= 3 else None)
+    order: list[str] = []
+    original_stop = query.stop
+
+    def stopping() -> None:
+        order.append("query stopped")
+        original_stop()
+
+    query.stop = stopping  # type: ignore[method-assign]
+
+    def factory(*args: Any) -> FakeControl:
+        control = FakeControl(*args)
+        original = control.stop
+        control.stop = lambda: (order.append("control stopped"), original())  # type: ignore[method-assign]
+        built.append(control)
+        return control
+
+    code = run_with(
+        ctx, ["a"], {"a": fake_starter(query)}, clock, stop, spark, control_factory=factory
+    )
+
+    assert code == 0
+    [control] = built
+    got_ctx, got_spark, listener, handles, within = control.args
+    assert (got_ctx, got_spark) == (ctx, spark)
+    assert listener is listener_of(spark)
+    assert dict(handles) == {"a": query}
+    assert within == timedelta(seconds=3 * ctx.settings.trigger_seconds)
+    assert control.events == ["start", "stop"]
+    assert order == ["control stopped", "query stopped"]
+
+
+def test_a_control_port_of_zero_starts_no_control_plane(ctx: StreamingContext) -> None:
+    assert ctx.settings.control_port == 0
+    factory = MagicMock()
+    query = FakeQuery("a")
+    stop = threading.Event()
+    clock = FakeClock(lambda c: stop.set() if c.elapsed >= 2 else None)
+
+    code = run_with(ctx, ["a"], {"a": fake_starter(query)}, clock, stop, control_factory=factory)
+
+    assert code == 0
+    factory.assert_not_called()
+
+
+def test_a_control_plane_that_cannot_start_stops_the_queries_and_raises(
+    ctx: StreamingContext,
+) -> None:
+    ctx = StreamingContext(
+        ctx.settings.model_copy(update={"control_port": 8090}), ctx.kafka, ctx.s3
+    )
+    query = FakeQuery("a")
+    control = MagicMock()
+    control.start.side_effect = OSError("address already in use")
+
+    with pytest.raises(OSError, match="address already in use"):
+        run_with(
+            ctx,
+            ["a"],
+            {"a": fake_starter(query)},
+            FakeClock(),
+            threading.Event(),
+            control_factory=lambda *_args: control,
+        )
+
+    assert query.stopped
+    control.stop.assert_called_once_with()
+
+
+def test_the_default_control_plane_is_the_real_one() -> None:
+    import inspect
+
+    from streamhouse.streaming.control import control_plane
+
+    default = inspect.signature(run_streaming).parameters["control_factory"].default
+    assert default is control_plane
+
+
+def test_the_listener_window_is_the_heartbeat_window(ctx: StreamingContext) -> None:
+    spark = fake_session()
+    stop = threading.Event()
+    stop.set()
+
+    run_with(
+        ctx,
+        ["a"],
+        {"a": fake_starter(FakeQuery("a"))},
+        FakeClock(),
+        stop,
+        spark,
+        control_factory=FakeControl,
+    )
+
+    assert listener_of(spark).within == timedelta(seconds=3 * ctx.settings.trigger_seconds)
 
 
 # --- real Spark ----------------------------------------------------------------------------------

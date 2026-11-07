@@ -20,9 +20,11 @@ services:
   spark-worker:
     ports:
       - "127.0.0.1:8081:8081"
+  # El driver de streaming: su UI (4040) y su plano de control (8090; `make optimize`, `make backfill`...).
   streaming:
     ports:
       - "127.0.0.1:4040:4040"
+      - "127.0.0.1:8090:8090"
   kafka-ui:
     ports:
       - "127.0.0.1:8089:8080"

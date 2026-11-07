@@ -162,8 +162,9 @@ _WATERMARK_PATTERN = re.compile(r"^\d+ (second|minute|hour|day)s?$")
 class StreamingSettings(BaseSettings):
     """The Spark streaming job and its control plane (``STREAMHOUSE_STREAMING_*``).
 
-    ``control_token`` has no default, so the job refuses to start without it even though the
-    control plane that checks it arrives later. ``driver_memory`` only takes effect when the
+    ``control_token`` has no default and must not be blank: the driver's control plane
+    (:mod:`streamhouse.streaming.control`, on ``control_port``; 0 turns it off) refuses every
+    request without it. ``driver_memory`` only takes effect when the
     session starts the JVM (see :func:`streamhouse.streaming.session.build_spark_session`).
     ``fail_on_data_loss`` is the ``failOnDataLoss`` of the Kafka source: turn it off only for the
     one restart after Kafka retention deleted offsets the job had not read (``docs/streaming.md``).
@@ -201,7 +202,7 @@ class StreamingSettings(BaseSettings):
     bronze_retention_days: int = Field(default=30, gt=0)
     quarantine_retention_days: int = Field(default=90, gt=0)
     fail_on_data_loss: bool = True
-    control_port: int = Field(default=8090, ge=1, le=65535)
+    control_port: int = Field(default=8090, ge=0, le=65535)
     control_token: SecretStr
     driver_memory: str = "1500m"
     shuffle_partitions: int = Field(default=4, gt=0)
@@ -247,6 +248,14 @@ class StreamingSettings(BaseSettings):
                 f"{variable} must be '<count> <second|minute|hour|day>[s]', "
                 "e.g. '1 hour' or '30 minutes'"
             )
+        return value
+
+    @field_validator("control_token")
+    @classmethod
+    def _control_token_is_not_blank(cls, value: SecretStr) -> SecretStr:
+        """A blank token would let ``Authorization: Bearer`` (with nothing after it) through."""
+        if not value.get_secret_value().strip():
+            raise ValueError("must not be empty")
         return value
 
     @field_validator("driver_host", mode="before")

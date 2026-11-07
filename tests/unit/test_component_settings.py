@@ -579,9 +579,10 @@ def test_streaming_counts_and_durations_must_be_positive(
 
 
 @pytest.mark.parametrize(
-    ("value", "valid"), [("0", False), ("1", True), ("65535", True), ("65536", False)]
+    ("value", "valid"),
+    [("-1", False), ("0", True), ("1", True), ("65535", True), ("65536", False)],
 )
-def test_the_control_port_is_a_tcp_port(
+def test_the_control_port_is_a_tcp_port_or_zero_to_disable_the_control_plane(
     monkeypatch: pytest.MonkeyPatch, value: str, valid: bool
 ) -> None:
     monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
@@ -601,6 +602,19 @@ def test_streaming_settings_need_the_control_token_and_name_the_variable() -> No
     assert describe_settings_error(excinfo.value, StreamingSettings) == [
         "Falta la variable STREAMHOUSE_STREAMING_CONTROL_TOKEN"
     ]
+
+
+@pytest.mark.parametrize("value", ["", "   "])
+def test_an_empty_control_token_is_refused_without_echoing_it(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", value)
+
+    with pytest.raises(ValidationError) as excinfo:
+        StreamingSettings()
+
+    [line] = describe_settings_error(excinfo.value, StreamingSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_STREAMING_CONTROL_TOKEN: ")
 
 
 def test_streaming_settings_hide_the_token_in_their_repr(monkeypatch: pytest.MonkeyPatch) -> None:
