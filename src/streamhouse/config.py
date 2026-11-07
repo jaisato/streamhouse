@@ -152,7 +152,9 @@ class S3Settings(BaseSettings):
 #: Checkpoint names other queries own under ``checkpoint_prefix``: Bronze's is the literal
 #: ``"bronze"`` in :func:`streamhouse.streaming.bronze.start_bronze`, the aggregations' their
 #: ``QUERY_NAME`` (:mod:`streamhouse.streaming.aggregations`).
-RESERVED_CHECKPOINT_NAMES = frozenset({"bronze", "cp_metrics_1m", "site_power_15m"})
+RESERVED_CHECKPOINT_NAMES = frozenset(
+    {"bronze", "cp_metrics_1m", "site_power_15m", "charging_sessions"}
+)
 #: What ``withWatermark`` takes and the settings accept: ``<count> <unit>``, e.g. ``1 hour``.
 _WATERMARK_PATTERN = re.compile(r"^\d+ (second|minute|hour|day)s?$")
 

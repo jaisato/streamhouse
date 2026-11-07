@@ -17,8 +17,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     eventos no llevan. Nunca se exportan los conductores. `--reference` elige el destino (por defecto
     `s3://<bucket del manifiesto>/reference` o `./reference`) y `--no-reference` desactiva la exportación; compose lo
     pasa explícitamente. `RunConfig` gana `reference_uri` y `reference_filesystem`.
-  - Agregaciones con ventana (`streamhouse.streaming.aggregations`), queries `cp_metrics_1m` y `site_power_15m` de
-    `streamhouse streaming run --queries` (compose sigue con `bronze,silver`):
+  - Agregaciones (`streamhouse.streaming.aggregations`), queries `cp_metrics_1m`, `site_power_15m` y
+    `charging_sessions` de `streamhouse streaming run --queries` (compose sigue con `bronze,silver`):
     - `cp_metrics_1m` (`aggregates/cp_metrics_1m`, particionada por `event_date`): lee `silver_meter_values` como fuente
       Delta y escribe una fila por conector y minuto cerrado con `samples`, `meter_start_wh`, `meter_end_wh`,
       `energy_wh`, `avg_power_w`, `max_power_w` y `last_soc_pct` (el último SOC no nulo). La energía nunca es una suma
@@ -39,9 +39,20 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
       10 000 ficheros (Delta parte un commit mayor). Un punto de carga que no está en la referencia no cuenta; una
       referencia sin alguna de las columnas del join falla al arrancar sin reintentos. Si la referencia aún no existe, el driver lo reintenta como una caída (`Reference
       data`), hasta que el productor la exporta al arrancar.
+    - `charging_sessions` (`aggregates/charging_sessions`, particionada por `start_date`, Z-order previsto por
+      `driver_pseudo_id`), query `charging_sessions`: une como flujos `silver_session_started`, `silver_session_ended` y
+      `silver_payment_receipts`, sin estado ni marca de agua, y cada micro-batch hace un `MERGE` por `session_id` con una
+      fila por sesión (`site_id` de la referencia `charge_points`, NULL si no la contiene; `payment_status` es el
+      `status` del recibo). La fila aparece con el primer evento y los demás la completan: una actualización solo
+      rellena lo que sigue a NULL (gana el primer valor conocido) y `start_date` se fija al insertar. Un final sin su
+      inicio (llega antes o el inicio es anterior a un arranque en caliente) deja una fila parcial con `started_at` del
+      propio final. Idempotente con las confs de sesión `spark.databricks.delta.write.txnAppId`/`txnVersion` (las
+      opciones del escritor no valen para `MERGE`), fijadas solo durante el merge y limpiadas aunque falle; un
+      conflicto de commit de Delta (p. ej. un `OPTIMIZE` concurrente) se reintenta hasta tres veces (esperas de 1 y
+      2 s) y cualquier otro error falla al momento.
     - Escritura idempotente común (`streamhouse.streaming.writes`: `txnAppId` ligado al checkpoint de cada query y
-      `txnVersion`), sin commits vacíos; `cp_metrics_1m` y `site_power_15m` son nombres de checkpoint reservados.
-      `streamhouse lakehouse show` lista las diez tablas.
+      `txnVersion`), sin commits vacíos; `cp_metrics_1m`, `site_power_15m` y `charging_sessions` son nombres de
+      checkpoint reservados. `streamhouse lakehouse show` lista las once tablas.
   - Capa Silver (`streamhouse.streaming.silver`), en compose con `streamhouse streaming run --queries bronze,silver`:
     - Lee Bronze como fuente Delta (`ignoreDeletes`, como mucho `STREAMHOUSE_STREAMING_SILVER_MAX_FILES_PER_TRIGGER`
       ficheros por lote, 200 por defecto) y valida cada registro con el contrato dentro de los ejecutores:

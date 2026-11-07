@@ -37,9 +37,13 @@ from pyspark.sql.streaming.query import StreamingQuery
 
 from streamhouse.clock import Clock, SystemClock
 from streamhouse.lakehouse.specs import (
+    CHARGING_SESSIONS,
     CP_METRICS_1M,
     SILVER_METER_VALUES,
+    SILVER_PAYMENT_RECEIPTS,
     SILVER_QUARANTINE,
+    SILVER_SESSION_ENDED,
+    SILVER_SESSION_STARTED,
     SILVER_TABLES,
     SITE_POWER_15M,
 )
@@ -52,6 +56,7 @@ from streamhouse.lakehouse.tables import (
 )
 from streamhouse.logging import get_logger
 from streamhouse.streaming.aggregations.cp_metrics_1m import start_cp_metrics
+from streamhouse.streaming.aggregations.sessions import start_sessions
 from streamhouse.streaming.aggregations.site_power_15m import check_reference, start_site_power
 from streamhouse.streaming.bronze import start_bronze
 from streamhouse.streaming.context import StreamingContext
@@ -71,6 +76,7 @@ QUERIES: Mapping[str, QueryStarter] = MappingProxyType(
         "silver": start_silver,
         "cp_metrics_1m": start_cp_metrics,
         "site_power_15m": start_site_power,
+        "charging_sessions": start_sessions,
     }
 )
 #: The Delta tables each query reads or writes: created (if absent) and checked before any query
@@ -82,13 +88,19 @@ TABLES_BY_QUERY: Mapping[str, tuple[TableSpec, ...]] = MappingProxyType(
         "silver": (BRONZE_EVENTS, *SILVER_TABLES, SILVER_QUARANTINE),
         "cp_metrics_1m": (SILVER_METER_VALUES, CP_METRICS_1M),
         "site_power_15m": (CP_METRICS_1M, SITE_POWER_15M),
+        "charging_sessions": (
+            SILVER_SESSION_STARTED,
+            SILVER_SESSION_ENDED,
+            SILVER_PAYMENT_RECEIPTS,
+            CHARGING_SESSIONS,
+        ),
     }
 )
 #: What else must exist before a query starts, checked after the tables with the same retries: the
-#: site query joins the ``charge_points`` reference (Parquet) the producer exports when it starts,
-#: and the driver may come up first.
+#: site and sessions queries join the ``charge_points`` reference (Parquet) the producer exports
+#: when it starts, and the driver may come up first.
 STARTUP_CHECKS: Mapping[str, tuple[StartupCheck, ...]] = MappingProxyType(
-    {"site_power_15m": (check_reference,)}
+    {"site_power_15m": (check_reference,), "charging_sessions": (check_reference,)}
 )
 
 APP_NAME = "streamhouse-streaming"

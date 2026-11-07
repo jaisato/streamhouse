@@ -26,6 +26,7 @@ from streamhouse.lakehouse.specs import (
     AGGREGATE_TABLES,
     BRONZE_DDL,
     BRONZE_EVENTS,
+    CHARGING_SESSIONS,
     COMPAT_PROPERTIES,
     CP_METRICS_1M,
     KNOWN_TABLES,
@@ -179,9 +180,9 @@ def test_silver_by_type_maps_each_event_type_to_its_table_in_contract_order() ->
 
 def test_the_known_tables_are_bronze_silver_the_quarantine_and_the_aggregates() -> None:
     assert (BRONZE_EVENTS, *SILVER_TABLES, SILVER_QUARANTINE, *AGGREGATE_TABLES) == KNOWN_TABLES
-    assert AGGREGATE_TABLES == (CP_METRICS_1M, SITE_POWER_15M)
-    assert len({spec.name for spec in KNOWN_TABLES}) == 10
-    assert len({spec.path for spec in KNOWN_TABLES}) == 10
+    assert AGGREGATE_TABLES == (CP_METRICS_1M, SITE_POWER_15M, CHARGING_SESSIONS)
+    assert len({spec.name for spec in KNOWN_TABLES}) == 11
+    assert len({spec.path for spec in KNOWN_TABLES}) == 11
 
 
 def test_every_payload_field_of_the_contract_is_a_silver_column_in_order() -> None:

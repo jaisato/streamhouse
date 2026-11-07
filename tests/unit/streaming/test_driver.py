@@ -23,15 +23,20 @@ from structlog.testing import capture_logs
 
 from streamhouse.config import KafkaSettings, S3Settings, StreamingSettings
 from streamhouse.lakehouse.specs import (
+    CHARGING_SESSIONS,
     CP_METRICS_1M,
     SILVER_METER_VALUES,
+    SILVER_PAYMENT_RECEIPTS,
     SILVER_QUARANTINE,
+    SILVER_SESSION_ENDED,
+    SILVER_SESSION_STARTED,
     SILVER_TABLES,
     SITE_POWER_15M,
 )
 from streamhouse.lakehouse.tables import BRONZE_EVENTS, ProtocolError
 from streamhouse.streaming import driver
 from streamhouse.streaming.aggregations.cp_metrics_1m import start_cp_metrics
+from streamhouse.streaming.aggregations.sessions import start_sessions
 from streamhouse.streaming.aggregations.site_power_15m import (
     MissingReferenceError,
     check_reference,
@@ -157,6 +162,7 @@ def test_the_known_queries_and_their_tables() -> None:
         "silver": start_silver,
         "cp_metrics_1m": start_cp_metrics,
         "site_power_15m": start_site_power,
+        "charging_sessions": start_sessions,
     }
     assert dict(driver.TABLES_BY_QUERY) == {
         "bronze": (BRONZE_EVENTS,),
@@ -164,8 +170,17 @@ def test_the_known_queries_and_their_tables() -> None:
         # the reference the site query joins is plain Parquet, not a Delta table
         "cp_metrics_1m": (SILVER_METER_VALUES, CP_METRICS_1M),
         "site_power_15m": (CP_METRICS_1M, SITE_POWER_15M),
+        "charging_sessions": (
+            SILVER_SESSION_STARTED,
+            SILVER_SESSION_ENDED,
+            SILVER_PAYMENT_RECEIPTS,
+            CHARGING_SESSIONS,
+        ),
     }
-    assert dict(driver.STARTUP_CHECKS) == {"site_power_15m": (check_reference,)}
+    assert dict(driver.STARTUP_CHECKS) == {
+        "site_power_15m": (check_reference,),
+        "charging_sessions": (check_reference,),
+    }
     with pytest.raises(TypeError):
         cast(Any, driver.QUERIES)["gold"] = start_bronze
     with pytest.raises(TypeError):
@@ -177,7 +192,10 @@ def test_an_unknown_query_name_fails_before_any_spark_work(ctx: StreamingContext
 
     with pytest.raises(
         ValueError,
-        match=(r"unknown query nope.*known queries: bronze, cp_metrics_1m, silver, site_power_15m"),
+        match=(
+            r"unknown query nope.*known queries: "
+            r"bronze, charging_sessions, cp_metrics_1m, silver, site_power_15m"
+        ),
     ):
         run_streaming(ctx, ["bronze", "nope"], threading.Event(), session_factory=factory)
 

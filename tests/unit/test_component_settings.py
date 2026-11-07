@@ -476,7 +476,7 @@ def test_the_silver_checkpoint_name_is_one_path_segment(
     assert "silver_checkpoint_name" in str(excinfo.value)
 
 
-@pytest.mark.parametrize("name", ["bronze", "cp_metrics_1m", "site_power_15m"])
+@pytest.mark.parametrize("name", ["bronze", "cp_metrics_1m", "site_power_15m", "charging_sessions"])
 def test_the_silver_checkpoint_name_cannot_be_another_querys(
     monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:

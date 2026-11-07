@@ -827,7 +827,8 @@ def test_streaming_run_with_an_unknown_query_lists_the_known_ones(
 
     assert result.exit_code == 1
     assert (
-        "unknown query nope; known queries: bronze, cp_metrics_1m, silver, site_power_15m"
+        "unknown query nope; known queries: "
+        "bronze, charging_sessions, cp_metrics_1m, silver, site_power_15m"
     ) in result.output
 
 
