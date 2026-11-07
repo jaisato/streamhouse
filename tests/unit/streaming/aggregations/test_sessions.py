@@ -32,6 +32,7 @@ from pyspark.sql.types import StructType
 from structlog.testing import capture_logs
 
 from streamhouse.config import RESERVED_CHECKPOINT_NAMES, StreamingSettings
+from streamhouse.lakehouse import duck
 from streamhouse.lakehouse.specs import (
     AGGREGATE_TABLES,
     CHARGING_SESSIONS,
@@ -65,7 +66,7 @@ DAY = date(2026, 11, 6)
 CP1 = "CP-ES-MAD-0001"
 CP2 = "CP-ES-MAD-0002"
 CP9 = "CP-ES-MAD-0099"  # not in the reference
-S1, S2, S3, S4, S5 = (f"00000000-0000-4000-8000-00000000000{i}" for i in range(1, 6))
+S1, S2, S3, S4, S5, S6, S7 = (f"00000000-0000-4000-8000-00000000000{i}" for i in range(1, 8))
 
 
 @dataclass(frozen=True)
@@ -172,7 +173,7 @@ def ended(
     )
 
 
-def receipt(session: str, cp: str, when: datetime) -> Any:
+def receipt(session: str, cp: str, when: datetime, *, driver: str | None = None) -> Any:
     return silver_row(
         SILVER_PAYMENT_RECEIPTS,
         "PaymentReceipt",
@@ -180,7 +181,7 @@ def receipt(session: str, cp: str, when: datetime) -> Any:
         when,
         receipt_id=f"receipt-{session[-1]}",
         session_id=session,
-        driver_pseudo_id=f"driver-{session[-1]}",
+        driver_pseudo_id=driver or f"driver-{session[-1]}",
         energy_kwh=Decimal("12.345"),
         tariff_id="TARIFF-AC",
         price_energy=Decimal("3.70"),
@@ -255,9 +256,12 @@ def merged(
     """Four micro-batches merged into one table, a snapshot of it after each.
 
     0. S1 starts at CP1; S3 ends before its start arrives; S4 ends with no start ever (warm start);
+       S6's receipt comes before its start and end; S7's receipt comes and nothing else ever does;
     1. S1 ends and its receipt comes; S3's start arrives;
-    2. S2 starts late, at CP2;
-    3. S5, at a charge point the reference lacks, starts, ends and is paid in the same batch.
+    2. S2 starts late, at CP2; S6's start arrives;
+    3. S5, at a charge point the reference lacks, starts, ends and is paid in the same batch; its
+       end says it started a second later than its start event, and its receipt names another
+       pseudonym (as after a pepper rotation): the start's values win.
     """
     ctx = FakeContext(tmp_path_factory.mktemp("sessions"), streaming_settings)
     uri = ctx.uri(CHARGING_SESSIONS)
@@ -271,6 +275,7 @@ def merged(
                 ended(S3, CP2, S3_STARTED_AT + timedelta(minutes=30), S3_STARTED_AT),
                 ended(S4, CP1, at(20), at(-30), connector=2),
             ],
+            receipts=[receipt(S6, CP2, at(50)), receipt(S7, CP1, at(55))],
         ),
         batch_of(
             spark,
@@ -278,12 +283,12 @@ def merged(
             ends=[ended(S1, CP1, at(45), at(0))],
             receipts=[receipt(S1, CP1, at(46))],
         ),
-        batch_of(spark, starts=[started(S2, CP2, at(5))]),
+        batch_of(spark, starts=[started(S2, CP2, at(5)), started(S6, CP2, at(10))]),
         batch_of(
             spark,
             starts=[started(S5, CP9, at(1))],
-            ends=[ended(S5, CP9, at(31), at(1))],
-            receipts=[receipt(S5, CP9, at(32))],
+            ends=[ended(S5, CP9, at(31), at(1) + timedelta(seconds=1))],
+            receipts=[receipt(S5, CP9, at(32), driver="driver-rotated")],
         ),
     ]
     run = Merged(ctx)
@@ -296,7 +301,7 @@ def merged(
 
 def test_one_row_per_session_with_the_fields_of_the_three_sources(merged: Merged) -> None:
     final = merged.after[-1]
-    assert sorted(final) == [S1, S2, S3, S4, S5]
+    assert sorted(final) == [S1, S2, S3, S4, S5, S6, S7]
     s1 = dict(final[S1])
     assert isinstance(s1.pop("updated_at"), datetime)
     assert s1 == {
@@ -375,13 +380,16 @@ def test_an_orphan_end_stays_partial_with_the_start_time_it_carries(merged: Merg
 
 def test_three_events_of_one_session_in_one_batch_make_one_complete_row(merged: Merged) -> None:
     s5 = merged.after[3][S5]
+    # started_at is the start's event_time, not the end's copy a second off; the pseudonym is the
+    # start's, not the receipt's
     assert (s5["started_at"], s5["ended_at"], s5["receipt_id"], s5["pepper_version"]) == (
         at(1),
         at(31),
         "receipt-5",
         3,
     )
-    assert len(merged.after[3]) == 5
+    assert s5["driver_pseudo_id"] == "driver-5"
+    assert len(merged.after[3]) == 7
 
 
 def test_a_charge_point_absent_from_the_reference_keeps_its_session_without_a_site(
@@ -389,6 +397,58 @@ def test_a_charge_point_absent_from_the_reference_keeps_its_session_without_a_si
 ) -> None:
     s5 = merged.after[3][S5]
     assert (s5["charge_point_id"], s5["region"], s5["site_id"]) == (CP9, "MAD", None)
+
+
+RECEIPT_COLUMNS = (
+    "receipt_id",
+    "energy_kwh",
+    "price_energy",
+    "price_time",
+    "price_total",
+    "vat_rate",
+    "payment_method",
+    "payment_status",
+    "tariff_id",
+)
+
+
+def test_a_receipt_first_row_has_its_charge_point_and_the_start_fills_the_rest(
+    spark: SparkSession, merged: Merged
+) -> None:
+    first = merged.after[0][S6]
+    assert (first["started_at"], first["start_date"], first["pepper_version"]) == (None, None, None)
+    assert (first["charge_point_id"], first["connector_id"], first["region"], first["site_id"]) == (
+        CP2,
+        1,
+        "MAD",
+        "SITE-MAD-02",
+    )
+    filled = merged.after[2][S6]
+    assert (filled["started_at"], filled["start_date"]) == (at(10), DAY)
+    assert (filled["pepper_version"], filled["id_tag_type"], filled["meter_start_wh"]) == (
+        3,
+        "RFID",
+        1_000,
+    )
+    assert {c: filled[c] for c in RECEIPT_COLUMNS} == {c: first[c] for c in RECEIPT_COLUMNS}
+    # the update moved the row out of the NULL partition by rewriting files, not with a DV
+    (fill,) = (
+        DeltaTable.forPath(spark, merged.ctx.uri(CHARGING_SESSIONS))
+        .history()
+        .where(f"version = {merged.versions[2]}")
+        .collect()
+    )
+    assert fill["operation"] == "MERGE"
+    assert int(fill["operationMetrics"]["numTargetRowsUpdated"]) == 1
+    assert int(fill["operationMetrics"]["numTargetDeletionVectorsAdded"]) == 0
+
+
+def test_an_orphan_receipt_stays_in_the_null_partition_with_its_charge_point(
+    merged: Merged,
+) -> None:
+    s7 = merged.after[-1][S7]
+    assert (s7["started_at"], s7["start_date"], s7["receipt_id"]) == (None, None, "receipt-7")
+    assert (s7["charge_point_id"], s7["site_id"]) == (CP1, "SITE-MAD-01")
 
 
 def test_each_non_empty_batch_is_one_commit(merged: Merged) -> None:
@@ -410,6 +470,22 @@ def test_the_merged_table_stays_readable_by_duckdb_without_deletion_vectors(
     assert all(
         int(h["operationMetrics"].get("numTargetDeletionVectorsAdded", "0")) == 0 for h in merges
     )
+    # DuckDB reads every row, the one in the NULL start_date partition included
+    expected = sorted(
+        (r.session_id, r.start_date)
+        for r in spark.read.format("delta").load(uri).select("session_id", "start_date").collect()
+    )
+    con = duck.connect()
+    try:
+        read = con.execute(
+            "SELECT session_id, start_date FROM delta_scan(?) ORDER BY session_id", [uri]
+        ).fetchall()
+        rows = duck.count_rows(con, uri)
+    finally:
+        con.close()
+    assert rows == len(expected) == 7
+    assert sorted(read) == expected
+    assert (S7, None) in read
 
 
 def test_the_merged_table_has_the_schema_of_the_spec(spark: SparkSession, merged: Merged) -> None:
@@ -585,8 +661,10 @@ def test_a_conflict_on_every_attempt_is_raised_after_the_last_one(
     assert spark.conf.get(TXN_VERSION_CONF, None) is None
 
 
-def test_every_delta_commit_conflict_is_retried() -> None:
+def test_every_delta_commit_conflict_but_a_duplicate_writer_is_retried() -> None:
     # In Python the conflict classes are siblings, not subclasses of the base one: all are listed.
+    # ConcurrentTransactionException is not one of them: see the test below.
+    assert ConcurrentTransactionException not in CONFLICTS
     assert set(CONFLICTS) == {
         DeltaConcurrentModificationException,
         ConcurrentWriteException,
@@ -595,8 +673,39 @@ def test_every_delta_commit_conflict_is_retried() -> None:
         ConcurrentAppendException,
         ConcurrentDeleteReadException,
         ConcurrentDeleteDeleteException,
-        ConcurrentTransactionException,
     }
+
+
+def test_another_writer_with_the_same_txn_app_id_is_raised_at_once_and_logged(
+    spark: SparkSession,
+    tmp_path: Path,
+    streaming_settings: StreamingSettings,
+    monkeypatch: pytest.MonkeyPatch,
+    one_session: DataFrame,
+) -> None:
+    # A retry would find the (app id, version) committed by the other writer and be skipped
+    # silently, losing this batch's rows.
+    ctx = as_context(FakeContext(tmp_path, streaming_settings))
+    fake = FakeMerge(spark, [conflict(ConcurrentTransactionException), conflict()])
+    monkeypatch.setattr(sessions, "DeltaTable", fake)
+    sleeps: list[float] = []
+
+    with capture_logs() as logs, pytest.raises(ConcurrentTransactionException):
+        merge_sessions(one_session, 4, ctx, reference_frame(spark), sleep=sleeps.append)
+
+    assert len(fake.seen) == 1
+    assert sleeps == []
+    (logged,) = [log for log in logs if log["event"] == "merge_duplicate_writer"]
+    assert (logged["log_level"], logged["query"], logged["batch_id"]) == (
+        "error",
+        "charging_sessions",
+        4,
+    )
+    assert "same txnAppId" in logged["detail"]
+    assert "not retried" in logged["detail"]
+    assert not [log for log in logs if log["event"] == "merge_conflict_retry"]
+    assert spark.conf.get(TXN_APP_ID_CONF, None) is None
+    assert spark.conf.get(TXN_VERSION_CONF, None) is None
 
 
 def test_an_empty_batch_neither_reads_the_reference_nor_merges(

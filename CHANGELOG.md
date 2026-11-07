@@ -44,12 +44,15 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
       `silver_payment_receipts`, sin estado ni marca de agua, y cada micro-batch hace un `MERGE` por `session_id` con una
       fila por sesión (`site_id` de la referencia `charge_points`, NULL si no la contiene; `payment_status` es el
       `status` del recibo). La fila aparece con el primer evento y los demás la completan: una actualización solo
-      rellena lo que sigue a NULL (gana el primer valor conocido) y `start_date` se fija al insertar. Un final sin su
-      inicio (llega antes o el inicio es anterior a un arranque en caliente) deja una fila parcial con `started_at` del
-      propio final. Idempotente con las confs de sesión `spark.databricks.delta.write.txnAppId`/`txnVersion` (las
+      rellena lo que sigue a NULL (gana el primer valor conocido), también `start_date`, que se rellena una vez cuando
+      se conoce `started_at`. Un final sin su inicio (llega antes o el inicio es anterior a un arranque en caliente)
+      deja una fila parcial con `started_at` del propio final; un recibo que llega primero, una fila con su punto de
+      carga, conector, región y sitio en la partición `start_date` NULL hasta que llega el inicio o el final.
+      Idempotente con las confs de sesión `spark.databricks.delta.write.txnAppId`/`txnVersion` (las
       opciones del escritor no valen para `MERGE`), fijadas solo durante el merge y limpiadas aunque falle; un
       conflicto de commit de Delta (p. ej. un `OPTIMIZE` concurrente) se reintenta hasta tres veces (esperas de 1 y
-      2 s) y cualquier otro error falla al momento.
+      2 s) y cualquier otro error falla al momento; `ConcurrentTransactionException` (otro escritor con el mismo
+      `txnAppId`: una query duplicada o confs heredadas) se registra como error y no se reintenta.
     - Escritura idempotente común (`streamhouse.streaming.writes`: `txnAppId` ligado al checkpoint de cada query y
       `txnVersion`), sin commits vacíos; `cp_metrics_1m`, `site_power_15m` y `charging_sessions` son nombres de
       checkpoint reservados. `streamhouse lakehouse show` lista las once tablas.

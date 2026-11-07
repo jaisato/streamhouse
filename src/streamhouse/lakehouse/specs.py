@@ -221,7 +221,8 @@ CHARGING_SESSIONS = TableSpec(
 A row appears with the first of the three events and is completed by the others; a column, once
 known, keeps its value. ``site_id`` comes from the ``charge_points`` reference (NULL for a charge
 point it lacks); ``payment_status`` is the receipt's ``status``; ``updated_at`` is when the row was
-last merged; ``start_date`` is the UTC date of ``started_at``, fixed when the row is inserted.
+last merged; ``start_date`` is the UTC date of ``started_at``, NULL until that is known (a
+receipt that arrives first) and never changed after.
 """
 
 #: The aggregations: the windowed ones in the order they feed each other, then the sessions.
