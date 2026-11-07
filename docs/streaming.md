@@ -1,25 +1,30 @@
-# Streaming: de Kafka a Bronze y Silver
+# Streaming: de Kafka a Bronze, Silver y los agregados
 
-Cómo funciona el job de Spark Structured Streaming que lleva los eventos de Kafka al lakehouse Delta, cómo se levanta
-en local y cómo se inspecciona lo que escribe. Las decisiones y sus motivos están en el
-[ADR-0005](adr/0005-un-solo-escritor-delta-y-driver-unico.md) (un solo escritor y un driver único) y el
-[ADR-0006](adr/0006-silver-valida-con-el-decodificador-del-contrato.md) (cómo valida Silver); la plataforma local, en
-[local-dev.md](local-dev.md).
+Cómo funciona el job de Spark Structured Streaming que lleva los eventos de Kafka al lakehouse Delta y los agrega, cómo
+se mantiene desde su plano de control, cómo se levanta en local y cómo se inspecciona lo que escribe. Las decisiones y
+sus motivos están en el [ADR-0005](adr/0005-un-solo-escritor-delta-y-driver-unico.md) (un solo escritor y un driver
+único), el [ADR-0006](adr/0006-silver-valida-con-el-decodificador-del-contrato.md) (cómo valida Silver) y el
+[ADR-0007](adr/0007-ventanas-sesiones-y-backfill.md) (ventanas, sesiones, mantenimiento y backfill); la plataforma
+local, en [local-dev.md](local-dev.md).
 
 ## Arquitectura
 
 ```text
 producer ──► Kafka (5 topics) ──► streaming (driver) ──► bronze/events ──► silver/<tipo> (6 tablas) y silver/quarantine
-                 ▲                     │   ▲              (Delta en s3a://lakehouse/, checkpoints en _checkpoints/)
-                 └──── ev.dlq ◄────────┤   │
-                                       ▼   │
-                         spark-master ◄── spark-worker (ofrece 2 núcleos y 2 GB; el ejecutor toma 1 500 MB)
+   │             ▲                     │   ▲                                   │
+   │             └──── ev.dlq ◄────────┤   │                                   ├──► aggregates/cp_metrics_1m ──► aggregates/site_power_15m
+   │                                   ▼   │                                   └──► aggregates/charging_sessions
+   │                     spark-master ◄── spark-worker (ofrece 2 núcleos y 2 GB; el ejecutor toma 1 500 MB)
+   └──► reference/<tabla> (Parquet: el sitio de cada punto de carga) ──► site_power_15m y charging_sessions
+
+Delta en s3a://lakehouse/, checkpoints en _checkpoints/ y plano de control del driver en el puerto 8090
 ```
 
 - **Un solo driver** (`streamhouse streaming run`, servicio `streaming`) arranca una sesión de Spark y, en ella, todas
-  las queries de streaming de la lista `--queries` (en compose, `bronze,silver`; las agregaciones se suman en la
-  PR 8). Cada query corre en su propio *pool* del planificador `FAIR` con el nombre de la query, para que
-  una no acapare los núcleos de las demás.
+  las queries de streaming de la lista `--queries`. En compose son cinco:
+  `bronze,silver,cp_metrics_1m,site_power_15m,charging_sessions`. Cada query corre en su propio *pool* del
+  planificador `FAIR` con el nombre de la query, para que una no acapare los núcleos de las demás; el mantenimiento
+  del [plano de control](#plano-de-control), en el pool `maintenance`.
 - **Clúster standalone**: `spark-master` y `spark-worker` corren en la misma imagen que el driver
   (`streamhouse-spark:local`, [`docker/spark/Dockerfile`](../docker/spark/Dockerfile)). El driver se conecta a
   `spark://spark-master:7077` en modo cliente y anuncia su nombre de servicio (`STREAMHOUSE_STREAMING_DRIVER_HOST=streaming`)
@@ -43,10 +48,26 @@ réplicas del servicio `streaming`, y cualquier otro proceso (DuckDB, `lakehouse
 Cada query guarda lo que ha leído y su estado en `s3a://lakehouse/_checkpoints/<query>` (bucket y prefijo:
 `STREAMHOUSE_STREAMING_BUCKET` y `STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX`, común a todas las queries del driver; el
 nombre del de Silver, `STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME`, `silver` por defecto): `bronze`, los offsets de
-Kafka; `silver`, los ficheros de Bronze leídos y el estado de la deduplicación. Cómo reiniciarlos, en
-[Idempotencia y reinicio del checkpoint](#idempotencia-y-reinicio-del-checkpoint). Al arrancar,
+Kafka; `silver`, los ficheros de Bronze leídos y el estado de la deduplicación; `cp_metrics_1m`, los ficheros de
+`silver_meter_values` leídos y los cubos abiertos; `site_power_15m`, los commits de `cp_metrics_1m` leídos y las
+ventanas abiertas; `charging_sessions`, los ficheros leídos de las tres tablas de sesión (sin estado). Al arrancar,
 cada query sigue tras el último lote confirmado; la primera vez, `bronze` lee desde el principio de cada topic
-(`earliest`) y `silver`, Bronze entera.
+(`earliest`) y las demás, su tabla de origen entera.
+
+Cómo reiniciarlos:
+
+- **`silver`**: con otro `STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME` y sus tablas vacías, y con los agregados
+  reiniciados, porque leen las tablas de Silver
+  ([Idempotencia y reinicio del checkpoint](#idempotencia-y-reinicio-del-checkpoint)).
+- **`cp_metrics_1m` arrastra a `site_power_15m`.** `site_power_15m` lee la tabla de `cp_metrics_1m`: una tabla
+  recreada rompe su fuente Delta, y un checkpoint nuevo de `cp_metrics_1m` volvería a emitir ventanas que la query de
+  sitio ya contó. Se reinician juntas ([Reiniciar los agregados](#reiniciar-los-agregados)).
+- **`site_power_15m`** sola: su checkpoint y su tabla, juntos; nadie la lee.
+- **`charging_sessions`**: su checkpoint y su tabla, juntos. Sus `MERGE` llevan `txnAppId =
+  charging_sessions@<checkpoint>`, en las confs de sesión: un checkpoint borrado en su sitio repite el mismo
+  `txnAppId` con los lotes desde 0, y Delta se saltaría en silencio cada `MERGE` hasta superar el último lote
+  confirmado. Nadie más lee esta tabla. Si se recrean las tablas de sesión de Silver, también hay que reiniciarla.
+- **Todo**: con otro `STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX` y las once tablas vacías.
 
 `docker compose stop streaming` envía SIGTERM: el driver detiene cada query y sale con 0
 (medido: 5 s, dentro de los 60 s de `stop_grace_period`). El micro-lote que estaba en curso se interrumpe; al volver a
@@ -126,17 +147,18 @@ Delta (cada 10 commits) crece con el número de ficheros vivos. Para evitarlo:
   tiempo (`VERSION AS OF`); los datos siguen 30 días.
 - **Sin compactación automática** (`delta.autoOptimize.autoCompact`): probada en local, se disparaba tras casi cada
   lote y reescribía entera la partición del día de cada topic, una reescritura que crece durante todo el día y ya
-  llevaba los lotes a 7–13 s con un disparador de 5 s. La compactación es el `OPTIMIZE` programado del plano de
-  control de la PR 8 (cada hora, Bronze incluida).
+  llevaba los lotes a 7–13 s con un disparador de 5 s. La compactación es el `OPTIMIZE` del
+  [plano de control](#optimize) (una vez al día, Bronze incluida).
 
 Ninguna de las dos propiedades es una *table feature*: el protocolo sigue en (1, 2), también después de un `OPTIMIZE`
-(un test lo comprueba). En `DESCRIBE HISTORY` cada lote aparece como `STREAMING UPDATE`; cuando llegue la PR 8, cada
-hora habrá además un `OPTIMIZE`. Los ficheros que la compactación sustituye dejan de estar vivos, pero siguen en el
-almacén hasta un `VACUUM`.
+(un test lo comprueba). En `DESCRIBE HISTORY` cada lote aparece como `STREAMING UPDATE`, y cada compactación como un
+`OPTIMIZE`. Los ficheros que la compactación sustituye dejan de estar vivos, pero siguen en el almacén hasta un
+`VACUUM`.
 
-Hasta que llegue la PR 8, en local nada compacta Bronze: cada lote añade unos 5 ficheros (uno por topic), unos 3 600
-por hora a un lote cada 5 s. No afecta a lo que se lee, pero un stack local que lleve días en marcha acumula ficheros y
-un log más pesado; `make down-volumes` lo deja a cero (borra también Kafka, S3 y Postgres).
+Hasta que Airflow lo programe (PR 10), en local nada compacta Bronze si no lanzas `make optimize`: cada lote añade unos
+5 ficheros (uno por topic), unos 3 600 por hora a un lote cada 5 s. No afecta a lo que se lee, pero un stack local que
+lleve días en marcha acumula ficheros y un log más pesado. `make optimize` los compacta (medido: los 272 ficheros de
+Bronze tras 19 minutos de stack quedaron en 5, uno por topic).
 
 Medido en local (compose, unos 50 eventos por segundo): antes de este cambio cada lote añadía unos 20 ficheros vivos
 (≈ 200 por minuto); ahora añade unos 5 y no hay ningún `OPTIMIZE` entre lotes. Los lotes con datos tardan unos 6 s
@@ -203,7 +225,7 @@ sobre (`event_id`, `event_type`, `schema_version`, `event_time`, `produced_at`, 
 `connector_id`, las coordenadas de Kafka, `kafka_timestamp`, `ingested_at`, `processed_at` y `event_date`) y siguen con
 el `payload` en columnas con su tipo del lakehouse (`TIMESTAMP`, `DECIMAL(12,2)` en los importes…). Están particionadas
 por `event_date` (la fecha UTC de `event_time`); las que tienen `driver_pseudo_id` lo llevan como columna de Z-order
-para el `OPTIMIZE` de la PR 8. `silver_quarantine` (`s3a://lakehouse/silver/quarantine`) guarda el registro rechazado
+para el [`OPTIMIZE`](#optimize). `silver_quarantine` (`s3a://lakehouse/silver/quarantine`) guarda el registro rechazado
 entero (coordenadas, `key`, `value`, `headers`), `reason`, `detail` y `quarantined_at`, particionada por la
 `ingest_date` de Bronze. Las siete conservan el protocolo Delta (1, 2) que DuckDB lee.
 
@@ -216,12 +238,12 @@ se lo hubiera saltado.
 - **Los tardíos se pierden en Silver, no en Bronze.** Una fila cuyo `watermark_ts` es más antiguo que la marca de agua
   (el `watermark_ts` más reciente visto menos `STREAMHOUSE_STREAMING_WATERMARK`) se descarta. Spark filtra con la
   marca de agua del micro-lote **anterior**, así que el corte va un lote por detrás: un tardío puede entrar si llega en
-  el mismo lote que el evento que movió la marca. Lo descartado sigue en Bronze, y el backfill horario de la PR 8 lo
+  el mismo lote que el evento que movió la marca. Lo descartado sigue en Bronze, y el [backfill](#el-backfill) lo
   recupera.
 - **Un reloj adelantado no mueve la marca de agua.** La columna de la marca de agua es
   `min(event_time, kafka_timestamp)`: un punto de carga con la hora en el futuro (aunque sea 2099) ni adelanta la marca
   ni hace descartar nada, y su evento entra con su `event_time` tal cual. Un reloj atrasado más de una marca de agua
-  (1 hora), en cambio, sí cuenta como tardío: se descarta y lo recupera el backfill de la PR 8.
+  (1 hora), en cambio, sí cuenta como tardío: se descarta y lo recupera el [backfill](#el-backfill).
 - **Los duplicados colapsan dentro de la marca de agua.** Dos filas con el mismo `event_id` a menos de una marca de
   agua de distancia dejan una sola; una repetición que llega más tarde ya es tardía y no entra.
 - **Motivos de la cuarentena.** Los de `ContractErrorReason`: `INVALID_JSON`, `UNSUPPORTED_SCHEMA_VERSION`,
@@ -246,9 +268,10 @@ se lo hubiera saltado.
   `reason` y `detail` (DuckDB sobre `delta_scan`, como en [Inspeccionar el lakehouse](#inspeccionar-el-lakehouse)): un
   solo `key` con muchas filas es un dispositivo; muchos con el mismo `UNSUPPORTED_SCHEMA_VERSION`, una versión nueva del
   contrato.
-- **Un rechazado tardío no lo recupera nadie.** Un rechazado que llega más tarde que la marca de agua (por su
-  `kafka_timestamp`) se descarta como cualquier tardío, y el backfill de la PR 8 no lo trae de vuelta: cruza Bronze con
-  Silver por `event_id`, y un rechazado no lo tiene. Sigue en Bronze, pero ni en la cuarentena ni en `ev.dlq`.
+- **Un rechazado tardío solo vuelve a la cuarentena.** Un rechazado que llega más tarde que la marca de agua (por su
+  `kafka_timestamp`) se descarta como cualquier tardío. El [backfill](#el-backfill) lo añade a la cuarentena, cruzando
+  por sus coordenadas de Kafka (no tiene `event_id`), pero no lo publica en `ev.dlq`: un consumidor de la DLQ no lo
+  verá.
 - **Reprocesar la DLQ.** Para volver a tratar los rechazados (tras arreglar un dispositivo o el contrato), lee
   `silver_quarantine`, que tiene cada uno una sola vez con sus coordenadas, o consume `ev.dlq` deduplicando por
   `x-dlq-source`: la DLQ es al menos una vez y un mismo registro puede llegar más de una vez.
@@ -272,8 +295,9 @@ menos o igual (2 días los latidos, 7 la telemetría y 30 las transacciones, com
 Bronze:
 
 1. Para el driver: `docker compose stop streaming` (un solo escritor: nada más escribe en las tablas).
-2. Vacía las siete tablas de Silver borrando su prefijo `silver/` del bucket. `ensure_table` las vuelve a crear al
-   arrancar:
+2. Vacía las siete tablas de Silver borrando su prefijo `silver/` del bucket. Los tres agregados leen Silver como
+   fuente Delta, y una tabla recreada rompe esas fuentes: vacía también `aggregates/` y borra sus tres checkpoints
+   ([Reiniciar los agregados](#reiniciar-los-agregados)). `ensure_table` vuelve a crear las tablas al arrancar:
 
    ```bash
    uv run python - <<'EOF'
@@ -281,11 +305,15 @@ Bronze:
    from streamhouse.storage.s3 import make_s3_client
 
    s3 = make_s3_client(S3Settings())
-   pages = s3.get_paginator("list_objects_v2").paginate(Bucket="lakehouse", Prefix="silver/")
-   for page in pages:
-       keys = [{"Key": item["Key"]} for item in page.get("Contents", [])]
-       if keys:
-           s3.delete_objects(Bucket="lakehouse", Delete={"Objects": keys})
+   prefixes = ["silver/", "aggregates/"] + [
+       f"_checkpoints/{name}/" for name in ("cp_metrics_1m", "site_power_15m", "charging_sessions")
+   ]
+   for prefix in prefixes:
+       pages = s3.get_paginator("list_objects_v2").paginate(Bucket="lakehouse", Prefix=prefix)
+       for page in pages:
+           keys = [{"Key": item["Key"]} for item in page.get("Contents", [])]
+           if keys:
+               s3.delete_objects(Bucket="lakehouse", Delete={"Objects": keys})
    EOF
    ```
 
@@ -296,7 +324,9 @@ Bronze:
 
 Este mismo procedimiento sirve tras un cambio de esquema de Silver: `silver_session_started.pepper_version` pasó de `INT` a
 `BIGINT` y la ampliación de tipo de Delta está desactivada (compatibilidad con DuckDB), así que una tabla local creada por
-una ejecución anterior de esta rama debe recrearse borrando los prefijos `silver/`. No hay datos de producción.
+una ejecución anterior de esta rama debe recrearse borrando los prefijos `silver/`. No hay datos de producción. El
+síntoma: Silver falla en su primer lote con `DELTA_FAILED_TO_MERGE_FIELDS` (`Failed to merge fields 'pepper_version'
+and 'pepper_version'`), el driver sale con 1 y compose lo reinicia en bucle.
 
 Al releer Bronze, Silver vuelve a publicar en `ev.dlq` cada rechazado que Bronze conserva (la cuarentena, vacía, los
 recibe una sola vez): la DLQ es al menos una vez, y un consumidor que ya los había leído los verá de nuevo, con el mismo
@@ -305,7 +335,7 @@ recibe una sola vez): la DLQ es al menos una vez, y un consumidor que ya los hab
 Si no vacías las tablas, el nombre nuevo trae un `txnAppId` nuevo y Silver vuelve a añadir todo lo que Bronze tiene:
 cada evento quedaría dos veces.
 
-**Reiniciar todo.** Con el driver parado, vacía las ocho tablas (los prefijos `bronze/` y `silver/`), cambia
+**Reiniciar todo.** Con el driver parado, vacía las once tablas (los prefijos `bronze/`, `silver/` y `aggregates/`), cambia
 `STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX` (por ejemplo, `_checkpoints-2`) y arranca. Bronze vuelve a leer Kafka desde
 `earliest`: solo recupera lo que la retención de cada topic conserva (2 días los latidos, 7 la telemetría, 30 las
 transacciones), y lo anterior se pierde. En local, `make down-volumes` es más sencillo: lo borra todo, Kafka incluido.
@@ -353,18 +383,441 @@ worker, los lotes de Bronze pasaron de unos 6 s a entre 8 y 16 s (de 3 a 22 s en
 es el cuello de botella: unos 60 000 mensajes por segundo y núcleo (`make bench`). La PR 9 hace en paralelo los commits
 por tipo y mide la latencia de Kafka a Silver.
 
+Con las cinco queries en los mismos 2 núcleos (verificación de la PR 8, 25 minutos desde un stack vacío, lotes con filas
+sin contar los dos primeros de cada query):
+
+| Query | Lotes | Duración (mín. / mediana / p90 / máx.) | Filas por lote |
+|---|---|---|---|
+| `bronze` | 64 | 3,5 / 10,7 / 14,1 / 18,5 s | 19–13 637 |
+| `silver` | 19 | 22 / 40 / 65 / 100 s | 628–13 274 |
+| `cp_metrics_1m` | 19 | 0,5 / 0,7 / 0,8 / 7,4 s | 478–9 967 |
+| `site_power_15m` | 6 | 3,0 / 7,4 / 16,5 / 20,0 s | 400–1 621 |
+| `charging_sessions` | 56 | 3,9 / 5,0 / 9,5 / 23,9 s | 2–48 |
+
+Silver es la que más sufre: su mediana pasó de unos 29 s a 40 s, y los lotes más largos coincidieron con el `OPTIMIZE`
+y el `VACUUM`. Eso alarga el retraso de los cubos, que esperan a Silver. `cp_metrics_1m` es barata porque casi todos
+sus lotes no cierran ningún minuto y no escriben nada; `charging_sessions` hace un `MERGE` en casi cada lote (su tabla
+llevaba 63 versiones a los 27 minutos).
+
+## Agregados y sesiones
+
+Tres queries más del mismo driver leen Silver y escriben en `s3a://lakehouse/aggregates/`: los cubos de 1 minuto por
+conector, la potencia de 15 minutos por sitio y una fila por sesión de carga. Por qué así y qué se descartó, en el
+[ADR-0007](adr/0007-ventanas-sesiones-y-backfill.md).
+
+```text
+silver_meter_values ──► cp_metrics_1m ──► site_power_15m
+                                              ▲
+                     reference/charge_points ─┤ (sitio y región de cada punto de carga)
+                                              ▼
+silver_session_started ─┐
+silver_session_ended ───┼──► charging_sessions (MERGE por session_id)
+silver_payment_receipts ┘
+```
+
+Las tres tablas conservan el protocolo Delta (1, 2), como Bronze y Silver, y DuckDB las lee. Cada query tiene su
+checkpoint (`_checkpoints/cp_metrics_1m`, `_checkpoints/site_power_15m` y `_checkpoints/charging_sessions`) y su pool
+del planificador.
+
+### Las tablas de referencia
+
+Los eventos no llevan el sitio ni el modelo del punto de carga; los conoce el simulador, que genera la red. Al
+arrancar, y antes de producir, el productor escribe `charge_points`, `sites` y `tariffs` en
+`s3a://lakehouse/reference/<tabla>/part-00000.parquet` (prefijo: `STREAMHOUSE_STREAMING_REFERENCE_PREFIX`,
+`reference`). Son Parquet plano, sin log de Delta: el productor es otro proceso, y una tabla Delta escrita por él sería
+un segundo escritor ([Un único escritor por tabla](#un-único-escritor-por-tabla)). Cada ejecución las sobrescribe sin
+dejar la tabla sin fichero: escribe la parte nueva y después borra las viejas. Con la misma semilla y la misma tasa
+salen los mismos bytes. Detalles del productor, en [local-dev.md](local-dev.md#las-tablas-de-referencia).
+
+`site_power_15m` lee `charge_points` al arrancar; `charging_sessions`, en cada micro-lote con filas. Reiniciar el
+productor con otra `--rate` cambia la red, y con ella la referencia, bajo un driver que ya la está usando: mantén la
+misma tasa, o reinicia el driver después.
+
+Si la referencia aún no existe (el productor no ha arrancado nunca contra este bucket), el driver lo trata como una
+dependencia caída al arrancar: registra `startup_retry` con `service="Reference data"` y el error
+`the reference table s3a://lakehouse/reference/charge_points does not exist: the producer writes it when it starts
+(streamhouse produce)` durante unos 2 minutos (seis intentos), y después sale con `StartupError: Reference data is not
+available after 6 attempts`, con código 1. Compose lo vuelve a arrancar (`restart: unless-stopped`): en cuanto el
+productor exporte la referencia, el siguiente arranque la encuentra. Una referencia a la que le
+falta una de las columnas del join (`charge_point_id`, `site_id`, `region`) falla al primer intento: esperar no la
+arreglaría.
+
+### `cp_metrics_1m`: un cubo por conector y minuto
+
+`aggregates/cp_metrics_1m`, particionada por `event_date`, lee `silver_meter_values` como fuente Delta (como mucho
+`STREAMHOUSE_STREAMING_SILVER_MAX_FILES_PER_TRIGGER` ficheros por lote, `ignoreDeletes`) y escribe una fila por
+conector y minuto cerrado:
+
+| Columna | Tipo | Qué es |
+|---|---|---|
+| `charge_point_id`, `connector_id` | `STRING`, `INT` | El conector |
+| `window_start`, `window_end` | `TIMESTAMP` | El minuto, `[start, end)` |
+| `samples` | `INT` | Lecturas del minuto |
+| `meter_start_wh`, `meter_end_wh` | `BIGINT` | Primera y última lectura del contador en el minuto |
+| `energy_wh` | `BIGINT` | Energía del minuto: lo que subió el contador desde el final del minuto anterior |
+| `avg_power_w`, `max_power_w` | `DOUBLE` | Potencia media y máxima de las lecturas del minuto |
+| `last_soc_pct` | `DOUBLE` | El estado de carga de la última lectura que lo trae (el simulador manda lecturas sin él); NULL si ninguna |
+| `event_date` | `DATE` | Fecha UTC de `window_start` |
+
+El minuto y la marca de agua van sobre `min(event_time, kafka_timestamp)`, como en Silver: un punto de carga con el
+reloj adelantado no cierra ventanas antes de tiempo ni cae en un minuto futuro; cuenta en el minuto en que se ingirió.
+
+**La energía es exacta, con doble asignación.** El contador es acumulado y se lee cada 10 s, así que la energía de un
+minuto es su última lectura menos la última del minuto anterior. Restar solo las lecturas de dentro del minuto (máximo
+menos mínimo) perdería el tramo entre la última lectura de un minuto y la primera del siguiente: alrededor de una
+sexta parte. Por eso cada lectura se asigna dos veces antes de agrupar: a su propio minuto y, como lectura anterior, al
+minuto siguiente. `energy_wh` es la última lectura propia del cubo menos la última lectura «anterior» que recibió. Si
+cada minuto de una sesión tiene al menos una lectura, la suma de sus cubos es la última lectura menos la primera:
+nada se cuenta dos veces y nada se pierde. Los casos de reserva:
+
+- **El primer minuto de una sesión** no tiene lectura anterior: cuenta dentro del minuto, de su primera lectura a la
+  última.
+- **Un contador reiniciado** (la lectura anterior es mayor que la última del minuto) también cuenta dentro del minuto;
+  si se reinició a mitad del minuto, desde la lectura más baja. Nunca da un valor negativo.
+- **Un minuto sin lecturas dentro de una sesión** pierde el incremento a través de él: el minuto siguiente cuenta
+  desde su propia primera lectura.
+- **Un minuto que solo recibe la lectura anterior** (el conector dejó de cargar) no tiene fila.
+
+**Cuándo aparece un cubo.** Cada minuto se escribe una vez, cuando la marca de agua pasa su final:
+`STREAMHOUSE_STREAMING_WINDOW_WATERMARK` (10 minutos) más un disparador después. Medido en compose: en régimen, cada
+cubo apareció entre 11,5 y 12,5 minutos después del final de su minuto (los 10 de la marca de agua más el retraso de
+Silver, de uno a dos minutos). El primero de un stack nuevo apareció a los 15,5 minutos de arrancar el productor, porque
+el corte del productor retrasó las lecturas que mueven la marca de agua. Los cortes del simulador (`burst` de
+`config/faults.yaml`: 4,5 minutos sin emitir cada 10, y después la ráfaga) caben de sobra en esos 10 minutos.
+
+**Una lectura más tardía que la marca de agua.** Una lectura con hasta 10 minutos de retraso aún entra en su minuto.
+Una más tardía queda fuera de su cubo, que ya está escrito; pero si el cubo siguiente aún está abierto, su copia
+«anterior» sí entra en él, y ese cubo cuenta desde ella. El incremento entre la última lectura del cubo ya escrito y la
+tardía se pierde: una lectura de unos 10 s. Gold (PR 10) lo recalcula desde Silver, que sí tiene la lectura.
+
+**Medido en compose.** De las 489 series de al menos 5 cubos seguidos por conector, en 483 la suma de `energy_wh` era
+exactamente la última lectura menos la primera, y coincidía con Silver. En las 6 restantes faltaban unos 50 Wh, siempre
+por una lectura tardía de las que inyecta el simulador (`late_rate`), que llegó 13 minutos tarde, como explica el párrafo
+anterior. Restar solo dentro de cada minuto habría dado un 16–17 % menos (5 658 Wh frente a 6 774 en una serie de 15
+minutos).
+
+**Estado.** RocksDB, en los ejecutores, guarda los cubos abiertos de cada conector activo mientras dura la marca de
+agua: unos once o doce por conector. Cada lectura alimenta dos de ellos.
+
+### `site_power_15m`: potencia por sitio en ventanas deslizantes
+
+`aggregates/site_power_15m`, particionada por `event_date`, escribe por sitio ventanas de 15 minutos que se deslizan
+cada 5 (cada cubo de 1 minuto cae en tres):
+
+| Columna | Tipo | Qué es |
+|---|---|---|
+| `site_id`, `region` | `STRING` | El sitio, de la referencia `charge_points` |
+| `window_start`, `window_end` | `TIMESTAMP` | La ventana de 15 minutos |
+| `active_connectors` | `INT` | Conectores distintos con lecturas en la ventana, **aproximado** (`approx_count_distinct`) |
+| `avg_power_w` | `DOUBLE` | Potencia media de sus lecturas, cada cubo ponderado por sus `samples` |
+| `energy_wh` | `BIGINT` | Suma de la `energy_wh` de sus cubos |
+| `event_date` | `DATE` | Fecha UTC de `window_start` |
+
+Lee `cp_metrics_1m` como fuente Delta, no Silver: la energía de un sitio es la suma de la energía exacta de sus cubos,
+que ya incluye el tramo entre minutos, y dos agregaciones con estado encadenadas en una sola query serían más difíciles
+de razonar y de reiniciar. El join con la referencia es interno: un punto de carga que no está en ella no cuenta para
+ningún sitio.
+
+Los cubos se escriben cuando se cierra su minuto, en orden, así que la marca de agua de esta query es corta:
+`STREAMHOUSE_STREAMING_AGGREGATION_WATERMARK`, 1 minuto. Para que valga, cada micro-lote lee commits **enteros** de
+`cp_metrics_1m`, de hasta 10 000 ficheros (y no los 200 de `SILVER_MAX_FILES_PER_TRIGGER`). Un commit partido en dos
+lotes dejaría que su primera mitad moviera la marca de agua y la segunda se descartaría por tardía. Delta parte un
+commit de más de 10 000 ficheros, muy por encima de los pocos ficheros de un minuto cerrado.
+
+**Cuándo aparece una ventana.** De uno a dos minutos (la marca de agua y los disparadores) después de su último cubo,
+es decir, unos 13 minutos después de su final con el retraso que añade Silver. Medido en compose: la primera ventana
+apareció 13 minutos después de su final, 1,6 minutos después de su último cubo, a los 18 minutos de arrancar el
+productor; un corte del productor retrasa la siguiente, porque sin lecturas nuevas la marca de agua no avanza. El estado
+son las tres ventanas abiertas de cada sitio.
+
+### Las tres marcas de agua
+
+| Variable | Por defecto | Query | Qué tolera y qué retrasa |
+|---|---|---|---|
+| `STREAMHOUSE_STREAMING_WATERMARK` | `1 hour` | `silver` | La deduplicación por `event_id`: lo más tardío no entra en Silver y lo recupera el [backfill](#el-backfill) |
+| `STREAMHOUSE_STREAMING_WINDOW_WATERMARK` | `10 minutes` | `cp_metrics_1m` | Retraso de una lectura que aún entra en su minuto; cada cubo sale unos 10 minutos después de su final |
+| `STREAMHOUSE_STREAMING_AGGREGATION_WATERMARK` | `1 minute` | `site_power_15m` | Dispersión de los cubos entre micro-lotes; cada ventana sale 1–2 minutos después de su último cubo |
+
+Las tres tienen la forma `<n> <second|minute|hour|day>[s]` y se validan al arrancar. **Lo que llega más tarde que la
+marca de agua de una ventana no entra en los agregados en streaming**, tampoco si lo trae el backfill a Silver: Gold
+(dbt, PR 10) recalcula desde Silver en batch. Silver sí lo tiene.
+
+### `charging_sessions`: una fila por sesión, por `MERGE`
+
+`aggregates/charging_sessions`, particionada por `start_date` (Z-order por `driver_pseudo_id` en el `OPTIMIZE`). La
+query une como flujos `silver_session_started`, `silver_session_ended` y `silver_payment_receipts`, sin estado ni marca
+de agua. Reduce cada micro-lote a una fila por `session_id` y la funde con la tabla por `session_id`:
+
+| Columnas | De dónde salen |
+|---|---|
+| `session_id`, `charge_point_id`, `connector_id`, `region` | De cualquiera de los tres eventos |
+| `site_id` | De la referencia `charge_points`; NULL si no tiene el punto de carga (lo rellena un evento posterior cuando la referencia lo tenga) |
+| `driver_pseudo_id` | El seudónimo del inicio; si no llegó, el del final y después el del recibo |
+| `pepper_version`, `id_tag_type`, `meter_start_wh` | Del inicio |
+| `tariff_id` | Del inicio o del recibo |
+| `started_at` | El `event_time` del inicio o, sin él, el `started_at` que trae el final |
+| `ended_at`, `stop_reason`, `meter_stop_wh` | Del final (`ended_at` es su `event_time`) |
+| `energy_kwh`, `price_energy`, `price_time`, `price_total`, `vat_rate`, `payment_method`, `payment_status`, `receipt_id` | Del recibo (`payment_status` es su `status`) |
+| `updated_at` | El último `MERGE` que tocó la fila |
+| `start_date` | Fecha UTC de `started_at`; NULL mientras no se conozca |
+
+**Solo rellena.** Una sesión nueva se inserta; en una que ya existe, cada columna toma `coalesce(actual, nueva)`: un
+valor, una vez conocido, no cambia, y un evento repetido o tardío nunca lo pisa. Solo `updated_at` cambia en cada
+`MERGE`. Una fila aparece un disparador después de que Silver escriba el primer evento de su sesión, sin esperar a
+ninguna marca de agua (medido en compose: la primera fila, unos 10 s después del primer lote de Bronze, y lotes de 5 s
+de mediana (p90 9,5 s)), con el final y el recibo a NULL hasta que llegan.
+
+**Filas parciales**, que se completan cuando llega lo que falta:
+
+- **Un final antes que su inicio**, o un final cuyo inicio no llegará nunca (es anterior a un arranque en caliente del
+  stack): la fila toma `started_at` del propio final, y `pepper_version`, `id_tag_type` y `meter_start_wh` quedan a NULL.
+- **Un recibo que llega el primero** (las tres tablas son flujos distintos): la fila lleva el punto de carga, el
+  conector, la región, el sitio y el pago, pero no `started_at`, y vive en la partición `start_date` NULL
+  (`__HIVE_DEFAULT_PARTITION__`, que DuckDB lee como NULL). Cuando llega el inicio o el final, `start_date` se rellena
+  una vez y el `MERGE` mueve la fila a la partición de su fecha. Un recibo huérfano se queda en la partición NULL.
+
+**Idempotencia.** Las opciones `txnAppId`/`txnVersion` del escritor solo valen para un `append`; un `MERGE` respeta las
+confs de sesión `spark.databricks.delta.write.txnAppId` y `...txnVersion`. La query las fija justo antes del `MERGE`
+(`charging_sessions@<checkpoint>` y el número de lote) y las limpia después, también si falla, para que ninguna otra
+escritura de la sesión las herede: un lote repetido tras una caída se funde una vez como mucho.
+
+**Conflictos.** Un `OPTIMIZE` concurrente puede reescribir ficheros que el `MERGE` leyó. Delta rechaza entonces el
+commit con un conflicto, y la query lo reintenta hasta tres veces (esperas de 1 y 2 s), con un aviso
+`merge_conflict_retry` (query, lote, intento, clase del error); cualquier otro error falla al momento. La excepción es
+`ConcurrentTransactionException`: otro escritor con el mismo `txnAppId` (una segunda instancia de la query, o una
+escritura que heredó las confs). Se registra como `merge_duplicate_writer` (error) y la query falla sin reintentar,
+porque el reintento encontraría ese lote ya confirmado, se lo saltaría en silencio y sus filas se perderían. Para el
+duplicado y vuelve a arrancar.
+
+### Reiniciar los agregados
+
+Un agregado se reinicia borrando **a la vez** su checkpoint y su tabla, con el driver parado: la tabla se vuelve a
+calcular desde Silver, que no tiene retención. Nunca borres solo el checkpoint: el `txnAppId` (`<query>@<checkpoint>`)
+sería el mismo, los lotes volverían a empezar en 0 y Delta se saltaría en silencio las escrituras hasta superar el
+último lote confirmado.
+
+1. Para el driver: `docker compose stop streaming`.
+2. Borra del bucket `lakehouse`, con el script de [Reiniciar solo Silver](#idempotencia-y-reinicio-del-checkpoint) y
+   estos prefijos, el checkpoint y la tabla:
+   - `charging_sessions`: `_checkpoints/charging_sessions/` y `aggregates/charging_sessions/`;
+   - `site_power_15m`: `_checkpoints/site_power_15m/` y `aggregates/site_power_15m/`;
+   - `cp_metrics_1m`: los dos de `site_power_15m` y, después, `_checkpoints/cp_metrics_1m/` y
+     `aggregates/cp_metrics_1m/`.
+3. Arranca: `COMPOSE_PROFILES=core,streaming docker compose up -d streaming`.
+
+## Plano de control
+
+El mantenimiento de las tablas y el backfill corren **dentro del driver**, que es el único escritor Delta
+([ADR-0005](adr/0005-un-solo-escritor-delta-y-driver-unico.md), [ADR-0007](adr/0007-ventanas-sesiones-y-backfill.md)).
+Un proceso aparte que compactara o rellenara tablas sería un segundo escritor. El driver sirve una API HTTP pequeña
+(biblioteca estándar, en un hilo propio) en el puerto `STREAMHOUSE_STREAMING_CONTROL_PORT` (8090) de todas sus
+interfaces. Compose solo la publica en el host, en `127.0.0.1:8090` (`compose.override.yaml`); dentro de la red de
+compose es `streaming:8090`. `STREAMHOUSE_STREAMING_CONTROL_PORT=0` la apaga.
+
+Toda petición lleva `Authorization: Bearer <STREAMHOUSE_STREAMING_CONTROL_TOKEN>`, que se compara en tiempo constante
+(el esquema `Bearer` no distingue mayúsculas). Sin él, o con otro, la respuesta es 401. Toda respuesta es JSON, también
+los errores, y el driver registra una línea `control_request` por petición (método, ruta, estado y duración), nunca
+una cabecera.
+
+| Petición | Qué hace | Respuestas |
+|---|---|---|
+| `GET /health` | Salud de cada query pedida en `--queries` y el mantenimiento en curso y el último | 200 si todas han arrancado y están sanas; 503 si no |
+| `GET /queries` | El último progreso de cada query arrancada | 200 |
+| `POST /maintenance/optimize` | Compacta las once tablas (Z-order donde la tabla lo declara) | 200, 409, 500 |
+| `POST /maintenance/vacuum[?retain_hours=168]` | Borra los ficheros que ninguna versión de los últimos `retain_hours` necesita | 200, 400, 409, 500 |
+| `POST /maintenance/retention` | Borra las particiones caducadas de Bronze y de la cuarentena | 200, 409, 500 |
+| `POST /backfill[?hours=24]` | Inserta en Silver los tardíos de las últimas `hours` de Bronze | 200, 400, 409, 500 |
+
+- **Una operación a la vez.** Una segunda operación mientras corre otra responde al momento 409
+  `{"error": "busy", "running": "<operación>"}`. Una lectura de salud nunca espera.
+- **Síncronas.** La respuesta llega al terminar la operación, con `op`, `result` y `duration_ms`; la CLI espera hasta
+  una hora. Cada operación corre en el pool FAIR `maintenance`, que comparte el clúster con las queries sin hacer cola
+  detrás de ellas.
+- **Errores.** 400 con un parámetro desconocido o fuera de rango (`retain_hours` de 168 a 8 760; `hours` de 1 a 24 ×
+  `BRONZE_RETENTION_DAYS`, 720), 404 con una ruta desconocida, 405 con otro método (también HEAD y OPTIONS) y 500 con
+  la clase y la primera línea del error si la operación falla.
+- **Conflictos.** Un conflicto de commit de Delta en una tabla se reintenta una vez, pasado 1 s; si se repite, esa tabla
+  sale como `{"skipped": "<clase>"}` y la operación sigue con la siguiente. Una tabla que aún no existe sale como
+  `"missing"`.
+
+Desde el host, con el `.env` (la CLI toma el token de `STREAMHOUSE_STREAMING_CONTROL_TOKEN` y la URL de
+`STREAMHOUSE_STREAMING_CONTROL_PORT`; `--url` la cambia):
+
+| Objetivo | CLI | Petición |
+|---|---|---|
+| `make streaming-health` | `streamhouse streaming control health` | `GET /health` |
+| — | `streamhouse streaming control queries` | `GET /queries` |
+| `make optimize` | `streamhouse streaming control optimize` | `POST /maintenance/optimize` |
+| `make vacuum` | `streamhouse streaming control vacuum [--retain-hours 168]` | `POST /maintenance/vacuum` |
+| `make retention` | `streamhouse streaming control retention` | `POST /maintenance/retention` |
+| `make backfill HOURS=2` | `streamhouse streaming control backfill --hours 2` | `POST /backfill?hours=2` |
+
+La CLI imprime el JSON y sale con 0 si la respuesta es 2xx, y con 1 si no: otra operación en curso, una query que no
+está sana, un token incorrecto o un driver al que no llega. No sigue redirecciones, así que nunca reenvía el token a
+otra dirección.
+
+### `/health` y el latido
+
+Hay dos señales de salud. El latido (`/tmp/heartbeat`, ver [Salud: el latido](#salud-el-latido)) es lo que mira el
+healthcheck de compose. `/health` es lo que mira un orquestador. Las dos usan la misma ventana por query (tres
+disparadores, o tres veces su último lote con filas, con un tope de 10 minutos), pero `/health` dice además qué query
+falla y lo que hace el mantenimiento:
+
+```json
+{
+  "status": "ok",
+  "queries": {
+    "bronze": {
+      "healthy": true,
+      "active": true,
+      "last_progress": {
+        "at": "2026-11-07T21:32:44.175881+00:00",
+        "batch_id": 73,
+        "input_rows": 401,
+        "batch_duration_ms": 10559,
+        "healthy": true
+      }
+    },
+    "charging_sessions": {
+      "healthy": true,
+      "active": true,
+      "last_progress": {
+        "at": "2026-11-07T21:32:35.425607+00:00",
+        "batch_id": 65,
+        "input_rows": 5,
+        "batch_duration_ms": 5301,
+        "healthy": true
+      }
+    }
+  },
+  "maintenance": {
+    "running": null,
+    "last": null
+  }
+}
+```
+
+Cada query de `--queries` aparece desde el arranque. Una que aún no ha arrancado tiene `active: false` y
+`last_progress: null`, y la respuesta es 503 hasta que **todas** han arrancado y están sanas. También es 503 si una
+query arrancada se ha parado o lleva más que su ventana sin progresar. `batch_id`, `input_rows` y `batch_duration_ms`
+son `null` hasta el primer lote. `maintenance.last` guarda la última operación (`op`, `started_at`, `duration_ms` y
+`result` o `error`), y vuelve a `null` al reiniciar el driver, como en el ejemplo (tomado tras un reinicio y recortado a
+dos de las cinco queries). Durante una operación, `running` la nombra: en la verificación, `"vacuum"` mientras corría el
+`VACUUM`, y un `make optimize` lanzado entonces respondió `409 busy {"running": "vacuum"}`.
+
+### OPTIMIZE
+
+Compacta los ficheros pequeños de cada tabla (`executeCompaction`) y, en las que declaran columnas de Z-order (las de
+Silver con `driver_pseudo_id` y `charging_sessions`), los ordena por ellas (`executeZOrderBy`). El resultado da, por
+tabla, `files_added` y `files_removed`. Sus commits llevan `dataChange=false`: las fuentes Delta de las queries no los
+releen. Los ficheros sustituidos dejan de estar vivos, pero siguen en el almacén hasta un `VACUUM`.
+
+**`OPTIMIZE` frente al `MERGE`.** `charging_sessions` solo se compacta antes de hoy (`start_date < current_date()`): las
+sesiones de hoy son las que el `MERGE` reescribe en cada lote. Si aun así se cruzan, el `MERGE` reintenta (avisos
+`merge_conflict_retry`, normales durante un `OPTIMIZE`) y el `OPTIMIZE` de esa tabla, tras un reintento, queda
+`skipped`. Lánzalo como mucho una vez al día, nunca en bucle.
+
+Medido en compose a los 19 minutos de un stack vacío: 55 s para las once tablas. Bronze pasó de 272 ficheros a 5, cada
+tabla de Silver y la cuarentena de 54–68 a 1, `cp_metrics_1m` de 20 a 1 y `site_power_15m` de 4 a 1;
+`charging_sessions` no tocó nada (0 y 0), porque todas sus sesiones eran de hoy.
+
+### VACUUM
+
+Borra los ficheros que ninguna versión de los últimos `retain_hours` necesita: los que un `OPTIMIZE` o un `MERGE`
+sustituyeron hace más de 7 días. 168 horas es el valor por defecto y el mínimo que acepta la API: Delta rechaza menos
+que la retención de la tabla, y no hay que bajar esa comprobación. **Acota el viaje en el tiempo**: tras un `VACUUM`, un
+`VERSION AS OF` de más de 7 días puede pedir ficheros que ya no existen. Una query que vaya más de 7 días por detrás de
+una tabla compactada también podría perder ficheros. Una vez por semana basta. Es la operación más lenta: 224 s para las
+once tablas en compose, aunque no había nada que borrar, porque Delta lista cada tabla entera.
+
+### Retención
+
+Borra las particiones `ingest_date` más antiguas que `STREAMHOUSE_STREAMING_BRONZE_RETENTION_DAYS` (30) en Bronze y que
+`STREAMHOUSE_STREAMING_QUARANTINE_RETENTION_DAYS` (90) en la cuarentena, y devuelve `rows_deleted` por tabla. El
+predicado va solo sobre la columna de partición, así que es un borrado de metadatos: quita ficheros enteros, sin
+reescribir nada ni dejar *deletion vectors*. Silver lo ignora (`ignoreDeletes`). Una ejecución sin nada que borrar no
+añade commit. Lánzala a diario. El espacio se recupera con el `VACUUM` de 7 días después. En compose, sobre datos
+recién creados: `rows_deleted` 0 en las dos tablas, en 8 s.
+
+### El backfill
+
+Silver descarta lo que llega más tarde que su marca de agua (1 hora). El backfill lo recupera de Bronze, de forma
+idempotente.
+
+1. **Hasta dónde.** Lee el checkpoint de Silver (`_checkpoints/<SILVER_CHECKPOINT_NAME>`): el último `commits/N`, y en
+   `offsets/N` la versión de Bronze V que alcanzó ese lote y su marca de agua W (`batchWatermarkMs`). Toda versión
+   anterior a V está consumida.
+2. **Qué lee.** Bronze en la versión V − 1 (`versionAsOf`), lo ingerido en las últimas `hours`, y lo valida con el
+   decodificador del contrato, como Silver.
+3. **Qué inserta.** En cada tabla tipada, los eventos válidos con `event_time < W` cuyo `event_id` no tiene; en la
+   cuarentena, los rechazados cuyas coordenadas de Kafka no tiene. Los `append` llevan `txnAppId=backfill` y
+   `txnVersion` en milisegundos, siempre creciente.
+
+Solo relee lo que Silver ya ha consumido, y solo por debajo de su marca de agua, que solo crece. Silver ya descartó
+cualquier copia de esos eventos, o la descartará, así que el stream no puede volver a insertar lo que el backfill
+añade. Lo que está por encima de W, o en versiones de Bronze que Silver aún no ha leído, lo recoge una ejecución
+posterior. Una fila espera más o menos una marca de agua (1 hora) antes de poder entrar. Es idempotente: una segunda
+ejecución inserta 0. En compose, `make backfill HOURS=1` a los 18 minutos de un stack vacío leyó 54 091 filas de
+Bronze en 14,5 s y no insertó ninguna (nada llevaba aún una hora de retraso); la segunda ejecución, igual, en 7,5 s:
+
+```json
+{
+  "op": "backfill",
+  "result": {
+    "scanned": 54091,
+    "inserted_by_type": {},
+    "quarantined": 0,
+    "duration_ms": 7506,
+    "skipped_by_txn": {},
+    "note": null
+  },
+  "duration_ms": 7507
+}
+```
+
+- **Sin nada que hacer.** Antes del primer lote de Silver, o mientras aún lee la instantánea inicial de Bronze,
+  responde `scanned` 0 con una `note` que lo explica.
+- **Demasiado atrás.** Si Silver va por detrás más que el log de Bronze o que la retención del `VACUUM` (7 días), la
+  versión V − 1 ya no se puede leer: 500 con `BackfillPositionError`, que nombra la versión.
+- **`skipped_by_txn`.** Filas que Delta no añadió porque su `txnVersion` no superaba la última (un reloj atrasado entre
+  dos arranques). También se registran como error `backfill_skipped_by_txn`.
+- **Lo que no hace.** Nunca lee Kafka ni publica en él (un rechazado recuperado va a la cuarentena, no a `ev.dlq`),
+  nunca escribe en los checkpoints y nunca toca los agregados. `charging_sessions` funde las sesiones recuperadas como
+  cualquier evento tardío (solo rellena), pero `cp_metrics_1m` y `site_power_15m` descartan lo que llega más tarde que
+  su marca de agua ([Las tres marcas de agua](#las-tres-marcas-de-agua)): Gold lo recalcula desde Silver.
+
+### Cadencia y Airflow
+
+Hasta la PR 10 nada lo programa: se lanza a mano con los objetivos de `make`. La PR 10 lo pasará a Airflow, contra
+`http://streaming:8090` dentro de la red de compose (el puerto no se publica fuera del host) y con el token en una
+conexión o un secreto de Airflow:
+
+| Cada | Petición |
+|---|---|
+| hora | `POST /backfill?hours=2` |
+| día | `POST /maintenance/retention` y después `POST /maintenance/optimize` |
+| semana | `POST /maintenance/vacuum` |
+
+Un 409 es «reintenta más tarde»; un 5xx o un 503, un fallo. Las operaciones son síncronas, así que la tarea necesita un
+plazo HTTP largo. `GET /health` (o `GET /queries`) sirve de sensor antes de lanzar nada.
+
 ## Levantarlo en local
 
 ```bash
 COMPOSE_PROFILES=core,streaming make up    # primera vez: construye las imágenes (unos 2 minutos la de Spark)
 make ps                                    # spark-master, spark-worker, producer y streaming en healthy
 make streaming-logs                        # o make logs SERVICE=streaming
-make lakehouse-show                        # las ocho tablas con sus filas
+make streaming-health                      # GET /health: las cinco queries sanas (sale con 1 si alguna no lo está)
+make lakehouse-show                        # las once tablas con sus filas
 ```
 
-El servicio `streaming` ejecuta `streamhouse streaming run --queries bronze,silver`: las dos queries en el mismo
-driver. Silver arranca aunque Bronze aún no haya escrito nada (el driver crea las tablas antes), y su primer lote tras
-una parada se lleva lo que Bronze acumuló mientras tanto, 200 ficheros como mucho.
+El servicio `streaming` ejecuta `streamhouse streaming run --queries
+bronze,silver,cp_metrics_1m,site_power_15m,charging_sessions`: las cinco queries en el mismo driver, con el plano de
+control en `127.0.0.1:8090`. Cada query arranca aunque la anterior aún no haya escrito nada (el driver crea antes las
+once tablas), y el primer lote tras una parada se lleva lo que su origen acumuló mientras tanto, 200 ficheros como
+mucho (`site_power_15m`, commits enteros de `cp_metrics_1m`). `site_power_15m` y `charging_sessions` necesitan además
+la [referencia](#las-tablas-de-referencia), que el productor exporta al arrancar: en compose arrancan a la vez y el
+driver la espera.
 
 `make docker-build-spark` reconstruye la imagen de Spark (`streamhouse-spark:local`) tras cambiar el código o las
 versiones; `compose up` solo la construye si no existe. Las versiones salen de `docker/versions.env`.
@@ -385,7 +838,7 @@ valores por defecto que sirven en local):
 
 | Variable | Valor en compose | Para qué |
 |---|---|---|
-| `STREAMHOUSE_STREAMING_CONTROL_TOKEN` | de `.env`, **obligatoria** | Token del plano de control del job (llega en una fase posterior); sin ella el driver no arranca |
+| `STREAMHOUSE_STREAMING_CONTROL_TOKEN` | de `.env`, **obligatoria** | Token del [plano de control](#plano-de-control); sin ella el driver no arranca |
 | `STREAMHOUSE_STREAMING_MASTER` | `spark://spark-master:7077` | Master de Spark |
 | `STREAMHOUSE_STREAMING_DRIVER_HOST` | `streaming` | Nombre con el que los ejecutores llegan al driver |
 | `STREAMHOUSE_STREAMING_UI` | `${STREAMHOUSE_STREAMING_UI:-false}` | UI del driver en `127.0.0.1:4040` |
@@ -400,6 +853,7 @@ valores por defecto que sirven en local):
 | Master | <http://127.0.0.1:8080> | El worker, sus núcleos y memoria, y la aplicación `streamhouse-streaming` |
 | Worker | <http://127.0.0.1:8081> | El ejecutor de la aplicación y sus logs |
 | Driver | <http://127.0.0.1:4040> | Jobs, etapas y queries de streaming; solo con `STREAMHOUSE_STREAMING_UI=true` |
+| Plano de control | <http://127.0.0.1:8090> | API JSON con token, no una UI: `make streaming-health` y los demás objetivos ([Plano de control](#plano-de-control)) |
 
 La UI del driver va apagada por defecto (el job corre sin nadie mirando). Para verla, recrea el servicio con la
 variable:
@@ -409,7 +863,8 @@ STREAMHOUSE_STREAMING_UI=true COMPOSE_PROFILES=core,streaming docker compose up 
 ```
 
 En *Stages* aparece la tabla *Fair Scheduler Pools* con el pool `default` (la preparación de la tabla al arrancar) y
-uno por query (`bronze` y `silver`), y la columna *Pool Name* de cada etapa dice a qué query pertenece.
+uno por query (`bronze`, `silver`, `cp_metrics_1m`, `site_power_15m` y `charging_sessions`), más `maintenance` en
+cuanto corre una operación del plano de control, y la columna *Pool Name* de cada etapa dice a qué query pertenece.
 
 ## Salud: el latido
 
@@ -437,13 +892,21 @@ retendría el latido (se vio así con la primera versión). Hasta el primer lote
 la de 15 s, así que el primer lote tras arrancar, que se lleva el atraso, retiene el latido mientras dura, dentro del
 `start_period`.
 
+El latido solo dice «todas sanas o no», y es lo que mira el healthcheck de compose. Para saber cuál falla, o desde un
+orquestador, está `GET /health` del plano de control (`make streaming-health`): misma ventana por query, el estado de
+cada una y el mantenimiento en curso ([`/health` y el latido](#health-y-el-latido)). Con las cinco queries,
+el latido se retuvo de vez en cuando sin que el servicio dejara de estar `healthy`: en 27 minutos de la
+verificación de la PR 8, seis avisos sueltos `heartbeat_withheld` fuera de los arranques, en el primer lote de cada
+ráfaga del productor y durante el `OPTIMIZE` y el `VACUUM`, nunca dos seguidos más allá de 20 s. `/health` respondió
+200 cada vez que se le preguntó.
+
 ## Memoria
 
-| Servicio | Límite | Medido en marcha | Qué hay dentro |
+| Servicio | Límite | Medido con las cinco queries | Qué hay dentro |
 |---|---|---|---|
-| `spark-master` | 768 MB | 270–380 MiB | El demonio del master (heap de 512 MB, `SPARK_DAEMON_MEMORY`) |
-| `spark-worker` | 3,5 GB | 2,0–2,4 GiB | El demonio (512 MB), un ejecutor de 1 500 MB de heap con su memoria fuera del heap y los trabajadores Python de `mapInArrow` (uno por núcleo), sin límite propio |
-| `streaming` | 2,5 GB | 1,5–1,6 GiB | El driver (heap de 1 500 MB, `STREAMHOUSE_STREAMING_DRIVER_MEMORY`) y el proceso Python |
+| `spark-master` | 768 MB | 250–280 MiB | El demonio del master (heap de 512 MB, `SPARK_DAEMON_MEMORY`) |
+| `spark-worker` | 3,5 GB | 2,2–2,6 GiB; hasta 3,0 GiB durante el `OPTIMIZE` y el `VACUUM` | El demonio (512 MB), un ejecutor de 1 500 MB de heap con su memoria fuera del heap, el estado de RocksDB de las queries con estado y los trabajadores Python de `mapInArrow` (uno por núcleo), sin límite propio |
+| `streaming` | 2,5 GB | de 1,3–1,4 GiB al arrancar a 2,36 GiB a los 24 minutos | El driver (heap de 1 500 MB, `STREAMHOUSE_STREAMING_DRIVER_MEMORY`), el proceso Python y el plano de control |
 
 Los trabajadores Python no llevan `spark.executor.pyspark.memory`, a propósito. PySpark lo convierte en un `RLIMIT_AS`
 (espacio de direcciones virtual, no memoria residente) de valor ÷ núcleos del ejecutor en cada trabajador, y solo
@@ -453,9 +916,12 @@ from shared object`); con `local[2]`, el de los tests, la opción no se aplica y
 más con 2 núcleos) ya pasa del límite del contenedor, así que no protege nada: lo que acota a los trabajadores es el
 límite de `spark-worker`. Más en el [ADR-0006](adr/0006-silver-valida-con-el-decodificador-del-contrato.md).
 
-Los tres servicios de Spark suman 6,75 GB de límites. Medido con Bronze y Silver en marcha a 50 eventos por segundo
-(`docker stats --no-stream`, en la ráfaga y fuera de ella); con el perfil `core` y el `producer`, todo junto ocupó unos
-5,2 GiB (unos 3,8 GiB solo con Bronze).
+Los tres servicios de Spark suman 6,75 GB de límites. Medido en la verificación de la PR 8, con las cinco queries a 50
+eventos por segundo (`docker stats --no-stream` cada 100 s durante 25 minutos, con las ráfagas del productor y las
+cuatro operaciones del plano de control). Con Bronze y Silver solas (PR 7) eran 270–380 MiB, 2,0–2,4 GiB y
+1,5–1,6 GiB. **El driver crece despacio y llegó al 94 % de su límite** (2,36 de 2,5 GiB, casi todo memoria anónima, sin
+ningún OOM); tras el reinicio volvió a 1,6 GiB. Una ejecución de horas no se ha medido: vigílalo con
+`docker stats` hasta que la PR 9 dimensione la memoria con `make perf`.
 
 El driver es de solo lectura salvo `/tmp`, que es un volumen con nombre (`streaming-tmp`) y no un `tmpfs`: ahí van el
 latido, los directorios locales del driver y, solo con un master `local[*]`, el estado de RocksDB, y un `tmpfs`
@@ -469,22 +935,27 @@ los ejecutores (el `/tmp` del worker) y se reconstruye desde el checkpoint si el
 `streamhouse lakehouse show` (o `make lakehouse-show`) lista desde el host cada tabla conocida con sus filas, su
 versión y su protocolo, leyendo con DuckDB (`--json` para una salida legible por máquina). Necesita `make up` y el
 `.env` (endpoint S3 del host y `STREAMHOUSE_STREAMING_CONTROL_TOKEN`); la primera vez DuckDB descarga sus extensiones
-`delta` y `httpfs`. Son ocho tablas, Bronze, las seis de Silver y la cuarentena (cifras de una sesión local):
+`delta` y `httpfs`. Son once tablas: Bronze, las seis de Silver, la cuarentena y los tres agregados (cifras de
+la verificación de compose de la PR 8, a los 27 minutos de arrancar un stack vacío y tras un reinicio del driver):
 
 ```text
-name                         rows    version  protocol  uri
-bronze_events                230065  334      1/2       s3a://lakehouse/bronze/events
-silver_meter_values          169739  22       1/2       s3a://lakehouse/silver/meter_values
-silver_status_notifications  3557    23       1/2       s3a://lakehouse/silver/status_notifications
-silver_heartbeats            48274   23       1/2       s3a://lakehouse/silver/heartbeats
-silver_session_started       831     22       1/2       s3a://lakehouse/silver/session_started
-silver_session_ended         968     23       1/2       s3a://lakehouse/silver/session_ended
-silver_payment_receipts      855     22       1/2       s3a://lakehouse/silver/payment_receipts
-silver_quarantine            1036    21       1/2       s3a://lakehouse/silver/quarantine
+name                         rows   version  protocol  uri
+bronze_events                83910  74       1/2       s3a://lakehouse/bronze/events
+silver_meter_values          60809  23       1/2       s3a://lakehouse/silver/meter_values
+silver_status_notifications  1273   23       1/2       s3a://lakehouse/silver/status_notifications
+silver_heartbeats            17121  23       1/2       s3a://lakehouse/silver/heartbeats
+silver_session_started       312    22       1/2       s3a://lakehouse/silver/session_started
+silver_session_ended         326    23       1/2       s3a://lakehouse/silver/session_ended
+silver_payment_receipts      319    22       1/2       s3a://lakehouse/silver/payment_receipts
+silver_quarantine            363    22       1/2       s3a://lakehouse/silver/quarantine
+cp_metrics_1m                6502   10       1/2       s3a://lakehouse/aggregates/cp_metrics_1m
+site_power_15m               322    3        1/2       s3a://lakehouse/aggregates/site_power_15m
+charging_sessions            568    63       1/2       s3a://lakehouse/aggregates/charging_sessions
 ```
 
 Bronze tiene más filas que Silver y la cuarentena juntas: los duplicados y los tardíos se quedan en Bronze, y Silver va
-uno o dos lotes por detrás.
+uno o dos lotes por detrás. `charging_sessions` tiene más versiones que filas nuevas: cada micro-lote con eventos de
+sesión es un `MERGE`.
 
 Para consultas propias, `streamhouse.lakehouse.duck.connect` abre una conexión de DuckDB ya configurada contra el
 almacén de `.env`:
@@ -527,7 +998,37 @@ print(con.execute(
 EOF
 ```
 
-Comprobado en local con el productor en marcha: tras `docker compose restart streaming` a mitad de un lote de Silver
+En los agregados, la clave de cada tabla tiene que ser única: `session_id` en `charging_sessions`,
+`(charge_point_id, connector_id, window_start)` en `cp_metrics_1m` y `(site_id, window_start)` en `site_power_15m`:
+
+```bash
+uv run python - <<'EOF'
+from streamhouse.config import S3Settings
+from streamhouse.lakehouse import duck
+from streamhouse.lakehouse.specs import CHARGING_SESSIONS, CP_METRICS_1M, SITE_POWER_15M
+
+con = duck.connect(S3Settings())
+for spec, key in (
+    (CHARGING_SESSIONS, "session_id"),
+    (CP_METRICS_1M, "(charge_point_id, connector_id, window_start)"),
+    (SITE_POWER_15M, "(site_id, window_start)"),
+):
+    uri = duck.delta_uri(f"s3a://lakehouse/{spec.path}")
+    print(spec.name, con.execute(f"SELECT count(*), count(DISTINCT {key}) FROM delta_scan(?)", [uri]).fetchone())
+EOF
+```
+
+Comprobado en compose con las cinco queries (PR 8): `docker compose restart streaming` con el productor en marcha
+paró el driver en menos de un segundo, a mitad de un lote de Silver, y a los 36 s `make streaming-health` volvía a dar
+200. Cada query siguió desde su checkpoint: Bronze en su lote 64, Silver repitió el 23 (el interrumpido, 628 filas),
+`cp_metrics_1m` en el 40 y `charging_sessions` en el 58, y `site_power_15m` escribió su siguiente ventana. Después, la
+clave de cada tabla seguía siendo única: 83 910 registros en Bronze, 60 809 en `silver_meter_values`, 363 en la
+cuarentena, 6 502 cubos en `cp_metrics_1m`, 322 ventanas en `site_power_15m` y 568 sesiones en `charging_sessions`,
+cada una con su recuento distinto igual. La energía de cada ventana de sitio era exactamente la suma de sus cubos (322
+de 322).
+
+Comprobado en local con el productor en marcha (con Bronze y Silver, en la PR 7): tras `docker compose restart
+streaming` a mitad de un lote de Silver
 (y dos recreaciones más del servicio), Bronze siguió en su lote 269 y Silver repitió el 15 desde su checkpoint, con las
 mismas 2 408 filas; al final, en las ocho tablas `count(*)` coincidía con el recuento distinto (229 454 en Bronze,
 169 739 en `silver_meter_values`, 1 036 en la cuarentena, por coordenadas), y `ev.dlq` tenía los mismos 1 036

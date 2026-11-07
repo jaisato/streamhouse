@@ -8,80 +8,88 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
-- Fase 2 (streaming), de Kafka a Bronze y Silver ([ADR-0005](docs/adr/0005-un-solo-escritor-delta-y-driver-unico.md),
-  [ADR-0006](docs/adr/0006-silver-valida-con-el-decodificador-del-contrato.md), [docs/streaming.md](docs/streaming.md)):
-  - Tablas de referencia de la red (`streamhouse.producer.reference`): al arrancar, y antes de producir,
-    `streamhouse produce` escribe `charge_points`, `sites` y `tariffs` como Parquet plano, sin log de Delta
-    (`<destino>/<tabla>/part-00000.parquet`, filas ordenadas por id: misma semilla y misma tasa, mismos bytes; cada ejecución
-    sobrescribe las partes anteriores), para que las agregaciones unan el sitio y el modelo del punto de carga que los
-    eventos no llevan. Nunca se exportan los conductores. `--reference` elige el destino (por defecto
-    `s3://<bucket del manifiesto>/reference` o `./reference`) y `--no-reference` desactiva la exportación; compose lo
-    pasa explícitamente. `RunConfig` gana `reference_uri` y `reference_filesystem`.
-  - Agregaciones (`streamhouse.streaming.aggregations`), queries `cp_metrics_1m`, `site_power_15m` y
-    `charging_sessions` de `streamhouse streaming run --queries` (compose sigue con `bronze,silver`):
-    - `cp_metrics_1m` (`aggregates/cp_metrics_1m`, particionada por `event_date`): lee `silver_meter_values` como fuente
-      Delta y escribe una fila por conector y minuto cerrado con `samples`, `meter_start_wh`, `meter_end_wh`,
-      `energy_wh`, `avg_power_w`, `max_power_w` y `last_soc_pct` (el último SOC no nulo). La energía nunca es una suma
-      de potencias: cada lectura se asigna a su minuto y, como lectura anterior, al siguiente, y cada cubo resta a su
-      última lectura la última del minuto previo (dentro del minuto, de la primera a la última lectura, en el primero de
-      una sesión o tras un reinicio del contador; nunca negativa); un minuto sin lecturas propias no tiene fila. Es
-      exacta sobre las lecturas recibidas siempre que cada minuto de la serie tenga al menos una (el simulador muestrea
-      cada 10 s); arrastrar la lectura previa más de un minuto quedaría para una constante futura. La ventana y la
-      marca de agua van sobre el menor de `event_time` y `kafka_timestamp`: un reloj adelantado no cierra ventanas antes
-      de tiempo ni se descarta. Marca de agua propia, `STREAMHOUSE_STREAMING_WINDOW_WATERMARK` (10 minutos): una lectura
-      con ese retraso aún entra en su minuto, y una más tardía queda fuera del cubo sin que su energía se pierda
-      mientras cada minuto conserve una lectura. Cada minuto se escribe una vez, cuando la marca de agua pasa su final
-      (unos 10 minutos después).
-    - `site_power_15m` (`aggregates/site_power_15m`): lee `cp_metrics_1m` como fuente Delta, la une con la referencia
-      `charge_points` (`STREAMHOUSE_STREAMING_REFERENCE_PREFIX`, `reference`) y escribe por sitio ventanas de 15
-      minutos que se deslizan cada 5 con `active_connectors`, la potencia media ponderada por muestras y la energía
-      sumada; marca de agua `STREAMHOUSE_STREAMING_AGGREGATION_WATERMARK` (1 minuto) y lotes de commits enteros de hasta
-      10 000 ficheros (Delta parte un commit mayor). Un punto de carga que no está en la referencia no cuenta; una
-      referencia sin alguna de las columnas del join falla al arrancar sin reintentos. Si la referencia aún no existe, el driver lo reintenta como una caída (`Reference
-      data`), hasta que el productor la exporta al arrancar.
-    - `charging_sessions` (`aggregates/charging_sessions`, particionada por `start_date`, Z-order previsto por
-      `driver_pseudo_id`), query `charging_sessions`: une como flujos `silver_session_started`, `silver_session_ended` y
-      `silver_payment_receipts`, sin estado ni marca de agua, y cada micro-batch hace un `MERGE` por `session_id` con una
-      fila por sesión (`site_id` de la referencia `charge_points`, NULL si no la contiene; `payment_status` es el
-      `status` del recibo). La fila aparece con el primer evento y los demás la completan: una actualización solo
-      rellena lo que sigue a NULL (gana el primer valor conocido), también `start_date`, que se rellena una vez cuando
-      se conoce `started_at`. Un final sin su inicio (llega antes o el inicio es anterior a un arranque en caliente)
-      deja una fila parcial con `started_at` del propio final; un recibo que llega primero, una fila con su punto de
-      carga, conector, región y sitio en la partición `start_date` NULL hasta que llega el inicio o el final.
-      Idempotente con las confs de sesión `spark.databricks.delta.write.txnAppId`/`txnVersion` (las
-      opciones del escritor no valen para `MERGE`), fijadas solo durante el merge y limpiadas aunque falle; un
-      conflicto de commit de Delta (p. ej. un `OPTIMIZE` concurrente) se reintenta hasta tres veces (esperas de 1 y
-      2 s) y cualquier otro error falla al momento; `ConcurrentTransactionException` (otro escritor con el mismo
-      `txnAppId`: una query duplicada o confs heredadas) se registra como error y no se reintenta.
-    - Escritura idempotente común (`streamhouse.streaming.writes`: `txnAppId` ligado al checkpoint de cada query y
-      `txnVersion`), sin commits vacíos; `cp_metrics_1m`, `site_power_15m` y `charging_sessions` son nombres de
-      checkpoint reservados. `streamhouse lakehouse show` lista las once tablas.
-  - Plano de control del driver (`streamhouse.streaming.control` y `streamhouse.streaming.maintenance`): un servidor
-    HTTP de la biblioteca estándar en un hilo del propio driver (el único escritor Delta), en
-    `STREAMHOUSE_STREAMING_CONTROL_PORT` (8090; 0 lo apaga; `compose.override.yaml` lo publica en `127.0.0.1:8090`).
-    Toda petición lleva `Authorization: Bearer <STREAMHOUSE_STREAMING_CONTROL_TOKEN>` (comparado en tiempo constante;
-    401 sin él; un token vacío ya no se acepta en la configuración) y toda respuesta es JSON. `GET /health` da por
-    query `healthy`, `active` y `last_progress` (hora, lote, filas de entrada y duración, de
-    `ProgressListener.last_progress`) y el mantenimiento en curso y el último, con 200 si todas las queries pedidas han
-    arrancado y progresan dentro de la ventana del latido y 503 si no (también durante el arranque); `GET /queries`, el último progreso. `POST
-    /maintenance/optimize` (compactación, o Z-order donde la tabla lo declara; `charging_sessions` solo antes de hoy,
-    para no pelear con su `MERGE`), `POST /maintenance/vacuum[?retain_hours=168]` (nunca menos de 7 días),
-    `POST /maintenance/retention` (borra las particiones `ingest_date` de Bronze y de cuarentena más antiguas que
-    `BRONZE_RETENTION_DAYS`/`QUARANTINE_RETENTION_DAYS`: borrado de metadatos, sin deletion vectors, y Silver lo ignora)
-    y `POST /backfill?hours=24` (solo relee lo que Silver ya consumió: del checkpoint de Silver toma la versión de
-    Bronze de su último lote confirmado y la marca de agua de ese lote, lee Bronze en la versión anterior a esa
-    (`versionAsOf`) lo ingerido en esas horas, lo valida con el contrato y añade a cada tabla Silver los eventos con
-    `event_time` por debajo de esa marca de agua cuyo `event_id` no tiene, y a la cuarentena los rechazos que no tiene,
-    con `txnAppId=backfill` y `txnVersion` en milisegundos; antes del primer lote de Silver no hace nada y lo dice en
-    `note`, una versión de Bronze que ya no existe es un error claro, y una escritura que Delta salta por su
-    `txnVersion` se registra como error y se cuenta en `skipped_by_txn`; nunca publica en Kafka ni escribe en las
-    agregaciones ni en los checkpoints) responden con los recuentos por tabla y la duración, 409 si ya hay otra operación en curso y 400 con
-    un parámetro no válido. Cada operación corre en el pool FAIR `maintenance`; un conflicto de commit de Delta se
-    reintenta una vez por tabla y, si se repite, esa tabla queda `skipped`. El esquema `Bearer` no distingue mayúsculas; HEAD, OPTIONS y las
-    peticiones mal formadas también responden JSON, y la CLI no sigue redirecciones. Una línea de log por petición, nunca el
-    token. CLI `streamhouse streaming control <optimize|vacuum|retention|backfill|health|queries>` (`--hours`,
-    `--retain-hours`, `--url`) y objetivos `make optimize`, `vacuum`, `retention`, `backfill` (`HOURS=24`) y
-    `streaming-health`.
+- Fase 2 (streaming), de Kafka a Bronze, Silver y los agregados ([ADR-0005](docs/adr/0005-un-solo-escritor-delta-y-driver-unico.md),
+  [ADR-0006](docs/adr/0006-silver-valida-con-el-decodificador-del-contrato.md),
+  [ADR-0007](docs/adr/0007-ventanas-sesiones-y-backfill.md), [docs/streaming.md](docs/streaming.md)):
+  - Agregados, sesiones y plano de control ([ADR-0007](docs/adr/0007-ventanas-sesiones-y-backfill.md)). Compose
+    arranca las cinco queries (`--queries bronze,silver,cp_metrics_1m,site_power_15m,charging_sessions`) y
+    `streamhouse lakehouse show` lista las once tablas (Bronze, las seis de Silver, la cuarentena y los tres agregados
+    en `aggregates/`). Variables nuevas: `STREAMHOUSE_STREAMING_WINDOW_WATERMARK` (10 minutos),
+    `STREAMHOUSE_STREAMING_AGGREGATION_WATERMARK` (1 minuto) y `STREAMHOUSE_STREAMING_REFERENCE_PREFIX` (`reference`);
+    `STREAMHOUSE_STREAMING_CONTROL_PORT` (8090) es ahora el puerto del plano de control, y 0 lo apaga. El productor gana
+    `--reference` y `--no-reference`.
+    - Tablas de referencia de la red (`streamhouse.producer.reference`): al arrancar, y antes de producir,
+      `streamhouse produce` escribe `charge_points`, `sites` y `tariffs` como Parquet plano, sin log de Delta
+      (`<destino>/<tabla>/part-00000.parquet`, filas ordenadas por id: misma semilla y misma tasa, mismos bytes; cada ejecución
+      sobrescribe las partes anteriores), para que las agregaciones unan el sitio y el modelo del punto de carga que los
+      eventos no llevan. Nunca se exportan los conductores. `--reference` elige el destino (por defecto
+      `s3://<bucket del manifiesto>/reference` o `./reference`) y `--no-reference` desactiva la exportación; compose lo
+      pasa explícitamente. `RunConfig` gana `reference_uri` y `reference_filesystem`.
+    - Agregaciones (`streamhouse.streaming.aggregations`), queries `cp_metrics_1m`, `site_power_15m` y
+      `charging_sessions` de `streamhouse streaming run --queries`:
+      - `cp_metrics_1m` (`aggregates/cp_metrics_1m`, particionada por `event_date`): lee `silver_meter_values` como fuente
+        Delta y escribe una fila por conector y minuto cerrado con `samples`, `meter_start_wh`, `meter_end_wh`,
+        `energy_wh`, `avg_power_w`, `max_power_w` y `last_soc_pct` (el último SOC no nulo). La energía nunca es una suma
+        de potencias: cada lectura se asigna a su minuto y, como lectura anterior, al siguiente, y cada cubo resta a su
+        última lectura la última del minuto previo (dentro del minuto, de la primera a la última lectura, en el primero de
+        una sesión o tras un reinicio del contador; nunca negativa); un minuto sin lecturas propias no tiene fila. Es
+        exacta sobre las lecturas recibidas siempre que cada minuto de la serie tenga al menos una (el simulador muestrea
+        cada 10 s); arrastrar la lectura previa más de un minuto quedaría para una constante futura. La ventana y la
+        marca de agua van sobre el menor de `event_time` y `kafka_timestamp`: un reloj adelantado no cierra ventanas antes
+        de tiempo ni se descarta. Marca de agua propia, `STREAMHOUSE_STREAMING_WINDOW_WATERMARK` (10 minutos): una lectura
+        con ese retraso aún entra en su minuto, y una más tardía queda fuera de su cubo (si el siguiente sigue abierto,
+        entra en él como lectura anterior y se pierde el incremento de una lectura; Gold lo recalcula). Cada minuto se
+        escribe una vez, cuando la marca de agua pasa su final (unos 10 minutos después).
+      - `site_power_15m` (`aggregates/site_power_15m`): lee `cp_metrics_1m` como fuente Delta, la une con la referencia
+        `charge_points` (`STREAMHOUSE_STREAMING_REFERENCE_PREFIX`, `reference`) y escribe por sitio ventanas de 15
+        minutos que se deslizan cada 5 con `active_connectors`, la potencia media ponderada por muestras y la energía
+        sumada; marca de agua `STREAMHOUSE_STREAMING_AGGREGATION_WATERMARK` (1 minuto) y lotes de commits enteros de hasta
+        10 000 ficheros (Delta parte un commit mayor). Un punto de carga que no está en la referencia no cuenta; una
+        referencia sin alguna de las columnas del join falla al arrancar sin reintentos. Si la referencia aún no existe, el driver lo reintenta como una caída (`Reference
+        data`), hasta que el productor la exporta al arrancar.
+      - `charging_sessions` (`aggregates/charging_sessions`, particionada por `start_date`, Z-order previsto por
+        `driver_pseudo_id`), query `charging_sessions`: une como flujos `silver_session_started`, `silver_session_ended` y
+        `silver_payment_receipts`, sin estado ni marca de agua, y cada micro-batch hace un `MERGE` por `session_id` con una
+        fila por sesión (`site_id` de la referencia `charge_points`, NULL si no la contiene; `payment_status` es el
+        `status` del recibo). La fila aparece con el primer evento y los demás la completan: una actualización solo
+        rellena lo que sigue a NULL (gana el primer valor conocido), también `start_date`, que se rellena una vez cuando
+        se conoce `started_at`. Un final sin su inicio (llega antes o el inicio es anterior a un arranque en caliente)
+        deja una fila parcial con `started_at` del propio final; un recibo que llega primero, una fila con su punto de
+        carga, conector, región y sitio en la partición `start_date` NULL hasta que llega el inicio o el final.
+        Idempotente con las confs de sesión `spark.databricks.delta.write.txnAppId`/`txnVersion` (las
+        opciones del escritor no valen para `MERGE`), fijadas solo durante el merge y limpiadas aunque falle; un
+        conflicto de commit de Delta (p. ej. un `OPTIMIZE` concurrente) se reintenta hasta tres veces (esperas de 1 y
+        2 s) y cualquier otro error falla al momento; `ConcurrentTransactionException` (otro escritor con el mismo
+        `txnAppId`: una query duplicada o confs heredadas) se registra como error y no se reintenta.
+      - Escritura idempotente común (`streamhouse.streaming.writes`: `txnAppId` ligado al checkpoint de cada query y
+        `txnVersion`), sin commits vacíos; `cp_metrics_1m`, `site_power_15m` y `charging_sessions` son nombres de
+        checkpoint reservados. `streamhouse lakehouse show` lista las once tablas.
+    - Plano de control del driver (`streamhouse.streaming.control` y `streamhouse.streaming.maintenance`): un servidor
+      HTTP de la biblioteca estándar en un hilo del propio driver (el único escritor Delta), en
+      `STREAMHOUSE_STREAMING_CONTROL_PORT` (8090; 0 lo apaga; `compose.override.yaml` lo publica en `127.0.0.1:8090`).
+      Toda petición lleva `Authorization: Bearer <STREAMHOUSE_STREAMING_CONTROL_TOKEN>` (comparado en tiempo constante;
+      401 sin él; un token vacío ya no se acepta en la configuración) y toda respuesta es JSON. `GET /health` da por
+      query `healthy`, `active` y `last_progress` (hora, lote, filas de entrada y duración, de
+      `ProgressListener.last_progress`) y el mantenimiento en curso y el último, con 200 si todas las queries pedidas han
+      arrancado y progresan dentro de la ventana del latido y 503 si no (también durante el arranque); `GET /queries`, el último progreso. `POST
+      /maintenance/optimize` (compactación, o Z-order donde la tabla lo declara; `charging_sessions` solo antes de hoy,
+      para no pelear con su `MERGE`), `POST /maintenance/vacuum[?retain_hours=168]` (nunca menos de 7 días),
+      `POST /maintenance/retention` (borra las particiones `ingest_date` de Bronze y de cuarentena más antiguas que
+      `BRONZE_RETENTION_DAYS`/`QUARANTINE_RETENTION_DAYS`: borrado de metadatos, sin deletion vectors, y Silver lo ignora)
+      y `POST /backfill?hours=24` (solo relee lo que Silver ya consumió: del checkpoint de Silver toma la versión de
+      Bronze de su último lote confirmado y la marca de agua de ese lote, lee Bronze en la versión anterior a esa
+      (`versionAsOf`) lo ingerido en esas horas, lo valida con el contrato y añade a cada tabla Silver los eventos con
+      `event_time` por debajo de esa marca de agua cuyo `event_id` no tiene, y a la cuarentena los rechazos que no tiene,
+      con `txnAppId=backfill` y `txnVersion` en milisegundos; antes del primer lote de Silver no hace nada y lo dice en
+      `note`, una versión de Bronze que ya no existe es un error claro, y una escritura que Delta salta por su
+      `txnVersion` se registra como error y se cuenta en `skipped_by_txn`; nunca publica en Kafka ni escribe en las
+      agregaciones ni en los checkpoints) responden con los recuentos por tabla y la duración, 409 si ya hay otra operación en curso y 400 con
+      un parámetro no válido. Cada operación corre en el pool FAIR `maintenance`; un conflicto de commit de Delta se
+      reintenta una vez por tabla y, si se repite, esa tabla queda `skipped`. El esquema `Bearer` no distingue mayúsculas; HEAD, OPTIONS y las
+      peticiones mal formadas también responden JSON, y la CLI no sigue redirecciones. Una línea de log por petición, nunca el
+      token. CLI `streamhouse streaming control <optimize|vacuum|retention|backfill|health|queries>` (`--hours`,
+      `--retain-hours`, `--url`) y objetivos `make optimize`, `vacuum`, `retention`, `backfill` (`HOURS=24`) y
+      `streaming-health`.
   - Capa Silver (`streamhouse.streaming.silver`), en compose con `streamhouse streaming run --queries bronze,silver`:
     - Lee Bronze como fuente Delta (`ignoreDeletes`, como mucho `STREAMHOUSE_STREAMING_SILVER_MAX_FILES_PER_TRIGGER`
       ficheros por lote, 200 por defecto) y valida cada registro con el contrato dentro de los ejecutores:
@@ -93,7 +101,7 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
       Kafka) con la marca de agua sobre el menor de `event_time` y `kafka_timestamp` (en un rechazado, sobre
       `kafka_timestamp`; `STREAMHOUSE_STREAMING_WATERMARK`, 1 hora): un punto de carga con el reloj adelantado no la
       adelanta ni hace descartar nada. Lo que llega más tarde que la marca de agua no entra en Silver: sigue en Bronze
-      y lo recupera el backfill horario de la PR 8.
+      y lo recupera el backfill del plano de control (`make backfill`).
     - Escribe cada lote en seis tablas tipadas (`silver_meter_values`, `silver_status_notifications`,
       `silver_heartbeats`, `silver_session_started`, `silver_session_ended` y `silver_payment_receipts`, particionadas
       por `event_date`, con `DECIMAL` y `TIMESTAMP` y conversiones `try_*`; `payload_ddl` sale del JSON Schema) y en
@@ -128,8 +136,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     al primer intento, nombrando la tabla). Escrituras optimizadas y log de 7 días
     (`delta.autoOptimize.optimizeWrite`, `delta.logRetentionDuration`), y cada lote repartido por
     `(ingest_date, topic)`: un fichero por topic y lote en vez de uno por partición de Kafka. Sin compactación
-    automática (reescribía la partición del día tras casi cada lote): compacta el `OPTIMIZE` programado del plano de
-    control de la PR 8, cada hora; hasta entonces, en local, unos 5 ficheros por lote (`make down-volumes` los borra).
+    automática (reescribía la partición del día tras casi cada lote): compacta el `OPTIMIZE` del plano de control
+    (`make optimize`, a diario); sin él, en local, unos 5 ficheros por lote.
   - Driver único: `streamhouse streaming run --queries <lista>` ejecuta todas las queries en una sesión, cada una en su
     pool, con checkpoint en `s3a://lakehouse/_checkpoints/<query>`, latido en `/tmp/heartbeat` mientras todas
     progresan y parada limpia con SIGTERM (código 0; 1 si una query falla), también durante los reintentos del

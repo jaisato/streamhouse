@@ -53,7 +53,10 @@ OK     postgres       6 ms  postgres localhost:5432/streamhouse: PostgreSQL 17.1
 | `make docker-build-spark` | Construye la imagen de Spark, `streamhouse-spark:local` (master, worker y driver), con las versiones de `docker/versions.env`. Ver [Streaming](#streaming-perfil-streaming). |
 | `make hadolint` | Comprueba los dos Dockerfile (`Dockerfile` y `docker/spark/Dockerfile`) con hadolint (imagen fijada por digest). Forma parte de `make repo-checks`. |
 | `make streaming-logs` | Sigue los logs del driver de streaming (`docker compose logs -f streaming`). |
-| `make lakehouse-show` | Lista las tablas del lakehouse con sus filas, versión y protocolo (`streamhouse lakehouse show`, con DuckDB y el `.env`). Necesita `make up`. |
+| `make lakehouse-show` | Lista las once tablas del lakehouse con sus filas, versión y protocolo (`streamhouse lakehouse show`, con DuckDB y el `.env`). Necesita `make up`. |
+| `make streaming-health` | Salud de cada query del driver de streaming y el último mantenimiento (`GET /health` del plano de control); sale con 1 si alguna no está sana. Necesita el perfil `streaming`. |
+| `make optimize`, `make vacuum`, `make retention` | Mantenimiento de las tablas en el driver de streaming: compactación, borrado de ficheros de más de 7 días y retención de Bronze y de la cuarentena ([streaming.md](streaming.md#plano-de-control)). Una operación a la vez. |
+| `make backfill HOURS=2` | Inserta en Silver los eventos tardíos de las últimas `HOURS` (24 por defecto) de Bronze que Silver descartó, de forma idempotente. |
 | `make ps` | Estado de todos los servicios, también los parados. |
 | `make logs` | Sigue los logs: `make logs SERVICE=objectstore` para un solo servicio. |
 | `make down` | Para todos los servicios y conserva los volúmenes. |
@@ -76,7 +79,7 @@ COMPOSE_PROFILES=core,ui make up    # core y Kafka UI
 |---|---|---|
 | `core` | `kafka`, `objectstore` (SeaweedFS), `objectstore-init` y `topics-init` (trabajos de un solo uso que crean los buckets y los topics) y `postgres` | disponible |
 | `ui` | `kafka-ui` | disponible |
-| `streaming` | `producer` (simulador de la red de carga), `spark-master`, `spark-worker` y `streaming` (el driver de Spark que escribe Bronze) | disponible; ver [Simulador](#simulador-perfil-streaming) y [Streaming](#streaming-perfil-streaming) |
+| `streaming` | `producer` (simulador de la red de carga), `spark-master`, `spark-worker` y `streaming` (el driver de Spark que escribe Bronze, Silver y los agregados) | disponible; ver [Simulador](#simulador-perfil-streaming) y [Streaming](#streaming-perfil-streaming) |
 | `orchestration`, `serving` | Airflow, API y cuadro de mando | llegan en fases posteriores |
 
 ## Simulador (perfil `streaming`)
@@ -203,18 +206,34 @@ hace en cada PR; la imagen solo se construye en `integration.yml`, al fusionar e
 El perfil `streaming` levanta también Spark: un clúster standalone de una máquina (`spark-master` y `spark-worker`, que
 ofrece 2 núcleos y 2 GB, `SPARK_WORKER_MEMORY: 2g`, de los que su ejecutor toma 1 500 MB) y el driver `streaming`, que
 ejecuta
-`streamhouse streaming run --queries bronze,silver`: escribe los registros de Kafka en la tabla Delta `bronze_events`
-del bucket `lakehouse` y, desde ella, los eventos validados en las seis tablas de Silver, y los rechazados en
-`silver_quarantine` y en el topic `ev.dlq`. La arquitectura, las tablas, el latido y cómo inspeccionarlas están en
-[streaming.md](streaming.md); las decisiones, en el [ADR-0005](adr/0005-un-solo-escritor-delta-y-driver-unico.md) y el
-[ADR-0006](adr/0006-silver-valida-con-el-decodificador-del-contrato.md).
+`streamhouse streaming run --queries bronze,silver,cp_metrics_1m,site_power_15m,charging_sessions`, cinco queries en
+una JVM. Escribe los registros de Kafka en la tabla Delta `bronze_events` del bucket `lakehouse`; desde ella, los
+eventos validados en las seis tablas de Silver, y los rechazados en `silver_quarantine` y en el topic `ev.dlq`; y desde
+Silver, los agregados `cp_metrics_1m` (por conector y minuto), `site_power_15m` (por sitio, ventanas de 15 minutos) y
+`charging_sessions` (una fila por sesión). Los dos últimos necesitan las [tablas de
+referencia](#las-tablas-de-referencia) que el productor exporta a `s3://lakehouse/reference/` al arrancar. La
+arquitectura, las tablas, el latido, el plano de control y cómo inspeccionarlas están en [streaming.md](streaming.md);
+las decisiones, en el [ADR-0005](adr/0005-un-solo-escritor-delta-y-driver-unico.md), el
+[ADR-0006](adr/0006-silver-valida-con-el-decodificador-del-contrato.md) y el
+[ADR-0007](adr/0007-ventanas-sesiones-y-backfill.md).
 
 ```bash
 COMPOSE_PROFILES=core,streaming make up
 make ps                 # spark-master, spark-worker, producer y streaming en healthy
-make streaming-logs     # una línea query_progress por micro-lote de cada query (bronze y silver)
-make lakehouse-show     # filas y versión de las ocho tablas: bronze_events, las seis de Silver y silver_quarantine
+make streaming-logs     # una línea query_progress por micro-lote con datos de cada una de las cinco queries
+make streaming-health   # 200 y "status": "ok" cuando las cinco han arrancado y progresan
+make lakehouse-show     # filas y versión de las once tablas: Bronze, las seis de Silver, la cuarentena y los tres agregados
 ```
+
+Los cubos de 1 minuto tardan unos 10 minutos en aparecer (su marca de agua) y las ventanas de sitio, uno o dos minutos
+más; las sesiones, segundos (medido en un stack vacío: los primeros cubos, a los 15,5 minutos de arrancar el productor;
+las primeras ventanas de sitio, a los 18; las primeras sesiones, en el primer minuto).
+
+El driver sirve su plano de control en `127.0.0.1:8090` (`compose.override.yaml`), con el token
+`STREAMHOUSE_STREAMING_CONTROL_TOKEN` de `.env`. `make optimize`, `make vacuum`, `make retention` y
+`make backfill HOURS=2` lanzan el mantenimiento y el backfill dentro del driver, el único escritor Delta, y esperan su
+resultado en JSON; una segunda operación mientras corre otra responde 409. Nada los programa hasta Airflow (PR 10):
+qué hace cada uno y con qué frecuencia lanzarlo, en [streaming.md](streaming.md#plano-de-control).
 
 Los defectos que el productor inyecta (`config/faults.yaml`) llegan a la cuarentena y a la DLQ. Para ver los primeros
 registros de `ev.dlq` con sus cabeceras (la última es `x-dlq-reason`):
@@ -225,8 +244,10 @@ docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-s
 ```
 
 Con el perfil `ui`, Kafka UI (`127.0.0.1:8089`) enseña lo mismo. Para comprobar que un reinicio no duplica nada,
-reinicia el driver con el productor en marcha (`docker compose restart streaming`), espera a que las dos queries vuelvan
-a emitir `query_progress` y compara `count(*)` con el recuento distinto de cada tabla (las consultas, en
+reinicia el driver con el productor en marcha (`docker compose restart streaming`), espera a que `make streaming-health`
+vuelva a dar 200 y compara `count(*)` con el recuento distinto de la clave de cada tabla: `event_id` en Silver,
+`session_id` en `charging_sessions`, `(charge_point_id, connector_id, window_start)` en `cp_metrics_1m` y
+`(site_id, window_start)` en `site_power_15m` (las consultas, en
 [streaming.md](streaming.md#inspeccionar-el-lakehouse)).
 
 - **La imagen.** Los tres servicios usan `streamhouse-spark:local` (`docker/spark/Dockerfile`: la imagen oficial de
@@ -237,8 +258,9 @@ a emitir `query_progress` y compara `count(*)` con el recuento distinto de cada 
 - **Ejecución desde el host.** `uv run streamhouse streaming run` no usa la imagen: PySpark de pip no trae los jars de
   Kafka, S3A y Delta, así que el driver los resuelve con Ivy la primera vez (con red, en `~/.ivy2`, la misma caché que
   usan los tests). Dentro de la imagen `STREAMHOUSE_STREAMING_JARS_BAKED=true` lo evita.
-- **Memoria.** Límites de 768 MB (master), 3,5 GB (worker) y 2,5 GB (driver); en marcha con Bronze y Silver, a 50
-  eventos por segundo, unos 270–380 MiB, 2,0–2,4 GiB y 1,5–1,6 GiB. Con `core` y el `producer`, unos 5,2 GiB en total.
+- **Memoria.** Límites de 768 MB (master), 3,5 GB (worker) y 2,5 GB (driver); en marcha con las cinco queries, a 50
+  eventos por segundo, unos 250–280 MiB, 2,2–3,0 GiB y 1,3–2,4 GiB: el driver llegó al 94 % de su límite a los 24
+  minutos ([streaming.md](streaming.md#memoria)).
 - **Las UIs.** Master en `127.0.0.1:8080`, worker en `127.0.0.1:8081` y driver en `127.0.0.1:4040`. La del driver va
   apagada; `STREAMHOUSE_STREAMING_UI=true COMPOSE_PROFILES=core,streaming docker compose up -d streaming` la enciende.
 - **Variables.** `STREAMHOUSE_STREAMING_CONTROL_TOKEN` es obligatoria (compose no arranca sin ella; `make env` la genera
@@ -261,6 +283,7 @@ a emitir `query_progress` y compara `count(*)` con el recuento distinto de cada 
 | Spark master | `127.0.0.1:8080` | `streaming` | UI del master: el worker y la aplicación de streaming. |
 | Spark worker | `127.0.0.1:8081` | `streaming` | UI del worker: el ejecutor y sus logs. |
 | Driver de streaming | `127.0.0.1:4040` | `streaming` | UI de Spark del driver, solo con `STREAMHOUSE_STREAMING_UI=true`. |
+| Plano de control del driver | `127.0.0.1:8090` | `streaming` | API JSON con token: salud, mantenimiento y backfill (`make streaming-health`, `make optimize`…). Entre contenedores, `streaming:8090`. |
 
 Todos se publican solo en `127.0.0.1` (`compose.override.yaml`): no se alcanzan desde otras máquinas. Los demás
 puertos de los contenedores (el master, el servidor de volúmenes y el filer de SeaweedFS, y los listeners internos de
@@ -389,9 +412,11 @@ docker compose exec postgres psql -U streamhouse -d streamhouse
   libres, se quedaba sin huecos en el tercer bucket. Si aparece con este ajuste, el disco está casi lleno: libera
   espacio o mueve los datos de Docker.
 - **`Falta la variable STREAMHOUSE_S3_ACCESS_KEY`** (u otra): no hay `.env`. Ejecuta `make env`.
-- **`address already in use`.** Otro proceso tiene el 9092, el 8333, el 5432, el 8089 o, con el perfil `streaming`, el
-  8080, el 8081 o el 4040 (`ss -ltnp | grep 5432` dice
-  cuál). Páralo, o cambia el puerto del host en `compose.override.yaml` y la variable del cliente que corresponda
+- **`address already in use`** (o `port is already allocated`). Otro proceso tiene el 9092, el 8333, el 5432, el 8089
+  o, con el perfil `streaming`, el 8080, el 8081, el 4040 o el 8090 (`ss -ltnp | grep 5432` dice cuál). Si es el 8090,
+  publica el plano de control en otro puerto del host en `compose.override.yaml` (`127.0.0.1:18090:8090`) y pon
+  `STREAMHOUSE_STREAMING_CONTROL_PORT=18090` en el shell o en `.env`: la CLI y los objetivos de `make` lo usan para la
+  URL, y compose no se lo pasa al contenedor, que sigue escuchando en el 8090. Páralo, o cambia el puerto del host en `compose.override.yaml` y la variable del cliente que corresponda
   (`STREAMHOUSE_DB_PORT`, `STREAMHOUSE_S3_ENDPOINT`...). Dos copias del repositorio tampoco pueden levantar la
   plataforma a la vez: comparten el nombre de proyecto de compose (`streamhouse`), los volúmenes y los puertos.
 - **`localhost:9092` o `kafka:19092`.** Kafka anuncia dos direcciones. Un cliente que corre en el host usa
@@ -403,7 +428,9 @@ docker compose exec postgres psql -U streamhouse -d streamhouse
 - **`make up` con el perfil `streaming` dice `define STREAMHOUSE_STREAMING_CONTROL_TOKEN`.** Lo mismo: añádela con
   `STREAMHOUSE_STREAMING_CONTROL_TOKEN=$(openssl rand -hex 24)`.
 - **`streaming` no llega a `healthy`.** `make streaming-logs` dice por qué: sin topics o sin buckets el driver reintenta
-  y sale con 1 (compose lo reinicia); `heartbeat_withheld` repetido es una query que no progresa. En la UI del master
+  y sale con 1 (compose lo reinicia); sin la referencia del productor, lo mismo con `service="Reference data"`
+  ([streaming.md](streaming.md#las-tablas-de-referencia)); `heartbeat_withheld` repetido es una query que no progresa.
+  `make streaming-health` dice cuál. En la UI del master
   (`127.0.0.1:8080`) la aplicación `streamhouse-streaming` tiene que figurar como `RUNNING` con 2 núcleos; si se queda
   en `WAITING`, el worker no tiene núcleos o memoria libres (otra aplicación los ocupa).
 - **Empezar de cero.** `make down-volumes && make up` borra Kafka, el almacén y Postgres (los volúmenes
