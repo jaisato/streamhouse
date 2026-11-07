@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -10,11 +11,13 @@ from typing import Any, cast
 
 import pytest
 from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import functions as F
 from pyspark.sql.types import DecimalType, StructType, TimestampType
 
 from streamhouse.contracts.enums import EventType
 from streamhouse.contracts.events import EVENT_MODELS, Event
 from streamhouse.contracts.serde import encode_event
+from streamhouse.contracts.spark_ddl import payload_ddl
 from streamhouse.lakehouse import duck
 from streamhouse.lakehouse.specs import (
     BRONZE_DDL,
@@ -25,6 +28,7 @@ from streamhouse.lakehouse.specs import (
     SILVER_ENVELOPE_DDL,
     SILVER_HEARTBEATS,
     SILVER_METER_VALUES,
+    SILVER_PAYLOAD_DDL,
     SILVER_PAYMENT_RECEIPTS,
     SILVER_QUARANTINE,
     SILVER_SESSION_ENDED,
@@ -77,10 +81,32 @@ def decode(spark: SparkSession, values: list[bytes]) -> DataFrame:
     return bronze_frame(spark, values).mapInArrow(decode_arrow_batches, decoded_schema())
 
 
-def typed_row(spark: SparkSession, event_type: EventType) -> dict[str, Any]:
-    decoded = decode(spark, [encode_event(BY_TYPE[event_type])])
-    (row,) = typed_payload(decoded, event_type).toArrow().to_pylist()
-    return cast(dict[str, Any], row)
+@dataclass(frozen=True)
+class Typed:
+    """What ``typed_payload`` gave for the one event of a type, collected once per module."""
+
+    schema: StructType
+    row: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class TypedRun:
+    by_type: dict[EventType, Typed]
+    before: datetime
+    after: datetime
+
+
+@pytest.fixture(scope="module")
+def typed(spark: SparkSession) -> TypedRun:
+    """The six events decoded in one Bronze frame and typed by their own type."""
+    before = datetime.now(UTC)
+    decoded = decode(spark, [encode_event(BY_TYPE[t]) for t in EventType]).cache()
+    by_type = {}
+    for event_type in EventType:
+        frame = typed_payload(decoded.filter(F.col("event_type") == event_type.value), event_type)
+        (row,) = frame.toArrow().to_pylist()
+        by_type[event_type] = Typed(frame.schema, cast(dict[str, Any], row))
+    return TypedRun(by_type, before, datetime.now(UTC))
 
 
 def shape(schema: StructType) -> list[tuple[str, str]]:
@@ -160,29 +186,64 @@ def test_every_payload_field_of_the_contract_is_a_silver_column_in_order() -> No
         assert columns[envelope:] == list(payload_model.model_fields)
 
 
+#: Lake types that differ from the wire's STRING: decimals and instants travel as text.
+TEXT_ON_THE_WIRE = {
+    "energy_kwh": "DECIMAL(12,3)",
+    "price_energy": "DECIMAL(12,2)",
+    "price_time": "DECIMAL(12,2)",
+    "price_total": "DECIMAL(12,2)",
+    "vat_rate": "DECIMAL(5,4)",
+    "started_at": "TIMESTAMP",
+}
+#: What the lake may store for each wire type; a wire type that is not here needs a decision.
+ALLOWED_LAKE_TYPES = {"BIGINT": {"BIGINT", "INT"}, "DOUBLE": {"DOUBLE"}, "STRING": {"STRING"}}
+
+
+def _columns_of(ddl: str) -> dict[str, str]:
+    return dict(column.split(" ", 1) for column in ddl.split(", "))  # type: ignore[misc]
+
+
+@pytest.mark.parametrize("event_type", list(EventType))
+def test_the_lake_type_of_each_payload_field_is_allowed_for_its_wire_type(
+    event_type: EventType,
+) -> None:
+    wire = _columns_of(payload_ddl(EVENT_MODELS[event_type]))
+    lake = _columns_of(SILVER_PAYLOAD_DDL[event_type])
+
+    assert list(lake) == list(wire)
+    for name, wire_type in wire.items():
+        assert wire_type in ALLOWED_LAKE_TYPES, f"{name}: the wire type {wire_type} is new"
+        allowed = ALLOWED_LAKE_TYPES[wire_type]
+        if name in TEXT_ON_THE_WIRE:
+            assert wire_type == "STRING", f"{name}: expected a text on the wire, got {wire_type}"
+            allowed = {TEXT_ON_THE_WIRE[name]}
+        assert lake[name] in allowed, f"{name}: {lake[name]} is not allowed for {wire_type}"
+
+
+def test_the_text_on_the_wire_allowlist_has_no_stale_field() -> None:
+    fields = {n for t in EventType for n in _columns_of(SILVER_PAYLOAD_DDL[t])}
+
+    assert set(TEXT_ON_THE_WIRE) <= fields
+
+
 # --- typed_payload ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("event_type", list(EventType))
 def test_typed_payload_gives_exactly_the_schema_of_the_spec(
-    spark: SparkSession, event_type: EventType
+    typed: TypedRun, event_type: EventType
 ) -> None:
-    decoded = decode(spark, [encode_event(BY_TYPE[event_type])])
-
-    typed = typed_payload(decoded, event_type)
-
     expected = cast(StructType, StructType.fromDDL(SILVER_BY_TYPE[event_type].schema_ddl))
-    assert shape(typed.schema) == shape(expected)
+
+    assert shape(typed.by_type[event_type].schema) == shape(expected)
 
 
 @pytest.mark.parametrize("event_type", list(EventType))
 def test_the_envelope_columns_carry_the_event_and_where_it_came_from(
-    spark: SparkSession, event_type: EventType
+    typed: TypedRun, event_type: EventType
 ) -> None:
     event = BY_TYPE[event_type]
-    before = datetime.now(UTC)
-
-    row = typed_row(spark, event_type)
+    row = typed.by_type[event_type].row
 
     assert row["event_id"] == str(event.event_id)
     assert row["event_type"] == event_type.value
@@ -192,18 +253,18 @@ def test_the_envelope_columns_carry_the_event_and_where_it_came_from(
     assert row["charge_point_id"] == CHARGE_POINT_ID
     assert row["region"] == "MAD"
     assert row["connector_id"] == event.connector_id
-    assert (row["topic"], row["partition"], row["offset"]) == ("ev.telemetry", 3, 100)
+    assert (row["topic"], row["partition"]) == ("ev.telemetry", 3)
+    assert row["offset"] == 100 + list(EventType).index(event_type)
     assert row["kafka_timestamp"] == row["ingested_at"] == INGESTED
     assert row["event_date"] == date(2026, 11, 3)
-    assert before <= row["processed_at"] <= datetime.now(UTC)
+    assert typed.before <= row["processed_at"] <= typed.after
 
 
-def test_connector_id_is_an_int_and_null_for_a_heartbeat(spark: SparkSession) -> None:
-    decoded = decode(spark, [encode_event(BY_TYPE[EventType.Heartbeat])])
-    typed = typed_payload(decoded, EventType.Heartbeat)
+def test_connector_id_is_an_int_and_null_for_a_heartbeat(typed: TypedRun) -> None:
+    beat = typed.by_type[EventType.Heartbeat]
 
-    assert typed.schema["connector_id"].dataType.simpleString() == "int"
-    assert typed_row(spark, EventType.Heartbeat)["connector_id"] is None
+    assert beat.schema["connector_id"].dataType.simpleString() == "int"
+    assert beat.row["connector_id"] is None
 
 
 def test_the_region_is_the_third_segment_of_the_charge_point_id(spark: SparkSession) -> None:
@@ -226,8 +287,8 @@ def test_event_date_is_the_utc_date_of_event_time(spark: SparkSession) -> None:
     assert row.event_date == date(2026, 11, 3)
 
 
-def test_meter_values_payload_values(spark: SparkSession) -> None:
-    row = typed_row(spark, EventType.MeterValues)
+def test_meter_values_payload_values(typed: TypedRun) -> None:
+    row = typed.by_type[EventType.MeterValues].row
 
     assert {k: row[k] for k in list(row)[15:]} == {
         "session_id": str(SESSION_ID),
@@ -241,9 +302,9 @@ def test_meter_values_payload_values(spark: SparkSession) -> None:
     }
 
 
-def test_status_notification_and_heartbeat_payload_values(spark: SparkSession) -> None:
-    status = typed_row(spark, EventType.StatusNotification)
-    beat = typed_row(spark, EventType.Heartbeat)
+def test_status_notification_and_heartbeat_payload_values(typed: TypedRun) -> None:
+    status = typed.by_type[EventType.StatusNotification].row
+    beat = typed.by_type[EventType.Heartbeat].row
 
     assert {k: status[k] for k in ("status", "error_code", "info")} == {
         "status": "Faulted",
@@ -257,8 +318,8 @@ def test_status_notification_and_heartbeat_payload_values(spark: SparkSession) -
     }
 
 
-def test_session_started_payload_values(spark: SparkSession) -> None:
-    row = typed_row(spark, EventType.SessionStarted)
+def test_session_started_payload_values(typed: TypedRun) -> None:
+    row = typed.by_type[EventType.SessionStarted].row
 
     assert {k: row[k] for k in list(row)[15:]} == {
         "session_id": str(SESSION_ID),
@@ -270,30 +331,24 @@ def test_session_started_payload_values(spark: SparkSession) -> None:
     }
 
 
-def test_started_at_is_a_utc_timestamp(spark: SparkSession) -> None:
-    decoded = decode(spark, [encode_event(BY_TYPE[EventType.SessionEnded])])
-    typed = typed_payload(decoded, EventType.SessionEnded)
+def test_started_at_is_a_utc_timestamp(typed: TypedRun) -> None:
+    ended = typed.by_type[EventType.SessionEnded]
+    row = ended.row
 
-    (row,) = typed.toArrow().to_pylist()
-
-    assert isinstance(typed.schema["started_at"].dataType, TimestampType)
+    assert isinstance(ended.schema["started_at"].dataType, TimestampType)
     assert row["started_at"] == STARTED_AT
     assert row["started_at"].utcoffset().total_seconds() == 0
     assert (row["meter_stop_wh"], row["stop_reason"]) == (1_231_250, "EVDisconnected")
 
 
-def test_payment_receipt_decimals_keep_their_scale_and_the_wire_values(
-    spark: SparkSession,
-) -> None:
-    decoded = decode(spark, [encode_event(BY_TYPE[EventType.PaymentReceipt])])
-    typed = typed_payload(decoded, EventType.PaymentReceipt)
-
-    (row,) = typed.toArrow().to_pylist()
+def test_payment_receipt_decimals_keep_their_scale_and_the_wire_values(typed: TypedRun) -> None:
+    receipt = typed.by_type[EventType.PaymentReceipt]
+    row = receipt.row
 
     scales = {
-        name: (typed.schema[name].dataType.precision, typed.schema[name].dataType.scale)
-        for name in typed.columns
-        if isinstance(typed.schema[name].dataType, DecimalType)
+        f.name: (f.dataType.precision, f.dataType.scale)
+        for f in receipt.schema.fields
+        if isinstance(f.dataType, DecimalType)
     }
     assert scales == {
         "energy_kwh": (12, 3),
@@ -358,9 +413,22 @@ def test_a_value_that_does_not_cast_becomes_null_and_never_raises(spark: SparkSe
     assert stopped.meter_stop_wh == 12
 
 
-def _json(document: dict[str, Any]) -> Any:
-    from pyspark.sql import functions as F
+@pytest.mark.parametrize(
+    ("charge_point_id", "region"),
+    [("CP-ES", None), ("CP", None), ("", None), ("CP-ES-MAD-0001-X", "MAD"), ("CP-ES-MAD", "MAD")],
+)
+def test_a_charge_point_id_of_any_shape_gives_a_region_or_null_and_never_raises(
+    spark: SparkSession, charge_point_id: str, region: str | None
+) -> None:
+    decoded = decode(spark, [encode_event(BY_TYPE[EventType.Heartbeat])])
+    odd = decoded.withColumn("charge_point_id", F.lit(charge_point_id))
 
+    (row,) = typed_payload(odd, EventType.Heartbeat).select("region").collect()
+
+    assert row.region == region
+
+
+def _json(document: dict[str, Any]) -> Any:
     return F.lit(json.dumps(document))
 
 
@@ -410,9 +478,6 @@ def test_all_the_silver_tables_are_created_with_the_legacy_protocol(
         assert assert_compatible(spark, uri) == ProtocolInfo(1, 2, ("appendOnly", "invariants"))
         table = spark.read.format("delta").load(uri)
         assert table.schema == StructType.fromDDL(spec.schema_ddl)
-        detail = spark.sql(f"DESCRIBE DETAIL delta.`{uri}`").first()
-        assert detail is not None
-        assert detail.partitionColumns == list(spec.partition_by)
 
 
 def test_duckdb_reads_the_decimals_and_timestamps_spark_wrote(

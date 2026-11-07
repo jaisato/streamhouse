@@ -24,8 +24,8 @@ from streamhouse.lakehouse.specs import (
     SILVER_QUARANTINE,
 )
 
-#: Index of the third segment of ``CP-ES-MAD-0001`` once split on ``-``.
-_REGION_SEGMENT = 2
+#: Position (1-based, as ``element_at`` counts) of the third segment of ``CP-ES-MAD-0001``.
+_REGION_SEGMENT = 3
 
 
 def typed_payload(df: DataFrame, event_type: EventType) -> DataFrame:
@@ -36,13 +36,21 @@ def typed_payload(df: DataFrame, event_type: EventType) -> DataFrame:
     the envelope (``region`` from the charge point id, ``event_date`` from ``event_time``,
     ``processed_at`` the time of this transformation) and the payload read from ``payload_json``
     and cast to its lakehouse types. A value that does not cast becomes ``NULL``.
+
+    Every row of ``df`` must be a valid event of ``event_type``: the caller filters on
+    ``reason IS NULL`` and ``event_type`` first, because other rows would yield ``NULL`` payload
+    columns without an error. ``processed_at`` is ``current_timestamp()``, evaluated on each
+    execution of the plan: a batch written to several sinks should be persisted first, or each
+    sink stamps its own time.
     """
+    # from_json nulls the whole struct if a BIGINT member arrives as a JSON string (the decoder
+    # never lets that through); the members below are then all NULL.
     payload = F.from_json("payload_json", payload_ddl(EVENT_MODELS[event_type]))
     parsed = df.withColumn("_payload", payload)
     targets = cast(StructType, StructType.fromDDL(SILVER_PAYLOAD_DDL[event_type]))
     envelope = cast(StructType, StructType.fromDDL(SILVER_ENVELOPE_DDL))
     derived = {
-        "region": F.split("charge_point_id", "-").getItem(_REGION_SEGMENT),
+        "region": F.try_element_at(F.split("charge_point_id", "-"), F.lit(_REGION_SEGMENT)),
         "processed_at": F.current_timestamp(),
         "event_date": F.to_date("event_time"),
     }
@@ -62,6 +70,8 @@ def quarantine_rows(df: DataFrame) -> DataFrame:
     ``df`` holds decoded rows the decoder rejected: they keep their Kafka coordinates, the
     original ``key``, ``value`` and ``headers``, and carry the ``reason`` and ``detail``. They
     stay in Bronze's ``ingest_date`` partition, so the retention of both tables lines up.
+    ``quarantined_at`` is ``current_timestamp()``, evaluated on each execution of the plan, so
+    persist a batch that feeds several sinks.
     """
     columns = []
     for field in _quarantine_fields():
