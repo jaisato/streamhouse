@@ -35,6 +35,7 @@ class Stub:
     requests: list[dict[str, Any]] = field(default_factory=list)
     status: int = 200
     body: Any = field(default_factory=lambda: {"op": "optimize", "result": {}, "duration_ms": 5})
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 @pytest.fixture
@@ -55,6 +56,8 @@ def stub() -> Iterator[Stub]:
             self.send_response(state.status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
+            for key, value in state.headers.items():
+                self.send_header(key, value)
             self.end_headers()
             self.wfile.write(payload)
 
@@ -238,3 +241,16 @@ def test_the_control_command_imports_neither_pyspark_nor_delta() -> None:
     )
 
     subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
+
+
+def test_a_redirect_is_not_followed_so_the_token_goes_nowhere_else(
+    token_env: None, stub: Stub
+) -> None:
+    stub.status, stub.body = 302, {"error": "moved"}
+    stub.headers = {"Location": f"{stub.url}/elsewhere"}
+
+    result = control("health", "--url", stub.url)
+
+    assert result.exit_code == 1
+    assert [r["path"] for r in stub.requests] == ["/health"]
+    assert "302" in result.stderr

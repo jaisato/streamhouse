@@ -1007,7 +1007,8 @@ def test_the_control_plane_starts_after_the_queries_and_stops_before_they_do(
 
     assert code == 0
     [control] = built
-    got_ctx, got_spark, listener, handles, within = control.args
+    got_ctx, got_spark, listener, handles, within, names = control.args
+    assert names == ["a"]
     assert (got_ctx, got_spark) == (ctx, spark)
     assert listener is listener_of(spark)
     assert dict(handles) == {"a": query}
@@ -1051,6 +1052,55 @@ def test_a_control_plane_that_cannot_start_stops_the_queries_and_raises(
 
     assert query.stopped
     control.stop.assert_called_once_with()
+
+
+def test_a_control_factory_that_raises_still_stops_and_joins_the_queries(
+    ctx: StreamingContext,
+) -> None:
+    ctx = StreamingContext(
+        ctx.settings.model_copy(update={"control_port": 8090}), ctx.kafka, ctx.s3
+    )
+    query = FakeQuery("a")
+
+    def broken(*_args: Any) -> Any:
+        raise RuntimeError("no control plane today")
+
+    with pytest.raises(RuntimeError, match="no control plane today"):
+        run_with(
+            ctx,
+            ["a"],
+            {"a": fake_starter(query)},
+            FakeClock(),
+            threading.Event(),
+            control_factory=broken,
+        )
+
+    assert query.stopped
+
+
+def test_a_control_plane_that_fails_to_stop_still_lets_the_queries_stop(
+    ctx: StreamingContext,
+) -> None:
+    ctx = StreamingContext(
+        ctx.settings.model_copy(update={"control_port": 8090}), ctx.kafka, ctx.s3
+    )
+    query = FakeQuery("a")
+    control = MagicMock()
+    control.stop.side_effect = OSError("socket already closed")
+    stop = threading.Event()
+    clock = FakeClock(lambda c: stop.set() if c.elapsed >= 2 else None)
+
+    with pytest.raises(OSError, match="socket already closed"):
+        run_with(
+            ctx,
+            ["a"],
+            {"a": fake_starter(query)},
+            clock,
+            stop,
+            control_factory=lambda *_args: control,
+        )
+
+    assert query.stopped
 
 
 def test_the_default_control_plane_is_the_real_one() -> None:

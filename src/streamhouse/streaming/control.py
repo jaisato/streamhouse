@@ -5,9 +5,10 @@ the driver, on ``control_port`` (every interface inside the container; compose p
 the host's loopback only). Every request needs ``Authorization: Bearer <control_token>``, compared
 in constant time; every answer is JSON, errors included.
 
-- ``GET /health``: per started query ``healthy`` (active and progressing within the heartbeat's
-  window), ``active`` and ``last_progress``, plus ``maintenance.running``/``maintenance.last``.
-  200 when every started query is healthy, 503 otherwise (or while none has started yet).
+- ``GET /health``: per requested query ``healthy`` (started, active and progressing within the
+  heartbeat's window), ``active`` and ``last_progress``, plus ``maintenance.running`` and
+  ``maintenance.last``. 200 when every requested query has started and is healthy, 503 otherwise
+  (so also during start-up, until the last one is up).
 - ``GET /queries``: the ``last_progress`` of each started query.
 - ``POST /maintenance/optimize``, ``POST /maintenance/vacuum[?retain_hours=168]``,
   ``POST /maintenance/retention``, ``POST /backfill[?hours=24]``: run the operation in the
@@ -27,9 +28,10 @@ import json
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import timedelta
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Protocol
 from urllib.parse import parse_qs, urlsplit
@@ -111,26 +113,29 @@ class ControlServer:
     """The HTTP control plane of one driver run; :meth:`start` serves it, :meth:`stop` ends it.
 
     ``running_handles`` is the driver's live map of the started queries; it is copied on every
-    read. ``within`` is the health window (the heartbeat's). ``port`` 0 picks a free port (tests);
-    by default it is ``control_port``.
+    read. ``queries`` are the names the driver was asked to run: ``/health`` reports each of them,
+    started or not. ``within`` is the health window (the heartbeat's). ``port`` 0 picks a free port
+    (tests); by default it is ``control_port``. It takes no Spark session: health reads only the
+    listener and the handles, and the operations hold their own.
     """
 
     def __init__(
         self,
         ctx: StreamingContext,
-        spark: SparkSession,
         listener: ProgressSource,
         running_handles: Mapping[str, StreamingQuery],
         ops: Operations,
         token: str,
         within: timedelta,
+        *,
+        queries: Sequence[str] = (),
         host: str = "0.0.0.0",  # noqa: S104 - inside the container; compose publishes loopback
         port: int | None = None,
     ) -> None:
         if not token.strip():
             raise ValueError("the control token must not be empty")
         self.ctx = ctx
-        self.spark = spark
+        self.queries = tuple(queries)
         self.listener = listener
         self.handles = running_handles
         self.ops = ops
@@ -202,15 +207,17 @@ class ControlServer:
 
     def _authorized(self, authorization: str | None) -> bool:
         scheme, _, provided = (authorization or "").partition(" ")
-        if scheme != "Bearer" or not provided:
+        if scheme.lower() != "bearer" or not provided:  # RFC 7235: schemes ignore case
             return False
         return hmac.compare_digest(provided.encode(), self._token.encode())
 
     def _health(self, _params: dict[str, int]) -> Answer:
         queries: dict[str, dict[str, Any]] = {}
-        for name, query in dict(self.handles).items():
+        handles = dict(self.handles)
+        for name in dict.fromkeys([*self.queries, *handles]):
             progress = self.listener.last_progress(name, self.within)
-            active = _is_active(query)
+            query = handles.get(name)
+            active = query is not None and _is_active(query)
             healthy = active and progress is not None and bool(progress["healthy"])
             queries[name] = {"healthy": healthy, "active": active, "last_progress": progress}
         ok = bool(queries) and all(query["healthy"] for query in queries.values())
@@ -295,17 +302,14 @@ def _handler_for(plane: ControlServer) -> type[BaseHTTPRequestHandler]:
 
         def _serve(self) -> None:
             start = time.monotonic()
-            status, body, headers = plane.handle(
-                self.command, self.path, self.headers.get("Authorization")
-            )
-            payload = json.dumps(body).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            for key, value in headers.items():
-                self.send_header(key, value)
-            self.end_headers()
-            self.wfile.write(payload)
+            try:
+                status, body, headers = plane.handle(
+                    self.command, self.path, self.headers.get("Authorization")
+                )
+            except Exception as error:  # the listener, the ops' state: still a JSON answer
+                _log.error("control_request_failed", error=short_error(error))
+                status, body, headers = 500, {"error": "internal_error"}, {}
+            self._answer(status, body, headers)
             _log.info(
                 "control_request",
                 method=self.command,
@@ -314,7 +318,26 @@ def _handler_for(plane: ControlServer) -> type[BaseHTTPRequestHandler]:
                 duration_ms=_ms_since(start),
             )
 
-        do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = _serve
+        def _answer(self, status: int, body: dict[str, Any], headers: Mapping[str, str]) -> None:
+            payload = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.end_headers()
+            if self.command != "HEAD":  # a HEAD answer has the headers of the body, not the body
+                self.wfile.write(payload)
+
+        def send_error(
+            self, code: int, message: str | None = None, explain: str | None = None
+        ) -> None:
+            """The stdlib's errors (a malformed request line, an unknown method) as JSON too."""
+            self.close_connection = True
+            phrase = HTTPStatus(code).phrase  # the stdlib only sends standard codes
+            self._answer(code, {"error": phrase.lower().replace(" ", "_"), "detail": message}, {})
+
+        do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _serve
 
         def log_message(self, format: str, *args: Any) -> None:
             """Silenced: :meth:`_serve` logs each request once, as structured data."""
@@ -328,8 +351,9 @@ def control_plane(
     listener: ProgressSource,
     running_handles: Mapping[str, StreamingQuery],
     within: timedelta,
+    queries: Sequence[str],
 ) -> ControlServer:
     """The control plane of a driver run: the real operations and the token of the settings."""
     ops = MaintenanceOps(spark, ctx)
     token = ctx.settings.control_token.get_secret_value()
-    return ControlServer(ctx, spark, listener, running_handles, ops, token, within)
+    return ControlServer(ctx, listener, running_handles, ops, token, within, queries=queries)

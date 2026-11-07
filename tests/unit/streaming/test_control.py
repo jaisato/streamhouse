@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import socket
 import threading
 import urllib.error
 import urllib.request
@@ -142,7 +143,6 @@ def plane(ctx: StreamingContext) -> Iterator[Plane]:
     ops = FakeOps()
     server = ControlServer(
         ctx,
-        MagicMock(name="spark"),
         cast(Any, listener),
         cast(Any, handles),
         cast(Any, ops),
@@ -217,7 +217,7 @@ def test_the_token_is_compared_in_constant_time(
 
 def test_an_empty_token_is_refused(ctx: StreamingContext) -> None:
     with pytest.raises(ValueError, match="token"):
-        ControlServer(ctx, MagicMock(), MagicMock(), {}, MagicMock(), "", WITHIN)
+        ControlServer(ctx, MagicMock(), {}, MagicMock(), "", WITHIN)
 
 
 # --- routing ---------------------------------------------------------------------------------
@@ -389,6 +389,8 @@ def test_backfill_takes_the_hours_and_returns_the_result_as_json(plane: Plane) -
         "inserted_by_type": {"Heartbeat": 2},
         "quarantined": 1,
         "duration_ms": 50,
+        "skipped_by_txn": {},
+        "note": None,
     }
     assert plane.ops.calls == [("backfill", {"hours": 6})]
     assert call(plane, "POST", "/backfill")[0] == 200
@@ -496,7 +498,7 @@ def test_the_server_does_not_announce_the_python_version(plane: Plane) -> None:
 
 def test_stop_closes_the_port_and_is_safe_twice_or_before_start(ctx: StreamingContext) -> None:
     server = ControlServer(
-        ctx, MagicMock(), MagicMock(), {}, MagicMock(), TOKEN, WITHIN, host="127.0.0.1", port=0
+        ctx, MagicMock(), {}, MagicMock(), TOKEN, WITHIN, host="127.0.0.1", port=0
     )
     server.stop()  # never started
     server.start()
@@ -511,7 +513,7 @@ def test_stop_closes_the_port_and_is_safe_twice_or_before_start(ctx: StreamingCo
 def test_the_server_binds_every_interface_and_the_configured_port_by_default(
     ctx: StreamingContext,
 ) -> None:
-    server = ControlServer(ctx, MagicMock(), MagicMock(), {}, MagicMock(), TOKEN, WITHIN)
+    server = ControlServer(ctx, MagicMock(), {}, MagicMock(), TOKEN, WITHIN)
 
     assert (server.host, server.port) == ("0.0.0.0", ctx.settings.control_port)  # noqa: S104
 
@@ -524,7 +526,7 @@ def test_control_plane_wires_the_real_operations_and_the_token_of_the_settings(
     ctx = StreamingContext(settings, ctx.kafka, ctx.s3)
     spark, listener, handles = MagicMock(), MagicMock(), {"bronze": MagicMock()}
 
-    server = control_plane(ctx, spark, listener, handles, WITHIN)
+    server = control_plane(ctx, spark, listener, handles, WITHIN, ["bronze", "silver"])
 
     assert isinstance(server.ops, MaintenanceOps)
     assert server.ops.spark is spark
@@ -532,5 +534,112 @@ def test_control_plane_wires_the_real_operations_and_the_token_of_the_settings(
     assert server.handles is handles
     assert server._token == token
     assert server.within == WITHIN
+    assert server.queries == ("bronze", "silver")
     assert server.port == ctx.settings.control_port
     assert token not in repr(server)
+
+
+# --- fix round 1 -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("scheme", ["bearer", "BEARER", "BeArEr"])
+def test_the_bearer_scheme_ignores_case(plane: Plane, scheme: str) -> None:
+    assert call(plane, "GET", "/queries", scheme=scheme)[0] == 200
+
+
+def test_health_is_503_until_every_requested_query_has_started(ctx: StreamingContext) -> None:
+    listener = FakeListener({"bronze": progress()})
+    handles: dict[str, Any] = {"bronze": SimpleNamespace(isActive=True)}
+    server = ControlServer(
+        ctx,
+        cast(Any, listener),
+        cast(Any, handles),
+        cast(Any, FakeOps()),
+        TOKEN,
+        WITHIN,
+        queries=["bronze", "silver"],
+        host="127.0.0.1",
+        port=0,
+    )
+    server.start()
+    try:
+        plane = Plane(server, FakeOps(), listener, handles)
+        status, body, _ = call(plane, "GET", "/health")
+        assert status == 503
+        assert body["queries"]["silver"] == {
+            "healthy": False,
+            "active": False,
+            "last_progress": None,
+        }
+        assert body["queries"]["bronze"]["healthy"] is True
+
+        listener.progress["silver"] = progress()
+        handles["silver"] = SimpleNamespace(isActive=True)
+        assert call(plane, "GET", "/health")[0] == 200
+    finally:
+        server.stop()
+
+
+def test_head_and_options_get_a_json_405_head_without_a_body(plane: Plane) -> None:
+    status, body, headers = call(plane, "OPTIONS", "/health")
+    assert (status, body, headers["Allow"]) == (
+        405,
+        {"error": "method_not_allowed", "allowed": ["GET"]},
+        "GET",
+    )
+
+    request = urllib.request.Request(  # noqa: S310 - http to the local test server
+        plane.base + "/health", method="HEAD", headers={"Authorization": f"Bearer {TOKEN}"}
+    )
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        urllib.request.urlopen(request, timeout=10)  # noqa: S310 - local http
+    with excinfo.value as error:
+        assert error.code == 405
+        assert error.headers["Content-Type"] == "application/json"
+        assert int(error.headers["Content-Length"]) > 0
+        assert error.read() == b""
+
+
+def raw_answer(plane: Plane, data: bytes) -> bytes:
+    with socket.create_connection(("127.0.0.1", plane.server.port), timeout=10) as sock:
+        sock.sendall(data)
+        answer = b""
+        while chunk := sock.recv(65536):
+            answer += chunk
+    return answer
+
+
+def raw_request(plane: Plane, data: bytes) -> tuple[int, dict[str, Any]]:
+    """Send raw bytes; return the status and the JSON body of the answer."""
+    head, _, payload = raw_answer(plane, data).partition(b"\r\n\r\n")
+    status = int(head.split(b" ", 2)[1])
+    assert b"Content-Type: application/json" in head
+    return status, json.loads(payload)
+
+
+def test_malformed_requests_and_unknown_methods_get_json_too(plane: Plane) -> None:
+    # A request line without a valid version is answered the HTTP/0.9 way, body only: JSON.
+    body = json.loads(raw_answer(plane, b"GET /health HTTP/x.y\r\n\r\n"))
+    assert body["error"] == "bad_request"
+    assert "version" in body["detail"]
+    status, body = raw_request(plane, b"GET /health HTTP/1.1\r\n" + b"X: y\r\n" * 101 + b"\r\n")
+    assert status == 431
+    assert body["error"] == "request_header_fields_too_large"
+
+    status, body = raw_request(plane, b"TRACE /health HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert status == 501
+    assert body["error"] == "not_implemented"
+
+
+def test_an_error_outside_an_operation_is_a_json_500(plane: Plane) -> None:
+    def broken(name: str, within: timedelta | None = None) -> dict[str, Any] | None:
+        raise RuntimeError("the listener is gone")
+
+    plane.listener.last_progress = broken  # type: ignore[method-assign]
+
+    with capture_logs() as logs:
+        status, body, _ = call(plane, "GET", "/health")
+
+    assert (status, body) == (500, {"error": "internal_error"})
+    assert any(e["event"] == "control_request_failed" for e in logs)
+    assert any(e["event"] == "control_request" and e["status"] == 500 for e in logs)

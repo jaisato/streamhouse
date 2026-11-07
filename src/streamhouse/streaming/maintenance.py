@@ -25,27 +25,38 @@ not exist yet is skipped as ``"missing"``. Any other error fails the operation.
   ``silver_quarantine`` older than ``bronze_retention_days``/``quarantine_retention_days``. A
   predicate on the partition column alone removes whole files (a metadata delete: no rewrite, no
   deletion vector), which the Silver stream skips (``ignoreDeletes``).
-- ``backfill``: recovers the events Silver dropped as late. It reads the Bronze rows ingested in
-  the last ``hours`` (static read) but not in the last :data:`BACKFILL_SETTLE` (the Silver stream
-  may not have processed those yet: inserting them here too would duplicate them), decodes them
-  with the contract (:func:`~streamhouse.streaming.silver.decode.decode_arrow_batches`), and
-  appends to each typed Silver table the valid events whose ``event_id`` it lacks, and to the
-  quarantine the rejected records whose Kafka coordinates it lacks. The appends carry
-  ``txnAppId=backfill`` and ``txnVersion`` = epoch milliseconds, strictly increasing between
-  calls. It never publishes to Kafka (a backfilled reject reaches the quarantine only, not the
-  dead-letter topic), never writes an aggregate table and never touches a checkpoint: the
-  aggregation streams read the new Silver rows as late input like any other.
+- ``backfill``: recovers the events Silver dropped as late, and only what Silver has already
+  consumed, so that the stream can never insert a backfilled row again. It reads Silver's
+  checkpoint (:func:`read_silver_position`): the Bronze version ``V`` its last committed batch
+  reached and that batch's watermark ``W``. The candidates are the rows of Bronze as of version
+  ``V - 1`` (one version of margin; every version below ``V`` is consumed) ingested in the last
+  ``hours``. They are decoded with the contract
+  (:func:`~streamhouse.streaming.silver.decode.decode_arrow_batches`); each typed Silver table
+  gets the valid events with ``event_time < W`` whose ``event_id`` it lacks, and the quarantine
+  the rejected records whose Kafka coordinates it lacks. ``event_time < W`` closes the last race:
+  Silver drops a row when ``least(event_time, kafka_timestamp)`` is below its watermark, which only
+  grows, so any later copy of such an event is dropped too and cannot join the backfilled one; an
+  event above ``W`` is left for a later run. Before Silver's first commit, or while it still reads
+  Bronze's initial snapshot, there is nothing to backfill (``scanned`` 0 and a ``note``); a version
+  Bronze no longer keeps (Silver lagging beyond the log or VACUUM retention) fails with
+  :class:`BackfillPositionError`. The appends carry ``txnAppId=backfill`` and ``txnVersion`` =
+  epoch milliseconds, strictly increasing between calls; an append Delta skips anyway (a clock
+  set back across a restart) is logged as an error and counted in ``skipped_by_txn``. It never
+  publishes to Kafka (a backfilled reject reaches the quarantine only, not the dead-letter topic),
+  never writes an aggregate table and never writes a checkpoint: the aggregation streams read the
+  new Silver rows as late input like any other.
 """
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
-from datetime import datetime, timedelta
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 
 from delta.tables import DeltaTable
 from pyspark.sql import DataFrame, SparkSession
@@ -66,6 +77,7 @@ from streamhouse.logging import get_logger
 from streamhouse.streaming.aggregations.sessions import CONFLICTS as CONFLICTS
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.silver.decode import decode_arrow_batches, decoded_schema
+from streamhouse.streaming.silver.query import checkpoint_location as silver_checkpoint
 from streamhouse.streaming.silver.tables import quarantine_rows, typed_payload
 
 #: The FAIR scheduler pool of every maintenance job (Spark creates it on first use).
@@ -74,9 +86,9 @@ MAINTENANCE_POOL = "maintenance"
 BACKFILL_APP_ID = "backfill"
 #: What ``vacuum`` keeps by default: Delta's own minimum, the table's 7-day retention.
 DEFAULT_RETAIN_HOURS = 168
-#: Bronze rows younger than this are left to the Silver stream, which may not have read them yet.
-BACKFILL_SETTLE = timedelta(minutes=5)
-#: The ``OPTIMIZE`` restriction of a table that a query keeps rewriting.
+#: The ``OPTIMIZE`` restriction of a table that a query keeps rewriting: ``charging_sessions``
+#: (:data:`~streamhouse.lakehouse.specs.CHARGING_SESSIONS`), whose MERGE rewrites today's sessions
+#: on every batch. Keyed by table name because specs are not hashable.
 OPTIMIZE_WHERE: Mapping[str, str] = MappingProxyType(
     {CHARGING_SESSIONS.name: "start_date < current_date()"}
 )
@@ -101,14 +113,110 @@ class MaintenanceBusyError(RuntimeError):
         self.running = running
 
 
+class BackfillPositionError(RuntimeError):
+    """Silver's position in Bronze cannot be read back (its checkpoint, or that Bronze version)."""
+
+
 @dataclass(frozen=True)
 class BackfillResult:
-    """Rows read from Bronze, inserted per event type, quarantined, and the duration."""
+    """Rows read from Bronze, inserted per event type, quarantined, and the duration.
+
+    ``skipped_by_txn`` counts, per event type (or ``quarantine``), rows Delta did not append
+    because their ``txnVersion`` was not above the last one recorded; ``note`` says why nothing
+    was read, when that is the case.
+    """
 
     scanned: int
     inserted_by_type: dict[str, int]
     quarantined: int
     duration_ms: int
+    skipped_by_txn: dict[str, int] = field(default_factory=dict)
+    note: str | None = None
+
+
+@dataclass(frozen=True)
+class SilverPosition:
+    """Where Silver's last committed batch left Bronze: its end offset and its watermark.
+
+    ``consumed`` is the newest Bronze version Silver has read whole (``None`` while it still reads
+    the initial snapshot, -1 if none); ``watermark`` the ``batchWatermarkMs`` of that batch.
+    """
+
+    batch: int
+    consumed: int | None
+    watermark: datetime
+
+
+class CheckpointFiles(Protocol):
+    """Lists and reads the files of a checkpoint directory (local or ``s3a://``)."""
+
+    def names(self, directory: str) -> list[str]:
+        """The file names in ``directory``; empty if it does not exist."""
+
+    def text(self, path: str) -> str:
+        """The contents of ``path`` as UTF-8."""
+
+
+class HadoopFiles:
+    """:class:`CheckpointFiles` through the session's Hadoop filesystem.
+
+    The same S3A configuration and credentials as the Delta reads, and plain paths in tests.
+    """
+
+    def __init__(self, spark: SparkSession) -> None:
+        self._jvm: Any = spark.sparkContext._jvm
+        self._conf = spark.sparkContext._jsc.hadoopConfiguration()
+
+    def _path(self, location: str) -> tuple[Any, Any]:
+        path = self._jvm.org.apache.hadoop.fs.Path(location)
+        return path, path.getFileSystem(self._conf)
+
+    def names(self, directory: str) -> list[str]:
+        """The file names in ``directory``; empty if it does not exist."""
+        path, fs = self._path(directory)
+        if not fs.exists(path):
+            return []
+        return [str(status.getPath().getName()) for status in fs.listStatus(path)]
+
+    def text(self, path: str) -> str:
+        """The contents of ``path`` as UTF-8."""
+        location, fs = self._path(path)
+        stream = fs.open(location)
+        try:
+            return str(self._jvm.org.apache.commons.io.IOUtils.toString(stream, "UTF-8"))
+        finally:
+            stream.close()
+
+
+def read_silver_position(files: CheckpointFiles, checkpoint: str) -> SilverPosition | None:
+    """Silver's position after its last committed batch, or ``None`` before the first commit.
+
+    The batch is the highest ``commits/<n>``; its ``offsets/<n>`` holds, as Spark 4.1 writes it,
+    a ``v1`` line, the metadata (``batchWatermarkMs``) and the Delta source's end offset
+    (``reservoirVersion`` V, ``index``, ``isStartingVersion``). An end offset at V means every
+    version below V is consumed; one still inside the initial snapshot of V
+    (``isStartingVersion`` with an ``index`` other than -1) means none is yet.
+    """
+    batches = [int(name) for name in files.names(f"{checkpoint}/commits") if name.isdigit()]
+    if not batches:
+        return None
+    batch = max(batches)
+    lines = files.text(f"{checkpoint}/offsets/{batch}").splitlines()
+    try:
+        if lines[0] != "v1":
+            raise ValueError(f"version line {lines[0]!r}")
+        metadata, offset = json.loads(lines[1]), json.loads(lines[2])
+        watermark_ms = int(metadata["batchWatermarkMs"])
+        version, index = int(offset["reservoirVersion"]), int(offset["index"])
+        starting = bool(offset["isStartingVersion"])
+    except (IndexError, KeyError, TypeError, ValueError) as error:
+        raise BackfillPositionError(
+            f"Silver's checkpoint {checkpoint}/offsets/{batch} is not a Delta source offset: "
+            f"{short_error(error)}"
+        ) from None
+    consumed = None if starting and index != -1 else version - 1
+    watermark = datetime.fromtimestamp(watermark_ms / 1000, tz=UTC)
+    return SilverPosition(batch, consumed, watermark)
 
 
 def short_error(error: BaseException) -> str:
@@ -136,15 +244,15 @@ class MaintenanceOps:
         *,
         specs: Sequence[TableSpec] = KNOWN_TABLES,
         clock: Clock = SystemClock(),  # noqa: B008 - stateless
-        settle: timedelta = BACKFILL_SETTLE,
         delta_table: Any = DeltaTable,
+        files: CheckpointFiles | None = None,
     ) -> None:
         self.spark = spark
         self.ctx = ctx
         self.specs = tuple(specs)
         self._clock = clock
-        self._settle = settle
         self._delta = delta_table
+        self._files = files
         self._lock = threading.Lock()
         self._running: str | None = None
         self._last: dict[str, Any] | None = None
@@ -280,26 +388,57 @@ class MaintenanceOps:
     def _backfill(self, hours: int) -> BackfillResult:
         start = time.monotonic()
         now = self._clock.now()
-        since, until = now - timedelta(hours=hours), now - self._settle
-        candidates = (
-            self.spark.read.format("delta")
-            .load(self.ctx.uri(BRONZE_EVENTS))
-            .filter(F.col("ingest_date") >= F.lit(since.date()))  # partition pruning
-            .filter((F.col("ingested_at") >= F.lit(since)) & (F.col("ingested_at") < F.lit(until)))
-        )
-        decoded = candidates.mapInArrow(decode_arrow_batches, decoded_schema()).persist()
+        checkpoint = silver_checkpoint(self.ctx)
+        position = read_silver_position(self._files or HadoopFiles(self.spark), checkpoint)
+        if position is None or position.consumed is None or position.consumed < 0:
+            if position is None:
+                note = "Silver has not committed a batch yet: nothing it consumed to backfill"
+            elif position.consumed is None:
+                note = "Silver is still reading Bronze's initial snapshot: nothing to backfill yet"
+            else:
+                note = "Silver has consumed no Bronze version yet: nothing to backfill"
+            _log.info("backfill_nothing_to_do", note=note)
+            return BackfillResult(0, {}, 0, _ms_since(start), note=note)
+        since = now - timedelta(hours=hours)
+        snapshot = position.consumed
         try:
-            scanned = decoded.count()
-            version = self._next_version(now)
-            inserted = self._insert_valid(decoded.filter(F.col("reason").isNull()), version)
-            quarantined = self._insert_rejected(
-                decoded.filter(F.col("reason").isNotNull()), version
+            candidates = (
+                self.spark.read.format("delta")
+                .option("versionAsOf", snapshot)
+                .load(self.ctx.uri(BRONZE_EVENTS))
+                .filter(F.col("ingest_date") >= F.lit(since.date()))  # partition pruning
+                .filter(F.col("ingested_at") >= F.lit(since))
             )
+            decoded = candidates.mapInArrow(decode_arrow_batches, decoded_schema()).persist()
+            scanned = decoded.count()
+        except Exception as error:
+            raise BackfillPositionError(
+                f"Bronze version {snapshot}, the last one Silver consumed (batch "
+                f"{position.batch}), cannot be read: {short_error(error)}. Silver lags beyond "
+                "Bronze's log or VACUUM retention; there is nothing safe to backfill from"
+            ) from None
+        skipped: dict[str, int] = {}
+        try:
+            version = self._next_version(now)
+            valid = decoded.filter(
+                F.col("reason").isNull() & (F.col("event_time") < F.lit(position.watermark))
+            )
+            inserted = self._insert_valid(valid, version, skipped)
+            rejected = decoded.filter(F.col("reason").isNotNull())
+            quarantined = self._insert_rejected(rejected, version, skipped)
         finally:
             decoded.unpersist()
-        return BackfillResult(scanned, inserted, quarantined, _ms_since(start))
+        _log.info(
+            "backfill_position",
+            bronze_version=snapshot,
+            silver_batch=position.batch,
+            watermark=position.watermark.isoformat(),
+        )
+        return BackfillResult(scanned, inserted, quarantined, _ms_since(start), skipped)
 
-    def _insert_valid(self, valid: DataFrame, version: int) -> dict[str, int]:
+    def _insert_valid(
+        self, valid: DataFrame, version: int, skipped: dict[str, int]
+    ) -> dict[str, int]:
         """Append each type's events Silver lacks; the count per type present among them."""
         unique = valid.dropDuplicates(["event_id"])
         names = sorted(row.event_type for row in unique.select("event_type").distinct().collect())
@@ -314,10 +453,11 @@ class MaintenanceOps:
                 F.col("event_date") >= F.date_sub(F.lit(earliest), 1)
             )
             missing = rows.join(existing.select("event_id"), "event_id", "left_anti")
-            inserted[name] = self._append(missing.select(*rows.columns), spec, version)
+            columns = missing.select(*rows.columns)
+            inserted[name] = self._append(columns, spec, version, skipped, name)
         return inserted
 
-    def _insert_rejected(self, rejected: DataFrame, version: int) -> int:
+    def _insert_rejected(self, rejected: DataFrame, version: int, skipped: dict[str, int]) -> int:
         """Append the rejected records the quarantine lacks, by Kafka coordinates."""
         unique = rejected.dropDuplicates(_COORDINATES)
         if unique.isEmpty():
@@ -326,30 +466,56 @@ class MaintenanceOps:
         earliest = rows.agg(F.min("ingest_date")).first()[0]  # type: ignore[index]
         existing = self._read(SILVER_QUARANTINE).filter(F.col("ingest_date") >= F.lit(earliest))
         missing = rows.join(existing.select(*_COORDINATES), _COORDINATES, "left_anti")
-        return self._append(missing.select(*rows.columns), SILVER_QUARANTINE, version)
+        columns = missing.select(*rows.columns)
+        return self._append(columns, SILVER_QUARANTINE, version, skipped, "quarantine")
 
     def _read(self, spec: TableSpec) -> DataFrame:
         uri = self.ctx.uri(spec)
         ensure_table(self.spark, uri, spec)  # with its properties, never by the append
         return self.spark.read.format("delta").load(uri)
 
-    def _append(self, rows: DataFrame, spec: TableSpec, version: int) -> int:
-        """Append ``rows`` tagged with the backfill's txn; nothing (no commit) if there are none."""
+    def _append(
+        self, rows: DataFrame, spec: TableSpec, version: int, skipped: dict[str, int], key: str
+    ) -> int:
+        """Append ``rows`` tagged with the backfill's txn; return how many Delta committed.
+
+        Nothing (no commit) if there are none. Delta skips, without an error, an append whose
+        ``txnVersion`` is not above the last one of ``txnAppId``: the table version then stays
+        the same, which is logged as an error and counted in ``skipped[key]``.
+        """
         rows = rows.persist()
         try:
             count = rows.count()
-            if count:
-                (
-                    rows.write.format("delta")
-                    .mode("append")
-                    .option("txnAppId", BACKFILL_APP_ID)
-                    .option("txnVersion", version)
-                    .save(self.ctx.uri(spec))
+            if not count:
+                return 0
+            uri = self.ctx.uri(spec)
+            before = self._table_version(uri)
+            (
+                rows.write.format("delta")
+                .mode("append")
+                .option("txnAppId", BACKFILL_APP_ID)
+                .option("txnVersion", version)
+                .save(uri)
+            )
+            if self._table_version(uri) == before:
+                _log.error(
+                    "backfill_skipped_by_txn",
+                    table=spec.name,
+                    rows=count,
+                    txn_version=version,
+                    detail="Delta already recorded a higher txnVersion for the backfill: "
+                    "has the clock gone back?",
                 )
-                _log.info("backfill_appended", table=spec.name, rows=count)
+                skipped[key] = count
+                return 0
+            _log.info("backfill_appended", table=spec.name, rows=count)
             return count
         finally:
             rows.unpersist()
+
+    def _table_version(self, uri: str) -> int:
+        history = DeltaTable.forPath(self.spark, uri).history(1).first()
+        return int(history["version"])  # type: ignore[index]
 
 
 def _ms_since(start: float) -> int:

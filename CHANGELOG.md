@@ -62,18 +62,23 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     Toda petición lleva `Authorization: Bearer <STREAMHOUSE_STREAMING_CONTROL_TOKEN>` (comparado en tiempo constante;
     401 sin él; un token vacío ya no se acepta en la configuración) y toda respuesta es JSON. `GET /health` da por
     query `healthy`, `active` y `last_progress` (hora, lote, filas de entrada y duración, de
-    `ProgressListener.last_progress`) y el mantenimiento en curso y el último, con 200 si todas las queries arrancadas
-    progresan dentro de la ventana del latido y 503 si no; `GET /queries`, el último progreso. `POST
+    `ProgressListener.last_progress`) y el mantenimiento en curso y el último, con 200 si todas las queries pedidas han
+    arrancado y progresan dentro de la ventana del latido y 503 si no (también durante el arranque); `GET /queries`, el último progreso. `POST
     /maintenance/optimize` (compactación, o Z-order donde la tabla lo declara; `charging_sessions` solo antes de hoy,
     para no pelear con su `MERGE`), `POST /maintenance/vacuum[?retain_hours=168]` (nunca menos de 7 días),
     `POST /maintenance/retention` (borra las particiones `ingest_date` de Bronze y de cuarentena más antiguas que
     `BRONZE_RETENTION_DAYS`/`QUARANTINE_RETENTION_DAYS`: borrado de metadatos, sin deletion vectors, y Silver lo ignora)
-    y `POST /backfill?hours=24` (relee de Bronze lo ingerido en esas horas salvo los últimos 5 minutos, lo valida con el
-    contrato y añade a cada tabla Silver los eventos cuyo `event_id` no tiene, y a la cuarentena los rechazos que no
-    tiene, con `txnAppId=backfill` y `txnVersion` en milisegundos; nunca publica en Kafka ni escribe en las
-    agregaciones) responden con los recuentos por tabla y la duración, 409 si ya hay otra operación en curso y 400 con
+    y `POST /backfill?hours=24` (solo relee lo que Silver ya consumió: del checkpoint de Silver toma la versión de
+    Bronze de su último lote confirmado y la marca de agua de ese lote, lee Bronze en la versión anterior a esa
+    (`versionAsOf`) lo ingerido en esas horas, lo valida con el contrato y añade a cada tabla Silver los eventos con
+    `event_time` por debajo de esa marca de agua cuyo `event_id` no tiene, y a la cuarentena los rechazos que no tiene,
+    con `txnAppId=backfill` y `txnVersion` en milisegundos; antes del primer lote de Silver no hace nada y lo dice en
+    `note`, una versión de Bronze que ya no existe es un error claro, y una escritura que Delta salta por su
+    `txnVersion` se registra como error y se cuenta en `skipped_by_txn`; nunca publica en Kafka ni escribe en las
+    agregaciones ni en los checkpoints) responden con los recuentos por tabla y la duración, 409 si ya hay otra operación en curso y 400 con
     un parámetro no válido. Cada operación corre en el pool FAIR `maintenance`; un conflicto de commit de Delta se
-    reintenta una vez por tabla y, si se repite, esa tabla queda `skipped`. Una línea de log por petición, nunca el
+    reintenta una vez por tabla y, si se repite, esa tabla queda `skipped`. El esquema `Bearer` no distingue mayúsculas; HEAD, OPTIONS y las
+    peticiones mal formadas también responden JSON, y la CLI no sigue redirecciones. Una línea de log por petición, nunca el
     token. CLI `streamhouse streaming control <optimize|vacuum|retention|backfill|health|queries>` (`--hours`,
     `--retain-hours`, `--url`) y objetivos `make optimize`, `vacuum`, `retention`, `backfill` (`HOURS=24`) y
     `streaming-health`.

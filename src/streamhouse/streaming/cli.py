@@ -117,6 +117,17 @@ _ENDPOINTS: dict[ControlAction, tuple[str, str]] = {
     ControlAction.health: ("GET", "/health"),
     ControlAction.queries: ("GET", "/queries"),
 }
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: it would send the token to wherever the ``Location`` points."""
+
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
+#: urllib's opener without redirects: a 3xx answer is an error like any other non-2xx.
+_OPENER = urllib.request.build_opener(_NoRedirect)
 #: Seconds to wait for an answer: reads are quick, an OPTIMIZE or a backfill can take minutes.
 _READ_TIMEOUT_S = 30
 _OPERATION_TIMEOUT_S = 3600
@@ -187,7 +198,7 @@ def control(
     )
     timeout = _READ_TIMEOUT_S if method == "GET" else _OPERATION_TIMEOUT_S
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+        with _OPENER.open(request, timeout=timeout) as response:
             typer.echo(json.dumps(json.loads(response.read()), indent=2))
     except urllib.error.HTTPError as error:
         with error:

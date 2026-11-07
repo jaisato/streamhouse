@@ -88,9 +88,16 @@ class ControlPlane(Protocol):
 
 
 #: Builds the control plane from the context, the session, the listener, the live map of the
-#: started queries (filled by their threads) and the health window.
+#: started queries (filled by their threads), the health window and the requested query names.
 ControlFactory = Callable[
-    [StreamingContext, SparkSession, "ProgressListener", Mapping[str, StreamingQuery], timedelta],
+    [
+        StreamingContext,
+        SparkSession,
+        "ProgressListener",
+        Mapping[str, StreamingQuery],
+        timedelta,
+        Sequence[str],
+    ],
     ControlPlane,
 ]
 
@@ -472,11 +479,11 @@ def _supervise(
     within = listener.within
     every = timedelta(seconds=heartbeat_every_s)
     next_beat = clock.now()
-    control = None
-    if ctx.settings.control_port > 0:
-        control = control_factory(ctx, spark, listener, running.handles, within)
+    control: ControlPlane | None = None
     try:
-        if control is not None:
+        # Inside the try: whatever fails here, the query threads are still stopped and joined.
+        if ctx.settings.control_port > 0:
+            control = control_factory(ctx, spark, listener, running.handles, within, names)
             control.start()
         while not stop.is_set():
             with running.lock:
@@ -493,9 +500,11 @@ def _supervise(
         else:
             _log.info("stop_requested")
     finally:
-        if control is not None:
-            control.stop()
-        _shutdown(running, listener)
+        try:
+            if control is not None:
+                control.stop()
+        finally:
+            _shutdown(running, listener)
     # After the shutdown every thread has ended: a failure recorded in the tick of a stop counts.
     with running.lock:
         failures = dict(running.failures)

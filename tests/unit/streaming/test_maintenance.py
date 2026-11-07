@@ -45,11 +45,14 @@ from streamhouse.streaming.aggregations.sessions import CONFLICTS
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.maintenance import (
     BACKFILL_APP_ID,
-    BACKFILL_SETTLE,
     MAINTENANCE_POOL,
+    BackfillPositionError,
     BackfillResult,
+    HadoopFiles,
     MaintenanceBusyError,
     MaintenanceOps,
+    SilverPosition,
+    read_silver_position,
 )
 from streamhouse.streaming.silver.decode import decode_arrow_batches, decoded_schema
 from streamhouse.streaming.silver.tables import typed_payload
@@ -243,12 +246,54 @@ def test_retention_follows_the_configured_days_and_skips_a_missing_table(
 # --- backfill --------------------------------------------------------------------------------
 
 
+def write_position(
+    ctx: FakeContext,
+    batch: int,
+    reservoir_version: int,
+    *,
+    watermark: datetime,
+    index: int = -1,
+    starting: bool = False,
+    committed: bool = True,
+) -> Path:
+    """Write Silver's ``offsets/<batch>`` (and ``commits/<batch>``) as Spark 4.1.4 does.
+
+    Copied from a real checkpoint of a Delta source with a watermark (see the 8.4 report): a
+    ``v1`` line, the metadata JSON, then the Delta source's end offset.
+    """
+    root = Path(ctx.checkpoint(ctx.settings.silver_checkpoint_name))
+    (root / "offsets").mkdir(parents=True, exist_ok=True)
+    (root / "commits").mkdir(parents=True, exist_ok=True)
+    watermark_ms = int(watermark.timestamp() * 1000)
+    metadata = {
+        "batchWatermarkMs": watermark_ms,
+        "batchTimestampMs": watermark_ms + 3_600_000,
+        "conf": {"spark.sql.streaming.multipleWatermarkPolicy": "min"},
+    }
+    offset = {
+        "sourceVersion": 1,
+        "reservoirId": "6a7d1f8f-e876-4e72-835d-68e929f866c7",
+        "reservoirVersion": reservoir_version,
+        "index": index,
+        "isStartingVersion": starting,
+    }
+    lines = ["v1", json.dumps(metadata, separators=(",", ":")), json.dumps(offset)]
+    (root / "offsets" / str(batch)).write_text("\n".join(lines))
+    (root / "offsets" / f".{batch}.crc").write_bytes(b"crc")  # Hadoop's checksum files
+    if committed:
+        commit = json.dumps({"nextBatchWatermarkMs": watermark_ms})
+        (root / "commits" / str(batch)).write_text(f"v1\n{commit}")
+        (root / "commits" / f".{batch}.crc").write_bytes(b"crc")
+    return root
+
+
 @dataclass
 class Backfilled:
     ctx: FakeContext
     first: BackfillResult
     second: BackfillResult
     third: BackfillResult
+    rolled_back: BackfillResult
     heartbeat_txn: dict[str, Any] | None
     quarantine_txn: dict[str, Any] | None
     third_txn: dict[str, Any] | None
@@ -259,8 +304,16 @@ class Backfilled:
     heartbeat_ids: list[str]
     quarantined_offsets: list[int]
     late: Event
-    present: Event
+    ahead: Event
+    waiting: Event
+    rolled: Event
     clock: FakeClock
+    checkpoint_files: dict[str, bytes]
+    checkpoint_files_after: dict[str, bytes]
+
+
+def snapshot_files(root: Path) -> dict[str, bytes]:
+    return {str(f.relative_to(root)): f.read_bytes() for f in root.rglob("*") if f.is_file()}
 
 
 @pytest.fixture(scope="module")
@@ -271,9 +324,15 @@ def backfilled(
 ) -> Backfilled:
     ctx = FakeContext(tmp_path_factory.mktemp("backfill"), streaming_settings)
     for spec in KNOWN_TABLES:
-        ensure_table(spark, ctx.uri(spec), spec)
+        ensure_table(spark, ctx.uri(spec), spec)  # Bronze is at version 0
+    watermark = NOW - timedelta(minutes=30)
     late, present = event(EventType.Heartbeat), event(EventType.MeterValues)
-    too_old, too_new = event(EventType.Heartbeat), event(EventType.Heartbeat)
+    too_old, waiting, rolled = (event(EventType.Heartbeat) for _ in range(3))
+    # Silver's watermark has not passed it yet: a later copy could still enter Silver.
+    ahead_time = NOW - timedelta(minutes=10)
+    ahead = event(EventType.Heartbeat).model_copy(
+        update={"event_time": ahead_time, "produced_at": ahead_time + timedelta(seconds=1)}
+    )
     hour_ago = NOW - timedelta(hours=1)
     invalid = bronze_row(b'{"event_id": "truncated', hour_ago)
     rows = [
@@ -281,32 +340,48 @@ def backfilled(
         bronze_row(encode_event(late), hour_ago + timedelta(seconds=1)),  # a producer retry
         bronze_row(encode_event(present), hour_ago),
         invalid,
-        bronze_row(encode_event(too_old), NOW - timedelta(hours=25)),  # outside the 24 hours
-        bronze_row(encode_event(too_new), NOW - BACKFILL_SETTLE / 2),  # Silver may still get it
+        bronze_row(encode_event(too_old), NOW - timedelta(hours=26)),  # outside the 24 hours
+        bronze_row(encode_event(ahead), hour_ago),
     ]
-    append(spark, ctx, BRONZE_EVENTS, bronze_frame(spark, rows))
+    append(spark, ctx, BRONZE_EVENTS, bronze_frame(spark, rows))  # version 1
+    # Version 2: ingested, but Silver has not consumed it yet.
+    append(
+        spark,
+        ctx,
+        BRONZE_EVENTS,
+        bronze_frame(spark, [bronze_row(encode_event(waiting), hour_ago)]),
+    )
     # Silver already has ``present``: the stream wrote it in time.
     decoded = bronze_frame(spark, [bronze_row(encode_event(present), hour_ago)]).mapInArrow(
         decode_arrow_batches, decoded_schema()
     )
     append(spark, ctx, SILVER_METER_VALUES, typed_payload(decoded, EventType.MeterValues))
+    # Silver's batch 0 ended at version 2, index -1: versions 0 and 1 are consumed.
+    checkpoint = write_position(ctx, 0, 2, watermark=watermark)
+    write_position(ctx, 1, 3, watermark=watermark, committed=False)  # planned, not committed
     watched = [*SILVER_TABLES, SILVER_QUARANTINE, *AGGREGATE_TABLES]
     before = {s.name: version(spark, ctx.uri(s)) for s in AGGREGATE_TABLES}
     clock = FakeClock()
     ops = ops_for(spark, ctx, clock)
+    files_before = snapshot_files(checkpoint)
 
     first = ops.backfill(24)
+    files_after = snapshot_files(checkpoint)
     heartbeat_txn = txn_of_last_commit(ctx.uri(SILVER_HEARTBEATS))
     quarantine_txn = txn_of_last_commit(ctx.uri(SILVER_QUARANTINE))
     after_first = {s.name: version(spark, ctx.uri(s)) for s in watched}
     second = ops.backfill(24)
     after_second = {s.name: version(spark, ctx.uri(s)) for s in watched}
-    # Another late event, backfilled with the clock standing still: the version still grows.
-    another = event(EventType.Heartbeat)
-    more = [bronze_row(encode_event(another), hour_ago)]
-    append(spark, ctx, BRONZE_EVENTS, bronze_frame(spark, more))
+    # Silver commits batch 1 (version 2 consumed); the clock stands still: the version must grow.
+    write_position(ctx, 1, 3, watermark=watermark)
     third = ops.backfill(24)
     third_txn = txn_of_last_commit(ctx.uri(SILVER_HEARTBEATS))
+    # A driver restarted with its clock an hour back: Delta skips the backfill's appends.
+    append(
+        spark, ctx, BRONZE_EVENTS, bronze_frame(spark, [bronze_row(encode_event(rolled), hour_ago)])
+    )
+    write_position(ctx, 2, 4, watermark=watermark)
+    rolled_back = ops_for(spark, ctx, FakeClock(NOW - timedelta(hours=1))).backfill(24)
     after = {s.name: version(spark, ctx.uri(s)) for s in AGGREGATE_TABLES}
     heartbeats = spark.read.format("delta").load(ctx.uri(SILVER_HEARTBEATS)).collect()
     quarantined = spark.read.format("delta").load(ctx.uri(SILVER_QUARANTINE)).collect()
@@ -315,6 +390,7 @@ def backfilled(
         first,
         second,
         third,
+        rolled_back,
         heartbeat_txn,
         quarantine_txn,
         third_txn,
@@ -325,8 +401,12 @@ def backfilled(
         sorted(r.event_id for r in heartbeats),
         [r.offset for r in quarantined],
         late,
-        present,
+        ahead,
+        waiting,
+        rolled,
         clock,
+        files_before,
+        files_after,
     )
 
 
@@ -334,21 +414,36 @@ def test_backfill_inserts_what_silver_lacks_once_and_quarantines_the_invalid_onc
     backfilled: Backfilled,
 ) -> None:
     first = backfilled.first
-    # The two copies of ``late``, ``present`` and the invalid record: not the too old or too new.
-    assert first.scanned == 4
+    # Version 1 within the 24 hours: two copies of ``late``, ``present``, the invalid record and
+    # ``ahead``; not ``too_old`` nor ``waiting`` (version 2, which Silver has not consumed).
+    assert first.scanned == 5
     assert first.inserted_by_type == {"Heartbeat": 1, "MeterValues": 0}
     assert first.quarantined == 1
+    assert first.skipped_by_txn == {}
+    assert first.note is None
     assert first.duration_ms >= 0
     assert str(backfilled.late.event_id) in backfilled.heartbeat_ids
     assert len(backfilled.quarantined_offsets) == 1
 
 
+def test_an_event_above_silvers_watermark_is_left_for_a_later_run(backfilled: Backfilled) -> None:
+    # A later copy of it could still pass Silver's late filter: inserting it now could duplicate it.
+    assert str(backfilled.ahead.event_id) not in backfilled.heartbeat_ids
+
+
 def test_a_second_backfill_inserts_nothing_and_commits_nothing(backfilled: Backfilled) -> None:
     second = backfilled.second
-    assert second.scanned == 4
+    assert second.scanned == 5
     assert second.inserted_by_type == {"Heartbeat": 0, "MeterValues": 0}
     assert second.quarantined == 0
     assert backfilled.silver_versions_after_second == backfilled.silver_versions_after_first
+
+
+def test_backfill_follows_what_silver_has_committed(backfilled: Backfilled) -> None:
+    third = backfilled.third
+    assert third.scanned == 6  # version 2 is consumed now
+    assert third.inserted_by_type == {"Heartbeat": 1, "MeterValues": 0}
+    assert str(backfilled.waiting.event_id) in backfilled.heartbeat_ids
 
 
 def test_backfill_tags_its_appends_with_its_own_app_id_and_a_growing_version(
@@ -360,14 +455,112 @@ def test_backfill_tags_its_appends_with_its_own_app_id_and_a_growing_version(
     # The clock did not move, but the version must: Delta would skip a repeated one. Each call
     # takes the next one, the second (which wrote nothing) too.
     assert txn(backfilled.third_txn) == (BACKFILL_APP_ID, epoch_ms + 2)
-    assert backfilled.third.scanned == 5
-    assert backfilled.third.inserted_by_type == {"Heartbeat": 1, "MeterValues": 0}
-    assert len(backfilled.heartbeat_ids) == 2
+
+
+def test_an_append_delta_skips_for_its_txn_version_is_reported_not_counted(
+    backfilled: Backfilled,
+) -> None:
+    rolled = backfilled.rolled_back
+    assert rolled.inserted_by_type == {"Heartbeat": 0, "MeterValues": 0}
+    assert rolled.skipped_by_txn == {"Heartbeat": 1}
+    assert str(backfilled.rolled.event_id) not in backfilled.heartbeat_ids
+    assert len(backfilled.heartbeat_ids) == 2  # late and waiting
 
 
 def test_backfill_writes_no_aggregate_and_no_checkpoint(backfilled: Backfilled) -> None:
     assert backfilled.versions_after == backfilled.versions_before
-    assert not (backfilled.ctx.root / "_checkpoints").exists()
+    checkpoints = backfilled.ctx.root / "_checkpoints"
+    assert [p.name for p in checkpoints.iterdir()] == [
+        backfilled.ctx.settings.silver_checkpoint_name
+    ]
+    assert backfilled.checkpoint_files_after == backfilled.checkpoint_files
+
+
+# --- Silver's position -----------------------------------------------------------------------
+
+
+def position(spark: SparkSession, ctx: FakeContext) -> SilverPosition | None:
+    checkpoint = ctx.checkpoint(ctx.settings.silver_checkpoint_name)
+    return read_silver_position(HadoopFiles(spark), checkpoint)
+
+
+def test_the_position_is_read_from_the_last_committed_batch(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    assert position(spark, ctx) is None  # no checkpoint
+    write_position(ctx, 0, 5, watermark=NOW, committed=False)
+    assert position(spark, ctx) is None  # planned only
+    write_position(ctx, 0, 5, watermark=NOW - timedelta(hours=1))
+    write_position(ctx, 1, 7, watermark=NOW)
+    write_position(ctx, 2, 9, watermark=NOW, committed=False)
+
+    assert position(spark, ctx) == SilverPosition(batch=1, consumed=6, watermark=NOW)
+
+
+@pytest.mark.parametrize(
+    ("index", "starting", "consumed"),
+    [(-1, False, 6), (3, False, 6), (-1, True, 6), (3, True, None)],
+)
+def test_the_initial_snapshot_counts_as_consumed_only_once_read_whole(
+    spark: SparkSession, ctx: FakeContext, index: int, starting: bool, consumed: int | None
+) -> None:
+    write_position(ctx, 0, 7, watermark=NOW, index=index, starting=starting)
+
+    found = position(spark, ctx)
+
+    assert found is not None
+    assert found.consumed == consumed
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["v2\n{}\n{}", "v1\n{}\n{}", 'v1\n{"batchWatermarkMs": 0}', "v1\nnot json\n{}", ""],
+)
+def test_an_offset_file_that_is_not_a_delta_offset_is_a_clear_error(
+    spark: SparkSession, ctx: FakeContext, content: str
+) -> None:
+    root = write_position(ctx, 0, 7, watermark=NOW)
+    (root / "offsets" / "0").write_text(content)
+
+    with pytest.raises(BackfillPositionError, match="offsets/0 is not a Delta source offset"):
+        position(spark, ctx)
+
+
+@pytest.mark.parametrize(
+    ("setup", "note"),
+    [
+        (lambda ctx: None, "has not committed a batch yet"),
+        (
+            lambda ctx: write_position(ctx, 0, 0, watermark=NOW, index=2, starting=True),
+            "initial snapshot",
+        ),
+        (lambda ctx: write_position(ctx, 0, 0, watermark=NOW), "no Bronze version"),
+    ],
+)
+def test_backfill_does_nothing_until_silver_has_consumed_a_version(
+    spark: SparkSession, ctx: FakeContext, setup: Callable[[FakeContext], object], note: str
+) -> None:
+    ensure_table(spark, ctx.uri(BRONZE_EVENTS), BRONZE_EVENTS)
+    setup(ctx)
+    ops = ops_for(spark, ctx)
+
+    result = ops.backfill(24)
+
+    assert (result.scanned, result.inserted_by_type, result.quarantined) == (0, {}, 0)
+    assert result.note is not None
+    assert note in result.note
+    assert ops.last is not None
+    assert ops.last["result"]["note"] == result.note
+
+
+def test_a_bronze_version_no_longer_kept_fails_naming_it(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    ensure_table(spark, ctx.uri(BRONZE_EVENTS), BRONZE_EVENTS)
+    write_position(ctx, 4, 51, watermark=NOW)  # Bronze has only version 0
+
+    with pytest.raises(BackfillPositionError, match=r"Bronze version 50.*batch 4.*retention"):
+        ops_for(spark, ctx).backfill(24)
 
 
 def test_backfill_needs_a_positive_number_of_hours(spark: SparkSession, ctx: FakeContext) -> None:
@@ -581,11 +774,25 @@ def test_every_operation_runs_in_the_maintenance_pool_of_its_own_thread(
 ) -> None:
     table = ConflictingOptimize([], spark)
     ops = ops_for(spark, ctx, delta_table=FakeDeltaTable(table))
+    context = spark.sparkContext
+    after: list[str | None] = []
 
-    ops.optimize((SILVER_HEARTBEATS,))
+    def request_thread() -> None:
+        ops.optimize((SILVER_HEARTBEATS,))
+        after.append(context.getLocalProperty("spark.scheduler.pool"))
+
+    context.setLocalProperty("spark.scheduler.pool", "silver")  # as a query's thread has it
+    try:
+        worker = threading.Thread(target=request_thread)
+        worker.start()
+        worker.join(30)
+        mine = context.getLocalProperty("spark.scheduler.pool")
+    finally:
+        context.setLocalProperty("spark.scheduler.pool", None)  # type: ignore[arg-type]
 
     assert table.pools == [MAINTENANCE_POOL]
-    assert spark.sparkContext.getLocalProperty("spark.scheduler.pool") is None
+    assert after == [None]  # reset in the request thread
+    assert mine == "silver"  # never leaked into, or reset in, another thread
 
 
 def test_the_optimize_targets_default_to_every_known_table(
@@ -637,6 +844,7 @@ def test_only_one_operation_runs_at_a_time(spark: SparkSession, ctx: FakeContext
 
 def test_a_finished_backfill_is_recorded_as_json(spark: SparkSession, ctx: FakeContext) -> None:
     ensure_table(spark, ctx.uri(BRONZE_EVENTS), BRONZE_EVENTS)
+    write_position(ctx, 0, 1, watermark=NOW)  # version 0, the empty table, is consumed
     ops = ops_for(spark, ctx)
 
     result = ops.backfill(1)
@@ -648,6 +856,8 @@ def test_a_finished_backfill_is_recorded_as_json(spark: SparkSession, ctx: FakeC
         "inserted_by_type": {},
         "quarantined": 0,
         "duration_ms": result.duration_ms,
+        "skipped_by_txn": {},
+        "note": None,
     }
     json.dumps(ops.last)
 
