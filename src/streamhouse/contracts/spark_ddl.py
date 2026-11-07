@@ -38,6 +38,27 @@ def wire_ddl(model: type[BaseEvent]) -> str:
     return ", ".join(f"{name} {spark_type}" for name, spark_type in _columns(model).items())
 
 
+def payload_ddl(model: type[BaseEvent]) -> str:
+    """Return the Spark DDL of the fields of the ``payload`` of ``model``, in field order.
+
+    It is the members of the ``payload STRUCT<...>`` that :func:`wire_ddl` gives, written as
+    columns: ``session_id STRING, driver_pseudo_id STRING, meter_wh BIGINT, ...``. The next layer
+    reads ``payload_json`` with it (``from_json``) and casts the strings it holds.
+    """
+    schema = wire_json_schema(model)
+    payload = _resolve(schema["properties"]["payload"], schema.get("$defs", {}))
+    return ", ".join(
+        f"{name} {_spark_type(child, schema.get('$defs', {}))}"
+        for name, child in payload["properties"].items()
+    )
+
+
+def _resolve(node: Mapping[str, Any], definitions: Mapping[str, Any]) -> Mapping[str, Any]:
+    while "$ref" in node:
+        node = definitions[node["$ref"].removeprefix("#/$defs/")]
+    return node
+
+
 def _columns(model: type[BaseEvent]) -> dict[str, str]:
     schema = wire_json_schema(model)
     definitions = schema.get("$defs", {})
@@ -54,7 +75,7 @@ def _columns(model: type[BaseEvent]) -> dict[str, str]:
 
 def _spark_type(node: Mapping[str, Any], definitions: Mapping[str, Any]) -> str:
     if "$ref" in node:
-        return _spark_type(definitions[node["$ref"].removeprefix("#/$defs/")], definitions)
+        return _spark_type(_resolve(node, definitions), definitions)
     if "anyOf" in node:
         # An optional field is a type or null, and every column accepts null.
         alternatives = [option for option in node["anyOf"] if option.get("type") != "null"]

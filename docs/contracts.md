@@ -298,6 +298,17 @@ El DDL no declara `NOT NULL`: todas las columnas aceptan `null`. `connector_id` 
 `Heartbeat`, donde siempre vale `null`, para que las siete columnas del sobre sean iguales en los seis tipos. El DDL
 sale del mismo esquema JSON que se publica, así que los dos no pueden describir mensajes distintos.
 
+`payload_ddl(model)` devuelve solo los campos del `payload`, escritos como columnas y salidos del mismo esquema JSON que
+`wire_ddl` (no hay una segunda fuente de verdad). La capa Silver lo usa con `from_json` sobre `payload_json`, el
+`payload` tal como viajó. Para `MeterValues`:
+
+```text
+session_id STRING, driver_pseudo_id STRING, meter_wh BIGINT, power_w DOUBLE, voltage_v DOUBLE, current_a DOUBLE,
+soc_pct DOUBLE, temperature_c DOUBLE
+```
+
+Un test comprueba que `payload_ddl` coincide con el `STRUCT` de `wire_ddl` en los seis tipos y con este ejemplo.
+
 PySpark todavía no es una dependencia del proyecto, así que ningún test lo ejecuta: los tests fijan la cadena exacta de
 cada tipo. Que Spark 4.1.4 la acepta y que `from_json` lee con ella los seis tipos de evento sin dejar ningún campo a
 `null` se comprobó a mano con PySpark instalado de forma efímera (`uv run --with pyspark==4.1.4 python …`, con Java 17 o
