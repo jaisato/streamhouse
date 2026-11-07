@@ -1,17 +1,23 @@
 """``site_power_15m``: power and energy per site over 15-minute windows sliding every 5 minutes.
 
 The source is ``cp_metrics_1m`` as a Delta stream, not Silver: the energy of a site is the sum of
-the exact per-connector energy of each minute, which ``cp_metrics_1m`` computes by assigning every
-reading to its own minute and, as the previous reading, to the next one (see
+the per-connector energy of each minute, which ``cp_metrics_1m`` computes by assigning every reading
+to its own minute and, as the previous reading, to the next one (see
 :mod:`~streamhouse.streaming.aggregations.cp_metrics_1m`); summing those buckets gives the meters'
-exact increase over the window, including what straddles two minutes. Two chained stateful
-aggregations in one query would be harder to reason about than reading the 1-minute rows as
+increase over the window, including what straddles two minutes: exact over the readings received as
+long as every minute of the series has at least one (the simulator reads every 10 s). Two chained
+stateful aggregations in one query would be harder to reason about than reading the 1-minute rows as
 Silver reads Bronze. Those rows are written when their minute closes, in time order, and each
-micro-batch reads whole ``cp_metrics_1m`` commits (:data:`AGGREGATION_MAX_FILES_PER_TRIGGER`), so
-the watermark here only has to absorb their spread across a few micro-batches:
-``settings.aggregation_watermark`` (1 minute). A 15-minute window is therefore written a minute or
-two after the last of its 1-minute rows appears, which is about ``settings.watermark`` after its
-end.
+micro-batch reads whole ``cp_metrics_1m`` commits of up to :data:`AGGREGATION_MAX_FILES_PER_TRIGGER`
+files, so the watermark here only has to absorb their spread across a few micro-batches.
+
+Watermarks of the streaming job, all on times that ingestion bounds:
+
+* ``settings.watermark`` (1 hour): Silver's deduplication of events;
+* ``settings.window_watermark`` (10 minutes): ``cp_metrics_1m``, the lateness a reading may have
+  and still join its minute; a minute is written about that long after its end;
+* ``settings.aggregation_watermark`` (1 minute): this query. A 15-minute window is written a minute
+  or two after the last of its 1-minute rows appears, about ``window_watermark`` after its end.
 
 The site and region of each charge point come from the ``charge_points`` reference table, plain
 Parquet the producer exports when it starts (``<reference_prefix>/charge_points``).
@@ -31,13 +37,17 @@ from streamhouse.streaming.writes import checkpoint_location
 
 QUERY_NAME = "site_power_15m"
 #: Files of ``cp_metrics_1m`` per micro-batch, far above any commit (a few files per closed minute)
-#: or a long catch-up: a micro-batch must contain whole commits. Windows close in order, so there is
-#: no disorder across commits, and within a commit late rows are filtered with the previous batch's
-#: watermark; a commit split across two batches (as Silver's 200-file cap could do after a backlog)
-#: would let its first part advance the watermark and drop the rest as late.
+#: or a long catch-up: a micro-batch must contain whole commits. Delta still splits a commit of more
+#: files than this across micro-batches, so whole commits are guaranteed up to 10 000 files. Windows
+#: close in order, so there is no disorder across commits, and within a commit late rows are
+#: filtered with the previous batch's watermark; a commit split across two batches (as Silver's
+#: 200-file cap could do after a backlog) would let its first part advance the watermark and drop
+#: the rest as late.
 AGGREGATION_MAX_FILES_PER_TRIGGER = 10_000
 #: The reference table that maps a charge point to its site.
 CHARGE_POINTS = "charge_points"
+#: The columns the join takes from the reference.
+_REFERENCE_COLUMNS = ("charge_point_id", "site_id", "region")
 #: What Spark reports for a directory that does not exist, or holds no Parquet file yet.
 _MISSING_CONDITIONS = frozenset({"PATH_NOT_FOUND", "UNABLE_TO_INFER_SCHEMA"})
 
@@ -47,18 +57,27 @@ class MissingReferenceError(FileNotFoundError):
 
 
 def metrics_source(spark: SparkSession, ctx: StreamingContext) -> DataFrame:
-    """``cp_metrics_1m`` as a Delta stream of whole commits (no Silver file cap)."""
+    """``cp_metrics_1m`` as a Delta stream of whole commits of up to 10 000 files."""
     return delta_stream(spark, ctx, CP_METRICS_1M, max_files=AGGREGATION_MAX_FILES_PER_TRIGGER)
 
 
 def charge_points_reference(spark: SparkSession, ctx: StreamingContext) -> DataFrame:
     """``charge_point_id``, ``site_id`` and ``region`` of every charge point of the network.
 
-    Raises :class:`MissingReferenceError`, naming the location, when the table is absent.
+    Raises :class:`MissingReferenceError`, naming the location, when the table is absent (the
+    driver retries it), and ``ValueError`` when it lacks one of those columns (not retried: waiting
+    would not add it).
     """
     uri = ctx.reference_uri(CHARGE_POINTS)
     try:
         reference = spark.read.parquet(uri)
+        missing = [name for name in _REFERENCE_COLUMNS if name not in reference.columns]
+        if missing:
+            raise ValueError(
+                f"the reference table {uri} lacks the column(s) {', '.join(missing)}: "
+                "re-export it with the current producer"
+            )
+        return reference.select(*_REFERENCE_COLUMNS)
     except AnalysisException as error:
         if error.getCondition() not in _MISSING_CONDITIONS:
             raise
@@ -66,7 +85,6 @@ def charge_points_reference(spark: SparkSession, ctx: StreamingContext) -> DataF
             f"the reference table {uri} does not exist: the producer writes it when it starts "
             "(streamhouse produce)"
         ) from None
-    return reference.select("charge_point_id", "site_id", "region")
 
 
 def check_reference(spark: SparkSession, ctx: StreamingContext) -> None:

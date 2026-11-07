@@ -32,6 +32,7 @@ from streamhouse.lakehouse.specs import (
 from streamhouse.lakehouse.tables import assert_compatible, ensure_table
 from streamhouse.streaming.aggregations import cp_metrics_1m, site_power_15m
 from streamhouse.streaming.aggregations.cp_metrics_1m import (
+    assigned_watermark,
     cp_metrics,
     meter_source,
     start_cp_metrics,
@@ -301,6 +302,32 @@ def test_a_counter_reset_falls_back_to_the_minute_itself_and_is_never_negative(
     assert [(r[2], r[7]) for r in rows] == [(at(0), 50), (at(1), 20)]
 
 
+def test_a_counter_reset_inside_a_minute_counts_from_the_reset_and_never_the_whole_range(
+    spark: SparkSession,
+) -> None:
+    readings = [
+        Reading(CP1, 1, at(0) + seconds(5), 1_000, 7_000.0),
+        Reading(CP1, 1, at(0) + seconds(15), 1_020, 7_000.0),
+        Reading(CP1, 1, at(0) + seconds(25), 5, 7_000.0),  # the meter was replaced
+        Reading(CP1, 1, at(0) + seconds(35), 15, 7_000.0),
+    ]
+
+    (row,) = rows_of(cp_metrics(meter_rows(spark, readings), "1 hour"))
+
+    # first and last readings, not min and max; the increase after the reset, never 1 015
+    assert row[5:8] == (1_000, 15, 10)
+
+
+@pytest.mark.parametrize(
+    ("setting", "seconds_"),
+    [("45 second", 105), ("10 minutes", 660), ("1 hour", 3_660), ("2 days", 172_860)],
+)
+def test_the_window_watermark_adds_the_minute_of_the_previous_reading_copies(
+    setting: str, seconds_: int
+) -> None:
+    assert assigned_watermark(setting) == f"{seconds_} seconds"
+
+
 def test_site_power_of_the_buckets_is_the_exact_energy_of_its_connectors(
     spark: SparkSession,
 ) -> None:
@@ -354,16 +381,17 @@ def cp_stream(
 ) -> CpStream:
     """Four commits, watermark 1 hour, one commit per micro-batch.
 
-    Each reading also feeds the next minute (as its previous reading), one minute later, so the
-    watermark is the latest reading plus one minute, minus one hour:
+    Each reading also feeds the next minute (as its previous reading), one minute later; the
+    query adds that minute back to the watermark delay, so the watermark is the latest reading
+    minus exactly one hour:
 
     1. two readings at 10:00 (minute 10:00 opens);
-    2. a reading stamped 11:04:20 by a device whose clock runs 5 minutes ahead, ingested 10:59:20:
+    2. a reading stamped 11:05:20 by a device whose clock runs 5 minutes ahead, ingested 11:00:20:
        with ``event_time`` the watermark would reach 10:05:20 and close 10:00; with the ingestion
        time it reaches 10:00:20 and closes nothing;
-    3. a reading at 11:01:30: the watermark reaches 10:02:30 and minute 10:00 closes (10:01 holds
+    3. a reading at 11:01:30: the watermark reaches 10:01:30 and minute 10:00 closes (10:01 holds
        only the previous reading of 10:00: no row);
-    4. a reading at 12:02: minutes 10:59 (with the reading from the clock ahead) and 11:01 close.
+    4. a reading at 12:02: minutes 11:00 (with the reading from the clock ahead) and 11:01 close.
     """
     ctx = one_file_ctx(tmp_path_factory.mktemp("cp-stream"), streaming_settings)
     silver = ctx.uri(SILVER_METER_VALUES)
@@ -374,7 +402,7 @@ def cp_stream(
             Reading(CP1, 1, at(0) + timedelta(seconds=10), 100, 7_000.0),
             Reading(CP1, 1, at(0) + timedelta(seconds=30), 130, 7_200.0),
         ],
-        [Reading(CP1, 1, at(64) + seconds(20), 500, 7_000.0, kafka_timestamp=at(59) + seconds(20))],
+        [Reading(CP1, 1, at(65) + seconds(20), 500, 7_000.0, kafka_timestamp=at(60) + seconds(20))],
         [Reading(CP1, 1, at(61) + timedelta(seconds=30), 520, 7_000.0)],
         [Reading(CP1, 1, at(122), 900, 7_000.0)],
     ]
@@ -419,16 +447,18 @@ def test_the_clock_ahead_neither_advances_the_watermark_nor_closes_windows_nor_i
     emitted = {batch_id: starts for batch_id, starts in cp_stream.written.items() if starts}
     # minute 10:00 is not written by (or right after) the batch of the clock ahead
     assert min(emitted) > second["batchId"] + 1
-    assert list(emitted.values()) == [[at(0)], [at(59), at(61)]]
-    # the reading from the clock ahead is counted, in the bucket of its ingestion time
-    ahead = next(row for row in cp_stream.table if row[2] == at(59))
+    assert list(emitted.values()) == [[at(0)], [at(60), at(61)]]
+    # the reading from the clock ahead is counted, in the bucket of its ingestion time, and the
+    # next minute counts from it
+    ahead = next(row for row in cp_stream.table if row[2] == at(60))
     assert (ahead[4], ahead[7]) == (1, 0)
+    assert cp_stream.table[-1][5:8] == (520, 520, 20)
 
 
 def test_each_window_is_written_once_and_empty_batches_add_no_commit(
     cp_stream: CpStream,
 ) -> None:
-    assert [row[2] for row in cp_stream.table] == [at(0), at(59), at(61)]
+    assert [row[2] for row in cp_stream.table] == [at(0), at(60), at(61)]
     assert cp_stream.table[0] == (
         CP1,
         1,
@@ -463,6 +493,8 @@ BUCKETS = [
     Bucket(CP1, 2, 0, samples=1, energy_wh=0, avg_power_w=11_000.0),
     Bucket(CP2, 1, 1, samples=2, energy_wh=50, avg_power_w=3_000.0),
     Bucket(CP1, 1, 7, samples=1, energy_wh=30, avg_power_w=6_000.0),
+    # minute 4 ends on a 5-minute boundary: windowing on window_end would move it
+    Bucket(CP2, 1, 4, samples=1, energy_wh=20, avg_power_w=4_000.0),
     Bucket(CP3, 1, 0, samples=2, energy_wh=40, avg_power_w=5_000.0),
     Bucket(CP9, 1, 0, samples=5, energy_wh=999, avg_power_w=99_999.0),
 ]
@@ -470,15 +502,15 @@ BUCKETS = [
 MAD = "SITE-MAD-01"
 BCN = "SITE-BCN-01"
 #: What the buckets above give per 15-minute window sliding by 5 (CP9 is not in the reference):
-#: the minutes 10:00-10:01 are in the windows from 9:50, 9:55 and 10:00, minute 10:07 in those
+#: the minutes 10:00-10:04 are in the windows from 9:50, 9:55 and 10:00, minute 10:07 in those
 #: from 9:55, 10:00 and 10:05. The average is weighted by the samples of each bucket.
 SITE_WINDOWS = [
     (BCN, "BCN", at(-10), at(5), 1, 5_000.0, 40),
     (BCN, "BCN", at(-5), at(10), 1, 5_000.0, 40),
     (BCN, "BCN", at(0), at(15), 1, 5_000.0, 40),
-    (MAD, "MAD", at(-10), at(5), 3, 38_600 / 6, 130),
-    (MAD, "MAD", at(-5), at(10), 3, 44_600 / 7, 160),
-    (MAD, "MAD", at(0), at(15), 3, 44_600 / 7, 160),
+    (MAD, "MAD", at(-10), at(5), 3, 42_600 / 7, 150),
+    (MAD, "MAD", at(-5), at(10), 3, 48_600 / 8, 180),
+    (MAD, "MAD", at(0), at(15), 3, 48_600 / 8, 180),
     (MAD, "MAD", at(5), at(20), 1, 6_000.0, 30),
 ]
 
@@ -651,12 +683,24 @@ def test_the_aggregation_checkpoint_names_are_reserved() -> None:
 # --- starting the queries --------------------------------------------------------------------
 
 
-def test_start_cp_metrics_runs_the_named_query_on_its_checkpoint(
-    spark: SparkSession, tmp_path: Path, streaming_settings: StreamingSettings
+def test_start_cp_metrics_runs_the_named_query_on_its_checkpoint_with_the_window_watermark(
+    spark: SparkSession,
+    tmp_path: Path,
+    streaming_settings: StreamingSettings,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ctx = FakeContext(tmp_path, streaming_settings)
+    ctx = FakeContext(
+        tmp_path, streaming_settings.model_copy(update={"window_watermark": "7 minutes"})
+    )
     for spec in (SILVER_METER_VALUES, CP_METRICS_1M):
         ensure_table(spark, ctx.uri(spec), spec)
+    watermarks: list[str] = []
+
+    def recording(df: DataFrame, watermark: str) -> DataFrame:
+        watermarks.append(watermark)
+        return cp_metrics(df, watermark)
+
+    monkeypatch.setattr(cp_metrics_1m, "cp_metrics", recording)
 
     query = start_cp_metrics(spark, as_context(ctx))
     try:
@@ -667,6 +711,7 @@ def test_start_cp_metrics_runs_the_named_query_on_its_checkpoint(
         query.stop()
 
     assert (Path(ctx.checkpoint("cp_metrics_1m")) / "metadata").is_file()
+    assert watermarks == ["7 minutes"]
     assert query.exception() is None
 
 
@@ -723,6 +768,23 @@ def test_the_aggregate_tables_are_day_partitioned_duckdb_tables_under_aggregates
     assert spec.partition_by == ("event_date",)
     assert spec.properties == COMPAT_PROPERTIES
     assert spec.z_order == ()
+
+
+def test_a_reference_without_a_join_column_fails_at_once_naming_it(
+    spark: SparkSession, tmp_path: Path, streaming_settings: StreamingSettings
+) -> None:
+    # Not an outage: retrying for two minutes would not add the column (a ValueError is not
+    # retried by the driver's start-up).
+    ctx = FakeContext(tmp_path, streaming_settings)
+    reference_frame(spark).drop("site_id").coalesce(1).write.parquet(
+        ctx.reference_uri("charge_points")
+    )
+
+    with pytest.raises(ValueError, match="site_id") as raised:
+        charge_points_reference(spark, as_context(ctx))
+
+    assert ctx.reference_uri("charge_points") in str(raised.value)
+    assert not isinstance(raised.value, MissingReferenceError)
 
 
 def test_any_other_error_reading_the_reference_is_raised_as_it_is(

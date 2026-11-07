@@ -390,6 +390,7 @@ def test_streaming_settings_defaults_and_prefix(monkeypatch: pytest.MonkeyPatch)
     assert settings.silver_max_files_per_trigger == 200
     assert settings.silver_checkpoint_name == "silver"
     assert settings.watermark == "1 hour"
+    assert settings.window_watermark == "10 minutes"
     assert settings.aggregation_watermark == "1 minute"
     assert settings.reference_prefix == "reference"
     assert settings.bronze_retention_days == 30
@@ -493,7 +494,7 @@ def test_the_silver_checkpoint_name_cannot_be_another_querys(
     assert name in line
 
 
-WATERMARK_FIELDS = ["watermark", "aggregation_watermark"]
+WATERMARK_FIELDS = ["watermark", "window_watermark", "aggregation_watermark"]
 
 
 @pytest.mark.parametrize("name", WATERMARK_FIELDS)

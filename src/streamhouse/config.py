@@ -188,9 +188,11 @@ class StreamingSettings(BaseSettings):
     # Last segment of the Silver checkpoint (``<checkpoint_prefix>/<name>``) and of its txnAppId:
     # renaming it resets Silver alone, without touching Bronze's checkpoint.
     silver_checkpoint_name: str = Field(default="silver", pattern=r"^[A-Za-z0-9._-]+$")
-    # How late an event may be: Silver's dedup and the 1-minute aggregation. The 15-minute one reads
-    # the 1-minute rows, written in time order, and needs only ``aggregation_watermark``.
+    # How late an event may be: Silver's dedup (``watermark``), the 1-minute buckets
+    # (``window_watermark``, which also delays each bucket) and the 15-minute site windows, which
+    # read the 1-minute rows in time order (``aggregation_watermark``).
     watermark: str = "1 hour"
+    window_watermark: str = "10 minutes"
     aggregation_watermark: str = "1 minute"
     # Where the producer exports the reference tables in the bucket (``<prefix>/<table>``).
     reference_prefix: str = Field(default="reference", pattern=r"^[A-Za-z0-9._-]+$")
@@ -233,7 +235,7 @@ class StreamingSettings(BaseSettings):
             )
         return value
 
-    @field_validator("watermark", "aggregation_watermark")
+    @field_validator("watermark", "window_watermark", "aggregation_watermark")
     @classmethod
     def _watermark_is_a_count_and_a_unit(cls, value: str, info: ValidationInfo) -> str:
         """Checked here: a value ``withWatermark`` rejects would fail the query on every start."""

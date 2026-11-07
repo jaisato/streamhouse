@@ -21,19 +21,23 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     `streamhouse streaming run --queries` (compose sigue con `bronze,silver`):
     - `cp_metrics_1m` (`aggregates/cp_metrics_1m`, particionada por `event_date`): lee `silver_meter_values` como fuente
       Delta y escribe una fila por conector y minuto cerrado con `samples`, `meter_start_wh`, `meter_end_wh`,
-      `energy_wh`, `avg_power_w`, `max_power_w` y `last_soc_pct` (el último SOC no nulo). La energía es exacta y nunca
-      una suma de potencias: cada lectura se asigna a su minuto y, como lectura anterior, al siguiente, y cada cubo
-      resta a su última lectura la última del minuto previo (dentro del minuto en el primero de una sesión o tras un
-      reinicio del contador); un minuto sin lecturas propias no tiene fila. La ventana y la marca de agua
-      (`STREAMHOUSE_STREAMING_WATERMARK`, 1 hora) van sobre el menor de `event_time` y `kafka_timestamp`: un reloj
-      adelantado no cierra ventanas antes de tiempo ni se descarta. Cada minuto se escribe una vez, cuando la marca de
-      agua pasa su final (una hora después).
+      `energy_wh`, `avg_power_w`, `max_power_w` y `last_soc_pct` (el último SOC no nulo). La energía nunca es una suma
+      de potencias: cada lectura se asigna a su minuto y, como lectura anterior, al siguiente, y cada cubo resta a su
+      última lectura la última del minuto previo (dentro del minuto, de la primera a la última lectura, en el primero de
+      una sesión o tras un reinicio del contador; nunca negativa); un minuto sin lecturas propias no tiene fila. Es
+      exacta sobre las lecturas recibidas siempre que cada minuto de la serie tenga al menos una (el simulador muestrea
+      cada 10 s); arrastrar la lectura previa más de un minuto quedaría para una constante futura. La ventana y la
+      marca de agua van sobre el menor de `event_time` y `kafka_timestamp`: un reloj adelantado no cierra ventanas antes
+      de tiempo ni se descarta. Marca de agua propia, `STREAMHOUSE_STREAMING_WINDOW_WATERMARK` (10 minutos): una lectura
+      con ese retraso aún entra en su minuto, y una más tardía queda fuera del cubo sin que su energía se pierda
+      mientras cada minuto conserve una lectura. Cada minuto se escribe una vez, cuando la marca de agua pasa su final
+      (unos 10 minutos después).
     - `site_power_15m` (`aggregates/site_power_15m`): lee `cp_metrics_1m` como fuente Delta, la une con la referencia
       `charge_points` (`STREAMHOUSE_STREAMING_REFERENCE_PREFIX`, `reference`) y escribe por sitio ventanas de 15
       minutos que se deslizan cada 5 con `active_connectors`, la potencia media ponderada por muestras y la energía
-      sumada; marca de agua `STREAMHOUSE_STREAMING_AGGREGATION_WATERMARK` (1 minuto) y lotes de commits enteros (hasta
-      10 000 ficheros). Un punto de carga que no está en
-      la referencia no cuenta. Si la referencia aún no existe, el driver lo reintenta como una caída (`Reference
+      sumada; marca de agua `STREAMHOUSE_STREAMING_AGGREGATION_WATERMARK` (1 minuto) y lotes de commits enteros de hasta
+      10 000 ficheros (Delta parte un commit mayor). Un punto de carga que no está en la referencia no cuenta; una
+      referencia sin alguna de las columnas del join falla al arrancar sin reintentos. Si la referencia aún no existe, el driver lo reintenta como una caída (`Reference
       data`), hasta que el productor la exporta al arrancar.
     - Escritura idempotente común (`streamhouse.streaming.writes`: `txnAppId` ligado al checkpoint de cada query y
       `txnVersion`), sin commits vacíos; `cp_metrics_1m` y `site_power_15m` son nombres de checkpoint reservados.
