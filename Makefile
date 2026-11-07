@@ -113,8 +113,8 @@ lakehouse-show: ## Tablas del lakehouse con filas y versión (DuckDB; lee .env; 
 smoke: ## Comprueba que Kafka, el almacén S3 y Postgres responden (lee .env; requiere make up)
 	$(UV) run streamhouse ops smoke
 
-# PySpark, delta-spark y DuckDB son paquetes efímeros (--with): no son dependencias del proyecto
-# hasta la fase de streaming. Las versiones son las del diseño (sección 8). La primera ejecución
+# PySpark, delta-spark y DuckDB vienen con el extra `streaming` (fase 2); `--with` los fija a las versiones
+# con las que se midió esta prueba (DuckDB 1.5.5; el extra pide 1.5.6 o posterior). La primera ejecución
 # descarga PySpark, los jars de Maven y las extensiones de DuckDB.
 s3-compat: ## PoC de compatibilidad S3 (Spark/S3A + Delta, DuckDB, URL firmada); requiere make up y Java 17 o 21
 	$(UV) run --all-extras --locked --with pyspark==4.1.4 --with delta-spark==4.4.1 --with duckdb==1.5.5 \
