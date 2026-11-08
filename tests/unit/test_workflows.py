@@ -149,6 +149,7 @@ def test_integration_pulls_the_images_of_compose_before_running_the_tests() -> N
 
 
 HADOLINT_IMAGE = re.compile(r"hadolint/hadolint:v\d+\.\d+\.\d+@sha256:[0-9a-f]{64}")
+DOCKERFILES = ("Dockerfile", "docker/spark/Dockerfile", "docker/airflow/Dockerfile")
 
 
 def test_ci_lints_the_dockerfile_with_the_same_hadolint_as_the_makefile() -> None:
@@ -160,19 +161,19 @@ def test_ci_lints_the_dockerfile_with_the_same_hadolint_as_the_makefile() -> Non
     assert in_ci
     assert in_makefile
     assert in_ci.group() == in_makefile.group()
-    assert "< Dockerfile" in step["run"]
-    assert "< docker/spark/Dockerfile" in step["run"]
+    for dockerfile in DOCKERFILES:
+        assert f"< {dockerfile}" in step["run"]
 
 
-def test_the_makefile_lints_both_dockerfiles() -> None:
+def test_the_makefile_lints_the_three_dockerfiles() -> None:
     target = re.search(r"^hadolint:.*\n((?:\t.*\n)+)", (ROOT / "Makefile").read_text(), re.M)
 
     assert target
-    assert "< Dockerfile" in target.group(1)
-    assert "< docker/spark/Dockerfile" in target.group(1)
+    for dockerfile in DOCKERFILES:
+        assert f"< {dockerfile}" in target.group(1)
 
 
-def test_shellcheck_covers_the_scripts_of_the_spark_image_in_ci_and_in_the_makefile() -> None:
+def test_shellcheck_covers_the_scripts_of_the_images_in_ci_and_in_the_makefile() -> None:
     steps = _load("ci.yml")["jobs"]["repo-checks"]["steps"]
     step = next(step for step in steps if step.get("name", "").startswith("Scripts"))
     makefile = (ROOT / "Makefile").read_text()
@@ -180,6 +181,7 @@ def test_shellcheck_covers_the_scripts_of_the_spark_image_in_ci_and_in_the_makef
 
     for globs in (step["run"], in_makefile):
         assert "docker/spark/*.sh" in globs
+        assert "docker/airflow/*.sh" in globs
         assert "scripts/*.sh" in globs
 
 
@@ -195,6 +197,28 @@ def test_the_makefile_builds_the_spark_image_with_the_versions_of_versions_env()
     assert '--build-arg "SPARK_IMAGE_TAG=$$SPARK_IMAGE_TAG"' in recipe
     assert '--build-arg "UV_VERSION=$$UV_VERSION"' in recipe
     assert "-t streamhouse-spark:local" in recipe
+
+
+AIRFLOW_BUILD_ARGS = (
+    "AIRFLOW_IMAGE_TAG",
+    "AIRFLOW_VERSION",
+    "AIRFLOW_PROVIDERS_DOCKER_VERSION",
+    "UV_VERSION",
+)
+
+
+def test_the_makefile_builds_the_airflow_image_with_the_versions_of_versions_env() -> None:
+    target = re.search(
+        r"^docker-build-airflow:.*\n((?:\t.*\n)+)", (ROOT / "Makefile").read_text(), re.M
+    )
+
+    assert target
+    recipe = target.group(1)
+    assert ". docker/versions.env" in recipe
+    assert "-f docker/airflow/Dockerfile" in recipe
+    for name in AIRFLOW_BUILD_ARGS:
+        assert f'--build-arg "{name}=$${name}"' in recipe
+    assert "-t streamhouse-airflow:local" in recipe
 
 
 @all_workflows

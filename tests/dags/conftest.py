@@ -1,0 +1,45 @@
+"""Fixtures of the DAG tests: an isolated Airflow home and the DAG folder on ``sys.path``.
+
+The whole directory is skipped when Airflow is not installed (``uv sync --group airflow``). Airflow
+reads its configuration, and creates ``AIRFLOW_HOME``, the first time it is imported, so nothing
+here or in the tests imports it at module level: the ``airflow_home`` fixture prepares the
+environment first and the module fixtures import afterwards.
+"""
+
+from __future__ import annotations
+
+import importlib
+from collections.abc import Iterator
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+DAGS = ROOT / "airflow" / "dags"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def airflow_home(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """Point Airflow at an empty home without examples, in unit-test mode, before it is imported."""
+    home = tmp_path_factory.mktemp("airflow-home")
+    patch = pytest.MonkeyPatch()
+    patch.setenv("AIRFLOW_HOME", str(home))
+    patch.setenv("AIRFLOW__CORE__LOAD_EXAMPLES", "False")
+    patch.setenv("AIRFLOW__CORE__UNIT_TEST_MODE", "True")
+    patch.syspath_prepend(str(DAGS))
+    pytest.importorskip("airflow")
+    yield home
+    patch.undo()
+
+
+@pytest.fixture(scope="session")
+def operators(airflow_home: Path) -> ModuleType:
+    """``streamhouse_common.operators``, imported once Airflow is configured."""
+    return importlib.import_module("streamhouse_common.operators")
+
+
+@pytest.fixture(scope="session")
+def assets(airflow_home: Path) -> ModuleType:
+    """``streamhouse_common.assets``, imported once Airflow is configured."""
+    return importlib.import_module("streamhouse_common.assets")

@@ -28,7 +28,7 @@ PERF_RATES ?= 500,1000,2000
 SOAK ?= 0
 PERF_ARGS = --rates=$(PERF_RATES) --minutes $(MINUTES) --soak $(SOAK) --env-file $(ENV_FILE)
 
-.PHONY: help install lock lint format typecheck test test-integration bench bench-save perf audit repo-checks ci clean env up down down-volumes ps logs streaming-logs smoke s3-compat schemas docker-build docker-build-spark hadolint topics produce lakehouse-show optimize vacuum retention backfill streaming-health chaos chaos-plan
+.PHONY: help install lock lint format typecheck test test-integration bench bench-save perf audit repo-checks ci clean env up down down-volumes ps logs streaming-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show optimize vacuum retention backfill streaming-health chaos chaos-plan
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -74,7 +74,7 @@ audit: ## Auditoría de vulnerabilidades de las dependencias fijadas (pip-audit)
 
 repo-checks: hadolint ## Comprobaciones de ficheros: hadolint, actionlint, shellcheck y compose (gitleaks corre en pre-commit)
 	$(UV) tool run --from 'actionlint-py==1.7.12.25' --with 'shellcheck-py==0.11.0.1' actionlint -no-color
-	$(UV) tool run --from 'shellcheck-py==0.11.0.1' shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh docker/spark/*.sh
+	$(UV) tool run --from 'shellcheck-py==0.11.0.1' shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh docker/spark/*.sh docker/airflow/*.sh
 	$(COMPOSE_DUMMY_ENV) $(COMPOSE) --profile '*' config -q
 
 ci: lint typecheck test audit repo-checks ## Lo que comprueba el CI (aquí la auditoría bloquea; en el CI solo avisa)
@@ -113,9 +113,19 @@ docker-build-spark: ## Construye la imagen de Spark (streamhouse-spark:local): m
 		--build-arg "SPARK_IMAGE_TAG=$$SPARK_IMAGE_TAG" --build-arg "UV_VERSION=$$UV_VERSION" \
 		-t streamhouse-spark:local .
 
-hadolint: ## Comprueba los dos Dockerfile (aplicación y Spark) con hadolint (requiere Docker)
+# Los argumentos salen de docker/versions.env (fuentes: src/streamhouse/orchestration/versions.py y,
+# para uv, src/streamhouse/streaming/versions.py).
+docker-build-airflow: ## Construye la imagen de Airflow con los DAG horneados (streamhouse-airflow:local)
+	. docker/versions.env && docker build -f docker/airflow/Dockerfile \
+		--build-arg "AIRFLOW_IMAGE_TAG=$$AIRFLOW_IMAGE_TAG" --build-arg "AIRFLOW_VERSION=$$AIRFLOW_VERSION" \
+		--build-arg "AIRFLOW_PROVIDERS_DOCKER_VERSION=$$AIRFLOW_PROVIDERS_DOCKER_VERSION" \
+		--build-arg "UV_VERSION=$$UV_VERSION" \
+		-t streamhouse-airflow:local .
+
+hadolint: ## Comprueba los tres Dockerfile (aplicación, Spark y Airflow) con hadolint (requiere Docker)
 	docker run --rm -i $(HADOLINT_IMAGE) < Dockerfile
 	docker run --rm -i $(HADOLINT_IMAGE) < docker/spark/Dockerfile
+	docker run --rm -i $(HADOLINT_IMAGE) < docker/airflow/Dockerfile
 
 topics: ## Crea los topics de Kafka desde el host (lee .env; requiere make up)
 	$(UV) run streamhouse topics init
