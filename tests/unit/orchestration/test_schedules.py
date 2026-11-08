@@ -6,11 +6,11 @@ from datetime import timedelta
 
 import pytest
 
-from streamhouse.config import S3Settings, StreamingSettings
+from streamhouse.config import S3Settings, StreamingLocationSettings, StreamingSettings
 from streamhouse.orchestration import schedules
 
 
-def test_the_dag_schedules_of_this_pr() -> None:
+def test_the_dag_schedules() -> None:
     assert dict(schedules.DAG_SCHEDULES) == {
         "streaming_health": "*/15 * * * *",
         "streaming_backfill": "10 * * * *",
@@ -18,6 +18,7 @@ def test_the_dag_schedules_of_this_pr() -> None:
         "lakehouse_vacuum_weekly": "30 3 * * 0",
         "orchestration_smoke": None,
         "lakehouse_reconcile": None,
+        "silver_to_gold_dbt": "asset:silver",
     }
 
 
@@ -63,9 +64,11 @@ def test_the_http_timeout_is_five_minutes_under_the_task_timeout() -> None:
         )
 
 
-def test_forwarded_env_matches_the_s3_settings_the_log_level_and_the_streaming_bucket() -> None:
+def test_forwarded_env_matches_the_settings_the_task_containers_read() -> None:
     # A literal in schedules.py (the Airflow image has no pydantic): this test catches the drift.
-    # `lakehouse reconcile` reads its table URIs from StreamingSettings.bucket.
+    # `lakehouse reconcile` reads its table URIs from StreamingSettings.bucket; `gold build` reads
+    # the aggregates from StreamingLocationSettings.bucket and the reference tables under
+    # StreamingLocationSettings.reference_prefix.
     prefix = S3Settings.model_config.get("env_prefix")
     assert prefix == "STREAMHOUSE_S3_"
     expected = {f"{prefix}{name}".upper() for name in S3Settings.model_fields}
@@ -73,6 +76,9 @@ def test_forwarded_env_matches_the_s3_settings_the_log_level_and_the_streaming_b
     streaming_prefix = StreamingSettings.model_config.get("env_prefix")
     assert "bucket" in StreamingSettings.model_fields
     expected.add(f"{streaming_prefix}BUCKET")
+    reference_prefix = StreamingLocationSettings.model_config.get("env_prefix")
+    assert set(StreamingLocationSettings.model_fields) == {"bucket", "reference_prefix"}
+    expected.add(f"{reference_prefix}REFERENCE_PREFIX")
 
     assert set(schedules.FORWARDED_ENV) == expected
     assert len(schedules.FORWARDED_ENV) == len(expected)

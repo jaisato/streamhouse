@@ -17,7 +17,7 @@ import typer.main
 import yaml
 
 from streamhouse.cli import app
-from streamhouse.config import S3Settings, StreamingSettings
+from streamhouse.config import S3Settings, StreamingLocationSettings, StreamingSettings
 from streamhouse.orchestration import schedules
 from streamhouse.orchestration import versions as orchestration_versions
 from streamhouse.streaming import versions
@@ -334,7 +334,7 @@ def test_producer_command_uses_options_the_cli_has() -> None:
     )
     # The reference tables of the network go to the same bucket, for the aggregations to read.
     assert command[command.index("--reference") + 1] == (
-        "s3://${STREAMHOUSE_S3_LAKEHOUSE_BUCKET:-lakehouse}/reference"
+        "s3://${STREAMHOUSE_S3_LAKEHOUSE_BUCKET:-lakehouse}/${STREAMHOUSE_STREAMING_REFERENCE_PREFIX:-reference}"
     )
 
 
@@ -857,6 +857,9 @@ def test_the_forwarded_defaults_of_the_scheduler_are_the_settings_defaults() -> 
         for field in ("region", "lakehouse_bucket", "exports_bucket", "quality_bucket")
     }
     defaults["STREAMHOUSE_STREAMING_BUCKET"] = str(StreamingSettings.model_fields["bucket"].default)
+    defaults["STREAMHOUSE_STREAMING_REFERENCE_PREFIX"] = str(
+        StreamingLocationSettings.model_fields["reference_prefix"].default
+    )
 
     for name, default in defaults.items():
         assert environment[name] == f"${{{name}:-{default}}}", name
@@ -867,6 +870,16 @@ def test_the_driver_and_the_scheduler_read_the_streaming_bucket_from_the_same_kn
         _environment("streaming")["STREAMHOUSE_STREAMING_BUCKET"]
         == _environment("airflow-scheduler")["STREAMHOUSE_STREAMING_BUCKET"]
     )
+
+
+def test_the_producer_the_driver_and_the_scheduler_share_the_reference_prefix() -> None:
+    # The producer writes the reference under it, the driver and gold build read it there.
+    knob = "${STREAMHOUSE_STREAMING_REFERENCE_PREFIX:-reference}"
+    command = _services()["producer"]["command"]
+
+    assert command[command.index("--reference") + 1].endswith(f"/{knob}")
+    assert _environment("streaming")["STREAMHOUSE_STREAMING_REFERENCE_PREFIX"] == knob
+    assert _environment("airflow-scheduler")["STREAMHOUSE_STREAMING_REFERENCE_PREFIX"] == knob
 
 
 def test_only_the_init_job_gets_the_passwords_of_the_ui() -> None:

@@ -72,6 +72,12 @@ jobs:
         id: dags
         run: make test-dags
 
+      # El proyecto dbt de Gold sobre tests/fixtures/lakehouse, sin S3: modelos, tests genéricos,
+      # singulares y unitarios (dbt build --target ci, marts en target/gold). Unos 5 s en local.
+      - name: dbt build --target ci
+        id: dbt
+        run: make dbt-test
+
       # Micro-benchmarks sin cobertura. La comparación falla si una media pasa de 3 veces la de
       # tests/perf/baseline.json; sin referencia, o medida en otra arquitectura u otro sistema, solo
       # avisa; otro modelo de CPU se compara igual (CONTRIBUTING.md).

@@ -1,7 +1,8 @@
 # Contexto de construcción cerrado: solo entra lo que usa el Dockerfile (pyproject.toml y uv.lock
 # para las dependencias; README.md y LICENSE porque hatch los lee al construir el paquete, ver
-# `readme` y `license-files` de pyproject.toml; src/ y config/ para la imagen). Así .env, .git,
-# manifests/ y los entornos virtuales no llegan nunca al daemon ni a una capa.
+# `readme` y `license-files` de pyproject.toml; src/, config/ y dbt/ para la imagen, sin lo que dbt
+# genera al ejecutarse en un clon). Así .env, .git, manifests/ y los entornos virtuales no llegan
+# nunca al daemon ni a una capa.
 *
 !pyproject.toml
 !uv.lock
@@ -9,5 +10,9 @@
 !LICENSE
 !src/
 !config/
+!dbt/
 **/__pycache__/
 **/*.py[cod]
+dbt/target/
+dbt/logs/
+dbt/dbt_packages/

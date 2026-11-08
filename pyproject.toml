@@ -42,6 +42,16 @@ lakehouse = [
   "duckdb>=1.5.6,<2",
   "pyarrow>=26,<27",
 ]
+# Gold and data quality: dbt-duckdb builds the star schema over the lakehouse and Great Expectations
+# validates each layer. DuckDB and pyarrow as in the lakehouse extra: one engine for both.
+quality = [
+  "dbt-core==1.12.6",
+  "dbt-duckdb==1.11.1",
+  "great-expectations==1.24.1",
+  "duckdb>=1.5.6,<2",
+  "pandas>=2.2,<3",
+  "pyarrow>=26,<27",
+]
 serving = [
   "boto3>=1.43,<2",
   "psycopg[binary]>=3.3,<4",
@@ -103,7 +113,14 @@ known-first-party = ["streamhouse", "streamhouse_common"]
 python_version = "3.12"
 strict = true
 warn_unreachable = true
-files = ["src", "scripts/_stack.py", "scripts/chaos.py", "scripts/perf.py", "scripts/bench_compare.py"]
+files = [
+  "src",
+  "scripts/_stack.py",
+  "scripts/chaos.py",
+  "scripts/perf.py",
+  "scripts/bench_compare.py",
+  "scripts/lakehouse_fixtures.py",
+]
 plugins = ["pydantic.mypy"]
 
 [tool.pydantic-mypy]

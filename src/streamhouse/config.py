@@ -157,6 +157,20 @@ RESERVED_CHECKPOINT_NAMES = frozenset(
 )
 #: What ``withWatermark`` takes and the settings accept: ``<count> <unit>``, e.g. ``1 hour``.
 _WATERMARK_PATTERN = re.compile(r"^\d+ (second|minute|hour|day)s?$")
+#: One path segment under a prefix of the bucket: a checkpoint name or the reference prefix.
+#: ``.`` and ``..`` match it too; :func:`_not_only_dots` refuses them.
+PATH_SEGMENT_PATTERN = r"^[A-Za-z0-9._-]+$"
+#: Where the producer exports the reference tables unless told otherwise (``<prefix>/<table>``).
+DEFAULT_REFERENCE_PREFIX = "reference"
+#: The bucket of the streaming driver (checkpoints and Delta tables) unless told otherwise.
+DEFAULT_STREAMING_BUCKET = "lakehouse"
+
+
+def _not_only_dots(value: str) -> str:
+    """``.`` and ``..`` match :data:`PATH_SEGMENT_PATTERN` but point at the prefix or above it."""
+    if set(value) == {"."}:
+        raise ValueError("must not be only dots")
+    return value
 
 
 class StreamingSettings(BaseSettings):
@@ -179,7 +193,7 @@ class StreamingSettings(BaseSettings):
     model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_STREAMING_")
 
     master: str = "local[2]"
-    bucket: str = "lakehouse"
+    bucket: str = DEFAULT_STREAMING_BUCKET
     checkpoint_prefix: str = "_checkpoints"
     trigger_seconds: int = Field(default=5, gt=0)
     jars_baked: bool = False
@@ -190,7 +204,7 @@ class StreamingSettings(BaseSettings):
     silver_max_files_per_trigger: int = Field(default=200, gt=0)
     # Last segment of the Silver checkpoint (``<checkpoint_prefix>/<name>``) and of its txnAppId:
     # renaming it resets Silver alone, without touching Bronze's checkpoint.
-    silver_checkpoint_name: str = Field(default="silver", pattern=r"^[A-Za-z0-9._-]+$")
+    silver_checkpoint_name: str = Field(default="silver", pattern=PATH_SEGMENT_PATTERN)
     # How late an event may be: Silver's dedup (``watermark``), the 1-minute buckets
     # (``window_watermark``, which also delays each bucket) and the 15-minute site windows, which
     # read the 1-minute rows in time order (``aggregation_watermark``).
@@ -198,7 +212,7 @@ class StreamingSettings(BaseSettings):
     window_watermark: str = "10 minutes"
     aggregation_watermark: str = "1 minute"
     # Where the producer exports the reference tables in the bucket (``<prefix>/<table>``).
-    reference_prefix: str = Field(default="reference", pattern=r"^[A-Za-z0-9._-]+$")
+    reference_prefix: str = Field(default=DEFAULT_REFERENCE_PREFIX, pattern=PATH_SEGMENT_PATTERN)
     bronze_retention_days: int = Field(default=30, gt=0)
     quarantine_retention_days: int = Field(default=90, gt=0)
     fail_on_data_loss: bool = True
@@ -222,10 +236,7 @@ class StreamingSettings(BaseSettings):
     @field_validator("silver_checkpoint_name", "reference_prefix")
     @classmethod
     def _segment_is_not_a_relative_path(cls, value: str) -> str:
-        """``.`` and ``..`` match the pattern but would point at the prefix or above it."""
-        if set(value) == {"."}:
-            raise ValueError("must not be only dots")
-        return value
+        return _not_only_dots(value)
 
     @field_validator("silver_checkpoint_name")
     @classmethod
@@ -263,6 +274,27 @@ class StreamingSettings(BaseSettings):
     def _empty_driver_host_is_none(cls, value: object) -> object:
         """``STREAMHOUSE_STREAMING_DRIVER_HOST=`` (as ``.env.example`` shows it) means no host."""
         return None if isinstance(value, str) and not value.strip() else value
+
+
+class StreamingLocationSettings(BaseSettings):
+    """Only where the streaming job and the producer put their data (``STREAMHOUSE_STREAMING_*``).
+
+    The bucket of the Delta tables the driver writes (:attr:`StreamingSettings.bucket`) and the
+    prefix of the reference tables the producer exports
+    (:attr:`StreamingSettings.reference_prefix`), with the same variables, defaults and rules, for
+    readers that are not the streaming job (``streamhouse gold build``) and so have none of its
+    required settings, such as the control token.
+    """
+
+    model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_STREAMING_")
+
+    bucket: str = DEFAULT_STREAMING_BUCKET
+    reference_prefix: str = Field(default=DEFAULT_REFERENCE_PREFIX, pattern=PATH_SEGMENT_PATTERN)
+
+    @field_validator("reference_prefix")
+    @classmethod
+    def _segment_is_not_a_relative_path(cls, value: str) -> str:
+        return _not_only_dots(value)
 
 
 class DatabaseSettings(BaseSettings):

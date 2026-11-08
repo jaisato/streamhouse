@@ -20,6 +20,7 @@ from streamhouse.config import (
     load_settings,
 )
 from streamhouse.contracts import export_schemas
+from streamhouse.gold.cli import gold_app
 from streamhouse.lakehouse.cli import lakehouse_app
 from streamhouse.logging import configure_logging
 from streamhouse.producer.cli import produce, topics_app
@@ -43,6 +44,7 @@ app.add_typer(topics_app, name="topics")
 app.command("produce")(produce)
 app.add_typer(streaming_app, name="streaming")
 app.add_typer(lakehouse_app, name="lakehouse")
+app.add_typer(gold_app, name="gold")
 
 
 def _print_version(value: bool) -> None:

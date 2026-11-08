@@ -1,0 +1,35 @@
+version: 2
+
+# Las fuentes son de solo lectura (un solo escritor Delta: el driver de streaming). DuckDB las lee
+# con delta_scan y read_parquet en external_location (dbt-duckdb, sin el plugin delta). {name} es el
+# nombre de cada tabla. Los agregados están donde los escribe el driver: STREAMHOUSE_DBT_AGGREGATES_URI
+# es s3://<bucket de streaming> (STREAMHOUSE_STREAMING_BUCKET) en prod. La referencia, donde la exporta
+# el productor: STREAMHOUSE_DBT_LAKEHOUSE_URI es s3://<lakehouse> (STREAMHOUSE_S3_LAKEHOUSE_BUCKET) en
+# prod y STREAMHOUSE_DBT_REFERENCE_PREFIX su prefijo (STREAMHOUSE_STREAMING_REFERENCE_PREFIX; reference
+# en ci). En ci las dos URI son la ruta absoluta de tests/fixtures/lakehouse.
+sources:
+  - name: lakehouse
+    description: Agregados Delta que escribe el driver de streaming.
+    config:
+      meta:
+        external_location: "delta_scan('{{ env_var('STREAMHOUSE_DBT_AGGREGATES_URI') }}/aggregates/{name}')"
+    tables:
+      - name: charging_sessions
+        description: >
+          Una fila por sesión de carga, fusionada (MERGE) desde su inicio, su fin y su recibo; una
+          columna, una vez conocida, conserva su valor. start_date es NULL hasta conocer el inicio.
+      - name: cp_metrics_1m
+        description: Una fila por conector y minuto cerrado de silver_meter_values.
+
+  - name: reference
+    description: Tablas de referencia que exporta el productor al arrancar (un Parquet por tabla).
+    config:
+      meta:
+        external_location: "read_parquet('{{ env_var('STREAMHOUSE_DBT_LAKEHOUSE_URI') }}/{{ env_var('STREAMHOUSE_DBT_REFERENCE_PREFIX', 'reference') }}/{name}/*.parquet')"
+    tables:
+      - name: charge_points
+        description: Puntos de carga de la red simulada, con su emplazamiento y su modelo.
+      - name: sites
+        description: Emplazamientos de la red y su región.
+      - name: tariffs
+        description: Tarifas por energía y por tiempo, con el IVA aplicable.

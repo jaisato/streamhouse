@@ -1,0 +1,288 @@
+version: 2
+
+# Esquema en estrella de Gold (ADR-0009). Cada mart es un Parquet en <external_root>/<modelo>.parquet
+# (materialized: external, format: parquet en dbt_project.yml), reconstruido entero en cada
+# ejecución. Claves suplentes: md5 de la clave natural (streamhouse.surrogate_key); cada dimensión
+# tiene un miembro desconocido (md5('__unknown__'); -1 en dim_date y dim_time) y los hechos nunca
+# dejan una clave a NULL. Las listas de accepted_values son los valores de
+# streamhouse.contracts.enums (y streamhouse.producer.network.Region); tests/unit/gold/test_marts.py comprueba
+# que coinciden.
+
+# Las claves de primer nivel x-* no son de dbt (1.12 las ignora sin avisar): solo son anclas YAML.
+x-relationship-tests:
+  charge_point: &to_charge_point
+    relationships:
+      arguments:
+        to: ref('dim_charge_point')
+        field: charge_point_key
+  site: &to_site
+    relationships:
+      arguments:
+        to: ref('dim_site')
+        field: site_key
+  driver: &to_driver
+    relationships:
+      arguments:
+        to: ref('dim_driver')
+        field: driver_key
+  tariff: &to_tariff
+    relationships:
+      arguments:
+        to: ref('dim_tariff')
+        field: tariff_key
+  date: &to_date
+    relationships:
+      arguments:
+        to: ref('dim_date')
+        field: date_key
+  time: &to_time
+    relationships:
+      arguments:
+        to: ref('dim_time')
+        field: time_key
+
+models:
+  - name: dim_charge_point
+    description: >
+      Puntos de carga: los de la referencia del productor (in_reference), los que solo aparecen en
+      las sesiones o en las lecturas (in_reference false y atributos NULL, porque la referencia aún
+      no los tiene, salvo la región, que toman de sus sesiones) y el miembro desconocido.
+    columns:
+      - name: charge_point_key
+        description: Clave suplente, md5 de charge_point_id.
+        data_tests: [not_null, unique]
+      - name: charge_point_id
+        description: Identificador del punto de carga; NULL solo en el miembro desconocido.
+        data_tests: [unique]
+      - name: site_id
+        description: Emplazamiento según la referencia; NULL fuera de ella.
+      - name: region
+        description: >
+          Región del emplazamiento según la referencia; en un punto que solo aparece en los datos, la
+          de su última sesión (max_by updated_at), y NULL si solo tiene lecturas.
+      - name: in_reference
+        description: Si el punto de carga está en la referencia del productor.
+        data_tests: [not_null]
+
+  - name: dim_site
+    description: Emplazamientos de la referencia del productor, más el miembro desconocido.
+    columns:
+      - name: site_key
+        description: Clave suplente, md5 de site_id.
+        data_tests: [not_null, unique]
+      - name: site_id
+        description: Identificador del emplazamiento; NULL solo en el miembro desconocido.
+        data_tests: [unique]
+      - name: region
+        description: Región del emplazamiento.
+
+  - name: dim_driver
+    description: >
+      Conductores seudónimos: solo el HMAC driver_pseudo_id y su versión de pimienta, nunca un dato
+      personal. Una fila por seudónimo visto en las sesiones, más el miembro desconocido.
+    columns:
+      - name: driver_key
+        description: Clave suplente, md5 de driver_pseudo_id.
+        data_tests: [not_null, unique]
+      - name: driver_pseudo_id
+        description: Seudónimo del conductor (HMAC con pimienta); NULL solo en el miembro desconocido.
+        data_tests: [unique]
+      - name: pepper_version
+        description: >
+          Versión de la pimienta con que se calculó el seudónimo; NULL si el seudónimo solo aparece
+          en finales huérfanos o en recibos sin inicio, que no la traen.
+      - name: id_tag_type
+        description: Cómo se identificó el conductor en su última sesión que lo indica.
+      - name: first_session_at
+        description: Inicio (UTC) de su primera sesión con inicio conocido.
+      - name: last_session_at
+        description: Inicio (UTC) de su última sesión con inicio conocido.
+      - name: sessions
+        description: Sesiones del conductor en charging_sessions.
+
+  - name: dim_tariff
+    description: Tarifas de la referencia del productor, más el miembro desconocido.
+    columns:
+      - name: tariff_key
+        description: Clave suplente, md5 de tariff_id.
+        data_tests: [not_null, unique]
+      - name: tariff_id
+        description: Identificador de la tarifa; NULL solo en el miembro desconocido.
+        data_tests: [unique]
+      - name: energy_eur_kwh
+        description: Precio de la energía, en euros por kWh.
+      - name: time_eur_min
+        description: Precio del tiempo, en euros por minuto, a partir de time_fee_after_min.
+      - name: time_fee_after_min
+        description: Minutos de la sesión a partir de los que se cobra el tiempo.
+      - name: vat_rate
+        description: Tipo de IVA (0,21 es el 21 %).
+
+  - name: dim_date
+    description: >
+      Calendario UTC, un día por fila, del primer al último día en que empieza o acaba una sesión o
+      hay una lectura, más el miembro desconocido (-1).
+    columns:
+      - name: date_key
+        description: Fecha yyyymmdd (INTEGER), como streamhouse.date_key; -1 es el desconocido.
+        data_tests: [not_null, unique]
+      - name: date
+        description: La fecha; NULL en el miembro desconocido.
+        data_tests: [unique]
+      - name: iso_week
+        description: Semana ISO 8601.
+      - name: iso_day_of_week
+        description: Día de la semana ISO 8601, de 1 (lunes) a 7 (domingo).
+      - name: is_weekend
+        description: Sábado o domingo.
+
+  - name: dim_time
+    description: Los 1 440 minutos del día en UTC, más el miembro desconocido (-1).
+    columns:
+      - name: time_key
+        description: Hora hhmm (INTEGER), como streamhouse.time_key; -1 es el desconocido.
+        data_tests: [not_null, unique]
+      - name: minute_of_day
+        description: Minutos desde la medianoche, de 0 a 1 439.
+        data_tests: [unique]
+      - name: day_part
+        description: Franja del día; madrugada 0-5 h, mañana 6-13 h, tarde 14-20 h, noche 21-23 h.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [madrugada, mañana, tarde, noche]
+
+  - name: fact_charging_session
+    description: >
+      Una fila por sesión de carga de charging_sessions, incluidas las incompletas (final huérfano,
+      recibo anterior al inicio, sesión aún abierta). Las claves de dimensión que faltan o no se
+      encuentran apuntan al miembro desconocido; un instante que falta da la fecha y la hora -1.
+    columns:
+      - name: session_key
+        description: Clave suplente, md5 de session_id.
+        data_tests: [not_null, unique]
+      - name: session_id
+        description: Identificador de la sesión (UUIDv7); clave natural.
+        data_tests: [not_null, unique]
+      - name: charge_point_key
+        description: Punto de carga de la sesión.
+        data_tests: [not_null, *to_charge_point]
+      - name: site_key
+        description: >
+          Emplazamiento de la sesión, del site_id que trae la propia sesión; el desconocido si falta
+          o la referencia no lo tiene.
+        data_tests: [not_null, *to_site]
+      - name: region
+        description: >
+          Región de la propia sesión (dimensión degenerada), no la del emplazamiento de la referencia:
+          un punto de carga sin referencia la conserva aunque su site_key sea el desconocido.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [MAD, BCN, VLC, SVQ, BIO, ZAZ]
+      - name: driver_key
+        description: Conductor seudónimo; el desconocido si la sesión no lo trae.
+        data_tests: [not_null, *to_driver]
+      - name: tariff_key
+        description: Tarifa; la desconocida si la sesión no la trae o no está en la referencia.
+        data_tests: [not_null, *to_tariff]
+      - name: start_date_key
+        description: Fecha UTC del inicio; -1 si el inicio no ha llegado.
+        data_tests: [not_null, *to_date]
+      - name: start_time_key
+        description: Hora UTC del inicio; -1 si el inicio no ha llegado.
+        data_tests: [not_null, *to_time]
+      - name: end_date_key
+        description: Fecha UTC del fin (el día siguiente si la sesión cruza la medianoche); -1 sin fin.
+        data_tests: [not_null, *to_date]
+      - name: duration_min
+        description: Minutos del inicio al fin; NULL si falta uno de los dos.
+      - name: energy_kwh
+        description: Energía que factura el recibo, en kWh.
+        data_tests: [non_negative]
+      - name: meter_energy_kwh
+        description: (meter_stop_wh - meter_start_wh) / 1000; NULL si falta una de las lecturas.
+        data_tests: [non_negative]
+      - name: price_energy
+        description: Importe de la energía, en euros.
+        data_tests: [non_negative]
+      - name: price_time
+        description: Importe del tiempo, en euros.
+        data_tests: [non_negative]
+      - name: price_total
+        description: Importe total con IVA, en euros.
+        data_tests: [non_negative]
+      - name: vat_rate
+        description: Tipo de IVA aplicado (0,21 es el 21 %).
+        data_tests: [non_negative]
+      - name: stop_reason
+        description: Motivo OCPP 1.6 del fin de la sesión (StopReason).
+        data_tests:
+          - accepted_values:
+              arguments:
+                values:
+                  - EmergencyStop
+                  - EVDisconnected
+                  - HardReset
+                  - Local
+                  - Other
+                  - PowerLoss
+                  - Reboot
+                  - Remote
+                  - SoftReset
+                  - UnlockCommand
+                  - DeAuthorized
+      - name: payment_method
+        description: Cómo se pagó la sesión (PaymentMethod).
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [CARD, APP_WALLET, RFID_CONTRACT]
+      - name: payment_status
+        description: Estado del pago que informa el recibo (PaymentStatus).
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [CAPTURED, FAILED, REFUNDED]
+      - name: is_complete
+        description: La sesión tiene inicio, fin y recibo.
+        data_tests: [not_null]
+
+  - name: fact_meter_reading_1min
+    description: >
+      Una fila por conector y minuto cerrado de cp_metrics_1m. El emplazamiento es el del punto de
+      carga en la referencia; un punto que no está en ella apunta al emplazamiento desconocido.
+    columns:
+      - name: meter_reading_key
+        description: Clave suplente de (charge_point_id, connector_id, date_key, time_key).
+        data_tests: [not_null, unique]
+      - name: charge_point_key
+        description: Punto de carga de la lectura.
+        data_tests: [not_null, *to_charge_point]
+      - name: site_key
+        description: >
+          Emplazamiento del punto de carga en la referencia (dim_charge_point.site_id), no de la
+          lectura; el desconocido si el punto no está en la referencia.
+        data_tests: [not_null, *to_site]
+      - name: date_key
+        description: Fecha UTC del inicio del minuto.
+        data_tests: [not_null, *to_date]
+      - name: time_key
+        description: Hora UTC del inicio del minuto.
+        data_tests: [not_null, *to_time]
+      - name: samples
+        description: Lecturas del contador en el minuto.
+        data_tests: [non_negative]
+      - name: meter_start_wh
+        description: Primera lectura del contador en el minuto, en Wh.
+        data_tests: [non_negative]
+      - name: meter_end_wh
+        description: Última lectura del contador en el minuto, en Wh.
+        data_tests: [non_negative]
+      - name: max_power_w
+        description: Potencia máxima leída en el minuto, en W.
+        data_tests: [non_negative]
+      - name: energy_wh
+        description: Aumento del contador desde el final del minuto anterior, en Wh.
+        data_tests: [non_negative]

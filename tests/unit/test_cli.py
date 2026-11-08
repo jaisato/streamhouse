@@ -108,7 +108,7 @@ def test_importing_the_cli_loads_none_of_the_optional_extras() -> None:
     # `streamhouse --help` and `config show` must work with only the core dependencies installed.
     code = (
         "import sys, streamhouse.cli\n"
-        "loaded = {'confluent_kafka', 'pyarrow', 'yaml', 'pyspark', 'delta', 'duckdb'}"
+        "loaded = {'confluent_kafka', 'pyarrow', 'yaml', 'pyspark', 'delta', 'duckdb', 'dbt'}"
         " & set(sys.modules)\n"
         "assert not loaded, loaded\n"
     )
@@ -946,6 +946,24 @@ def test_streaming_run_restores_the_handlers_when_the_driver_fails(
     runner.invoke(app, ["streaming", "run"])
 
     assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == before
+
+
+def test_the_gold_build_help_imports_neither_dbt_nor_duckdb() -> None:
+    # The producer image runs `streamhouse --help`; dbt is imported by the build, not the CLI.
+    code = (
+        "import re, sys\n"
+        "from typer.testing import CliRunner\n"
+        "from streamhouse.cli import app\n"
+        "result = CliRunner().invoke(app, ['gold', 'build', '--help'])\n"
+        "assert result.exit_code == 0, result.output\n"
+        # Typer forces colour on GitHub Actions and rich splits '--target' with ANSI codes.
+        f"plain = re.sub({_ANSI.pattern!r}, '', result.output)\n"
+        "assert '--target' in plain, plain\n"
+        "loaded = {'dbt', 'duckdb'} & set(sys.modules)\n"
+        "assert not loaded, loaded\n"
+    )
+
+    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
 
 
 def test_the_lakehouse_specs_and_show_help_import_neither_pyspark_delta_nor_duckdb() -> None:

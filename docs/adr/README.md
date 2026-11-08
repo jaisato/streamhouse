@@ -13,6 +13,7 @@ decisión cambia, se escribe uno nuevo que lo sustituye y el antiguo pasa a «su
 | [0006](0006-silver-valida-con-el-decodificador-del-contrato.md) | Silver valida con el decodificador del contrato | Aceptado |
 | [0007](0007-ventanas-sesiones-y-backfill.md) | Ventanas, sesiones y backfill dentro del driver único | Aceptado |
 | [0008](0008-airflow-por-componentes-y-proxy-del-socket.md) | Airflow por componentes, tareas del plano de control y proxy del socket de Docker | Aceptado |
+| [0009](0009-dbt-duckdb-y-marts-parquet.md) | dbt con DuckDB y marts Parquet reconstruidos enteros | Aceptado |
 
 Las decisiones de método de las pruebas de caos y de rendimiento (proyecto de compose aislado, carga sostenida,
 reconciliación estricta y referencia de los micro-benchmarks medida en el runner) no tienen un ADR propio: están en

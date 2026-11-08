@@ -6,8 +6,7 @@ The DAGs and their integrity tests read these; nothing here imports Airflow. Eve
 
 - a cron string, e.g. ``"*/15 * * * *"``;
 - ``None``: the DAG only runs when triggered by hand;
-- ``"asset:<name>"``: the DAG runs when that asset is updated (used from PR 11, e.g.
-  ``silver_to_gold_dbt``).
+- ``"asset:<name>"``: the DAG runs when that asset is updated (``silver_to_gold_dbt``).
 
 ``FORWARDED_ENV`` is a literal on purpose: the Airflow image has no pydantic, so it cannot be
 derived from :class:`streamhouse.config.S3Settings` and ``StreamingSettings.bucket`` at run time.
@@ -30,6 +29,8 @@ DAG_SCHEDULES: Mapping[str, str | None] = MappingProxyType(
         "lakehouse_vacuum_weekly": "30 3 * * 0",
         "orchestration_smoke": None,
         "lakehouse_reconcile": None,
+        # Gold is rebuilt after every backfill run, which updates the silver asset each hour.
+        "silver_to_gold_dbt": "asset:silver",
     }
 )
 
@@ -70,9 +71,12 @@ OPERATION_HTTP_TIMEOUTS: Mapping[str, float] = MappingProxyType(
 )
 
 #: Variables copied from the scheduler's environment into each task container: the object store
-#: settings (``STREAMHOUSE_S3_*``, one per field of ``S3Settings``), the log level and the bucket of
+#: settings (``STREAMHOUSE_S3_*``, one per field of ``S3Settings``), the log level, the bucket of
 #: the streaming tables (``StreamingSettings.bucket``), from which ``lakehouse reconcile`` builds
-#: its table URIs.
+#: its table URIs and ``gold build`` reads the aggregates, and the prefix of the reference tables
+#: (``StreamingLocationSettings.reference_prefix``), from which ``gold build`` reads charge points,
+#: sites and tariffs. ``gold build`` derives the rest
+#: of dbt's environment (``STREAMHOUSE_DBT_*``, ``DBT_ENV_SECRET_*``) from these in its own process.
 FORWARDED_ENV: tuple[str, ...] = (
     "STREAMHOUSE_S3_ENDPOINT",
     "STREAMHOUSE_S3_ACCESS_KEY",
@@ -83,4 +87,5 @@ FORWARDED_ENV: tuple[str, ...] = (
     "STREAMHOUSE_S3_QUALITY_BUCKET",
     "STREAMHOUSE_LOG_LEVEL",
     "STREAMHOUSE_STREAMING_BUCKET",
+    "STREAMHOUSE_STREAMING_REFERENCE_PREFIX",
 )

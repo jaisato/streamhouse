@@ -14,7 +14,7 @@ DOCKERFILE = (ROOT / "Dockerfile").read_text()
 INSTRUCTIONS = [
     line.strip() for line in DOCKERFILE.splitlines() if line.strip() and not line.startswith("#")
 ]
-ALLOWED_IN_CONTEXT = {"pyproject.toml", "uv.lock", "README.md", "LICENSE", "src", "config"}
+ALLOWED_IN_CONTEXT = {"pyproject.toml", "uv.lock", "README.md", "LICENSE", "src", "config", "dbt"}
 
 
 def _dockerignore() -> list[str]:
@@ -38,10 +38,14 @@ def test_the_build_context_is_closed_by_default_and_opens_only_what_the_image_ne
 
     assert patterns[0] == "*"
     assert {pattern.removeprefix("!").rstrip("/") for pattern in opened} == ALLOWED_IN_CONTEXT
-    # The only thing closed again are the bytecode caches a local run leaves inside src/.
+    # Closed again: the bytecode caches a local run leaves inside src/ and what dbt writes next
+    # to its project (compiled SQL, logs, packages).
     assert [pattern for pattern in patterns[1:] if pattern not in opened] == [
         "**/__pycache__/",
         "**/*.py[cod]",
+        "dbt/target/",
+        "dbt/logs/",
+        "dbt/dbt_packages/",
     ]
 
 
@@ -94,12 +98,55 @@ def test_hadolint_has_no_silenced_rules_without_a_reason() -> None:
 
 
 def test_both_syncs_install_the_extras_the_image_runs() -> None:
-    """producer (simulator), serving (smoke) and lakehouse (DuckDB: the Airflow reconcile task)."""
+    """producer (simulator), serving (smoke), lakehouse (DuckDB: the Airflow reconcile task) and
+    quality (dbt and Great Expectations: the Gold build and the validations)."""
     syncs = [line for line in INSTRUCTIONS if "uv sync" in line]
 
     assert [set(re.findall(r"--extra (\S+)", line)) for line in syncs] == [
-        {"producer", "serving", "lakehouse"}
+        {"producer", "serving", "lakehouse", "quality"}
     ] * 2
+
+
+def test_the_quality_extra_pins_dbt_and_great_expectations_on_the_lakehouse_duckdb() -> None:
+    extras = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"][
+        "optional-dependencies"
+    ]
+    quality = set(extras["quality"])
+
+    assert {"dbt-core==1.12.6", "dbt-duckdb==1.11.1", "great-expectations==1.24.1"} <= quality
+    # The same DuckDB and pyarrow as the lakehouse extra: dbt and `duck.connect` share one engine.
+    assert {r for r in quality if r.startswith(("duckdb", "pyarrow"))} == set(extras["lakehouse"])
+
+
+def _runtime_stage() -> str:
+    return DOCKERFILE.split("\nFROM ")[-1]
+
+
+def test_the_duckdb_extensions_are_baked_into_the_image_at_build_time() -> None:
+    """delta and httpfs are installed in the builder: a read-only container without network
+    (and user 10001 has no home for DuckDB's default ~/.duckdb) only loads them."""
+    builder = DOCKERFILE.split("\nFROM ")[1]
+    bake = [line for line in builder.split("\nRUN ") if "INSTALL delta" in line]
+
+    assert len(bake) == 1
+    assert "/app/.venv/bin/python" in bake[0]
+    assert "SET extension_directory='/app/duckdb-extensions'" in bake[0]
+    assert "INSTALL httpfs" in bake[0]
+    assert "COPY --from=builder /app/duckdb-extensions /app/duckdb-extensions" in INSTRUCTIONS
+
+
+def test_the_runtime_points_duckdb_dbt_and_gx_at_writable_or_baked_places() -> None:
+    runtime = _runtime_stage()
+    env = dict(
+        re.findall(r"(STREAMHOUSE_DUCKDB_EXTENSION_DIRECTORY|DBT_\w+|GX_\w+)=(\S+)", runtime)
+    )
+
+    assert env == {
+        "STREAMHOUSE_DUCKDB_EXTENSION_DIRECTORY": "/app/duckdb-extensions",
+        "DBT_TARGET_PATH": "/tmp/dbt/target",  # noqa: S108 - the tmpfs of the read-only container
+        "DBT_LOG_PATH": "/tmp/dbt/logs",  # noqa: S108
+        "GX_ANALYTICS_ENABLED": "false",
+    }
 
 
 def test_the_lakehouse_extra_brings_duckdb_without_spark() -> None:
@@ -110,3 +157,15 @@ def test_the_lakehouse_extra_brings_duckdb_without_spark() -> None:
     assert names == {"duckdb", "pyarrow"}
     duckdb = {r for r in extras["lakehouse"] if r.startswith("duckdb")}
     assert duckdb == {r for r in extras["streaming"] if r.startswith("duckdb")}
+
+
+def test_the_dbt_project_ships_in_the_runtime_image() -> None:
+    """``streamhouse gold build --target prod`` runs the project at /app/dbt (the WORKDIR's dbt/):
+    copied into the runtime stage, root-owned and world-readable, never writable by 10001."""
+    runtime = _runtime_stage()
+
+    assert "COPY dbt ./dbt" in [line.strip() for line in runtime.splitlines()]
+    assert "WORKDIR /app" in runtime
+    assert "--chown" not in runtime
+    assert (ROOT / "dbt" / "dbt_project.yml").is_file()
+    assert (ROOT / "dbt" / "profiles.yml").is_file()

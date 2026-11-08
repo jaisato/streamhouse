@@ -163,8 +163,9 @@ consumidor que necesite exactamente una vez deduplica por `x-dlq-source` (`topic
   pero no en `ev.dlq`. Lo que queda por encima de W espera a una ejecución posterior: una fila tardía tarda más o menos
   una marca de agua (1 hora) en poder entrar.
 - **Los agregados en streaming no recalculan.** Lo que llega más tarde que la marca de agua de su ventana (10 minutos
-  en `cp_metrics_1m`, 1 minuto en `site_power_15m`) no entra, tampoco si el backfill lo mete después en Silver. Gold
-  (dbt, PR 11) recalcula desde Silver, que sí lo tiene. `charging_sessions` no tiene marca de agua y funde lo tardío,
+  en `cp_metrics_1m`, 1 minuto en `site_power_15m`) no entra, tampoco si el backfill lo mete después en Silver, y
+  Gold tampoco lo recupera: `fact_meter_reading_1min` lee `cp_metrics_1m` ([límites](data-model.md#límites)). Silver
+  sí lo tiene. `charging_sessions` no tiene marca de agua y funde lo tardío,
   también lo que trae el backfill (solo rellena).
 - **Lo que la retención de Kafka borra antes de leerlo** no llega a Bronze y no se recupera
   ([`failOnDataLoss`](#failondataloss-y-una-parada-más-larga-que-la-retención)).
@@ -184,8 +185,8 @@ anterior del minuto siguiente) salvo en dos casos:
   unos 50 Wh de menos, todas por este caso.
 - **Un minuto sin ninguna lectura dentro de una sesión** pierde el incremento a través de él.
 
-Silver tiene todas las lecturas, y Gold (PR 11) recalcula la energía exacta desde Silver
-([detalle](#una-lectura-tardía-y-la-energía-cuenta-el-final-de-su-minuto)).
+Silver tiene todas las lecturas, y la energía de cada sesión en Gold (`meter_energy_kwh` de `fact_charging_session`)
+sale de los contadores de inicio y fin de la sesión, no de los cubos ([detalle](#una-lectura-tardía-y-la-energía-cuenta-el-final-de-su-minuto)).
 
 ### `failOnDataLoss` y una parada más larga que la retención
 
@@ -658,7 +659,8 @@ con 60 s de diferencia, así que sus umbrales también: es inherente a la doble 
 - **Fuera de esa banda no se pierde nada.** Antes, las dos copias entran; después (la marca de agua ya pasó el final del
   minuto siguiente), las dos se descartan y el cubo siguiente resta la última lectura vista.
 
-Gold (PR 11) recalcula la energía exacta desde Silver, que sí tiene la lectura.
+Silver sí tiene la lectura; Gold no recalcula los minutos desde ella (`fact_meter_reading_1min` lee `cp_metrics_1m`),
+pero la energía de cada sesión sale de sus contadores de inicio y fin ([límites](data-model.md#límites)).
 
 **Medido en compose.** De las 489 series de al menos 5 cubos seguidos por conector, en 483 la suma de `energy_wh` era
 exactamente la última lectura menos la primera, y coincidía con Silver. En las 6 restantes faltaban unos 50 Wh, siempre
@@ -715,8 +717,8 @@ son las tres ventanas abiertas de cada punto de carga, con el conjunto de sus co
 | `STREAMHOUSE_STREAMING_AGGREGATION_WATERMARK` | `1 minute` | `site_power_15m` | Dispersión de los cubos entre micro-lotes; cada ventana sale 1–2 minutos después de su último cubo |
 
 Las tres tienen la forma `<n> <second|minute|hour|day>[s]` y se validan al arrancar. **Lo que llega más tarde que la
-marca de agua de una ventana no entra en los agregados en streaming**, tampoco si lo trae el backfill a Silver: Gold
-(dbt, PR 11) recalcula desde Silver en batch. Silver sí lo tiene.
+marca de agua de una ventana no entra en los agregados en streaming**, tampoco si lo trae el backfill a Silver, y Gold
+lee los agregados, así que tampoco lo recupera ([límites](data-model.md#límites)). Silver sí lo tiene.
 
 ### `charging_sessions`: una fila por sesión, por `MERGE`
 

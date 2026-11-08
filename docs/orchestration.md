@@ -1,7 +1,8 @@
 # Orquestación: Airflow y el plano de control
 
 Airflow programa el mantenimiento del lakehouse y el backfill, que corren dentro del driver de streaming, y lanza
-tareas de un solo uso con la imagen de la aplicación. Por qué está montado así, con sus alternativas y el riesgo que
+tareas de un solo uso con la imagen de la aplicación: la reconciliación y la reconstrucción de Gold con dbt tras cada
+backfill. Por qué está montado así, con sus alternativas y el riesgo que
 queda: [ADR-0008](adr/0008-airflow-por-componentes-y-proxy-del-socket.md). Qué hace cada operación del driver:
 [Plano de control](streaming.md#plano-de-control).
 
@@ -52,7 +53,7 @@ con valores fijos o los de `.env`:
 | `STREAMHOUSE_APP_IMAGE` | `${STREAMHOUSE_IMAGE:-streamhouse-app}:${IMAGE_TAG:-local}` | La imagen de las tareas Docker; nunca se descarga: si falta, la tarea falla y pide `make docker-build`. |
 | `STREAMHOUSE_DOCKER_URL` | `tcp://docker-socket-proxy:2375` | El proxy del socket. |
 | `STREAMHOUSE_DOCKER_NETWORK` | `streamhouse` | La red de los contenedores de tarea (la red por defecto de compose tiene ese nombre fijo). Un proyecto que renombre esa red (como hacen `make chaos` y `make perf`) y active `orchestration` tiene que cambiar también este valor, o las tareas Docker arrancarán en una red equivocada. |
-| `STREAMHOUSE_S3_*`, `STREAMHOUSE_STREAMING_BUCKET`, `STREAMHOUSE_LOG_LEVEL` | los de `.env` o los valores por defecto de `S3Settings` | Se copian en privado a cada contenedor de tarea (`schedules.FORWARDED_ENV`); el token del plano de control no se copia nunca. |
+| `STREAMHOUSE_S3_*`, `STREAMHOUSE_STREAMING_BUCKET`, `STREAMHOUSE_STREAMING_REFERENCE_PREFIX`, `STREAMHOUSE_LOG_LEVEL` | los de `.env` o los valores por defecto de `S3Settings`, `StreamingSettings` y `StreamingLocationSettings` | Se copian en privado a cada contenedor de tarea (`schedules.FORWARDED_ENV`); el token del plano de control no se copia nunca. El prefijo de la referencia es el mismo mando que leen el productor (dónde la escribe) y el driver; `gold build` lee la referencia ahí; el bucket de streaming es también donde lee los agregados. |
 
 El token y la URL del plano de control viven en el entorno del scheduler, no en Variables ni Connections de Airflow:
 `demo` no los ve, y el dag-processor tampoco los necesita, porque el cliente se construye dentro de la tarea.
@@ -70,6 +71,7 @@ Todos en UTC, con `catchup=False`, `max_active_runs=1`, `start_date` 2026-11-01 
 | `lakehouse_vacuum_weekly` | `30 3 * * 0` | `wait_for_driver` → `vacuum_tables` | `control_plane` | 60 min | 4, a 10 min | `POST /maintenance/vacuum?retain_hours=168` |
 | `orchestration_smoke` | manual | `app_image_version` | `docker_tasks` | 5 min | 0 | contenedor de la imagen de la aplicación con `--version`; el XCom es `streamhouse <versión>` |
 | `lakehouse_reconcile` | manual | `reconcile_run` | `docker_tasks` | 15 min | 0 | contenedor con `lakehouse reconcile --run-id … --producer-id … [--manifest …] --json` (DuckDB, del extra `lakehouse` de la imagen); el XCom es el informe JSON |
+| `silver_to_gold_dbt` | asset `silver` (tras cada `streaming_backfill`) | `dbt_build` | `docker_tasks` | 45 min | 2, a 10 min | contenedor con `gold build --target prod`: `dbt build` de los ocho marts de Gold y sus 87 tests; actualiza el asset `gold` |
 
 - **`wait_for_driver`**, el sensor antes de cada operación: `GET /health` cada 60 s, en modo `reschedule` (libera el
   hueco entre comprobaciones), hasta 15 minutos. Un 503 o un driver que no contesta es «todavía no»; un 401 (token
@@ -79,6 +81,22 @@ Todos en UTC, con `catchup=False`, `max_active_runs=1`, `start_date` 2026-11-01 
 - **El backfill pide 2 horas** aunque corra cada hora: la marca de agua de Silver es 1 hora y el backfill es
   idempotente, así que el solape no duplica nada.
 - **Primero la retención y después el OPTIMIZE**, para no compactar particiones que se van a borrar.
+- **Gold tras cada backfill.** `streaming_backfill` actualiza el asset `silver` en cada ejecución, aunque no inserte
+  nada, y eso dispara `silver_to_gold_dbt` (medido: 1 s después). La reconstrucción entera tarda segundos (6–8 s la
+  tarea, 227 MiB de pico), así que Gold se rehace cada hora sin más lógica ([data-model.md](data-model.md#medido),
+  [ADR-0009](adr/0009-dbt-duckdb-y-marts-parquet.md)). Un DAG con horario por asset no corre al despausarlo: espera al
+  siguiente evento de `silver`, o lánzalo a mano.
+
+### `silver_to_gold_dbt` y el entorno de Gold
+
+La tarea ejecuta `streamhouse gold build --target prod` en la imagen de la aplicación, que lleva el proyecto dbt
+(`/app/dbt`) y las extensiones `httpfs` y `delta` de DuckDB horneadas (`/app/duckdb-extensions`): no necesita salida a
+Internet. Del scheduler solo recibe `schedules.FORWARDED_ENV`; la CLI deriva de ahí, en su proceso, todo lo que leen
+los perfiles y las fuentes de dbt (`STREAMHOUSE_DBT_*` y las credenciales en `DBT_ENV_SECRET_STREAMHOUSE_S3_*`, que dbt
+borra de sus registros). dbt escribe su `target/` y sus logs en `/tmp/dbt` del contenedor, que se borra al terminar:
+el resumen (`Done. PASS=… ERROR=…`) y el nombre de cada test fallido quedan en el log de la tarea. Si un test falla,
+la tarea falla y los marts que dependen de él conservan su versión anterior; los reintentos (2, a 10 minutos) cubren
+un fallo pasajero del almacén. Qué protege cada test: [data-model.md](data-model.md#tests).
 
 ### `lakehouse_reconcile` y sus parámetros
 
@@ -100,10 +118,8 @@ Sale con 1, y la tarea falla, si falta o sobra algún evento o si un malformado 
 parado. El `run_id` es el que imprime el productor al arrancar (o el que se le pasa con `--run-id`) y el nombre del
 directorio del manifiesto en `s3://lakehouse/manifests/`.
 
-- **Cada ejecución descarga las extensiones `delta` y `httpfs` de DuckDB** desde `extensions.duckdb.org`: el
-  contenedor es nuevo cada vez y la imagen aún no las trae (la PR 11 las hornea). Necesita salida a Internet; sin ella
-  (o con un proxy que la filtre), la tarea falla con un error de DuckDB al cargar la extensión que no parece tener
-  que ver con la red.
+- **Las extensiones `delta` y `httpfs` de DuckDB vienen horneadas en la imagen** (`/app/duckdb-extensions`,
+  `STREAMHOUSE_DUCKDB_EXTENSION_DIRECTORY`): la tarea no necesita salida a Internet.
 
 ## Pools, reintentos y el 409
 
@@ -183,6 +199,7 @@ healthchecks; «control» es la retención y el OPTIMIZE de `lakehouse_maintenan
 | `airflow-dag-processor` | 768 MiB | 211–317 MiB | 211–238 MiB | 211–222 MiB | 384 MiB |
 | `docker-socket-proxy` | 64 MiB | 24–29 MiB | 24 MiB | 24–29 MiB | 30 MiB |
 | contenedor de tarea (`lakehouse_reconcile`) | 1 536 MiB | — | — | 162–166 MiB | 261 MiB (con caché) |
+| contenedor de tarea (`silver_to_gold_dbt`, PR 11) | 1 536 MiB | — | — | 207–214 MiB | 227 MiB (con caché) |
 
 - **Los picos del scheduler y del dag-processor eran sus healthchecks** (`airflow jobs check` arranca un proceso de
   Python cada 30 s, unos 100 MiB durante un par de segundos), y en el scheduler también los `airflow …` lanzados con
@@ -192,6 +209,9 @@ healthchecks; «control» es la retención y el OPTIMIZE de `lakehouse_maintenan
   enciende `AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK`), casi gratis. Medido después del cambio, con `core` y
   `orchestration` y los DAG en pausa: 233–290 MiB durante un minuto, 298 MiB de pico del cgroup. El dag-processor
   sigue con `airflow jobs check`, porque no tiene servidor de salud.
+- **Con Gold (PR 11)**, comprobado otra vez en un proyecto aparte durante media hora con una docena de ejecuciones de `dbt_build`: el
+  api-server 216–271 MiB, el scheduler hasta 422 MiB, el dag-processor 186–296 MiB y el proxy 23–30 MiB, dentro de lo
+  medido arriba. La reconstrucción no mueve la memoria de Airflow: el trabajo va en el contenedor de tarea.
 - **`airflow-init`** termina en unos 10 s (migración de una base vacía incluida); su límite de 512 MiB no se midió
   con `docker stats` por lo poco que vive.
 - **El driver de streaming no cambia con Airflow**: 1,76–2,46 GiB durante toda la prueba, con el pico (2,46 GiB) antes
@@ -221,7 +241,9 @@ En el stack local del 08-11-2026, como un proyecto de compose aparte y con la im
 | `lakehouse_vacuum_weekly` | Verde; `POST /maintenance/vacuum` 200 en 146 s. |
 | Proxy desde el scheduler | La matriz de [Seguridad](#seguridad-del-socket-y-del-proxy); desde el api-server y el dag-processor, `docker-socket-proxy` no resuelve. |
 | Pools | Al despausar a la vez, el backfill (5,3 s) terminó antes de que empezara la retención: `control_plane` no solapa operaciones. |
-| La UI desde el host | Con `core`, `orchestration` y `compose.override.yaml`: `GET http://127.0.0.1:8088/auth/login` 200, `POST /auth/token` de `admin` 201, `GET /api/v2/dags` 200 (seis DAG) con el token en la cabecera y también en la cookie `_token` que usa la UI, `GET /` y `GET /dags` 200; sin token 401 y con una contraseña errónea 401. |
+| `silver_to_gold_dbt` (PR 11) | Al terminar `streaming_backfill`, el asset `silver` lanzó `silver_to_gold_dbt` 1 s después; `dbt_build` verde (`Done. PASS=100 WARN=0 ERROR=0`), ocho Parquet en `s3://lakehouse/gold/`, ninguna credencial en el log de la tarea. Recuentos, idempotencia y lector concurrente: [data-model.md](data-model.md#medido). |
+| Matar una tarea Docker (PR 11) | `dbt_build` marcada como fallida a media reconstrucción (con una imagen de prueba que alarga el build): el operador para el contenedor (`docker stop` 0,7 s, dbt sale con `KeyboardInterrupt`) y lo borra; `docker ps -a --filter label=org.streamhouse.task` vacío 4 s después. Con la imagen anterior a la PR, el contenedor ignoraba el SIGTERM, Docker lo mataba a los 10 s y se quedaba `Exited (137)` sin borrar. |
+| La UI desde el host | Con `core`, `orchestration` y `compose.override.yaml`: `GET http://127.0.0.1:8088/auth/login` 200, `POST /auth/token` de `admin` 201, `GET /api/v2/dags` 200 (entonces seis DAG, los de la PR 10) con el token en la cabecera y también en la cookie `_token` que usa la UI, `GET /` y `GET /dags` 200; sin token 401 y con una contraseña errónea 401. |
 
 ## Runbook
 
@@ -247,8 +269,11 @@ ejecutando aunque Airflow la mate (las operaciones son síncronas y no se cancel
 UI → la tarea → *Mark as failed*, o `airflow tasks clear` para repetirla. El `execution_timeout` la corta sola (30 o
 60 minutos).
 
-Si el proceso que ejecuta una tarea Docker muere de golpe (un `SIGKILL`, un scheduler que se reinicia), su contenedor
-puede quedarse: Docker no lo borra solo, porque `auto_remove` lo aplica el operador al terminar. Búscalos y bórralos:
+Marcar como fallida una tarea Docker (o que la corte su `execution_timeout`) para y borra su contenedor: el operador
+llama a `docker stop` y `gold build` sale al recibir el SIGTERM. Un comando que ignore el SIGTERM tarda los 10 s de
+gracia de Docker, más que los 5 s que Airflow da a la tarea para terminar, y su contenedor se queda parado. Si el
+proceso que ejecuta una tarea Docker muere de golpe (un `SIGKILL`, un scheduler que se reinicia), su contenedor
+también puede quedarse: Docker no lo borra solo, porque `auto_remove` lo aplica el operador al terminar. Búscalos y bórralos:
 
 ```bash
 docker ps -a --filter label=org.streamhouse.task

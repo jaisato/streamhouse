@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -30,6 +31,11 @@ MAX_PROBES = 1_000
 #: table normally has fewer than 10 commits, but a long log must not turn into one huge read.
 MAX_LISTED_COMMITS = 50
 _log = get_logger(__name__)
+
+#: Where :func:`connect` installs and loads the extensions from, when no directory is passed. The
+#: application image sets it to the directory its build baked ``delta`` and ``httpfs`` into: the
+#: container's file system is read-only and its user has no home for DuckDB's ``~/.duckdb``.
+EXTENSION_DIRECTORY_ENV = "STREAMHOUSE_DUCKDB_EXTENSION_DIRECTORY"
 
 SECRET_NAME = "streamhouse_s3"  # noqa: S105 - the name of the DuckDB secret, not a credential
 
@@ -64,17 +70,25 @@ def _create_secret(con: duckdb.DuckDBPyConnection, s3: S3Settings) -> None:
     )
 
 
-def connect(s3: S3Settings | None = None) -> duckdb.DuckDBPyConnection:
+def connect(
+    s3: S3Settings | None = None, *, extension_directory: str | None = None
+) -> duckdb.DuckDBPyConnection:
     """An in-memory connection with ``delta`` loaded, and ``httpfs`` plus an S3 secret if ``s3``.
 
-    The first ``INSTALL`` of an extension downloads it (later ones use DuckDB's cache). Errors
-    name the endpoint and the type of the DuckDB error. The text of an ``INSTALL`` or ``LOAD``
-    error is logged at DEBUG; that of the secret's creation never is, as it could echo the
-    credentials.
+    The first ``INSTALL`` of an extension downloads it (later ones use DuckDB's cache). With an
+    ``extension_directory`` (or, without one, a non-empty :data:`EXTENSION_DIRECTORY_ENV`) the
+    connection first sets DuckDB's ``extension_directory`` to it, so ``INSTALL`` finds there what
+    was installed before (no download) and ``LOAD`` reads from there; otherwise DuckDB keeps its
+    default, ``~/.duckdb/extensions``. Errors name the endpoint and the type of the DuckDB error.
+    The text of an ``INSTALL`` or ``LOAD`` error is logged at DEBUG; that of the secret's
+    creation never is, as it could echo the credentials.
     """
     where = urlsplit(s3.endpoint).netloc if s3 is not None else "local"
+    directory = extension_directory or os.environ.get(EXTENSION_DIRECTORY_ENV) or None
     con = duckdb.connect()
     try:
+        if directory is not None:
+            con.execute("SET extension_directory = ?", [directory])
         con.execute("INSTALL delta")
         con.execute("LOAD delta")
         if s3 is not None:

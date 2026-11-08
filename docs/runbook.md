@@ -173,8 +173,9 @@ make backfill HOURS=2    # lo que Bronze ingirió en las últimas 2 horas; HOURS
 | 500 `BackfillPositionError` | Silver va por detrás más que el log de Bronze o que el `VACUUM` de 7 días | Reiniciar Silver ([Reinicios](#reinicios)) |
 | 409 `busy` | Otra operación del plano de control en curso | Repetirlo cuando acabe |
 
-Lo que el backfill mete en Silver no llega a `cp_metrics_1m` ni a `site_power_15m` (su marca de agua ya pasó): Gold
-(PR 11) recalcula desde Silver. `charging_sessions` sí lo funde.
+Lo que el backfill mete en Silver no llega a `cp_metrics_1m` ni a `site_power_15m` (su marca de agua ya pasó), ni por
+tanto a `fact_meter_reading_1min` de Gold, que lee `cp_metrics_1m` ([data-model.md](data-model.md#límites)).
+`charging_sessions` sí lo funde, y Gold lo recoge en la siguiente reconstrucción.
 
 ## Reinicios
 

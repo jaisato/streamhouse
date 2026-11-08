@@ -56,6 +56,9 @@ OK     postgres       6 ms  postgres localhost:5432/streamhouse: PostgreSQL 17.1
 | `make streaming-logs` | Sigue los logs del driver de streaming (`docker compose logs -f streaming`). |
 | `make airflow-logs` | Sigue los logs de `airflow-init`, `airflow-apiserver`, `airflow-scheduler` y `airflow-dag-processor`, sea cual sea `COMPOSE_PROFILES`. |
 | `make test-dags` | Tests de los DAG (`tests/dags`, con el grupo `airflow`): integridad, horarios, pools, plazos y la lista blanca del operador Docker. Unos segundos; forma parte de `make ci`. |
+| `make dbt-test` | `streamhouse gold build --target ci`: `dbt build` de Gold sobre las tablas pequeñas de `tests/fixtures/lakehouse`, sin S3 ni stack, con los marts en `target/gold/`. Unos 5 s; forma parte de `make ci` y es un paso del CI. Ver [Gold](#gold-dbt). |
+| `make gold-build` | `streamhouse gold build --target prod`: Gold desde el lakehouse de S3 a `s3://lakehouse/gold/`, con el `.env`. Necesita `make up` y el perfil `streaming` (o datos ya escritos). Es lo mismo que hace el DAG `silver_to_gold_dbt`. |
+| `make lakehouse-fixtures` | Regenera `tests/fixtures/lakehouse` con Spark local (Java 17 o 21): las tablas Delta y de referencia que lee `--target ci`. Los tests comparan una regeneración con lo versionado. |
 | `make lakehouse-show` | Lista las once tablas del lakehouse con sus filas, versión y protocolo (`streamhouse lakehouse show`, con DuckDB y el `.env`). Necesita `make up`. |
 | `make streaming-health` | Salud de cada query del driver de streaming y el último mantenimiento (`GET /health` del plano de control); sale con 1 si alguna no está sana. Necesita el perfil `streaming`. |
 | `make optimize`, `make vacuum`, `make retention` | Mantenimiento de las tablas en el driver de streaming: compactación, borrado de ficheros de más de 7 días y retención de Bronze y de la cuarentena ([streaming.md](streaming.md#plano-de-control)). Una operación a la vez. |
@@ -210,7 +213,10 @@ entregó.
 `make docker-build` construye `streamhouse-app:local` (`Dockerfile` en dos etapas: uv resuelve `uv.lock` con `--locked`
 y la imagen final solo lleva el entorno virtual, sin uv, sin compiladores y sin JVM). Lleva los extras `producer` (el
 simulador), `serving` (`ops smoke`) y `lakehouse` (DuckDB y PyArrow, sin Spark: `lakehouse show` y `reconcile`, que
-la tarea `lakehouse_reconcile` de Airflow ejecuta en esta imagen); ocupa unos 650 MB. El contexto de construcción lo
+la tarea `lakehouse_reconcile` de Airflow ejecuta en esta imagen) y `quality` (dbt, Great Expectations, pandas y
+PyArrow), más el proyecto dbt (`/app/dbt`) y las extensiones `httpfs` y `delta` de DuckDB horneadas en
+`/app/duckdb-extensions`, para que las tareas de Airflow no necesiten red ni `$HOME`. Ocupa 1,65 GB: el extra
+`quality` añade cerca de 1 GB (las extensiones, 107 MB). El contexto de construcción lo
 cierra `.dockerignore`: ni `.env` ni `.git` entran en una capa. `make hadolint` comprueba el `Dockerfile`, y el CI lo
 hace en cada PR; la imagen solo se construye en `integration.yml`, al fusionar en `main`.
 
@@ -318,6 +324,25 @@ make airflow-logs
   base. Construir la imagen de Airflow lleva unos segundos con la imagen base ya descargada (13,6 s medidos); la base,
   `apache/airflow:slim-3.3.2-python3.12`, son unos 270 MB comprimidos (1,1 GB en disco).
 - **Sin puertos más que la UI.** El scheduler, el dag-processor y el proxy del socket de Docker no publican nada.
+
+## Gold (dbt)
+
+Gold es el esquema en estrella que dbt construye con DuckDB sobre el lakehouse ([data-model.md](data-model.md),
+[ADR-0009](adr/0009-dbt-duckdb-y-marts-parquet.md)). Una sola orden, dos destinos:
+
+| Orden | Lee | Escribe | Para qué |
+|---|---|---|---|
+| `streamhouse gold build --target ci` (`make dbt-test`) | `tests/fixtures/lakehouse` del clon (o `--fixtures`) | `target/gold/` del directorio de trabajo | El CI y tus cambios a los modelos, sin stack |
+| `streamhouse gold build --target prod` (`make gold-build`) | `s3://<lakehouse>`, con la referencia en `STREAMHOUSE_STREAMING_REFERENCE_PREFIX` | `s3://<lakehouse>/gold/` | El stack: lo lanza `silver_to_gold_dbt` tras cada backfill, o tú a mano |
+
+- **`--select`** pasa una selección a dbt (`--select staging`, `--select marts`); sin ella se construye todo.
+- **La CLI pone el entorno de dbt** (`STREAMHOUSE_DBT_*` y las credenciales en `DBT_ENV_SECRET_*`) solo mientras dbt
+  corre, a partir de los ajustes S3 de `.env`; no hay que exportar nada. dbt escribe `target/` y `logs/` dentro de
+  `dbt/` (en la imagen, en `/tmp/dbt`). Sale con 1 si falla un modelo o un test; el detalle de cada nodo está en
+  `dbt/target/run_results.json`.
+- **Cambiar un modelo**: edita `dbt/models/`, ejecuta `make dbt-test`, y `uv run pytest tests/unit/gold` para los
+  tests que comprueban los marts (recuentos, idempotencia, una fixture rota). Si cambias un esquema de Silver o de
+  los agregados, regenera las fixtures con `make lakehouse-fixtures`.
 
 ## Puertos
 

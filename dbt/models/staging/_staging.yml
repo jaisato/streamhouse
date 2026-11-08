@@ -1,0 +1,84 @@
+version: 2
+
+models:
+  - name: stg_charging_sessions
+    description: >
+      Sesiones de carga del agregado charging_sessions, una fila por sesión. Incluye las
+      incompletas: un final huérfano (sin inicio), un recibo anterior al inicio (started_at y
+      start_date NULL) o un punto de carga ausente de la referencia (site_id NULL).
+    columns:
+      - name: session_id
+        description: Identificador de la sesión (UUIDv7); clave natural.
+        data_tests: [not_null, unique]
+      - name: charge_point_id
+        description: Punto de carga de la sesión.
+        data_tests: [not_null]
+      - name: connector_id
+        description: Conector del punto de carga.
+      - name: site_id
+        description: Emplazamiento según la referencia; NULL si el punto de carga no está en ella.
+      - name: driver_pseudo_id
+        description: Seudónimo del conductor (HMAC con pimienta); nunca un dato personal.
+      - name: started_at
+        description: Inicio de la sesión (UTC); NULL si solo ha llegado el recibo.
+      - name: ended_at
+        description: Fin de la sesión (UTC); NULL mientras no llegue.
+      - name: updated_at
+        description: Último MERGE que tocó la fila (UTC).
+        data_tests: [not_null]
+      - name: start_date
+        description: Fecha UTC de started_at; NULL hasta conocer el inicio.
+
+  - name: stg_cp_metrics_1m
+    description: Una fila por conector y minuto cerrado, con la energía del contador y la potencia.
+    columns:
+      - name: charge_point_id
+        description: Punto de carga; parte de la clave natural.
+        data_tests: [not_null]
+      - name: connector_id
+        description: Conector; parte de la clave natural.
+        data_tests: [not_null]
+      - name: window_start
+        description: Inicio del minuto (UTC); parte de la clave natural.
+        data_tests: [not_null]
+      - name: window_end
+        description: Fin del minuto (UTC).
+        data_tests: [not_null]
+      - name: energy_wh
+        description: Aumento del contador desde el final del minuto anterior, en Wh.
+
+  - name: stg_charge_points
+    description: Puntos de carga de la referencia del productor.
+    columns:
+      - name: charge_point_id
+        description: Identificador del punto de carga; clave natural.
+        data_tests: [not_null, unique]
+      - name: site_id
+        description: Emplazamiento del punto de carga.
+        data_tests: [not_null]
+      - name: region
+        description: Región del emplazamiento.
+        data_tests: [not_null]
+
+  - name: stg_sites
+    description: Emplazamientos de la referencia del productor.
+    columns:
+      - name: site_id
+        description: Identificador del emplazamiento; clave natural.
+        data_tests: [not_null, unique]
+      - name: region
+        description: Región del emplazamiento.
+        data_tests: [not_null]
+
+  - name: stg_tariffs
+    description: Tarifas de la referencia del productor.
+    columns:
+      - name: tariff_id
+        description: Identificador de la tarifa; clave natural.
+        data_tests: [not_null, unique]
+      - name: energy_eur_kwh
+        description: Precio de la energía, en euros por kWh.
+      - name: time_eur_min
+        description: Precio del tiempo, en euros por minuto, a partir de time_fee_after_min.
+      - name: vat_rate
+        description: Tipo de IVA (0,21 es el 21 %).

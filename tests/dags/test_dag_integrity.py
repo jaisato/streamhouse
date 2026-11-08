@@ -49,6 +49,7 @@ READ_ONLY_TASKS = {
 DOCKER_TASKS = {
     ("orchestration_smoke", "app_image_version"),
     ("lakehouse_reconcile", "reconcile_run"),
+    ("silver_to_gold_dbt", "dbt_build"),
 }
 
 #: The layer each DAG is tagged with, besides ``streamhouse``.
@@ -59,6 +60,7 @@ LAYERS = {
     "lakehouse_vacuum_weekly": "lakehouse",
     "orchestration_smoke": "orchestration",
     "lakehouse_reconcile": "lakehouse",
+    "silver_to_gold_dbt": "gold",
 }
 
 #: Expected ``upstream → downstream`` edges of each DAG.
@@ -72,6 +74,7 @@ EDGES = {
     "lakehouse_vacuum_weekly": {("wait_for_driver", "vacuum_tables")},
     "orchestration_smoke": set(),
     "lakehouse_reconcile": set(),
+    "silver_to_gold_dbt": set(),
 }
 
 
@@ -266,6 +269,35 @@ def test_the_smoke_task_prints_the_image_version(dagbag: Any) -> None:
 
     assert task.command == ["--version"]
     assert task.do_xcom_push is True
+
+
+# --- silver_to_gold_dbt ------------------------------------------------------------------------
+
+
+def test_gold_is_rebuilt_whenever_the_backfill_updates_silver(dagbag: Any) -> None:
+    dag = _dag(dagbag, "silver_to_gold_dbt")
+
+    assert DAG_SCHEDULES["silver_to_gold_dbt"] == "asset:silver"
+    assert_schedule(dag, "asset:silver")
+    # The asset the backfill lists in its outlets is the very one that triggers the rebuild.
+    backfill = _all_tasks(dagbag)[("streaming_backfill", "backfill_late_events")]
+    emitted = {asset.name for asset in backfill.outlets}
+    assert _asset_names(dag.timetable.asset_condition) == emitted
+
+
+def test_the_gold_task_runs_the_prod_dbt_build_in_a_container_and_updates_gold(
+    dagbag: Any, assets: ModuleType, operators: ModuleType
+) -> None:
+    task = _all_tasks(dagbag)[("silver_to_gold_dbt", "dbt_build")]
+
+    assert isinstance(task, operators.StreamhouseDockerOperator)
+    assert task.command == ["gold", "build", "--target", "prod"]
+    assert task.pool == DOCKER_TASKS_POOL
+    assert task.retries == 2
+    assert task.retry_delay == timedelta(minutes=10)
+    assert task.execution_timeout == timedelta(minutes=45)
+    assert task.outlets == [assets.GOLD]
+    assert task.do_xcom_push is False
 
 
 # --- lakehouse_reconcile -----------------------------------------------------------------------

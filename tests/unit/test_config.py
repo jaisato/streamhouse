@@ -4,10 +4,19 @@ from pathlib import Path
 
 import pytest
 from pydantic import SecretStr, ValidationError
+from pydantic_settings import BaseSettings
 from typer.testing import CliRunner
 
 from streamhouse.cli import app
-from streamhouse.config import Settings, get_settings
+from streamhouse.config import (
+    DEFAULT_REFERENCE_PREFIX,
+    DEFAULT_STREAMING_BUCKET,
+    PATH_SEGMENT_PATTERN,
+    Settings,
+    StreamingLocationSettings,
+    StreamingSettings,
+    get_settings,
+)
 
 
 class _SettingsWithSecret(Settings):
@@ -134,3 +143,53 @@ def test_cli_applies_log_settings(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert result.exit_code == 0
     assert logging.getLogger().level == logging.ERROR
+
+
+# --- the reference prefix: StreamingSettings and StreamingLocationSettings share the variable ---
+
+REFERENCE_PREFIXES = ["reference", "ref-2.b_c", "", ".", "..", "ref/2", "../bronze", "ref 2", "réf"]
+
+
+def _accepts(model: type[BaseSettings], prefix: str) -> bool:
+    try:
+        model.model_validate({"reference_prefix": prefix, "control_token": "x"})
+    except ValidationError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("prefix", REFERENCE_PREFIXES)
+def test_both_settings_accept_and_refuse_the_same_reference_prefixes(prefix: str) -> None:
+    streaming, reference = (
+        _accepts(StreamingSettings, prefix),
+        _accepts(StreamingLocationSettings, prefix),
+    )
+
+    assert streaming == reference
+    assert streaming == (prefix in {"reference", "ref-2.b_c"})
+
+
+def test_both_settings_share_the_streaming_bucket_default() -> None:
+    assert (
+        StreamingSettings.model_fields["bucket"].default
+        == StreamingLocationSettings.model_fields["bucket"].default
+        == DEFAULT_STREAMING_BUCKET
+    )
+    assert StreamingLocationSettings(_env_file=None).bucket == DEFAULT_STREAMING_BUCKET
+
+
+def test_both_settings_share_the_reference_prefix_default_and_pattern() -> None:
+    def pattern(model: type[BaseSettings], name: str) -> str | None:
+        return next((getattr(m, "pattern", None) for m in model.model_fields[name].metadata), None)
+
+    assert (
+        StreamingSettings.model_fields["reference_prefix"].default
+        == StreamingLocationSettings.model_fields["reference_prefix"].default
+        == DEFAULT_REFERENCE_PREFIX
+    )
+    assert (
+        pattern(StreamingSettings, "reference_prefix")
+        == pattern(StreamingLocationSettings, "reference_prefix")
+        == pattern(StreamingSettings, "silver_checkpoint_name")
+        == PATH_SEGMENT_PATTERN
+    )

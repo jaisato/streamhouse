@@ -29,7 +29,7 @@ PERF_RATES ?= 500,1000,2000
 SOAK ?= 0
 PERF_ARGS = --rates=$(PERF_RATES) --minutes $(MINUTES) --soak $(SOAK) --env-file $(ENV_FILE)
 
-.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf audit repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show optimize vacuum retention backfill streaming-health chaos chaos-plan
+.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf audit repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build optimize vacuum retention backfill streaming-health chaos chaos-plan
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -83,7 +83,7 @@ repo-checks: hadolint ## Comprobaciones de ficheros: hadolint, actionlint, shell
 	$(UV) tool run --from 'shellcheck-py==0.11.0.1' shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh docker/spark/*.sh docker/airflow/*.sh
 	$(COMPOSE_DUMMY_ENV) $(COMPOSE) --profile '*' config -q
 
-ci: lint typecheck test test-dags audit repo-checks ## Lo que comprueba el CI (aquí la auditoría bloquea; en el CI solo avisa)
+ci: lint typecheck test test-dags dbt-test audit repo-checks ## Lo que comprueba el CI (aquí la auditoría bloquea; en el CI solo avisa)
 
 clean: ## Borra cachés y artefactos locales
 	rm -rf .pytest_cache .mypy_cache .ruff_cache .hypothesis htmlcov .coverage coverage.xml dist build
@@ -145,6 +145,17 @@ produce: ## Simula la red en tiempo real desde el host hasta Ctrl+C; RATE=<event
 
 lakehouse-show: ## Tablas del lakehouse con filas y versión (DuckDB; lee .env; requiere make up)
 	$(UV) run streamhouse lakehouse show
+
+# Spark local[2] como los tests unitarios (Java 17 o 21); el directorio va a git y los tests comparan una regeneración con él.
+lakehouse-fixtures: ## Regenera tests/fixtures/lakehouse: tablas Delta y de referencia pequeñas para dbt --target ci y los tests de GX
+	$(UV) run python scripts/lakehouse_fixtures.py --out tests/fixtures/lakehouse
+
+# dbt en el proceso de la CLI, con DuckDB: --target ci lee tests/fixtures/lakehouse y escribe en target/gold; sin S3.
+dbt-test: ## dbt build --target ci sobre los fixtures del lakehouse: modelos y tests de Gold (sin stack)
+	$(UV) run streamhouse gold build --target ci
+
+gold-build: ## dbt build --target prod: Gold desde el lakehouse de S3 a s3://<lakehouse>/gold (lee .env; requiere make up)
+	$(UV) run streamhouse gold build --target prod
 
 # Plano de control del driver (perfil streaming): una operación a la vez; responde 409 si ya hay otra en curso.
 optimize: ## OPTIMIZE de las tablas (Z-order donde toca; charging_sessions solo antes de hoy) en el driver de streaming

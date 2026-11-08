@@ -8,6 +8,7 @@ environment, a root user, a Docker socket, a pool name that the DAGs do not use.
 
 import json
 import re
+import secrets
 import subprocess
 from pathlib import Path
 
@@ -250,6 +251,11 @@ def _run_init(tmp_path: Path, **env: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def secrets_hex(demo_password: str) -> str:
+    """The random part of the demo password built in the test (between the quotes)."""
+    return demo_password.split('"')[1]
+
+
 def test_the_init_job_writes_the_passwords_file_privately_and_without_echoing_them(
     tmp_path: Path,
 ) -> None:
@@ -257,21 +263,27 @@ def test_the_init_job_writes_the_passwords_file_privately_and_without_echoing_th
     passwords.parent.mkdir()
     passwords.write_text("old")
     passwords.chmod(0o644)  # a previous run left it readable: it must end private anyway
+    # Built at run time (never literals a scanner could mistake for a real credential); the demo one
+    # keeps a quote and a space so the JSON escaping is exercised.
+    admin_password = "admin-" + secrets.token_hex(4)
+    demo_password = 'demo "' + secrets.token_hex(4) + '"'
 
     result = _run_init(
         tmp_path,
         AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE=str(passwords),
-        AIRFLOW_ADMIN_PASSWORD="s3cr3t-admin",
-        AIRFLOW_DEMO_PASSWORD='s3cr3t "demo"',
+        AIRFLOW_ADMIN_PASSWORD=admin_password,
+        AIRFLOW_DEMO_PASSWORD=demo_password,
     )
 
     assert result.returncode == 0, result.stderr
     assert json.loads(passwords.read_text()) == {
-        "admin": "s3cr3t-admin",
-        "demo": 's3cr3t "demo"',
+        "admin": admin_password,
+        "demo": demo_password,
     }
     assert passwords.stat().st_mode & 0o077 == 0
-    assert "s3cr3t" not in result.stdout + result.stderr
+    output = result.stdout + result.stderr
+    assert admin_password not in output
+    assert secrets_hex(demo_password) not in output
     calls = (tmp_path / "calls.txt").read_text().splitlines()
     assert calls[0] == "db migrate"
     assert [call.split()[:3] for call in calls[1:]] == [

@@ -66,7 +66,9 @@ Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md
 - [Plataforma local](docs/local-dev.md): requisitos, comandos, puertos y solución de problemas.
 - [Contratos de eventos](docs/contracts.md): campos, versionado, topics, esquemas JSON y DDL de Spark.
 - [Streaming](docs/streaming.md): el driver de Spark, las tablas Bronze y Silver, la cuarentena y la DLQ, los agregados por conector, sitio y sesión, el plano de control (mantenimiento y backfill), el latido y cómo inspeccionar el lakehouse.
-- [Orquestación](docs/orchestration.md): Airflow, sus seis DAG, los pools y el 409, el proxy del socket de Docker,
+- [Modelo de datos](docs/data-model.md): Gold, el esquema en estrella de dbt (dos hechos y seis dimensiones), sus
+  claves, sus tests, cómo consultarlo y lo medido.
+- [Orquestación](docs/orchestration.md): Airflow, sus siete DAG, los pools y el 409, el proxy del socket de Docker,
   los usuarios `admin` y `demo`, la memoria medida y qué hacer cuando un DAG se atasca.
 - [Runbook](docs/runbook.md): arrancar y parar, salud, recuperación de cada pieza, backfill, reinicios, mantenimiento,
   caos y rendimiento.
@@ -82,7 +84,7 @@ Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md
 | 0 Fundaciones: tooling y CI | hecha |
 | 1 Plataforma local, contratos de eventos y simulador | hecha |
 | 2 Streaming: Bronze, Silver, agregaciones, resiliencia | hecha (abierto: memoria del worker en ejecuciones largas) |
-| 3 Orquestación, modelado y calidad | en curso: Airflow con el backfill y el mantenimiento (PR 10); dbt y calidad, pendientes |
+| 3 Orquestación, modelado y calidad | en curso: Airflow con el backfill y el mantenimiento (PR 10) y Gold con dbt tras cada backfill (PR 11); calidad, pendiente |
 | 4 API de portabilidad y cuadro de mando | pendiente |
 | 5 Producción: observabilidad, infraestructura, despliegue | pendiente |
 | 6 Databricks y cierre | pendiente |
