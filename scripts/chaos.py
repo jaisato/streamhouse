@@ -13,12 +13,14 @@ The run, in order:
 3. At three instants fixed by the seed it crashes ``spark-worker``, then ``streaming``, then
    ``kafka``, and waits until each one is back and healthy. A crash is a SIGKILL of the container's
    main process from a helper container in the host PID namespace: ``docker kill`` marks the
-   container as stopped by hand, and ``restart: unless-stopped`` would then leave it down.
-4. After the producer ends, waits for Bronze and Silver to drain, runs ``streaming control
-   backfill --hours 1`` and then a strict ``lakehouse reconcile``: no ``--late-cutoff``, so every
-   expected event absent from Silver counts as missing (the backfill's ``silver_watermark_ms``
-   is kept in the report as information only). Writes the report (fixed keys,
-   :data:`REPORT_KEYS`).
+   container as stopped by hand, and ``restart: unless-stopped`` would then leave it down. The
+   container is inspected again right before the kill, and left alone if its PID or restart count
+   changed meanwhile. Killing host PIDs makes this a tool for a development machine only.
+4. After the producer ends (the memory is still sampled while it runs), waits for Bronze and
+   Silver to drain, runs ``streaming control backfill --hours 1`` and then a strict ``lakehouse
+   reconcile``: no ``--late-cutoff``, so every expected event absent from Silver counts as missing
+   (the backfill's ``silver_watermark_ms`` is kept in the report as information only). Writes the
+   report (fixed keys, :data:`REPORT_KEYS`).
 5. Removes the project and its volumes, unless ``--keep``.
 
 Exit code 0 when every service recovered, the producer delivered everything and the strict
@@ -453,6 +455,22 @@ class Chaos(StackRun):
         except ValueError:
             return None
 
+    def changed_since(self, service: str, before: Inspection) -> str | None:
+        """What changed in ``service`` since ``before``, inspected again right before the kill.
+
+        Loading ``/queries`` between the two inspections takes seconds: if the container restarted
+        meanwhile, its old PID may belong to another process of the host by now. ``None`` when the
+        PID and the restart count are the same.
+        """
+        now = self.inspect(service)
+        if now is None:
+            return "cannot inspect it again"
+        if now.pid != before.pid:
+            return f"pid {before.pid} -> {now.pid}"
+        if now.restarts != before.restarts:
+            return f"restarts {before.restarts} -> {now.restarts}"
+        return None
+
     def wait_recovered(self, service: str, restarts_before: int) -> bool:
         """Until the container restarted (its count went up) and is healthy again."""
 
@@ -498,6 +516,10 @@ class Chaos(StackRun):
             self.fail(f"cannot find the main process of {event.service}")
             return record
         record.load_before = self.load()
+        changed = self.changed_since(event.service, before)
+        if changed is not None:
+            self.fail(f"{event.service} changed before the crash ({changed}): not killed")
+            return record
         killed = self.clock.monotonic()
         record.killed_s = round(killed - t0, 1)
         record.killed_at = iso(self.clock.now())
@@ -526,10 +548,15 @@ class Chaos(StackRun):
         return record
 
     def finish_producer(self, producer: Background, t0: float) -> None:
-        """Waits for the producer; the run fails unless it exits 0 having delivered everything."""
+        """Polls the producer until it exits, sampling the memory meanwhile (every
+        ``timeouts.memory_every`` seconds, as during the crashes); after its planned end plus
+        ``timeouts.producer_grace`` it is stopped. The run fails unless it exits 0 having
+        delivered everything."""
         remaining = self.plan.duration_s - (self.clock.monotonic() - t0)
         self.log("waiting for the producer to end")
-        code = producer.wait(max(remaining, 0) + self.timeouts.producer_grace)
+        limit = max(remaining, 0) + self.timeouts.producer_grace
+        self.wait_until(lambda: producer.poll() is not None, limit, self.timeouts.poll)
+        code = producer.wait(0)  # its exit code, or stopped now if it is still running
         stats = producer_summary(producer.output())
         self.report.producer = {"exit_code": code, "stats": stats, "log": str(self.producer_log)}
         self.log(f"producer ended with exit code {code}")

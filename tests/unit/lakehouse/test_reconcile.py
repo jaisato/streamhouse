@@ -60,6 +60,7 @@ def entry(
     fault: FaultKind = FaultKind.NONE,
     *,
     delivered: bool = True,
+    emitted_at: datetime = T0,
 ) -> dict[str, Any]:
     return {
         "run_id": RUN,
@@ -68,7 +69,7 @@ def entry(
         "topic": "charging.events",
         "fault": fault.value,
         "delivered": delivered,
-        "emitted_at": T0,
+        "emitted_at": emitted_at,
     }
 
 
@@ -95,6 +96,20 @@ def headers(producer: str) -> list[dict[str, str]]:
     return [{"key": "schema_version", "value": "1"}, {"key": "producer_id", "value": producer}]
 
 
+def rejected(
+    producer: str,
+    quarantined_at: datetime | None = T0,
+    kafka_timestamp: datetime | None = None,
+) -> dict[str, Any]:
+    """A quarantine row of ``producer``: by default quarantined at ``T0``, when the manifest's
+    entries are emitted."""
+    return {
+        "headers": headers(producer),
+        "quarantined_at": quarantined_at,
+        "kafka_timestamp": kafka_timestamp,
+    }
+
+
 @pytest.fixture
 def lakehouse(spark: SparkSession, tmp_path: Path) -> Callable[..., dict[str, str]]:
     """Build the manifest and the tables of a scenario; returns the URIs for ``reconcile``."""
@@ -102,8 +117,9 @@ def lakehouse(spark: SparkSession, tmp_path: Path) -> Callable[..., dict[str, st
     def build(
         manifest: list[dict[str, Any]],
         silver: dict[str, list[str]],
-        quarantine: list[list[dict[str, str]]] | None = None,
+        quarantine: list[list[dict[str, str]] | dict[str, Any]] | None = None,
     ) -> dict[str, str]:
+        """``quarantine`` holds header lists (a row quarantined at ``T0``) or :func:`rejected`."""
         write_manifest(tmp_path / "manifest", manifest)
         uris = {name: str(tmp_path / spec.name) for name, spec in SPECS.items()}
         uris["quarantine"] = str(tmp_path / SILVER_QUARANTINE.name)
@@ -114,8 +130,13 @@ def lakehouse(spark: SparkSession, tmp_path: Path) -> Callable[..., dict[str, st
         ensure_table(spark, uris["quarantine"], SILVER_QUARANTINE)
         if quarantine:
             rows = [
-                {"topic": "charging.events", "offset": n, "reason": "INVALID_JSON", "headers": h}
-                for n, h in enumerate(quarantine)
+                {
+                    "topic": "charging.events",
+                    "offset": n,
+                    "reason": "INVALID_JSON",
+                    **(row if isinstance(row, dict) else {"headers": row, "quarantined_at": T0}),
+                }
+                for n, row in enumerate(quarantine)
             ]
             append(spark, uris["quarantine"], rows)
         return uris
@@ -275,6 +296,96 @@ def test_the_producer_id_filters_the_quarantine_by_header(
 
     assert (mine.quarantined_found, mine.ok) == (2, True)
     assert (everyone.quarantined_found, everyone.ok) == (3, False)
+
+
+def test_two_runs_of_one_producer_each_count_only_their_own_quarantine_rows(
+    lakehouse: Callable[..., dict[str, str]], con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """Every simulator run shares one producer id: the run's time window tells them apart."""
+    later = T0 + timedelta(days=1)
+    malformed = entry(None, None, FaultKind.MALFORMED)
+    quarantine: list[list[dict[str, str]] | dict[str, Any]] = [
+        rejected("sim", T0 + timedelta(minutes=5)),
+        rejected("sim", later + timedelta(minutes=5)),
+        rejected("sim", later + timedelta(minutes=6)),
+    ]
+    uris = lakehouse([malformed], {}, quarantine)
+    second = entry(None, None, FaultKind.MALFORMED, emitted_at=later)
+    write_manifest(tmp_path / "manifest", [second, second], run_id="run-2")
+
+    first_run = run(con, tmp_path, uris, producer_id="sim")
+    second_run = reconcile(con, str(tmp_path / "manifest"), "run-2", uris, producer_id="sim")
+
+    assert (first_run.quarantined_expected, first_run.quarantined_found) == (1, 1)
+    assert first_run.ok
+    assert (second_run.quarantined_expected, second_run.quarantined_found) == (2, 2)
+    assert second_run.ok
+
+
+def test_the_quarantine_window_runs_from_the_first_emission_to_two_hours_after_the_last(
+    lakehouse: Callable[..., dict[str, str]], con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    last = T0 + timedelta(minutes=10)
+    end = last + timedelta(hours=2)
+    ms = timedelta(milliseconds=1)
+    manifest = [
+        entry(None, None, FaultKind.MALFORMED, emitted_at=T0),
+        entry(None, None, FaultKind.MALFORMED, emitted_at=last),
+        entry(None, None, FaultKind.MALFORMED, emitted_at=last),
+    ]
+    quarantine: list[list[dict[str, str]] | dict[str, Any]] = [
+        rejected("sim", T0 - ms),  # before the run: another run's
+        rejected("sim", T0),  # the first instant: in
+        rejected("sim", end),  # the last instant: in
+        rejected("sim", end + ms),  # after the slack: another run's
+        rejected("sim", None, T0 + timedelta(minutes=1)),  # no quarantined_at: Kafka's time, in
+        rejected("sim", None, end + timedelta(minutes=1)),  # Kafka's time, out
+        rejected("sim", None, None),  # no time at all: never counted for a run
+    ]
+    uris = lakehouse(manifest, {}, quarantine)
+
+    result = run(con, tmp_path, uris, producer_id="sim")
+
+    assert timedelta(hours=2) == reconcile_module.QUARANTINE_SLACK
+    assert (result.quarantined_expected, result.quarantined_found, result.ok) == (3, 3, True)
+
+
+def test_a_producer_backfill_run_is_found_by_the_kafka_timestamp_of_its_rejects(
+    lakehouse: Callable[..., dict[str, str]], con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """A backfill emits in the past and Silver quarantines now: the Kafka timestamp, which the
+    producer stamps with the emission time in milliseconds, still falls in the run's window."""
+    past = T0 - timedelta(days=3)
+    first = past + timedelta(microseconds=400)  # the Kafka timestamp truncates it to ``past``
+    last = past + timedelta(minutes=3)
+    manifest = [
+        entry(None, None, FaultKind.MALFORMED, emitted_at=first),
+        entry(None, None, FaultKind.MALFORMED, emitted_at=last),
+    ]
+    quarantine: list[list[dict[str, str]] | dict[str, Any]] = [
+        rejected("sim", T0, past),  # quarantined now, emitted at the run's first instant
+        rejected("sim", T0, last),  # the last instant
+        rejected("sim", T0, last + timedelta(milliseconds=1)),  # after the run: not its own
+        rejected("sim", T0, past - timedelta(days=2)),  # an older backfill's
+    ]
+    uris = lakehouse(manifest, {}, quarantine)
+
+    result = run(con, tmp_path, uris, producer_id="sim")
+
+    assert (result.quarantined_expected, result.quarantined_found, result.ok) == (2, 2, True)
+
+
+def test_without_a_producer_id_the_window_does_not_apply(
+    lakehouse: Callable[..., dict[str, str]], con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """An isolated run: every quarantine row is its own, whatever its time."""
+    manifest = [entry(None, None, FaultKind.MALFORMED), entry(None, None, FaultKind.MALFORMED)]
+    far = T0 + timedelta(days=3)
+    uris = lakehouse(manifest, {}, [rejected("sim", far), rejected("sim", None, None)])
+
+    result = run(con, tmp_path, uris)
+
+    assert (result.quarantined_found, result.ok) == (2, True)
 
 
 def test_a_manifest_with_an_event_type_without_a_table_is_refused(

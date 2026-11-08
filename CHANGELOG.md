@@ -21,7 +21,11 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
       malformados en cuarentena) y sale con 1 si falta o sobra algo. Los eventos esperados con hora real posterior al
       corte (`--late-cutoff`, en ISO o en milisegundos de época: el `silver_watermark_ms` del backfill, campo nuevo de
       `BackfillResult`, tal cual) son `pending_late`: aviso, no fallo. Sin `producer_id` avisa por stderr y cuenta toda
-      la cuarentena. El reconciliador ya no importa el paquete del productor (el nombre del fallo `MALFORMED` vive en
+      la cuarentena; con él, cuenta solo las filas de ese productor puestas en cuarentena (`quarantined_at`, o
+      `kafka_timestamp` si es nulo) entre la primera emisión de la ejecución y 2 horas después de la última, o con
+      `kafka_timestamp` dentro de la ejecución (un backfill del productor), así que varias ejecuciones del simulador
+      sobre el mismo stack se reconcilian cada una con lo suyo (dos del mismo productor solapadas o a menos de 2 horas
+      siguen mezclándose). El reconciliador ya no importa el paquete del productor (el nombre del fallo `MALFORMED` vive en
       `streamhouse.contracts.enums`) y `streamhouse.producer.faults` importa PyYAML solo al leer el YAML: fallaba en la
       imagen de Spark, que no trae PyYAML. El test de integración de Silver lo usa.
     - Caos reproducible (`scripts/chaos.py`, `make chaos`, `make chaos-plan`; `SEED`, `MINUTES` y `ENV_FILE`): en un
@@ -29,7 +33,9 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
       200 eventos/s, mata con `SIGKILL` `spark-worker`, `streaming` y `kafka` en instantes fijados por la semilla, mide
       lo que tarda cada uno en volver a `healthy`, drena, lanza el backfill y hace una reconciliación estricta, sin
       `--late-cutoff`. Escribe `chaos-report.json` con claves fijas y sale con 1 si un servicio no vuelve, si el
-      productor no lo entrega todo o si la reconciliación no es `ok` con `pending_late` 0. Medido (semilla 42): de
+      productor no lo entrega todo o si la reconciliación no es `ok` con `pending_late` 0. Vuelve a inspeccionar el
+      PID justo antes del `SIGKILL` y no mata nada si el contenedor cambió de PID o se reinició entretanto, y sigue
+      muestreando la memoria mientras espera al productor tras la última caída. Medido (semilla 42): de
       vuelta en 6,0, 41,9 y 24,0 s; 0 perdidos, 0 duplicados y 0 `pending_late` de 68 220 eventos, y 311 de 311
       malformados en la cuarentena.
     - `config/faults-steady.yaml` (nuevo): los defectos de `config/faults.yaml` sin ráfagas (`burst: null`, que
@@ -39,7 +45,9 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
       el pool `silver` del planificador FAIR y con el grupo de trabajos del micro-lote) y cuenta el lote con un solo
       `groupBy`; la sesión fija `spark.databricks.delta.snapshotPartitions` a `shuffle_partitions` (4; con mucha más
       carga, se sube con `STREAMHOUSE_STREAMING_SHUFFLE_PARTITIONS`). A 1 000 ev/s el lote de Silver pasó de 42,7 a
-      7,2 s de mediana y la latencia de Kafka a Silver, de 59 a 17 s de mediana (de 86 a 24 s de p95).
+      7,2 s de mediana y la latencia de Kafka a Silver, de 59 a 17 s de mediana (de 86 a 24 s de p95). Las escrituras
+      concurrentes exigen el modo de hilos fijados de PySpark y fallan con un error claro si
+      `PYSPARK_PIN_THREAD=false`.
     - Rendimiento (`scripts/perf.py`, `make perf`; `PERF_RATES`, `MINUTES`, `SOAK`): un proyecto de compose aislado
       (`streamhouse-perf`) y nuevo por tasa, 6 minutos a cada tasa (500, 1 000 y 2 000 ev/s) descartando los 2
       primeros, con filas por minuto de Silver, latencias p50/p95/p99 de Kafka a Silver (DuckDB sobre Silver), retraso
@@ -57,7 +65,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     - Micro-benchmarks de Silver (`tests/perf/test_bench_silver.py`: `typed_payload` y `write_silver_batch` sobre
       20 000 filas, junto al del decodificador de `make bench`) y `make bench-save`. El job Calidad del CI los ejecuta
       y `scripts/bench_compare.py` falla si una media pasa de 3 veces la de `tests/perf/baseline.json` (sin
-      referencia, o medida en otra CPU, solo avisa); el `benchmark.json` queda como artefacto 14 días. La referencia
+      referencia, o medida en otra arquitectura u otro sistema operativo, solo avisa; otro modelo de CPU, como los
+      EPYC y Xeon que alternan los runners de GitHub, se compara igual y solo se anota); el `benchmark.json` queda como artefacto 14 días. La referencia
       nace en el runner: cómo regenerarla, en `CONTRIBUTING.md`.
     - La suite unitaria baja de 714 a 349 s con cobertura 100 %: la fixture `spark` fija `snapshotPartitions` a 2 (en
       las tablas minúsculas de los tests, el shuffle de 50 particiones de Delta era casi todo el tiempo). El backfill

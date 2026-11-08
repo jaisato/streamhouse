@@ -165,9 +165,11 @@ def reconcile_command(
         str | None,
         typer.Option(
             "--producer-id",
-            help="Count only quarantine rows with this producer_id header (default: the "
-            "simulator's STREAMHOUSE_PRODUCER_PRODUCER_ID; none if it is not configured, "
-            "which counts every row: only right for an isolated run).",
+            help="Count only quarantine rows with this producer_id header, quarantined between "
+            "the run's first emission and 2 hours after its last one or sent to Kafka during "
+            "the run (default: the simulator's STREAMHOUSE_PRODUCER_PRODUCER_ID; none if it is "
+            "not configured, which counts every row: only right for an isolated run). Runs of "
+            "one producer less than 2 hours apart still count each other's rows.",
         ),
     ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON instead of text.")] = False,

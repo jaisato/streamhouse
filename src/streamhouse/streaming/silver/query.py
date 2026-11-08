@@ -18,12 +18,15 @@ dead-letter topic.
 
 from __future__ import annotations
 
+import os
 import threading
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Protocol
 
+from py4j.clientserver import ClientServer  # type: ignore[import-untyped]  # no stubs
+from pyspark import SparkContext
 from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.streaming.query import StreamingQuery
@@ -238,7 +241,12 @@ def run_writes(
     write fails, the writes not started yet are skipped, the running ones finish (an append is all
     or nothing, and the replay skips what committed) and the first failure, in the order of
     ``writes``, is raised.
+
+    All this needs PySpark's pinned-thread mode (``PYSPARK_PIN_THREAD`` unset or ``true``, a
+    ``ClientServer`` gateway): without it the writer threads would share JVM threads and their
+    properties would leak between them, so ``RuntimeError`` is raised before any write.
     """
+    _require_pinned_threads()
     if not writes:
         return
     inherited = {
@@ -268,6 +276,18 @@ def run_writes(
     errors = [error for future in futures if (error := future.exception()) is not None]
     if errors:
         raise errors[0]
+
+
+def _require_pinned_threads() -> None:
+    """Raise unless PySpark pins each Python thread to its own JVM thread (no gateway yet is fine:
+    PySpark starts it in that mode unless ``PYSPARK_PIN_THREAD`` is ``false``)."""
+    gateway = SparkContext._gateway
+    off = os.environ.get("PYSPARK_PIN_THREAD", "true").lower() == "false"
+    if off or (gateway is not None and not isinstance(gateway, ClientServer)):
+        raise RuntimeError(
+            "the concurrent Silver writes need PySpark's pinned-thread mode: unset "
+            "PYSPARK_PIN_THREAD or set it to true"
+        )
 
 
 def _append(rows: DataFrame, ctx: StreamingContext, spec: TableSpec, batch_id: int) -> None:

@@ -121,7 +121,7 @@ def test_the_producer_is_a_one_off_container_with_the_run_options(chaos: ModuleT
     ]  # fmt: skip
 
 
-def test_the_producer_keeps_compose_s_faults_and_destinations(chaos: ModuleType) -> None:
+def test_the_producer_keeps_compose_s_destinations(chaos: ModuleType) -> None:
     """The one-off run replaces compose's command: it must keep what compose passes."""
     compose = yaml.safe_load((ROOT / "compose.yaml").read_text(encoding="utf-8"))
     command = compose["services"]["producer"]["command"]
@@ -573,6 +573,115 @@ def test_a_service_that_never_recovers_fails_the_run_and_stops_the_chaos(
     assert any("spark-worker not healthy 60 s after the crash" in f for f in report.failures)
     assert report.reconciliation == {}
     assert not any("reconcile" in call for call in world["docker"].calls)
+
+
+class TimedProducer:
+    """A producer that runs until the fake clock reaches ``end_t``."""
+
+    totals: dict[str, Any] | None = {"produced": 10, "delivered": 10, "failed": 0}  # noqa: RUF012
+
+    def __init__(self, clock: FakeClock, end_t: float) -> None:
+        self.clock = clock
+        self.end_t = end_t
+        self.waits: list[float] = []
+
+    def poll(self) -> int | None:
+        return 0 if self.clock.t >= self.end_t else None
+
+    def wait(self, timeout_s: float) -> int | None:
+        self.waits.append(timeout_s)
+        return self.poll()
+
+    def output(self) -> str:
+        return f"{json.dumps(self.totals)}\n" if self.poll() is not None else ""
+
+
+def test_the_memory_is_still_sampled_while_the_producer_runs_after_the_last_crash(
+    chaos: ModuleType, world: dict[str, Any]
+) -> None:
+    clock = world["clock"]
+    producer = TimedProducer(clock, world["plan"].duration_s)
+    world["spawn"] = lambda argv, log: producer
+    sampled: list[float] = []
+    runner = world["runner"]
+
+    def timed(argv: Sequence[str], timeout_s: float) -> Any:
+        if list(argv)[:2] == ["docker", "stats"]:
+            sampled.append(clock.t)
+        return runner(argv, timeout_s)
+
+    world["runner"] = timed
+
+    report = make_chaos(chaos, world).execute()
+
+    assert report.ok, report.failures
+    last_healthy = max(e.recovery_s + e.killed_s for e in report.events)
+    tail_samples = [t for t in sampled if last_healthy < t <= producer.end_t]
+    every = chaos.Timeouts().memory_every
+    assert len(tail_samples) >= int((producer.end_t - last_healthy) // every) - 1 >= 2
+    assert producer.end_t - max(tail_samples) <= every + chaos.Timeouts().poll
+    assert report.producer["exit_code"] == 0
+
+
+def test_a_producer_that_never_ends_is_stopped_after_its_grace(
+    chaos: ModuleType, world: dict[str, Any]
+) -> None:
+    clock = world["clock"]
+    producer = TimedProducer(clock, float("inf"))
+    world["spawn"] = lambda argv, log: producer
+
+    report = make_chaos(chaos, world, producer_grace=60).execute()
+
+    assert "the producer did not end" in report.failures
+    assert clock.t >= world["plan"].duration_s + 60
+    assert producer.waits == [0]  # no second wait: the poll loop already spent the grace
+
+
+def _changes_after_the_load(
+    world: dict[str, Any], change: Callable[[Any, str], str]
+) -> Callable[[Sequence[str], float], Any]:
+    """A runner whose ``docker inspect`` answers go through ``change`` after the first load."""
+    runner = world["runner"]
+    loaded = {"done": False}
+
+    def wrapped(argv: Sequence[str], timeout_s: float) -> Any:
+        argv = list(argv)
+        answer = runner(argv, timeout_s)
+        if argv[-1] == "queries":
+            loaded["done"] = True
+        if loaded["done"] and argv[:2] == ["docker", "inspect"]:
+            return type(answer)(answer.code, change(answer, argv[-1]), answer.stderr)
+        return answer
+
+    return wrapped
+
+
+@pytest.mark.parametrize(
+    ("change", "what"),
+    [
+        (lambda answer, _id: answer.stdout.replace("4004", "9999"), "pid 4004 -> 9999"),
+        (lambda answer, _id: "1" + answer.stdout[1:], "restarts 0 -> 1"),
+        (lambda answer, _id: "garbage", "cannot inspect it again"),
+    ],
+    ids=["pid", "restart", "unreadable"],
+)
+def test_the_pid_is_inspected_again_right_before_the_kill(
+    chaos: ModuleType, world: dict[str, Any], change: Callable[[Any, str], str], what: str
+) -> None:
+    """Between the first inspection and the SIGKILL the run loads ``/queries``: the container may
+    have restarted, and its old PID may belong to another process by then."""
+    world["runner"] = _changes_after_the_load(world, change)
+
+    report = make_chaos(chaos, world).execute()
+
+    assert not report.ok
+    assert report.events[0].service == "spark-worker"
+    assert report.events[0].status == "failed"
+    assert report.events[0].killed_at is None
+    assert any(
+        f"spark-worker changed before the crash ({what}): not killed" in f for f in report.failures
+    ), report.failures
+    assert not any(c[:4] == ["docker", "run", "--rm", "--pid=host"] for c in world["docker"].calls)
 
 
 def test_a_pipeline_that_never_drains_fails_after_its_timeout(

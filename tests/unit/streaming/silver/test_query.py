@@ -585,6 +585,46 @@ def test_no_writes_start_no_thread() -> None:
     assert list(context.by_thread) == [context.caller]
 
 
+@pytest.mark.parametrize("value", ["false", "FALSE", "False"])
+def test_the_writes_refuse_to_run_without_pinned_threads(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    """Without PySpark's pinned-thread mode the writer threads would share JVM threads and the
+    pool and job group they set would leak between them."""
+    monkeypatch.setenv("PYSPARK_PIN_THREAD", value)
+    ran: list[str] = []
+
+    with pytest.raises(RuntimeError, match="PYSPARK_PIN_THREAD"):
+        run_writes(FakeLocalProperties({}), [lambda: ran.append("x")])
+
+    assert ran == []
+
+
+def test_the_writes_refuse_a_gateway_that_does_not_pin_threads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pyspark import SparkContext
+
+    monkeypatch.delenv("PYSPARK_PIN_THREAD", raising=False)
+    monkeypatch.setattr(SparkContext, "_gateway", object())
+
+    with pytest.raises(RuntimeError, match="pinned-thread"):
+        run_writes(FakeLocalProperties({}), [lambda: None])
+
+
+def test_the_writes_accept_pinned_threads_and_no_gateway_yet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from py4j.clientserver import ClientServer
+    from pyspark import SparkContext
+
+    monkeypatch.setenv("PYSPARK_PIN_THREAD", "true")
+    pinned = object.__new__(ClientServer)  # never started: only its type matters
+    for gateway in (None, pinned):
+        monkeypatch.setattr(SparkContext, "_gateway", gateway)
+        run_writes(FakeLocalProperties({}), [lambda: None])
+
+
 # --- dlq_rows and the Kafka publish ----------------------------------------------------------
 
 
