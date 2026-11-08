@@ -10,7 +10,8 @@ Every metric is ``pass``, ``breach`` or, when the data cannot support a verdict,
   Insufficient below :data:`MIN_CURRENT_ROWS` values on the day or :data:`MIN_REFERENCE_ROWS` in the
   reference, or if the reference window has days without data.
 - ``region_share_max_gap_pp``: the largest difference, in percentage points, between a region's
-  share of the day's sessions and its share of the network's connectors; a breach above
+  share of the day's sessions and its share of the network's connectors, rounded to six decimals
+  so that float noise cannot make an exact tolerance a breach; a breach above
   :data:`REGION_SHARE_TOLERANCE_PP`. Insufficient below :data:`MIN_CURRENT_ROWS` sessions or with no
   connectors at all. The connectors are a census of the network, not a sample, so
   :data:`MIN_REFERENCE_ROWS` does not apply to them. A region with sessions and no connectors
@@ -63,8 +64,9 @@ _NULL_METRICS: Final = (
     ("missing_price_total", "price_total"),
     ("unknown_site_key", "site_key"),
 )
-#: Decimals of every float in the JSON: enough for a rate, and stable across platforms.
-_JSON_DECIMALS: Final = 6
+#: Decimals of the floats in the JSON and of the region gap that is compared with the tolerance:
+#: enough for a rate, and they absorb the float noise of a difference of shares.
+_DECIMALS: Final = 6
 _LABELS: Final[Mapping[str, str]] = {
     **{f"psi_{variable}": f"PSI de {variable}" for variable in PSI_VARIABLES},
     _REGION_METRIC: "Brecha máxima de cuota por región (pp)",
@@ -77,6 +79,14 @@ _STATUS_LABELS: Final[Mapping[Status, str]] = {
     "pass": "cumple",
     "breach": "incumple",
     "insufficient_data": "datos insuficientes",
+}
+_REASON_LABELS: Final[Mapping[str, str]] = {
+    "too_few_current_rows": "pocas filas en el día",
+    "too_few_reference_rows": "pocas filas en la referencia",
+    "incomplete_reference_window": "ventana de referencia incompleta",
+    "no_connectors_in_reference": "referencia sin conectores",
+    "region_without_connectors": "región sin conectores",
+    "rate_not_a_number": "tasa no numérica",
 }
 
 
@@ -99,7 +109,8 @@ class Art10Inputs:
     the window ``reference_start`` .. ``reference_end``. ``null_rates`` maps a key of
     ``_NULL_METRICS`` to ``(rate, sessions of the day)``; the ``malformed_*`` pairs are
     ``(quarantined records, Bronze records)``. ``reference_days_observed`` is how many days of the
-    window have data, or ``None`` if unknown (then only the row minimums apply).
+    window have data in every source, that is, the count of the source with the fewest days, or
+    ``None`` if unknown (then only the row minimums apply).
     """
 
     report_date: date
@@ -148,10 +159,14 @@ class Art10Report:
         )
 
     def to_markdown(self) -> str:
-        """The report in Spanish: the verdict, the reference window and the table of metrics."""
+        """The report in Spanish: the verdict, the reference window and the table of metrics.
+
+        The table gives each metric's threshold (for the malformed rate, its whole condition and
+        the reference's rate) and the reason of a ``datos insuficientes``.
+        """
         rows = [
             f"| {_LABELS.get(metric.name, metric.name)} | {_decimal(metric.value)} "
-            f"| {_decimal(metric.threshold)} | {_STATUS_LABELS[metric.status]} |"
+            f"| {_threshold(metric)} | {_STATUS_LABELS[metric.status]} | {_reason(metric)} |"
             for metric in self.metrics
         ]
         lines = [
@@ -163,8 +178,8 @@ class Art10Report:
             f"- **Generado:** {self.generated_at.isoformat()}",
             f"- **Estado:** {_STATUS_LABELS[self.status]}",
             "",
-            "| Métrica | Valor | Umbral | Estado |",
-            "| --- | ---: | ---: | --- |",
+            "| Métrica | Valor | Umbral | Estado | Motivo |",
+            "| --- | ---: | ---: | --- | --- |",
             *rows,
             "",
             "> Informe técnico generado automáticamente, sin valor de asesoramiento legal.",
@@ -329,7 +344,7 @@ def _region_metric(
         if sessions > 0 and connectors_by_region.get(region, 0) <= 0
     )
     detail |= {"gaps_pp": gaps, "regions_without_connectors": uncovered}
-    value = max(abs(gap) for gap in gaps.values())
+    value = round(max(abs(gap) for gap in gaps.values()), _DECIMALS)
     if value > tolerance:
         return Metric(_REGION_METRIC, value, tolerance, "breach", detail)
     if uncovered:
@@ -377,12 +392,27 @@ def _malformed_metric(inputs: Art10Inputs) -> Metric:
 def _stable(value: Any) -> Any:
     """``value`` ready for JSON: floats rounded, NaN and the infinities ``None``, no minus zero."""
     if isinstance(value, float):
-        return round(value, _JSON_DECIMALS) + 0.0 if math.isfinite(value) else None
+        return round(value, _DECIMALS) + 0.0 if math.isfinite(value) else None
     if isinstance(value, Mapping):
         return {str(key): _stable(item) for key, item in value.items()}
     if isinstance(value, list | tuple):
         return [_stable(item) for item in value]
     return value
+
+
+def _threshold(metric: Metric) -> str:
+    """The Markdown cell of a metric's threshold: the malformed rate's has two conditions."""
+    if metric.name != _MALFORMED_METRIC:
+        return _decimal(metric.threshold)
+    reference = _decimal(metric.detail.get("reference_rate"))
+    factor = f"{MALFORMED_DRIFT_FACTOR:g}"
+    return f"> {metric.threshold * 100:g} % y > {factor} × referencia ({reference})"  # noqa: RUF001
+
+
+def _reason(metric: Metric) -> str:
+    """The Markdown cell of why a metric has no verdict; a dash if it has one."""
+    reason = metric.detail.get("reason")
+    return "—" if reason is None else _REASON_LABELS.get(reason, reason)
 
 
 def _decimal(value: float | None) -> str:

@@ -17,7 +17,6 @@ charge point id pattern) and from the simulated network (regions), never written
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Sequence
 from typing import Any, get_args
 
@@ -51,7 +50,7 @@ from great_expectations.expectations.metadata_types import FailureSeverity
 from streamhouse.contracts import TOPICS, ContractErrorReason, PaymentMethod, PaymentStatus
 from streamhouse.contracts.events import ChargePointId
 from streamhouse.producer.network import Region
-from streamhouse.quality.frames import Layer
+from streamhouse.quality.frames import UNKNOWN_KEY, Layer
 from streamhouse.quality.runner import SuiteSpec
 
 CRITICAL = FailureSeverity.CRITICAL
@@ -69,9 +68,7 @@ MAX_QUARANTINE_RATE = 0.05
 #: Least share of sessions with a known start, and most share of unknown keys, that are normal.
 MIN_STARTED_SHARE = 0.95
 MAX_UNKNOWN_KEY_SHARE = 0.01
-#: The unknown member of a dimension has the key ``md5('__unknown__')`` (``streamhouse.unknown_key``
-#: in the dbt project); the date and time dimensions use -1.
-UNKNOWN_KEY = hashlib.md5(b"__unknown__", usedforsecurity=False).hexdigest()
+#: The unknown member of the date and time dimensions (the others have ``UNKNOWN_KEY``).
 UNKNOWN_NUMERIC_KEY = -1
 
 

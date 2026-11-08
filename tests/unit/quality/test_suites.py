@@ -19,7 +19,7 @@ import pandas as pd
 import pytest
 
 from streamhouse.lakehouse import duck
-from streamhouse.quality import frames
+from streamhouse.quality import frames, suites
 from streamhouse.quality.frames import Layer, load_layer
 from streamhouse.quality.runner import (
     MISSING_FRAME,
@@ -27,7 +27,7 @@ from streamhouse.quality.runner import (
     expectation_label,
     run_suites,
 )
-from streamhouse.quality.suites import SUITES, UNKNOWN_KEY
+from streamhouse.quality.suites import SUITES
 from tests.unit.quality import datasets
 from tests.unit.quality.conftest import Gold
 from tests.unit.quality.datasets import BAD, GOOD
@@ -188,8 +188,9 @@ def test_the_fixtures_pass_every_critical_expectation(
     assert run.ok
 
 
-def test_the_unknown_key_is_the_md5_of_dbt_and_the_datasets_import_it() -> None:
+def test_the_unknown_key_is_the_md5_of_dbt_and_has_one_definition() -> None:
     row = duckdb.connect().execute("SELECT md5('__unknown__')").fetchone()
     assert row is not None
-    assert row[0] == UNKNOWN_KEY
-    assert datasets.UNKNOWN_KEY is UNKNOWN_KEY
+    assert row[0] == frames.UNKNOWN_KEY
+    assert suites.UNKNOWN_KEY is frames.UNKNOWN_KEY
+    assert datasets.UNKNOWN_KEY is frames.UNKNOWN_KEY

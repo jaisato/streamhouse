@@ -21,7 +21,7 @@ from streamhouse.contracts import (
     PaymentStatus,
 )
 from streamhouse.producer.network import Region
-from streamhouse.quality.suites import UNKNOWN_KEY
+from streamhouse.quality.frames import UNKNOWN_KEY
 
 PROFILE = "__profile"
 

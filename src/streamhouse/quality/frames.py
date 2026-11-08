@@ -30,6 +30,7 @@ pandas as UTC instants.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from datetime import date
 from typing import Literal
@@ -53,10 +54,14 @@ Layer = Literal["bronze", "silver", "aggregates", "gold"]
 ROW_SAMPLE_SIZE = 200_000
 #: Name of the frame of table invariants of a suite, after the suite's own name.
 PROFILE_SUFFIX = "__profile"
+#: Seed of the deterministic reservoir samples.
+SAMPLE_SEED = 42
+#: The unknown member of a dimension has the key ``md5('__unknown__')`` (``streamhouse.unknown_key``
+#: in the dbt project); the date and time dimensions use -1.
+UNKNOWN_KEY = hashlib.md5(b"__unknown__", usedforsecurity=False).hexdigest()
 
 MEMORY_LIMIT = "1GB"
 TEMP_DIRECTORY = "/tmp/duckdb"  # noqa: S108 - the container's writable scratch space
-_SAMPLE_SEED = 42
 #: Raw record payloads: bulky, personal-adjacent and never validated.
 _RAW_PAYLOAD = ("value", "headers")
 
@@ -187,7 +192,7 @@ def configure_session(con: duckdb.DuckDBPyConnection) -> None:
         con.execute(f"SET temp_directory = '{TEMP_DIRECTORY}'")
 
 
-def _date_key(day: date) -> int:
+def date_key(day: date) -> int:
     """The ``yyyymmdd`` integer of ``streamhouse.date_key``, the facts' partition values."""
     return day.year * 10_000 + day.month * 100 + day.day
 
@@ -198,7 +203,7 @@ def _partition_filter(table: _Table, day: date) -> tuple[str, list[date | int]]:
     The partition column equals ``day`` (``yyyymmdd`` in Gold); a session table also takes the
     sessions whose start is unknown and whose ``updated_at`` falls on ``day`` (see the module).
     """
-    value = _date_key(day) if table.is_gold else day
+    value = date_key(day) if table.is_gold else day
     condition = f"{_q(table.partition)} = ?"
     if table.unstarted is None:
         return condition, [value]
@@ -237,7 +242,7 @@ def _rows(
     partition = f"SELECT {projection} FROM {_scan(table)} WHERE {condition}"
     sample = ""
     if not table.is_gold:
-        sample = f" USING SAMPLE reservoir({int(sample_size)} ROWS) REPEATABLE ({_SAMPLE_SEED})"
+        sample = f" USING SAMPLE reservoir({int(sample_size)} ROWS) REPEATABLE ({SAMPLE_SEED})"
     order = ", ".join(_q(column) for column in table.key)
     query = f"SELECT * FROM ({partition}){sample} ORDER BY {order}"
     return con.execute(query, [uri, *parameters]).df()

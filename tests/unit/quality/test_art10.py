@@ -197,7 +197,16 @@ def test_the_psi_of_an_empty_sample_is_an_error(reference: list[Any], current: l
 
 _finite = st.floats(allow_nan=False, allow_infinity=False)
 _junk: st.SearchStrategy[Any] = st.sampled_from([float("nan"), float("inf"), float("-inf"), None])
-_samples = st.tuples(st.lists(_finite, min_size=1, max_size=200), st.lists(_junk, max_size=5))
+_constant = _finite.flatmap(lambda value: st.lists(st.just(value), min_size=1, max_size=50))
+_tiny = st.lists(_finite, min_size=1, max_size=3)
+_skewed = st.builds(
+    lambda common, rare, count: [common] * count + rare,
+    _finite,
+    st.lists(_finite, max_size=5),
+    st.integers(min_value=20, max_value=200),
+)
+_values = st.one_of(_constant, _tiny, _skewed, st.lists(_finite, min_size=1, max_size=200))
+_samples = st.tuples(_values, st.lists(_junk, max_size=5))
 
 
 @given(reference=_samples, current=_samples)
@@ -248,6 +257,31 @@ def test_a_gap_of_exactly_the_tolerance_passes() -> None:
     metric = _metric(_report(sessions_by_region={"MAD": 60, "BCN": 40}), "region_share_max_gap_pp")
     assert metric.value == 10.0
     assert metric.status == "pass"
+
+
+def test_float_noise_at_the_tolerance_is_not_a_breach(monkeypatch: pytest.MonkeyPatch) -> None:
+    sessions, connectors = {"A": 10, "B": 20}, {"A": 7, "B": 23}
+    # The case is only worth testing while the raw difference really is above the tolerance.
+    assert max(abs(gap) for gap in region_share_gaps(sessions, connectors).values()) > 10.0
+    monkeypatch.setattr(art10, "MIN_CURRENT_ROWS", 30)
+    metric = _metric(
+        _report(sessions_by_region=sessions, connectors_by_region=connectors),
+        "region_share_max_gap_pp",
+    )
+    assert metric.value == 10.0
+    assert metric.status == "pass"
+
+
+def test_a_gap_just_above_the_tolerance_after_rounding_is_a_breach() -> None:
+    metric = _metric(
+        _report(
+            sessions_by_region={"MAD": 600_001, "BCN": 399_999},
+            connectors_by_region={"MAD": 50, "BCN": 50},
+        ),
+        "region_share_max_gap_pp",
+    )
+    assert metric.value == pytest.approx(10.0001)
+    assert metric.status == "breach"
 
 
 def test_a_large_region_without_connectors_is_a_breach_against_zero() -> None:
@@ -708,14 +742,14 @@ EXPECTED_MARKDOWN = """\
 - **Generado:** 2026-11-04T04:30:00+00:00
 - **Estado:** incumple
 
-| Métrica | Valor | Umbral | Estado |
-| --- | ---: | ---: | --- |
-| PSI de energy_kwh | 0,1235 | 0,2000 | cumple |
-| Brecha máxima de cuota por región (pp) | 12,3457 | 10,0000 | incumple |
-| Tasa de malformados | — | 0,0100 | datos insuficientes |
+| Métrica | Valor | Umbral | Estado | Motivo |
+| --- | ---: | ---: | --- | --- |
+| PSI de energy_kwh | 0,1235 | 0,2000 | cumple | — |
+| Brecha máxima de cuota por región (pp) | 12,3457 | 10,0000 | incumple | — |
+| Tasa de malformados | — | > 1 % y > 2 × referencia (—) | datos insuficientes | pocas filas en el día |
 
 > Informe técnico generado automáticamente, sin valor de asesoramiento legal.
-"""
+"""  # noqa: E501, RUF001
 
 
 def test_the_json_is_the_snapshot() -> None:
@@ -724,6 +758,59 @@ def test_the_json_is_the_snapshot() -> None:
 
 def test_the_markdown_is_the_snapshot() -> None:
     assert SNAPSHOT_REPORT.to_markdown() == EXPECTED_MARKDOWN
+
+
+MALFORMED_CONDITION = "> 1 % y > 2 × referencia"  # noqa: RUF001
+
+
+def _row(report: Art10Report, label: str) -> str:
+    return next(
+        line for line in report.to_markdown().splitlines() if line.startswith(f"| {label} |")
+    )
+
+
+def test_the_malformed_row_states_the_compound_condition_and_the_reference_rate() -> None:
+    report = _report(malformed_current=(15, 1000), malformed_reference=(10, 1000))
+    assert _row(report, "Tasa de malformados") == (
+        f"| Tasa de malformados | 0,0150 | {MALFORMED_CONDITION} (0,0100) | cumple | — |"
+    )
+
+
+def test_the_malformed_row_of_a_breach_shows_why_it_is_one() -> None:
+    report = _report(malformed_current=(15, 1000), malformed_reference=(5, 1000))
+    assert _row(report, "Tasa de malformados") == (
+        f"| Tasa de malformados | 0,0150 | {MALFORMED_CONDITION} (0,0050) | incumple | — |"
+    )
+
+
+@pytest.mark.parametrize(
+    ("reason", "label"),
+    [
+        ("too_few_current_rows", "pocas filas en el día"),
+        ("too_few_reference_rows", "pocas filas en la referencia"),
+        ("incomplete_reference_window", "ventana de referencia incompleta"),
+        ("no_connectors_in_reference", "referencia sin conectores"),
+        ("region_without_connectors", "región sin conectores"),
+        ("rate_not_a_number", "tasa no numérica"),
+    ],
+)
+def test_the_markdown_gives_the_reason_of_insufficient_data(reason: str, label: str) -> None:
+    metric = Metric("m", None, 1.0, "insufficient_data", {"reason": reason})
+    report = dataclasses.replace(_report_of(), metrics=(metric,))
+    assert _row(report, "m") == f"| m | — | 1,0000 | datos insuficientes | {label} |"
+
+
+def test_the_reason_of_a_real_insufficient_metric_is_in_its_row() -> None:
+    report = _report(reference_days_observed=6)
+    assert _row(report, "PSI de energy_kwh").endswith(
+        "| datos insuficientes | ventana de referencia incompleta |"
+    )
+
+
+def test_a_reason_without_a_label_is_shown_as_it_is() -> None:
+    metric = Metric("m", None, 1.0, "insufficient_data", {"reason": "something_new"})
+    report = dataclasses.replace(_report_of(), metrics=(metric,))
+    assert _row(report, "m").endswith("| something_new |")
 
 
 def test_every_metric_of_a_real_report_has_a_spanish_label() -> None:

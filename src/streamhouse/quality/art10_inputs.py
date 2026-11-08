@@ -9,6 +9,10 @@ A day's sessions are the ones that start that day plus, as in ``frames.load_laye
 start is unknown and whose ``updated_at`` falls on that day. The PSI series (the reference
 especially may be a large table) are capped at ``ROW_SAMPLE_SIZE`` values by the same deterministic
 reservoir as the row-by-row expectations.
+
+The window is complete only if every source of a window metric covers it, so the days observed are
+those of the source with the fewest: sessions by ``start_date_key``, meter readings by ``date_key``
+and Bronze by ``ingest_date``.
 """
 
 # Every SQL below interpolates only this module's table and column names, an int() sample size and
@@ -25,10 +29,14 @@ import duckdb
 from streamhouse.lakehouse import duck
 from streamhouse.lakehouse.specs import BRONZE_EVENTS, SILVER_QUARANTINE
 from streamhouse.quality.art10 import REFERENCE_DAYS, Art10Inputs
-from streamhouse.quality.frames import ROW_SAMPLE_SIZE, configure_session
-from streamhouse.quality.suites import UNKNOWN_KEY
+from streamhouse.quality.frames import (
+    ROW_SAMPLE_SIZE,
+    SAMPLE_SEED,
+    UNKNOWN_KEY,
+    configure_session,
+    date_key,
+)
 
-_SAMPLE_SEED: Final = 42
 _SESSION_VARIABLES: Final = ("energy_kwh", "duration_min", "price_total")
 
 
@@ -51,6 +59,7 @@ def load_inputs(
     lakehouse = lakehouse_uri.rstrip("/")
     bronze = duck.delta_uri(f"{lakehouse}/{BRONZE_EVENTS.path}")
     quarantine = duck.delta_uri(f"{lakehouse}/{SILVER_QUARANTINE.path}")
+    first_key, last_key = date_key(reference_start), date_key(reference_end)
 
     def series(start: date, end: date) -> dict[str, list[float]]:
         condition, parameters = _sessions_between(start, end)
@@ -60,7 +69,7 @@ def load_inputs(
         }
         window = "date_key BETWEEN ? AND ?"
         values["avg_power_w"] = _series(
-            con, readings, "avg_power_w", window, [_date_key(start), _date_key(end)]
+            con, readings, "avg_power_w", window, [date_key(start), date_key(end)]
         )
         return values
 
@@ -75,13 +84,14 @@ def load_inputs(
         null_rates=_null_rates(con, sessions, report_date),
         malformed_current=_malformed(con, quarantine, bronze, report_date, report_date),
         malformed_reference=_malformed(con, quarantine, bronze, reference_start, reference_end),
-        reference_days_observed=_days_observed(con, sessions, reference_start, reference_end),
+        reference_days_observed=min(
+            _distinct_days(con, "read_parquet", sessions, "start_date_key", first_key, last_key),
+            _distinct_days(con, "read_parquet", readings, "date_key", first_key, last_key),
+            _distinct_days(
+                con, "delta_scan", bronze, "ingest_date", reference_start, reference_end
+            ),
+        ),
     )
-
-
-def _date_key(day: date) -> int:
-    """The ``yyyymmdd`` integer of the facts' date keys, whose order is the dates'."""
-    return int(f"{day:%Y%m%d}")
 
 
 def _sessions_between(start: date, end: date) -> tuple[str, list[int | date]]:
@@ -90,7 +100,7 @@ def _sessions_between(start: date, end: date) -> tuple[str, list[int | date]]:
         "(start_date_key BETWEEN ? AND ? "
         "OR (start_date_key = -1 AND CAST(updated_at AS DATE) BETWEEN ? AND ?))"
     )
-    return condition, [_date_key(start), _date_key(end), start, end]
+    return condition, [date_key(start), date_key(end), start, end]
 
 
 def _series(
@@ -104,7 +114,7 @@ def _series(
     query = (
         f'SELECT value FROM (SELECT CAST("{column}" AS DOUBLE) AS value '
         f'FROM read_parquet(?) WHERE {condition} AND "{column}" IS NOT NULL) '
-        f"USING SAMPLE reservoir({int(ROW_SAMPLE_SIZE)} ROWS) REPEATABLE ({_SAMPLE_SEED}) "
+        f"USING SAMPLE reservoir({int(ROW_SAMPLE_SIZE)} ROWS) REPEATABLE ({SAMPLE_SEED}) "
         "ORDER BY value"
     )
     return [row[0] for row in con.execute(query, [uri, *parameters]).fetchall()]
@@ -155,11 +165,15 @@ def _malformed(
     return _delta_count(con, quarantine, start, end), _delta_count(con, bronze, start, end)
 
 
-def _days_observed(con: duckdb.DuckDBPyConnection, uri: str, start: date, end: date) -> int:
-    """How many days of the window have sessions with a known start."""
-    query = (
-        "SELECT count(DISTINCT start_date_key) FROM read_parquet(?) "
-        "WHERE start_date_key BETWEEN ? AND ?"
-    )
-    row = con.execute(query, [uri, _date_key(start), _date_key(end)]).fetchone()
+def _distinct_days(
+    con: duckdb.DuckDBPyConnection,
+    scan: str,
+    uri: str,
+    column: str,
+    first: date | int,
+    last: date | int,
+) -> int:
+    """How many distinct values of a day column (a date or a ``yyyymmdd`` key) a range holds."""
+    query = f"SELECT count(DISTINCT {column}) FROM {scan}(?) WHERE {column} BETWEEN ? AND ?"
+    row = con.execute(query, [uri, first, last]).fetchone()
     return int(row[0]) if row else 0
