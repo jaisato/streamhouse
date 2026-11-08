@@ -43,8 +43,18 @@ SERVICES: tuple[str, ...] = (
 JOBS: tuple[str, ...] = ("topics-init", "objectstore-init")
 #: Queries whose progress tells that the pipeline drained.
 DRAIN_QUERIES: tuple[str, ...] = ("bronze", "silver")
-#: Polls in a row in which Bronze and Silver must show the same batch to count as drained.
+#: Polls in a row in which Bronze and Silver must be idle on the same batch to count as drained.
 DRAIN_QUIET_POLLS = 3
+#: The query whose Kafka lag (``max_offsets_behind_latest``) must be 0 to count as drained.
+DRAIN_LAG_QUERY = "bronze"
+#: Warnings of :func:`drained` when the answer cannot show all it checks.
+NO_STATUS_WARNING = (
+    "the driver's /queries has no status (an older driver): drained only by unchanged batch ids,"
+    " which cannot tell a batch in flight"
+)
+NO_LAG_WARNING = (
+    f"{DRAIN_LAG_QUERY} has no max_offsets_behind_latest: its Kafka offsets could not be checked"
+)
 #: The producer's faults file inside the app image: the default defects without bursts. The burst
 #: schedule of config/faults.yaml is aligned to the wall clock and stops emitting for 270 s before
 #: each burst, so a run could land on an idle Kafka and drop its queued tail.
@@ -459,17 +469,59 @@ def batches(answer: Mapping[str, Any], names: Sequence[str]) -> tuple[int | None
     return tuple(seen)
 
 
-def drained(answers: Sequence[Mapping[str, Any]], names: Sequence[str]) -> bool:
-    """Whether the last :data:`DRAIN_QUIET_POLLS` ``/queries`` answers show the same batches.
+def idle(status: Any) -> bool:
+    """Whether a ``/queries`` ``status`` shows no trigger running and no data waiting for one."""
+    return (
+        isinstance(status, dict)
+        and status.get("is_trigger_active") is False
+        and status.get("is_data_available") is False
+    )
 
-    No batch ran in Bronze or Silver for that long. ``input_rows`` is not a signal: the
-    listener keeps the last progress through idle events, so after the last batch with data
-    it stays at that batch's rows forever.
+
+def drained(
+    answers: Sequence[Mapping[str, Any]],
+    names: Sequence[str],
+    warn: Callable[[str], None] = lambda _message: None,
+) -> bool:
+    """Whether the last :data:`DRAIN_QUIET_POLLS` ``/queries`` answers show a drained pipeline.
+
+    In each of them, every query of ``names`` is idle (its ``status``: no trigger active, no data
+    available), on the same batch as in the others, and :data:`DRAIN_LAG_QUERY` has no Kafka
+    offsets left (``max_offsets_behind_latest`` 0). An unchanged ``batch_id`` alone does not tell
+    an idle query from one in the middle of a long batch: the listener only updates it when a batch
+    ends. ``input_rows`` is not a signal either: the listener keeps the last progress through idle
+    events, so after the last batch with data it stays at that batch's rows forever.
+
+    Only ever late, never early, with two fallbacks that ``warn``: an answer without ``status`` (a
+    driver older than the field) is judged by the batch ids alone, and a lag that is ``None`` (no
+    batch since the driver started, or a source without the metric) is not checked.
     """
     if len(answers) < DRAIN_QUIET_POLLS:
         return False
-    last = [batches(answer, names) for answer in answers[-DRAIN_QUIET_POLLS:]]
-    return last[0] is not None and all(seen == last[0] for seen in last)
+    window = answers[-DRAIN_QUIET_POLLS:]
+    last = [batches(answer, names) for answer in window]
+    if last[0] is None or any(seen != last[0] for seen in last):
+        return False
+    no_status = no_lag = False
+    for answer in window:
+        for name in names:
+            progress = answer[name]  # a dict: batches() said so
+            if "status" not in progress:
+                no_status = True
+            elif not idle(progress["status"]):
+                return False
+            if name != DRAIN_LAG_QUERY:
+                continue
+            behind = progress.get("max_offsets_behind_latest")
+            if behind is None:
+                no_lag = True
+            elif behind != 0:
+                return False
+    if no_status:
+        warn(NO_STATUS_WARNING)
+    if no_lag:
+        warn(NO_LAG_WARNING)
+    return True
 
 
 def iso(moment: datetime) -> str:
@@ -632,12 +684,22 @@ class StackRun:
         return True
 
     def drain(self) -> bool:
-        """Until :func:`drained` holds for Bronze and Silver, within ``timeouts.drain``."""
+        """Until :func:`drained` holds for Bronze and Silver, within ``timeouts.drain``.
+
+        Each poll is ``timeouts.drain_poll`` apart, so the queries must stay idle on the same
+        batches for at least ``(DRAIN_QUIET_POLLS - 1) * drain_poll`` seconds.
+        """
         self.log("waiting for Bronze and Silver to drain")
         if not self.wait_until(self.stack_ready, self.timeouts.recovery, self.timeouts.poll):
             self.fail("the stack was not healthy after the run")
             return False
         answers: list[dict[str, Any]] = []
+        warned: set[str] = set()
+
+        def warn(message: str) -> None:
+            if message not in warned:  # one line per drain, not one per poll
+                warned.add(message)
+                self.log(f"warning: {message}")
 
         def settled() -> bool:
             current = self.queries()
@@ -647,7 +709,7 @@ class StackRun:
             answers.append(current)
             seen = batches(current, DRAIN_QUERIES)
             self.log(f"drain poll: last batches {seen} of {', '.join(DRAIN_QUERIES)}")
-            return drained(answers, DRAIN_QUERIES)
+            return drained(answers, DRAIN_QUERIES, warn)
 
         if not self.wait_until(settled, self.timeouts.drain, self.timeouts.drain_poll):
             self.fail(f"the pipeline did not drain in {self.timeouts.drain:g} s")

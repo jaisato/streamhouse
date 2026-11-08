@@ -316,6 +316,91 @@ def test_drained_needs_three_answers_with_the_same_batches(chaos: ModuleType) ->
     assert not chaos.drained([unhealthy] * 3, names)
 
 
+def status(*, trigger: bool = False, data: bool = False) -> dict[str, Any]:
+    return {"is_trigger_active": trigger, "is_data_available": data, "message": "x"}
+
+
+def live(
+    batch: int | None,
+    *,
+    trigger: bool = False,
+    data: bool = False,
+    lag: int | None = 0,
+) -> dict[str, Any]:
+    """The progress of a driver that reports ``status`` (and Bronze's lag)."""
+    return {
+        **progress(batch, 5),
+        "max_offsets_behind_latest": lag,
+        "status": status(trigger=trigger, data=data),
+    }
+
+
+NAMES = ("bronze", "silver")
+
+
+def test_a_batch_in_flight_is_not_drained_however_long_its_batch_id_stays(
+    chaos: ModuleType,
+) -> None:
+    busy = {"bronze": live(10), "silver": live(7, trigger=True, data=True)}
+    warnings: list[str] = []
+
+    for polls in range(3, 12):
+        assert not chaos.drained([busy] * polls, NAMES, warnings.append)
+    idle = {"bronze": live(10), "silver": live(7)}
+    assert not chaos.drained([busy, busy, idle, idle], NAMES, warnings.append)
+    assert chaos.drained([busy, idle, idle, idle], NAMES, warnings.append)
+    data_waiting = {**idle, "silver": live(7, data=True)}  # the next trigger will take it
+    assert not chaos.drained([data_waiting] * 3, NAMES, warnings.append)
+    unreadable = {**idle, "silver": {**live(7), "status": None}}
+    assert not chaos.drained([unreadable] * 3, NAMES, warnings.append)
+    assert warnings == []
+
+
+def test_an_idle_bronze_with_kafka_lag_left_is_not_drained(chaos: ModuleType) -> None:
+    lagging = {"bronze": live(10, lag=250), "silver": live(7)}
+    warnings: list[str] = []
+
+    assert not chaos.drained([lagging] * 5, NAMES, warnings.append)
+    caught_up = {"bronze": live(10, lag=0), "silver": live(7)}
+    assert not chaos.drained([lagging, caught_up, caught_up], NAMES, warnings.append)
+    assert warnings == []
+
+
+def test_idle_queries_with_no_lag_and_the_same_batches_three_times_are_drained(
+    chaos: ModuleType,
+) -> None:
+    quiet = {"bronze": live(10), "silver": live(7)}
+    warnings: list[str] = []
+
+    assert not chaos.drained([quiet, quiet], NAMES, warnings.append)
+    assert chaos.drained([quiet] * 3, NAMES, warnings.append)
+    moved = {"bronze": live(10), "silver": live(8)}  # a batch ended between two polls
+    assert not chaos.drained([quiet, quiet, moved], NAMES, warnings.append)
+    assert warnings == []
+
+
+def test_an_answer_without_status_falls_back_to_the_batch_ids_and_warns(
+    chaos: ModuleType,
+) -> None:
+    old = {"bronze": progress(10, 5), "silver": progress(7, 5)}  # a driver before ``status``
+    warnings: list[str] = []
+
+    assert chaos.drained([old] * 3, NAMES, warnings.append)
+    assert any("status" in warning for warning in warnings)
+    assert not chaos.drained([old, old, {**old, "silver": progress(8, 0)}], NAMES)
+
+
+def test_a_bronze_lag_that_is_null_drains_without_the_offsets_and_warns(
+    chaos: ModuleType,
+) -> None:
+    unknown = {"bronze": live(None, lag=None), "silver": live(None)}  # no batch since the start
+    warnings: list[str] = []
+
+    assert chaos.drained([unknown] * 3, NAMES, warnings.append)
+    assert len(warnings) == 1
+    assert "offsets" in warnings[0]
+
+
 # -- the run, with fakes ---------------------------------------------------------------------
 
 
@@ -738,6 +823,9 @@ def test_the_drain_needs_three_quiet_answers_in_a_row(
 
     assert run.drain()
     assert seen == 8
+    # A driver before ``status``: one warning for the whole drain, not one per poll.
+    fallback = [m for m in world["messages"] if "status" in m and "warning" in m]
+    assert len(fallback) == 1
 
 
 def test_the_healthy_wait_times_out_on_a_stack_that_never_starts(

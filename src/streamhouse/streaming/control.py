@@ -6,10 +6,14 @@ the host's loopback only). Every request needs ``Authorization: Bearer <control_
 in constant time; every answer is JSON, errors included.
 
 - ``GET /health``: per requested query ``healthy`` (started, active and progressing within the
-  heartbeat's window), ``active`` and ``last_progress``, plus ``maintenance.running`` and
-  ``maintenance.last``. 200 when every requested query has started and is healthy, 503 otherwise
+  heartbeat's window), ``active``, ``last_progress`` and ``status``, plus ``maintenance.running``
+  and ``maintenance.last``. 200 when every requested query has started and is healthy, 503 otherwise
   (so also during start-up, until the last one is up).
-- ``GET /queries``: the ``last_progress`` of each started query.
+- ``GET /queries``: the ``last_progress`` of each started query, with its ``status``.
+
+``status`` is :attr:`StreamingQuery.status` read at request time: ``is_trigger_active``,
+``is_data_available`` and ``message``; ``null`` for a query not started yet or whose status cannot
+be read. Unlike the progress, which only changes when a batch ends, it shows a batch in flight.
 - ``POST /maintenance/optimize``, ``POST /maintenance/vacuum[?retain_hours=168]``,
   ``POST /maintenance/retention``, ``POST /backfill[?hours=24]``: run the operation in the
   request's thread and answer 200 with ``op``, ``result`` and ``duration_ms``; 409
@@ -219,7 +223,12 @@ class ControlServer:
             query = handles.get(name)
             active = query is not None and _is_active(query)
             healthy = active and progress is not None and bool(progress["healthy"])
-            queries[name] = {"healthy": healthy, "active": active, "last_progress": progress}
+            queries[name] = {
+                "healthy": healthy,
+                "active": active,
+                "last_progress": progress,
+                "status": _status(query),
+            }
         ok = bool(queries) and all(query["healthy"] for query in queries.values())
         body = {
             "status": "ok" if ok else "unhealthy",
@@ -229,9 +238,12 @@ class ControlServer:
         return (200 if ok else 503), body, {}
 
     def _queries(self, _params: dict[str, int]) -> Answer:
-        names = list(dict(self.handles))
-        progress = {name: self.listener.last_progress(name, self.within) for name in names}
-        return 200, {"queries": progress}, {}
+        handles = dict(self.handles)
+        answer: dict[str, dict[str, Any] | None] = {}
+        for name, query in handles.items():
+            progress = self.listener.last_progress(name, self.within)
+            answer[name] = None if progress is None else {**progress, "status": _status(query)}
+        return 200, {"queries": answer}, {}
 
     def _optimize(self, _params: dict[str, int]) -> Answer:
         return _operation("optimize", self.ops.optimize)
@@ -287,6 +299,21 @@ def _is_active(query: StreamingQuery) -> bool:
         return bool(query.isActive)
     except Exception:
         return False
+
+
+def _status(query: StreamingQuery | None) -> dict[str, Any] | None:
+    """:attr:`StreamingQuery.status` now, JSON-ready; ``None`` without a handle or if unreadable."""
+    if query is None:
+        return None
+    try:
+        status = query.status
+        return {
+            "is_trigger_active": bool(status["isTriggerActive"]),
+            "is_data_available": bool(status["isDataAvailable"]),
+            "message": str(status["message"]),
+        }
+    except Exception:  # the JVM is going, or a status without the flags
+        return None
 
 
 def _ms_since(start: float) -> int:

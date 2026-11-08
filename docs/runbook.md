@@ -316,6 +316,13 @@ Por qué el caos y el rendimiento se miden así (no hay un ADR para esto; las de
   no se relanza el guion hasta que salga verde.
 - **Semilla fija.** Con la misma semilla salen los mismos instantes de caída y los mismos eventos (42 en las
   ejecuciones publicadas).
+- **Drenaje.** El pipeline está vaciado cuando, en tres sondeos seguidos de `/queries`, Bronze y Silver no tienen
+  disparador activo ni datos pendientes (`status`), siguen en el mismo `batch_id` y Bronze tiene
+  `max_offsets_behind_latest` 0. Un `batch_id` quieto no basta: solo cambia al terminar un lote, y un lote de Silver
+  de 44 s dura más que tres sondeos (30 s). Las ejecuciones publicadas en `docs/perf/` usaron solo el `batch_id`, lo que
+  pudo cortar el último lote de "antes" ([performance](performance.md#las-optimizaciones-de-silver-antes-y-después)).
+  Sin `status` (un driver anterior) o sin el retraso de Bronze, el guion lo avisa en una línea y prescinde de esa
+  condición.
 - **Latencia en tiempo real.** `processed_at − kafka_timestamp` en Silver, descartando los 2 primeros minutos; en un
   backfill la marca de Kafka es la de la reproducción y no sirve.
 - **La referencia de los micro-benchmarks nace en el runner.** El CI compara runner con runner y falla solo por encima

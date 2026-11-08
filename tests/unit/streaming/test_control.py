@@ -270,8 +270,18 @@ def test_health_is_200_with_each_query_and_the_maintenance_state(plane: Plane) -
     assert body == {
         "status": "ok",
         "queries": {
-            "bronze": {"healthy": True, "active": True, "last_progress": progress()},
-            "silver": {"healthy": True, "active": True, "last_progress": progress()},
+            "bronze": {
+                "healthy": True,
+                "active": True,
+                "last_progress": progress(),
+                "status": None,
+            },
+            "silver": {
+                "healthy": True,
+                "active": True,
+                "last_progress": progress(),
+                "status": None,
+            },
         },
         "maintenance": {"running": None, "last": plane.ops.last},
     }
@@ -299,6 +309,7 @@ def test_health_is_503_when_a_query_stopped_even_with_recent_progress(plane: Pla
         "healthy": False,
         "active": False,
         "last_progress": progress(),
+        "status": None,
     }
 
 
@@ -308,7 +319,12 @@ def test_health_is_503_for_a_query_the_listener_does_not_know(plane: Plane) -> N
     status, body, _ = call(plane, "GET", "/health")
 
     assert status == 503
-    assert body["queries"]["silver"] == {"healthy": False, "active": True, "last_progress": None}
+    assert body["queries"]["silver"] == {
+        "healthy": False,
+        "active": True,
+        "last_progress": None,
+        "status": None,
+    }
 
 
 def test_health_is_503_while_no_query_has_started(plane: Plane) -> None:
@@ -353,7 +369,64 @@ def test_queries_returns_the_last_progress_of_each_query(plane: Plane) -> None:
     status, body, _ = call(plane, "GET", "/queries")
 
     assert status == 200
-    assert body == {"queries": {"bronze": progress(), "silver": None}}
+    assert body == {"queries": {"bronze": {**progress(), "status": None}, "silver": None}}
+
+
+def spark_status(*, trigger: bool, data: bool, message: str) -> dict[str, Any]:
+    """What ``StreamingQuery.status`` returns: Spark's camelCase keys."""
+    return {"message": message, "isDataAvailable": data, "isTriggerActive": trigger}
+
+
+def test_queries_and_health_show_the_status_of_each_query_read_at_request_time(
+    plane: Plane,
+) -> None:
+    plane.handles["bronze"] = SimpleNamespace(
+        isActive=True, status=spark_status(trigger=True, data=True, message="Processing new data")
+    )
+    plane.handles["silver"] = SimpleNamespace(
+        isActive=True,
+        status=spark_status(trigger=False, data=False, message="Waiting for data to arrive"),
+    )
+
+    _, body, _ = call(plane, "GET", "/queries")
+
+    assert body["queries"]["bronze"] == {
+        **progress(),
+        "status": {
+            "is_trigger_active": True,
+            "is_data_available": True,
+            "message": "Processing new data",
+        },
+    }
+    assert body["queries"]["silver"]["status"] == {
+        "is_trigger_active": False,
+        "is_data_available": False,
+        "message": "Waiting for data to arrive",
+    }
+    assert body["queries"]["silver"]["batch_id"] == 3  # the existing fields stay
+
+    plane.handles["bronze"].status = spark_status(
+        trigger=False, data=False, message="Waiting for data to arrive"
+    )
+    _, health, _ = call(plane, "GET", "/health")
+    assert health["queries"]["bronze"]["status"]["is_trigger_active"] is False  # read anew
+
+
+def test_a_status_that_cannot_be_read_is_null(plane: Plane) -> None:
+    class Gone:
+        isActive = True
+
+        @property
+        def status(self) -> dict[str, Any]:
+            raise RuntimeError("py4j gateway is gone")
+
+    plane.handles["bronze"] = Gone()
+    plane.handles["silver"] = SimpleNamespace(isActive=True, status={"message": "no flags"})
+
+    _, body, _ = call(plane, "GET", "/queries")
+
+    assert body["queries"]["bronze"]["status"] is None
+    assert body["queries"]["silver"]["status"] is None
 
 
 # --- operations ------------------------------------------------------------------------------
@@ -575,6 +648,7 @@ def test_health_is_503_until_every_requested_query_has_started(ctx: StreamingCon
             "healthy": False,
             "active": False,
             "last_progress": None,
+            "status": None,  # not started: no handle to ask
         }
         assert body["queries"]["bronze"]["healthy"] is True
 

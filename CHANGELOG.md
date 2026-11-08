@@ -63,6 +63,11 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
       el contenedor no tiene límite de CPU, y sus picos por encima de 200 %, de 229 a 282 % en la matriz y 332 % en la
       prueba de resistencia, son de los procesos de Python y de la JVM). Driver estable en 45 minutos (2,1–2,65 GiB); el
       worker llega a 3,45 de 3,5 GB, todavía subiendo: queda abierto para la PR 10.
+    - El drenaje de `make chaos` y `make perf` exige, en tres sondeos seguidos, Bronze y Silver inactivos (sin
+      disparador activo ni datos pendientes) en el mismo `batch_id` y Bronze con `max_offsets_behind_latest` 0, no solo
+      el `batch_id` quieto, que no distingue un lote largo en curso. `/queries` y `/health` dan por query `status`
+      (`is_trigger_active`, `is_data_available`, `message`; `null` si no ha arrancado). Las cifras publicadas usaron
+      el criterio antiguo, que pudo cortar el último lote de "antes" (lotes de Silver de 44 s); las optimizadas, no.
     - Micro-benchmarks de Silver (`tests/perf/test_bench_silver.py`: `typed_payload` y `write_silver_batch` sobre
       20 000 filas, junto al del decodificador de `make bench`) y `make bench-save`. El job Calidad del CI los ejecuta
       y `scripts/bench_compare.py` falla si una media pasa de 3 veces la de `tests/perf/baseline.json` (sin

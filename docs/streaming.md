@@ -801,7 +801,7 @@ una cabecera.
 | Petición | Qué hace | Respuestas |
 |---|---|---|
 | `GET /health` | Salud de cada query pedida en `--queries` y el mantenimiento en curso y el último | 200 si todas han arrancado y están sanas; 503 si no |
-| `GET /queries` | El último progreso de cada query arrancada | 200 |
+| `GET /queries` | El último progreso de cada query arrancada, con su `status` | 200 |
 | `POST /maintenance/optimize` | Compacta las once tablas (Z-order donde la tabla lo declara) | 200, 409, 500 |
 | `POST /maintenance/vacuum[?retain_hours=168]` | Borra los ficheros que ninguna versión de los últimos `retain_hours` necesita | 200, 400, 409, 500 |
 | `POST /maintenance/retention` | Borra las particiones caducadas de Bronze y de la cuarentena | 200, 409, 500 |
@@ -886,6 +886,19 @@ queries que leen tablas Delta lo dejan en `null` (el ejemplo es anterior a ese c
 como en el ejemplo (tomado tras un reinicio y recortado a dos de las cinco queries). Durante una operación, `running`
 la nombra: en la verificación, `"vacuum"` mientras corría el `VACUUM`, y un `make optimize` lanzado entonces respondió
 `409 busy {"running": "vacuum"}`.
+
+Cada query lleva también `status`, en `/health` junto a `active` y en `/queries` dentro de su progreso: el
+`StreamingQuery.status` de Spark leído en el momento de la petición (el ejemplo es anterior a este campo):
+
+```json
+"status": {"is_trigger_active": false, "is_data_available": false, "message": "Waiting for data to arrive"}
+```
+
+`last_progress` solo cambia cuando un lote termina, así que un `batch_id` quieto no distingue una query parada de una
+con un lote largo en curso; `status` sí: `is_trigger_active` es `true` mientras corre un disparador e
+`is_data_available`, mientras la fuente tiene datos sin procesar. Es `null` para una query que aún no ha arrancado o
+cuyo estado no se puede leer (el driver está parando). El drenaje de `make chaos` y `make perf` lo usa
+([Método de las pruebas](runbook.md#método-de-las-pruebas)).
 
 ### OPTIMIZE
 

@@ -90,6 +90,13 @@ contenedor no tiene límite de CPU). "Antes" tampoco era sostenido: su p95 por m
 109 %): cuatro commits a la vez y más lotes. Con 5 lotes en la ventana, las cifras de "antes" se apoyan en pocos
 lotes, pero la diferencia es de un orden de magnitud. Las tres optimizaciones se quedan.
 
+Una salvedad del método: en las ejecuciones publicadas, el drenaje daba el pipeline por vaciado cuando los `batch_id`
+de Bronze y Silver no cambiaban durante 30 s (tres sondeos, cada 15 s). Eso pudo cortar el último lote en curso de
+"antes", con lotes de Silver de unos 44 s, y dejar su latencia por debajo de la real; las ejecuciones optimizadas, con
+lotes de 7 a 8 s, no se ven afectadas. Ahora el drenaje exige además que las queries estén inactivas (el `status` de
+`/queries`: sin disparador activo ni datos pendientes) y que Bronze no tenga offsets de Kafka por leer
+([Método de las pruebas](runbook.md#método-de-las-pruebas)).
+
 ## La matriz: 500, 1 000 y 2 000 ev/s (y 2 450, el techo del simulador)
 
 Con las optimizaciones, un stack nuevo por tasa, 6 minutos y la ventana del minuto 2 al 6. "Filas de Silver por
