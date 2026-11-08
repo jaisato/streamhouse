@@ -172,13 +172,18 @@ def test_the_control_and_reconcile_commands(chaos: ModuleType) -> None:
         *BASE, "exec", "-T", "streaming", "streamhouse", "streaming", "control",
         "backfill", "--hours", "1",
     ]  # fmt: skip
-    assert chaos.reconcile_command(plan, 1762596000123) == [
+    assert chaos.reconcile_command(plan) == [
         *BASE, "run", "--rm", "-T", "--no-deps", "-e", "HOME=/tmp", "streaming",
         "driver", "lakehouse", "reconcile", "--run-id", RUN,
-        "--manifest", "s3://lakehouse/manifests", "--late-cutoff", "1762596000123",
+        "--manifest", "s3://lakehouse/manifests",
         "--producer-id", "streamhouse-simulator", "--json",
     ]  # fmt: skip
-    assert "--late-cutoff" not in chaos.reconcile_command(plan, None)
+
+
+def test_the_reconciliation_is_strict_without_a_late_cutoff(chaos: ModuleType) -> None:
+    """After the drain and the backfill every absent expected event must count as missing."""
+    assert "--late-cutoff" not in chaos.reconcile_command(plan_of(chaos))
+    assert "--late-cutoff" not in "\n".join(chaos.plan_lines(plan_of(chaos)))
 
 
 def test_down_removes_the_volumes(chaos: ModuleType) -> None:
@@ -224,6 +229,12 @@ def test_ps_reads_json_lines_and_a_json_array(chaos: ModuleType) -> None:
     assert chaos.parse_ps(lines)["kafka"] == chaos.ServiceState("running", "healthy", 0)
     assert chaos.parse_ps("") == {}
     assert chaos.parse_ps("[]") == {}
+
+
+@pytest.mark.parametrize("text", ["not json", '{"Service": "kafka"', "[1, 2]", '{"State": "x"}'])
+def test_ps_refuses_an_answer_that_is_not_its_json(chaos: ModuleType, text: str) -> None:
+    with pytest.raises(ValueError):  # noqa: PT011 - any ValueError: the caller only needs that
+        chaos.parse_ps(text)
 
 
 def test_the_stack_is_ready_only_with_everything_healthy_and_the_jobs_done(
@@ -278,18 +289,25 @@ def progress(batch: int | None, rows: int | None) -> dict[str, Any]:
     return {"at": "x", "batch_id": batch, "input_rows": rows, "healthy": True}
 
 
-def test_a_query_is_quiet_without_rows_or_without_a_new_batch(chaos: ModuleType) -> None:
+def test_drained_needs_three_answers_with_the_same_batches(chaos: ModuleType) -> None:
     names = ("bronze", "silver")
-    busy = {"bronze": progress(10, 50), "silver": progress(7, 40)}
-    idle = {"bronze": progress(10, 50), "silver": progress(8, 0)}
+    a = {"bronze": progress(10, 50), "silver": progress(7, 40)}
+    b = {"bronze": progress(10, 50), "silver": progress(8, 0)}
 
-    assert not chaos.drained(None, busy, names)
-    assert chaos.drained(busy, idle, names)  # bronze: same batch; silver: no rows
-    assert not chaos.drained(idle, {**idle, "bronze": progress(11, 3)}, names)
-    assert not chaos.drained(idle, {"bronze": None, "silver": progress(8, 0)}, names)
-    assert not chaos.drained(
-        idle, {"bronze": progress(None, None), "silver": progress(8, 0)}, names
-    )
+    assert chaos.DRAIN_QUIET_POLLS == 3
+    assert not chaos.drained([a, a], names)
+    assert chaos.drained([a, a, a], names)  # rows of the last batch stay: not a signal
+    assert not chaos.drained([a, a, b], names)  # silver ran a batch, even without rows
+    assert chaos.drained([a, b, b, b], names)
+    assert not chaos.drained([b, b, {"bronze": None, "silver": progress(8, 0)}], names)
+    untracked = {"bronze": None, "silver": progress(8, 0)}
+    assert not chaos.drained([untracked] * 3, names)
+    # Restarted while nothing arrives: no batch since the driver started, and that is quiet.
+    idle = {"bronze": progress(None, None), "silver": progress(None, None)}
+    assert chaos.drained([idle, idle, idle], names)
+    assert not chaos.drained([idle, idle, {**idle, "bronze": progress(0, 7)}], names)
+    unhealthy = {**idle, "silver": {**progress(None, None), "healthy": False}}
+    assert not chaos.drained([unhealthy] * 3, names)
 
 
 # -- the run, with fakes ---------------------------------------------------------------------
@@ -323,8 +341,12 @@ class FakeProducer:
     def wait(self, timeout_s: float) -> int | None:
         return self.code
 
-    def stdout(self) -> str:
-        return '{"emitted": 10, "failed": 0}\n' if self.code is not None else ""
+    totals: dict[str, Any] | None = {"produced": 10, "delivered": 10, "failed": 0}  # noqa: RUF012
+
+    def output(self) -> str:
+        if self.code is None or self.totals is None:
+            return "2026-11-08 progress line\n"
+        return f'2026-11-08 progress line\n{json.dumps(self.totals)}\n{{"event": "bye"}}\n'
 
 
 class FakeDocker:
@@ -345,7 +367,7 @@ class FakeDocker:
             "result": {"scanned": 5, "silver_watermark_ms": 1762596000123},
         }
         self.reconciliation: dict[str, Any] = {
-            "ok": True, "missing": [], "duplicated": [], "pending_late": 2,
+            "ok": True, "missing": [], "duplicated": [], "pending_late": 0,
         }  # fmt: skip
         self.never_back: set[str] = set()
 
@@ -413,9 +435,11 @@ def world(chaos: ModuleType, tmp_path: Path) -> dict[str, Any]:
 
     spawned: list[list[str]] = []
 
+    producer = FakeProducer()
+
     def spawn(argv: Sequence[str], log: Path) -> Any:
         spawned.append(list(argv))
-        return FakeProducer()
+        return producer
 
     return {
         "clock": clock,
@@ -424,6 +448,7 @@ def world(chaos: ModuleType, tmp_path: Path) -> dict[str, Any]:
         "runner": runner,
         "spawn": spawn,
         "spawned": spawned,
+        "producer": producer,
         "messages": [],
         "producer_log": tmp_path / "producer.log",
     }
@@ -455,14 +480,90 @@ def test_a_full_run_records_each_recovery_and_reconciles(
         assert event.planned_s == planned.at_s
         assert event.killed_s >= planned.at_s
         assert 30 <= event.recovery_s <= 30 + run.timeouts.poll
-    assert report.backfill == world["docker"].backfill
-    assert report.reconciliation["pending_late"] == 2
+        assert event.status == "recovered"
+        assert not event.late_event
+    assert report.backfill == world["docker"].backfill  # its watermark: information only
     assert report.drained_at is not None
     assert report.producer["exit_code"] == 0
-    assert report.producer["stats"] == {"emitted": 10, "failed": 0}
+    assert report.producer["stats"] == {"produced": 10, "delivered": 10, "failed": 0}
     assert report.memory_peaks_mib == {"spark-worker": 2048}
     reconcile = [c for c in world["docker"].calls if "reconcile" in c]
-    assert reconcile == [chaos.reconcile_command(world["plan"], 1762596000123)]
+    assert reconcile == [chaos.reconcile_command(world["plan"])]
+
+
+def test_pending_late_events_fail_the_strict_run(chaos: ModuleType, world: dict[str, Any]) -> None:
+    """The reconciler alone calls this ok with a warning; the chaos run does not."""
+    world["docker"].reconciliation = {
+        "ok": True,
+        "missing": [],
+        "duplicated": [],
+        "pending_late": 2,
+    }
+
+    report = make_chaos(chaos, world).execute()
+
+    assert report.failures == []
+    assert report.reconciliation["ok"] is True
+    assert not report.ok
+
+
+@pytest.mark.parametrize(
+    ("code", "totals", "failure"),
+    [
+        (1, {"produced": 10, "delivered": 9, "failed": 1}, "the producer exited with code 1"),
+        (0, {"produced": 10, "delivered": 9, "failed": 1}, "the producer failed to deliver 1"),
+        (0, None, "the producer printed no totals"),
+        (None, None, "the producer did not end"),
+    ],
+)
+def test_a_producer_that_did_not_deliver_everything_fails_the_run(
+    chaos: ModuleType,
+    world: dict[str, Any],
+    code: int | None,
+    totals: dict[str, Any] | None,
+    failure: str,
+) -> None:
+    world["producer"].code = code
+    world["producer"].totals = totals
+
+    report = make_chaos(chaos, world).execute()
+
+    assert not report.ok
+    assert failure in report.failures
+    assert report.reconciliation == {}
+
+
+def test_a_crash_or_recovery_after_the_producer_s_end_is_flagged(
+    chaos: ModuleType, world: dict[str, Any]
+) -> None:
+    world["plan"] = plan_of(chaos, minutes=4.6)  # kafka planned near 207 s, healthy past 276 s
+    world["docker"].recovery_s = 90
+
+    report = make_chaos(chaos, world).execute()
+
+    assert report.ok, report.failures
+    flags = {event.service: event.late_event for event in report.events}
+    assert flags == {"spark-worker": False, "streaming": False, "kafka": True}
+    assert any(m.startswith("late event: kafka") for m in world["messages"])
+
+
+def test_a_ps_answer_that_is_not_json_is_not_ready_and_is_logged_once(
+    chaos: ModuleType, world: dict[str, Any]
+) -> None:
+    original = world["docker"].__call__
+
+    def runner(argv: Sequence[str], timeout_s: float) -> Any:
+        if list(argv)[-2:] == ["--format", "json"]:
+            return chaos.Completed(0, "Error: garbled\n", "")
+        return original(argv, timeout_s)
+
+    world["runner"] = runner
+    run = make_chaos(chaos, world, startup=30)
+
+    report = run.execute()
+
+    assert report.failures == ["the stack did not become healthy"]
+    assert sum("compose ps did not answer JSON" in m for m in world["messages"]) == 1
 
 
 def test_a_reconciliation_that_is_not_ok_fails_the_run(
@@ -484,7 +585,13 @@ def test_a_service_that_never_recovers_fails_the_run_and_stops_the_chaos(
     report = make_chaos(chaos, world, recovery=60).execute()
 
     assert not report.ok
-    assert [e.service for e in report.events] == ["spark-worker"]
+    assert [(e.service, e.status) for e in report.events] == [
+        ("spark-worker", "failed"),
+        ("streaming", "not_executed"),
+        ("kafka", "not_executed"),
+    ]
+    assert report.to_dict()["events"][1]["status"] == "not_executed"
+    assert report.events[1].killed_at is None
     assert report.events[0].recovery_s is None
     assert report.events[0].killed_at is not None
     assert any("spark-worker not healthy 60 s after the crash" in f for f in report.failures)
@@ -514,18 +621,19 @@ def test_a_pipeline_that_never_drains_fails_after_its_timeout(
     assert run.report.failures == ["the pipeline did not drain in 120 s"]
 
 
-def test_the_drain_needs_two_quiet_answers_in_a_row(
+def test_the_drain_needs_three_quiet_answers_in_a_row(
     chaos: ModuleType, world: dict[str, Any]
 ) -> None:
     answers = iter(
         [
             {"bronze": progress(1, 5), "silver": progress(1, 5)},
-            {"bronze": progress(1, 5), "silver": progress(2, 0)},  # quiet
-            {"bronze": progress(2, 1), "silver": progress(2, 0)},  # busy again
-            "not json",
-            {"bronze": progress(2, 1), "silver": progress(3, 0)},  # no previous: busy
-            {"bronze": progress(2, 1), "silver": progress(4, 0)},  # quiet
-            {"bronze": progress(3, 0), "silver": progress(5, 0)},  # quiet: drained
+            {"bronze": progress(1, 5), "silver": progress(1, 5)},  # same once
+            {"bronze": progress(2, 1), "silver": progress(1, 5)},  # bronze ran a batch
+            {"bronze": progress(2, 1), "silver": progress(1, 5)},
+            "not json",  # starts the count again
+            {"bronze": progress(2, 1), "silver": progress(1, 5)},
+            {"bronze": progress(2, 1), "silver": progress(1, 5)},
+            {"bronze": progress(2, 1), "silver": progress(1, 5)},  # third in a row: drained
         ]
     )
     original = world["docker"].__call__
@@ -544,7 +652,7 @@ def test_the_drain_needs_two_quiet_answers_in_a_row(
     run = make_chaos(chaos, world)
 
     assert run.drain()
-    assert seen == 7
+    assert seen == 8
 
 
 def test_the_healthy_wait_times_out_on_a_stack_that_never_starts(
@@ -598,7 +706,7 @@ def test_a_reconciler_without_json_is_not_ok(chaos: ModuleType, world: dict[str,
 
     world["runner"] = runner
     run = make_chaos(chaos, world)
-    run.reconcile(None)
+    run.reconcile()
 
     assert run.report.reconciliation == {"ok": False, "error": "lakehouse reconcile failed: boom"}
 
@@ -610,10 +718,15 @@ def test_the_report_has_the_fixed_keys_and_ok_follows_the_reconciliation(
     chaos: ModuleType, tmp_path: Path
 ) -> None:
     report = chaos.Report(RUN, 42, 200, 6, "streamhouse-chaos")
-    report.events.append(chaos.EventRecord("kafka", 270.0, 271.0, "a", "b", 12.5))
+    report.events.append(
+        chaos.EventRecord(
+            "kafka", 270.0, "recovered", killed_s=271.0, killed_at="a", healthy_at="b",
+            recovery_s=12.5,
+        )
+    )  # fmt: skip
     path = tmp_path / "report.json"
 
-    report.reconciliation = {"ok": True}
+    report.reconciliation = {"ok": True, "pending_late": 0}
     chaos.write_report(report, path)
     written = json.loads(path.read_text(encoding="utf-8"))
 
@@ -624,10 +737,14 @@ def test_the_report_has_the_fixed_keys_and_ok_follows_the_reconciliation(
     assert list(written["events"][0]) == list(chaos.EVENT_KEYS)
     assert written["ok"] is True
 
-    report.reconciliation = {"ok": False}
+    report.reconciliation = {"ok": False, "pending_late": 0}
     assert chaos.Report.to_dict(report)["ok"] is False
-    report.reconciliation = {"ok": True}
-    report.events.append(chaos.EventRecord("streaming", 180.0))
+    report.reconciliation = {"ok": True, "pending_late": 1}
+    assert report.to_dict()["ok"] is False
+    report.reconciliation = {"ok": True}  # no pending_late at all: not strict evidence
+    assert report.to_dict()["ok"] is False
+    report.reconciliation = {"ok": True, "pending_late": 0}
+    report.events.append(chaos.EventRecord("streaming", 180.0, "not_executed"))
     assert report.to_dict()["ok"] is False
 
 
@@ -651,7 +768,8 @@ def test_plan_prints_the_script_and_touches_nothing(
     assert calls == []
     out = capsys.readouterr().out
     assert f"run_id={RUN} seed=42 rate=200 minutes=6" in out
-    assert not (tmp_path / "r.compose.yaml").exists()
+    assert "<tmpdir>/network.compose.yaml" in out
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_main_runs_tears_down_and_writes_the_report(
@@ -661,14 +779,17 @@ def test_main_runs_tears_down_and_writes_the_report(
     env.write_text("", encoding="utf-8")
     report_path = tmp_path / "chaos-report.json"
     runner: Callable[..., Any] = world["runner"]
+    networks: dict[str, Any] = {}
 
     def plan_runner(argv: Sequence[str], timeout_s: float) -> Any:
-        # The plan of main() names the env and network files under tmp_path: map them back.
+        # main() names its own env and network files: read the latter, then map both back.
         argv = [str(a) for a in argv]
+        for a in argv:
+            if a.endswith("network.compose.yaml") and Path(a).exists():
+                networks[a] = yaml.safe_load(Path(a).read_text(encoding="utf-8"))
         argv = [".env" if a == str(env) else a for a in argv]
         argv = [
-            "chaos-report.compose.yaml" if a == str(tmp_path / "chaos-report.compose.yaml") else a
-            for a in argv
+            "chaos-report.compose.yaml" if a.endswith("network.compose.yaml") else a for a in argv
         ]
         return runner(argv, timeout_s)
 
@@ -684,8 +805,11 @@ def test_main_runs_tears_down_and_writes_the_report(
     assert written["ok"] is True
     assert written["finished_at"] is not None
     assert world["docker"].calls[-1][-3:] == ["down", "-v", "--remove-orphans"]
-    network = yaml.safe_load((tmp_path / "chaos-report.compose.yaml").read_text(encoding="utf-8"))
+    [(path, network)] = networks.items()
     assert network == {"networks": {"default": {"name": "streamhouse-chaos"}}}
+    assert not Path(path).parent.is_relative_to(tmp_path)
+    assert not Path(path).exists()  # the temporary directory is gone
+    assert not (tmp_path / "chaos-report.compose.yaml").exists()
 
 
 def test_main_returns_1_when_not_ok_and_keep_skips_the_teardown(
@@ -724,3 +848,41 @@ def test_usage_errors(
     assert error.value.code == 2
     assert chaos.main(["--env-file", str(tmp_path / "missing")], clock=FakeClock()) == 2
     assert "no env file" in capsys.readouterr().err
+
+
+# -- the real background process (M4) ---------------------------------------------------------
+
+
+def test_the_producer_process_writes_everything_to_its_log(
+    chaos: ModuleType, tmp_path: Path
+) -> None:
+    """More than a pipe buffer on both streams: nothing blocks, and the totals are found."""
+    log = tmp_path / "producer.log"
+    code = (
+        "import sys\n"
+        "for i in range(3000): print('x' * 60, file=sys.stderr)\n"
+        "for i in range(3000): print('y' * 60)\n"
+        'print(\'{"produced": 3, "delivered": 3, "failed": 0}\')\n'
+    )
+    process = chaos.popen_spawner([sys.executable, "-c", code], log)
+
+    assert process.wait(60) == 0
+    output = process.output()
+    assert len(output) > 2 * 64 * 1024
+    assert chaos.producer_summary(output) == {"produced": 3, "delivered": 3, "failed": 0}
+
+
+def test_a_producer_process_past_its_time_is_stopped(chaos: ModuleType, tmp_path: Path) -> None:
+    log = tmp_path / "producer.log"
+    process = chaos.popen_spawner([sys.executable, "-c", "import time; time.sleep(60)"], log)
+
+    assert process.wait(0.5) is None
+    assert process.poll() is not None
+    assert process._log.closed
+
+
+def test_producer_summary_takes_the_last_totals(chaos: ModuleType) -> None:
+    lines = '{"produced": 1}\nlog line\n{"produced": 2, "failed": 0}\n{"event": "x"}\n[1]\n'
+
+    assert chaos.producer_summary(lines) == {"produced": 2, "failed": 0}
+    assert chaos.producer_summary("nothing\n") is None

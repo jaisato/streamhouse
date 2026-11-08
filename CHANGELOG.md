@@ -15,13 +15,16 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   - Guion de caos reproducible (`scripts/chaos.py`, `make chaos`, `make chaos-plan`; [docs/runbook.md](docs/runbook.md)):
     en un proyecto de compose aislado (`streamhouse-chaos`, volúmenes nuevos, sin puertos en el host), produce 6
     minutos a 200 eventos/s, mata con `SIGKILL` `spark-worker`, `streaming` y `kafka` en instantes fijados por la
-    semilla, mide lo que tarda cada uno en volver a `healthy` (medido: 5,9, 53,0 y 24,2 s), drena, lanza el backfill
-    y reconcilia (0 perdidos y 0 duplicados de 68 220 eventos; 311 malformados en cuarentena). Escribe
-    `chaos-report.json` con claves fijas y sale con 1 si un servicio no vuelve o la reconciliación no es `ok`. Runbook
-    nuevo con la recuperación del worker, del driver y del broker y el caso de la retención de Kafka.
-    `lakehouse reconcile --late-cutoff` acepta también milisegundos de época (el `silver_watermark_ms` del backfill tal
-    cual) y avisa por stderr cuando no hay `producer_id` y cuenta toda la cuarentena. `streamhouse.producer.faults` ya
-    no importa PyYAML al cargarse: el reconciliador fallaba en la imagen de Spark, que no lo trae.
+    semilla, mide lo que tarda cada uno en volver a `healthy` (medido: 6,1, 47,1 y 16,3 s), drena, lanza el backfill
+    y hace una reconciliación estricta: sin margen de tardíos, sin `--late-cutoff` (0 perdidos, 0 duplicados y 0
+    `pending_late` de 21 077 eventos; 102 malformados en cuarentena). Escribe `chaos-report.json` con claves fijas y
+    sale con 1 si un servicio no vuelve, si el productor no lo entrega todo o si la reconciliación no es `ok` con
+    `pending_late` 0. Runbook nuevo con la recuperación del worker, del driver y del broker y el caso de la retención
+    de Kafka. `lakehouse reconcile --late-cutoff` acepta también milisegundos de época (el `silver_watermark_ms` del
+    backfill tal cual) y avisa por stderr cuando no hay `producer_id` y cuenta toda la cuarentena. El reconciliador ya
+    no importa el paquete del productor (el nombre del fallo `MALFORMED` vive en `streamhouse.contracts.enums`) y
+    `streamhouse.producer.faults` importa PyYAML solo al leer el YAML: el reconciliador fallaba en la imagen de Spark,
+    que no trae PyYAML.
   - Reconciliador manifiesto–Silver (`streamhouse.lakehouse.reconcile`) y `streamhouse lakehouse reconcile --run-id X
     [--manifest URI] [--late-cutoff ISO] [--producer-id ID] [--json]`: con DuckDB, sin Spark, compara el manifiesto de una
     ejecución del productor con las seis tablas de Silver y la cuarentena (ids esperados, perdidos, duplicados y

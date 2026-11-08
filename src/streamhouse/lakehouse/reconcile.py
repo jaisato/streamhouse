@@ -17,8 +17,8 @@ from typing import Any
 
 import duckdb
 
+from streamhouse.contracts.enums import MALFORMED_FAULT
 from streamhouse.lakehouse.duck import delta_uri, parquet_glob
-from streamhouse.producer.faults import FaultKind
 
 QUARANTINE = "quarantine"
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -155,7 +155,7 @@ def reconcile(
     """
     manifest = parquet_glob(f"{manifest_uri.rstrip('/')}/{run_id}")
     tables = {name: uri for name, uri in uris.items() if name != QUARANTINE}
-    con.execute(_EXPECTED_SQL, [manifest, FaultKind.MALFORMED.value])
+    con.execute(_EXPECTED_SQL, [manifest, MALFORMED_FAULT])
     try:
         manifest_types = [r[0] for r in con.execute(_TYPES_SQL).fetchall()]
         unknown = sorted(set(manifest_types) - set(tables))
@@ -177,7 +177,7 @@ def reconcile(
             for (event_id,) in con.execute(_ABSENT_SQL, [name, table]).fetchall():
                 late = cutoff is not None and event_time_ms(event_id) >= cutoff
                 (pending if late else missing).append(event_id)
-        quarantined_expected = _scalar(con, _MALFORMED_SQL, [manifest, FaultKind.MALFORMED.value])
+        quarantined_expected = _scalar(con, _MALFORMED_SQL, [manifest, MALFORMED_FAULT])
         quarantine = delta_uri(uris[QUARANTINE])
         if producer_id is None:
             quarantined_found = _scalar(con, _QUARANTINE_SQL, [quarantine])

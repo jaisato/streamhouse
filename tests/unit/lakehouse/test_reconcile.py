@@ -554,3 +554,23 @@ def test_the_reconciler_imports_without_the_producer_extra() -> None:
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
 
     assert done.returncode == 0, done.stderr
+
+
+def test_the_reconciler_does_not_import_the_producer_package() -> None:
+    """The fault name it filters on lives in the contracts, not in the simulator."""
+    code = (
+        "import sys\n"
+        "import streamhouse.lakehouse.reconcile\n"
+        "print(sorted(m for m in sys.modules if m.startswith('streamhouse.producer')))\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "[]"
+
+
+def test_the_contract_fault_name_is_the_one_the_producer_writes() -> None:
+    from streamhouse.contracts.enums import MALFORMED_FAULT
+    from streamhouse.producer.faults import FaultKind
+
+    assert FaultKind.MALFORMED.value == MALFORMED_FAULT

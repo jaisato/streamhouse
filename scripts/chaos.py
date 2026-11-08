@@ -7,7 +7,7 @@ The run, in order:
 1. Starts an isolated compose project (``-p streamhouse-chaos`` by default, fresh volumes, no host
    ports) with Kafka, the object store, Postgres, the Spark master and worker and the two
    initialisation jobs; the network is renamed after the project by a small extra compose file
-   written next to the report, because ``compose.yaml`` names it ``streamhouse``.
+   written in a temporary directory, because ``compose.yaml`` names it ``streamhouse``.
 2. Starts the producer as a one-off container (``--run-id chaos-<ts>``, ``--rate``, ``--minutes``)
    and then the streaming driver.
 3. At three instants fixed by the seed it crashes ``spark-worker``, then ``streaming``, then
@@ -15,12 +15,15 @@ The run, in order:
    main process from a helper container in the host PID namespace: ``docker kill`` marks the
    container as stopped by hand, and ``restart: unless-stopped`` would then leave it down.
 4. After the producer ends, waits for Bronze and Silver to drain, runs ``streaming control
-   backfill --hours 1`` and ``lakehouse reconcile`` with the backfill's ``silver_watermark_ms`` as
-   the late cutoff, and writes the report (fixed keys, :data:`REPORT_KEYS`).
+   backfill --hours 1`` and then a strict ``lakehouse reconcile``: no ``--late-cutoff``, so every
+   expected event absent from Silver counts as missing (the backfill's ``silver_watermark_ms``
+   is kept in the report as information only). Writes the report (fixed keys,
+   :data:`REPORT_KEYS`).
 5. Removes the project and its volumes, unless ``--keep``.
 
-Exit code 0 when every service recovered and the reconciliation is ``ok``, 1 otherwise, 2 on a
-usage error. One line per step goes to stderr with a UTC timestamp; nothing reads or prints the
+Exit code 0 when every service recovered, the producer delivered everything and the strict
+reconciliation is ``ok`` with no ``pending_late``; 1 otherwise; 2 on a usage error. One line
+per step goes to stderr with a UTC timestamp; nothing reads or prints the
 values of the env file, which only compose reads (``--env-file``).
 """
 
@@ -33,6 +36,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -91,12 +95,16 @@ REPORT_KEYS: tuple[str, ...] = (
 #: Keys of each event of the report.
 EVENT_KEYS: tuple[str, ...] = (
     "service",
+    "status",
     "planned_s",
     "killed_s",
     "killed_at",
     "healthy_at",
     "recovery_s",
+    "late_event",
 )
+#: Polls in a row in which Bronze and Silver must show the same batch to count as drained.
+DRAIN_QUIET_POLLS = 3
 
 # --------------------------------------------------------------------------------------------
 # The plan: deterministic by seed.
@@ -254,19 +262,18 @@ def control_command(plan: ChaosPlan, *action: str) -> list[str]:
     ]
 
 
-def reconcile_command(plan: ChaosPlan, late_cutoff_ms: int | None) -> list[str]:
-    """The reconciler in a one-off container of the Spark image, which has DuckDB.
+def reconcile_command(plan: ChaosPlan) -> list[str]:
+    """The strict reconciler in a one-off container of the Spark image, which has DuckDB.
 
-    ``HOME=/tmp``: DuckDB keeps its extensions under the home directory, and the image's root
-    file system is read-only.
+    No ``--late-cutoff``: after the drain and the backfill every expected event absent from
+    Silver is missing, none is merely pending. ``HOME=/tmp``: DuckDB keeps its extensions under
+    the home directory, and the image's root file system is read-only.
     """
-    cutoff = [] if late_cutoff_ms is None else ["--late-cutoff", str(late_cutoff_ms)]
     return [
         *compose(plan), "run", "--rm", "-T", "--no-deps", "-e", "HOME=/tmp", "streaming",
         "driver", "lakehouse", "reconcile",
         "--run-id", plan.run_id,
         "--manifest", f"s3://{plan.bucket}/manifests",
-        *cutoff,
         "--producer-id", plan.producer_id,
         "--json",
     ]  # fmt: skip
@@ -302,10 +309,10 @@ def plan_lines(plan: ChaosPlan) -> list[str]:
             f"  {shlex.join(crash_command(0)[:-1])} <pid>",
         ]
     lines += [
-        "  # after the producer exits: drain, backfill, reconcile",
+        "  # after the producer exits: drain, backfill, strict reconcile (no late cutoff)",
         f"  {shlex.join(control_command(plan, 'queries'))}",
         f"  {shlex.join(control_command(plan, 'backfill', '--hours', str(BACKFILL_HOURS)))}",
-        f"  {shlex.join(reconcile_command(plan, None))} [--late-cutoff <silver_watermark_ms>]",
+        f"  {shlex.join(reconcile_command(plan))}",
         f"  {shlex.join(down_command(plan))}  (unless --keep)",
     ]
     return lines
@@ -337,7 +344,7 @@ class Background(Protocol):
 
     def wait(self, timeout_s: float) -> int | None: ...
 
-    def stdout(self) -> str: ...
+    def output(self) -> str: ...
 
 
 Spawner = Callable[[Sequence[str], Path], Background]
@@ -378,29 +385,38 @@ def subprocess_runner(argv: Sequence[str], timeout_s: float) -> Completed:
 
 
 class _Process:
-    """A :class:`Background` over :class:`subprocess.Popen`: stdout kept, stderr to a log file."""
+    """A :class:`Background` over :class:`subprocess.Popen`, stdout and stderr to a log file.
+
+    Nothing goes through a pipe, so a chatty process can never block on a full one.
+    """
 
     def __init__(self, argv: Sequence[str], log: Path) -> None:
+        self._path = log
         self._log: IO[str] = log.open("w", encoding="utf-8")
         self._process = subprocess.Popen(  # noqa: S603 - argv list built by this script
-            list(argv), stdout=subprocess.PIPE, stderr=self._log, text=True
+            list(argv), stdout=self._log, stderr=subprocess.STDOUT, text=True
         )
-        self._out = ""
 
     def poll(self) -> int | None:
         return self._process.poll()
 
     def wait(self, timeout_s: float) -> int | None:
+        """The exit code; on a timeout, the process is stopped and ``None`` returned."""
         try:
-            out, _ = self._process.communicate(timeout=timeout_s)
+            return self._process.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired:
+            self._process.terminate()
+            try:
+                self._process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                self._process.wait()
             return None
-        self._out = out or ""
-        self._log.close()
-        return self._process.returncode
+        finally:
+            self._log.close()
 
-    def stdout(self) -> str:
-        return self._out
+    def output(self) -> str:
+        return self._path.read_text(encoding="utf-8", errors="replace")
 
 
 def popen_spawner(argv: Sequence[str], log: Path) -> Background:
@@ -422,7 +438,10 @@ class ServiceState:
 
 
 def parse_ps(text: str) -> dict[str, ServiceState]:
-    """``compose ps --format json``: one object per line (compose 2.21+) or one JSON array."""
+    """``compose ps --format json``: one object per line (compose 2.21+) or one JSON array.
+
+    Raises ``ValueError`` on an answer that is not that JSON.
+    """
     text = text.strip()
     if not text:
         return {}
@@ -430,12 +449,27 @@ def parse_ps(text: str) -> dict[str, ServiceState]:
         rows: list[Any] = json.loads(text)
     else:
         rows = [json.loads(line) for line in text.splitlines() if line.strip()]
-    return {
-        row["Service"]: ServiceState(
-            str(row.get("State", "")), str(row.get("Health", "")), int(row.get("ExitCode", 0))
-        )
-        for row in rows
-    }
+    try:
+        return {
+            row["Service"]: ServiceState(
+                str(row.get("State", "")), str(row.get("Health", "")), int(row.get("ExitCode", 0))
+            )
+            for row in rows
+        }
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError(f"unexpected compose ps row: {error}") from None
+
+
+def producer_summary(output: str) -> dict[str, Any] | None:
+    """The producer's final totals: the last output line that is a JSON object with ``produced``."""
+    for line in reversed(output.strip().splitlines()):
+        try:
+            document = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(document, dict) and "produced" in document:
+            return document
+    return None
 
 
 @dataclass(frozen=True)
@@ -511,25 +545,33 @@ def find_key(document: Any, key: str) -> Any:
     return None
 
 
-def drained(
-    previous: Mapping[str, Any] | None, current: Mapping[str, Any], names: Sequence[str]
-) -> bool:
-    """Whether each query in ``names`` is quiet between two ``/queries`` answers.
+def batches(answer: Mapping[str, Any], names: Sequence[str]) -> tuple[int | None, ...] | None:
+    """The last ``batch_id`` of each query in ``names``; ``None`` if one is untracked or unhealthy.
 
-    Quiet: its last progress read no rows, or no batch ran since the previous answer. The
-    listener keeps the last progress through idle events, so ``input_rows`` alone can stay at
-    the last batch's value forever.
+    A tracked query without a ``batch_id`` has run no batch since the driver started: after a
+    restart with nothing new in Kafka, that is how an idle query looks.
     """
+    seen: list[int | None] = []
     for name in names:
-        now = current.get(name)
-        if not isinstance(now, dict) or now.get("batch_id") is None:
-            return False
-        if now.get("input_rows") == 0:
-            continue
-        before = None if previous is None else previous.get(name)
-        if not isinstance(before, dict) or before.get("batch_id") != now.get("batch_id"):
-            return False
-    return True
+        progress = answer.get(name)
+        if not isinstance(progress, dict) or progress.get("healthy") is False:
+            return None
+        batch = progress.get("batch_id")
+        seen.append(batch if isinstance(batch, int) else None)
+    return tuple(seen)
+
+
+def drained(answers: Sequence[Mapping[str, Any]], names: Sequence[str]) -> bool:
+    """Whether the last :data:`DRAIN_QUIET_POLLS` ``/queries`` answers show the same batches.
+
+    No batch ran in Bronze or Silver for that long. ``input_rows`` is not a signal: the
+    listener keeps the last progress through idle events, so after the last batch with data
+    it stays at that batch's rows forever.
+    """
+    if len(answers) < DRAIN_QUIET_POLLS:
+        return False
+    last = [batches(answer, names) for answer in answers[-DRAIN_QUIET_POLLS:]]
+    return last[0] is not None and all(seen == last[0] for seen in last)
 
 
 # --------------------------------------------------------------------------------------------
@@ -542,10 +584,14 @@ class EventRecord:
 
     service: str
     planned_s: float
+    #: ``recovered``, ``failed`` (killed or attempted, never healthy again) or ``not_executed``.
+    status: str = "failed"
     killed_s: float | None = None
     killed_at: str | None = None
     healthy_at: str | None = None
     recovery_s: float | None = None
+    #: The crash or the recovery fell after the producer's planned end.
+    late_event: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {key: getattr(self, key) for key in EVENT_KEYS}
@@ -572,9 +618,13 @@ class Report:
 
     @property
     def ok(self) -> bool:
-        """Every crash recovered, nothing else failed, and the reconciliation is ``ok``."""
-        recovered = all(event.recovery_s is not None for event in self.events)
-        return recovered and not self.failures and self.reconciliation.get("ok") is True
+        """Every crash recovered, nothing else failed, and the strict reconciliation is ``ok``
+        with no ``pending_late``."""
+        recovered = all(event.status == "recovered" for event in self.events)
+        reconciled = (
+            self.reconciliation.get("ok") is True and self.reconciliation.get("pending_late") == 0
+        )
+        return recovered and not self.failures and reconciled
 
     def to_dict(self) -> dict[str, Any]:
         values = {
@@ -644,6 +694,7 @@ class Chaos:
         self._log = log or self._stderr
         self.report = Report(plan.run_id, plan.seed, plan.rate, plan.minutes, plan.project)
         self._last_sample: float | None = None
+        self._ps_warned = False
 
     def _stderr(self, message: str) -> None:
         print(f"{_iso(self.clock.now())} chaos: {message}", file=sys.stderr, flush=True)
@@ -692,9 +743,22 @@ class Chaos:
                 return False
             self.pause(every_s)
 
-    def stack_ready(self) -> bool:
+    def ps_ready(self, services: Sequence[str] = SERVICES) -> bool:
+        """``stack_ready`` over ``compose ps``; an answer that is not JSON is "not ready"."""
         done = self.run(ps_command(self.plan))
-        return done.code == 0 and stack_ready(parse_ps(done.stdout), SERVICES)
+        if done.code != 0:
+            return False
+        try:
+            states = parse_ps(done.stdout)
+        except ValueError as error:
+            if not self._ps_warned:
+                self._ps_warned = True
+                self.log(f"compose ps did not answer JSON ({error}): taken as not ready")
+            return False
+        return stack_ready(states, services)
+
+    def stack_ready(self) -> bool:
+        return self.ps_ready(SERVICES)
 
     def inspect(self, service: str) -> Inspection | None:
         found = self.run(container_id_command(self.plan, service))
@@ -727,12 +791,9 @@ class Chaos:
             self.report.failures.append(f"compose up failed: {_tail(done.stderr)}")
             return False
         services = [s for s in SERVICES if s != "streaming"]
-
-        def ready() -> bool:
-            result = self.run(ps_command(self.plan))
-            return result.code == 0 and stack_ready(parse_ps(result.stdout), services)
-
-        if not self.wait_until(ready, self.timeouts.startup, self.timeouts.poll):
+        if not self.wait_until(
+            lambda: self.ps_ready(services), self.timeouts.startup, self.timeouts.poll
+        ):
             self.report.failures.append("the stack did not become healthy")
             return False
         self.log("stack healthy")
@@ -780,44 +841,54 @@ class Chaos:
             return record
         record.healthy_at = _iso(self.clock.now())
         record.recovery_s = round(self.clock.monotonic() - killed, 1)
+        record.status = "recovered"
         self.log(f"{event.service} healthy again after {record.recovery_s} s")
+        healthy_s = self.clock.monotonic() - t0
+        if healthy_s > self.plan.duration_s:
+            record.late_event = True
+            self.log(
+                f"late event: {event.service} was killed at {record.killed_s} s and healthy at "
+                f"{healthy_s:.1f} s, after the producer's planned end ({self.plan.duration_s} s)"
+            )
         return record
 
     def finish_producer(self, producer: Background, t0: float) -> None:
+        """Waits for the producer; the run fails unless it exits 0 having delivered everything."""
         remaining = self.plan.duration_s - (self.clock.monotonic() - t0)
         self.log("waiting for the producer to end")
         code = producer.wait(max(remaining, 0) + self.timeouts.producer_grace)
-        stats: Any = None
-        try:
-            stats = json.loads(producer.stdout().strip().splitlines()[-1])
-        except (ValueError, IndexError):
-            stats = None
+        stats = producer_summary(producer.output())
         self.report.producer = {"exit_code": code, "stats": stats, "log": str(self.producer_log)}
+        self.log(f"producer ended with exit code {code}")
         if code is None:
             self.report.failures.append("the producer did not end")
-        self.log(f"producer ended with exit code {code}")
+        elif code != 0:
+            self.report.failures.append(f"the producer exited with code {code}")
+        if stats is None:
+            self.report.failures.append("the producer printed no totals")
+        elif stats.get("failed") != 0:
+            self.report.failures.append(f"the producer failed to deliver {stats.get('failed')}")
 
     def drain(self) -> bool:
         self.log("waiting for Bronze and Silver to drain")
         if not self.wait_until(self.stack_ready, self.timeouts.recovery, self.timeouts.poll):
             self.report.failures.append("the stack was not healthy after the run")
             return False
-        previous: dict[str, Any] | None = None
-        quiet = 0
+        answers: list[dict[str, Any]] = []
 
         def settled() -> bool:
-            nonlocal previous, quiet
             done = self.run(control_command(self.plan, "queries"))
             try:
                 current = json.loads(done.stdout)["queries"] if done.code == 0 else None
             except (ValueError, KeyError, TypeError):
                 current = None
             if not isinstance(current, dict):
-                previous, quiet = None, 0
+                answers.clear()
                 return False
-            quiet = quiet + 1 if drained(previous, current, DRAIN_QUERIES) else 0
-            previous = current
-            return quiet >= 2
+            answers.append(current)
+            seen = batches(current, DRAIN_QUERIES)
+            self.log(f"drain poll: last batches {seen} of {', '.join(DRAIN_QUERIES)}")
+            return drained(answers, DRAIN_QUERIES)
 
         if not self.wait_until(settled, self.timeouts.drain, self.timeouts.drain_poll):
             self.report.failures.append(f"the pipeline did not drain in {self.timeouts.drain:g} s")
@@ -839,12 +910,12 @@ class Chaos:
             return None
         self.report.backfill = answer
         watermark = find_key(answer, "silver_watermark_ms")
-        self.log(f"backfill done; silver_watermark_ms={watermark}")
+        self.log(f"backfill done; silver_watermark_ms={watermark} (information only)")
         return watermark if isinstance(watermark, int) else None
 
-    def reconcile(self, late_cutoff_ms: int | None) -> None:
-        self.log("reconciling the manifest with Silver")
-        done = self.run(reconcile_command(self.plan, late_cutoff_ms), self.timeouts.operation)
+    def reconcile(self) -> None:
+        self.log("reconciling the manifest with Silver, strictly (no late cutoff)")
+        done = self.run(reconcile_command(self.plan), self.timeouts.operation)
         try:
             answer = json.loads(done.stdout)
         except ValueError:
@@ -868,21 +939,33 @@ class Chaos:
         if started is None:
             return self.report
         producer, t0 = started
-        for event in self.plan.events:
+        for index, event in enumerate(self.plan.events):
             record = self.crash(event, t0)
-            if record.recovery_s is None:
+            if record.status != "recovered":
+                for skipped in self.plan.events[index + 1 :]:
+                    self.report.events.append(
+                        EventRecord(skipped.service, skipped.at_s, status="not_executed")
+                    )
                 break
         self.finish_producer(producer, t0)
         if self.report.failures:
             return self.report
         if not self.drain():
             return self.report
-        self.reconcile(self.backfill())
+        self.backfill()
+        if self.report.failures:
+            return self.report
+        self.reconcile()
         return self.report
 
     def teardown(self, keep: bool) -> None:
         if keep:
-            self.log(f"keeping the stack: {shlex.join(compose(self.plan))} ...")
+            self.log(
+                f"keeping project {self.plan.project}: "
+                f"talk to it with {shlex.join(compose(self.plan))}"
+                f" after writing {self.plan.network_file} again as: "
+                f"{network_override(self.plan.project)!r} (the temporary copy is removed)"
+            )
             return
         self.log("removing the project and its volumes")
         done = self.run(down_command(self.plan), self.timeouts.startup)
@@ -931,25 +1014,49 @@ def main(
     args = parse_args(argv)
     clock = clock or SystemClock()
     report_path = Path(args.report)
-    network_file = report_path.with_suffix(".compose.yaml")
-    plan = make_plan(
+    if args.plan:
+        return _print_plan(args, clock)
+    if not Path(args.env_file).is_file():
+        print(f"chaos: no env file at {args.env_file} (make env, or --env-file)", file=sys.stderr)
+        return 2
+    with tempfile.TemporaryDirectory(prefix="streamhouse-chaos-") as scratch:
+        network_file = Path(scratch) / NETWORK_FILE
+        network_file.write_text(network_override(args.project), encoding="utf-8")
+        return _run(args, clock, runner, spawn, report_path, network_file)
+
+
+#: Name of the generated compose file with the network, in a temporary directory.
+NETWORK_FILE = "network.compose.yaml"
+
+
+def _plan_from(args: argparse.Namespace, clock: Clock, network_file: str) -> ChaosPlan:
+    return make_plan(
         run_id=args.run_id or f"chaos-{clock.now():%Y%m%dT%H%M%SZ}",
         seed=args.seed,
         rate=args.rate,
         minutes=args.minutes,
         project=args.project,
         env_file=args.env_file,
-        network_file=str(network_file),
+        network_file=network_file,
         bucket=args.bucket,
         producer_id=args.producer_id,
     )
-    if args.plan:
-        print("\n".join(plan_lines(plan)))
-        return 0
-    if not Path(args.env_file).is_file():
-        print(f"chaos: no env file at {args.env_file} (make env, or --env-file)", file=sys.stderr)
-        return 2
-    network_file.write_text(network_override(plan.project), encoding="utf-8")
+
+
+def _print_plan(args: argparse.Namespace, clock: Clock) -> int:
+    print("\n".join(plan_lines(_plan_from(args, clock, f"<tmpdir>/{NETWORK_FILE}"))))
+    return 0
+
+
+def _run(
+    args: argparse.Namespace,
+    clock: Clock,
+    runner: Runner,
+    spawn: Spawner,
+    report_path: Path,
+    network_file: Path,
+) -> int:
+    plan = _plan_from(args, clock, str(network_file))
     chaos = Chaos(plan, runner, spawn, clock, producer_log=report_path.with_suffix(".producer.log"))
     for line in plan_lines(plan)[: 2 + len(plan.events)]:
         chaos.log(line)
