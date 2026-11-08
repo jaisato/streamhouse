@@ -59,6 +59,12 @@ dev = [
   "types-jsonschema>=4.26.0.20261006",
   "types-pyyaml>=6.0.12",
 ]
+# Airflow for the DAG tests (tests/dags); the Airflow image installs the same pins with pip.
+# src/streamhouse/orchestration/versions.py is their source and tests/unit/test_versions.py checks it.
+airflow = [
+  "apache-airflow==3.3.2",
+  "apache-airflow-providers-docker==4.6.1",
+]
 
 [build-system]
 requires = ["hatchling>=1.33"]

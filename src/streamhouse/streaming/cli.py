@@ -4,7 +4,9 @@
 parses options, loads the settings and wires the signals; the work is in
 :mod:`streamhouse.streaming.driver`. PySpark is imported inside it, so importing the CLI works
 without the ``streaming`` extra. ``control`` is one HTTP call to the running driver's control
-plane (:mod:`streamhouse.streaming.control`) with the standard library only.
+plane (:mod:`streamhouse.streaming.control`) through
+:class:`~streamhouse.orchestration.control_client.ControlClient`, the stdlib client the Airflow
+tasks use too.
 """
 
 from __future__ import annotations
@@ -14,17 +16,19 @@ import json
 import logging
 import signal
 import threading
-import urllib.error
-import urllib.request
 from collections.abc import Callable
 from enum import StrEnum
 from types import FrameType
-from typing import Annotated, Any
-from urllib.parse import urlencode
+from typing import Annotated
 
 import typer
 
 from streamhouse.config import KafkaSettings, S3Settings, StreamingSettings, load_settings
+from streamhouse.orchestration.control_client import (
+    ControlClient,
+    ControlPlaneError,
+    ControlResponse,
+)
 
 streaming_app = typer.Typer(help="Run the Spark streaming job.", no_args_is_help=True)
 
@@ -123,29 +127,15 @@ class ControlAction(StrEnum):
     queries = "queries"
 
 
-#: Method and path of each action on the control plane.
-_ENDPOINTS: dict[ControlAction, tuple[str, str]] = {
-    ControlAction.optimize: ("POST", "/maintenance/optimize"),
-    ControlAction.vacuum: ("POST", "/maintenance/vacuum"),
-    ControlAction.retention: ("POST", "/maintenance/retention"),
-    ControlAction.backfill: ("POST", "/backfill"),
-    ControlAction.health: ("GET", "/health"),
-    ControlAction.queries: ("GET", "/queries"),
+#: The client call behind each action, given the ``--hours`` and ``--retain-hours`` options.
+_CALLS: dict[ControlAction, Callable[[ControlClient, int, int], ControlResponse]] = {
+    ControlAction.optimize: lambda client, _hours, _retain: client.optimize(),
+    ControlAction.vacuum: lambda client, _hours, retain: client.vacuum(retain_hours=retain),
+    ControlAction.retention: lambda client, _hours, _retain: client.retention(),
+    ControlAction.backfill: lambda client, hours, _retain: client.backfill(hours),
+    ControlAction.health: lambda client, _hours, _retain: client.health(),
+    ControlAction.queries: lambda client, _hours, _retain: client.queries(),
 }
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Never follow a redirect: it would send the token to wherever the ``Location`` points."""
-
-    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
-        return None
-
-
-#: urllib's opener without redirects: a 3xx answer is an error like any other non-2xx.
-_OPENER = urllib.request.build_opener(_NoRedirect)
-#: Seconds to wait for an answer: reads are quick, an OPTIMIZE or a backfill can take minutes.
-_READ_TIMEOUT_S = 30
-_OPERATION_TIMEOUT_S = 3600
 
 
 @streaming_app.command("control")
@@ -197,44 +187,30 @@ def control(
             )
             raise typer.Exit(code=1)
         url = f"http://127.0.0.1:{settings.control_port}"
-    if not url.startswith(("http://", "https://")):
-        typer.echo(f"--url must be an http:// or https:// URL, not {url!r}", err=True)
+    try:
+        client = ControlClient(url, settings.control_token.get_secret_value())
+    except ValueError as error:
+        typer.echo(f"--url: {error}", err=True)
+        raise typer.Exit(code=1) from None
+    try:
+        response = _CALLS[action](client, hours, retain_hours)
+    except ControlPlaneError as error:
+        _report_failure(error)
+        raise typer.Exit(code=1) from None
+    typer.echo(json.dumps(response.body, indent=2))
+    if not 200 <= response.status < 300:
+        # The 503 of an unhealthy driver: its health on stdout, and a failure.
         raise typer.Exit(code=1)
-    method, path = _ENDPOINTS[action]
-    params = {
-        ControlAction.vacuum: {"retain_hours": retain_hours},
-        ControlAction.backfill: {"hours": hours},
-    }.get(action)
-    target = url.rstrip("/") + path + (f"?{urlencode(params)}" if params else "")
-    request = urllib.request.Request(  # noqa: S310 - the scheme is checked above
-        target,
-        method=method,
-        headers={"Authorization": f"Bearer {settings.control_token.get_secret_value()}"},
-    )
-    timeout = _READ_TIMEOUT_S if method == "GET" else _OPERATION_TIMEOUT_S
-    try:
-        with _OPENER.open(request, timeout=timeout) as response:
-            typer.echo(json.dumps(json.loads(response.read()), indent=2))
-    except urllib.error.HTTPError as error:
-        with error:
-            _report_failure(error.code, error.read())
-        raise typer.Exit(code=1) from None
-    except (urllib.error.URLError, OSError) as error:
-        reason = getattr(error, "reason", error)
-        typer.echo(f"cannot reach the control plane at {url}: {reason}", err=True)
-        raise typer.Exit(code=1) from None
 
 
-def _report_failure(status: int, raw: bytes) -> None:
-    """A non-2xx answer: its ``error`` to stderr, or the whole JSON body (an unhealthy driver)."""
-    try:
-        body: Any = json.loads(raw)
-    except ValueError:
-        typer.echo(f"the control plane answered {status} without JSON", err=True)
-        return
-    if isinstance(body, dict) and "error" in body:
+def _report_failure(error: ControlPlaneError) -> None:
+    """A failed call: the answer's ``error`` to stderr, or the whole JSON body if it has none."""
+    body = error.body
+    if error.status is None or body is None:
+        typer.echo(str(error), err=True)
+    elif "error" in body:
         extra = {key: value for key, value in body.items() if key != "error"}
         detail = f" {json.dumps(extra)}" if extra else ""
-        typer.echo(f"{status} {body['error']}{detail}", err=True)
+        typer.echo(f"{error.status} {body['error']}{detail}", err=True)
     else:
         typer.echo(json.dumps(body, indent=2))
