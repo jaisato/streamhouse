@@ -245,6 +245,34 @@ def test_the_rendered_environment_refuses_names_that_look_secret(
         _operator(operators, environment={name: "x"})
 
 
+def _secret_variables() -> set[str]:
+    """``<PREFIX><FIELD>`` of every ``SecretStr`` setting in ``streamhouse.config``."""
+    import inspect
+
+    from pydantic import SecretStr
+    from pydantic_settings import BaseSettings
+
+    from streamhouse import config
+
+    names: set[str] = set()
+    for _, model in inspect.getmembers(config, inspect.isclass):
+        if not issubclass(model, BaseSettings) or model.__module__ != config.__name__:
+            continue
+        prefix = str(model.model_config.get("env_prefix") or "")
+        for field, info in model.model_fields.items():
+            if info.annotation is SecretStr:
+                names.add(f"{prefix}{field}".upper())
+    return names
+
+
+def test_every_secret_of_the_settings_looks_secret_to_the_operator(operators: ModuleType) -> None:
+    """Drift: a new ``SecretStr`` setting must never reach a rendered ``environment``."""
+    secrets_ = _secret_variables()
+
+    assert "STREAMHOUSE_PRODUCER_PEPPER" in secrets_
+    assert {name for name in secrets_ if not operators.SECRET_LIKE.search(name)} == set()
+
+
 # --- execute -----------------------------------------------------------------------------------
 
 

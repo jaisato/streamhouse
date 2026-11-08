@@ -31,8 +31,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     integridad de los DAG, horarios, pools, plazos, reintentos y la lista blanca del operador.
   - Verificado en el stack local: los tres perfiles sanos en 56 s, el 409 que acaba en verde al reintentar, la
     matriz del proxy y la memoria de cada servicio ([Lo verificado](docs/orchestration.md#lo-verificado)).
-  - `lakehouse reconcile` ya no pide `STREAMHOUSE_STREAMING_CONTROL_TOKEN`: solo lee dónde están las tablas, y el
-    contenedor de Airflow no recibe ese token.
+  - `lakehouse show` y `lakehouse reconcile` ya no piden `STREAMHOUSE_STREAMING_CONTROL_TOKEN`: solo leen dónde están
+    las tablas, y el contenedor de Airflow no recibe ese token.
   - Extra `lakehouse` (DuckDB y PyArrow, sin Spark), instalado en la imagen de la aplicación (unos 84 MB más) para que
     `lakehouse_reconcile` corra en ella.
 

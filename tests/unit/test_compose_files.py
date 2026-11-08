@@ -929,18 +929,26 @@ def test_the_api_server_is_healthy_when_its_monitor_answers() -> None:
     ]
 
 
-@pytest.mark.parametrize(
-    ("name", "job_type"),
-    [("airflow-scheduler", "SchedulerJob"), ("airflow-dag-processor", "DagProcessorJob")],
-)
-def test_the_scheduler_and_the_dag_processor_check_their_own_job(name: str, job_type: str) -> None:
-    check = _services()[name]["healthcheck"]
+def test_the_scheduler_answers_its_own_health_endpoint() -> None:
+    """The HTTP server of ENABLE_HEALTH_CHECK: no Python process and no DB query every 30 s."""
+    scheduler = _services()["airflow-scheduler"]
+
+    assert scheduler["healthcheck"]["test"] == [
+        "CMD-SHELL",
+        "curl --fail --silent --output /dev/null http://localhost:8974/health",
+    ]
+    environment = scheduler["environment"]
+    assert str(environment["AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK"]).lower() == "true"
+
+
+def test_the_dag_processor_checks_its_own_job() -> None:
+    check = _services()["airflow-dag-processor"]["healthcheck"]
 
     # Compose turns $$ into $: the shell of the healthcheck expands the container's HOSTNAME,
     # which is the hostname Airflow records for the job.
     assert check["test"] == [
         "CMD-SHELL",
-        f'airflow jobs check --job-type {job_type} --hostname "$${{HOSTNAME}}"',
+        'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"',
     ]
 
 

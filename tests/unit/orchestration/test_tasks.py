@@ -89,6 +89,20 @@ def test_driver_ready_is_false_on_503(stub: Stub) -> None:
     assert tasks.driver_ready(client_for(stub)) is False
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [b"garbage\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{}"],
+    ids=["bad status line", "incomplete read"],
+)
+def test_driver_ready_is_false_when_the_driver_breaks_off_its_answer(
+    stub: Stub, reply: bytes
+) -> None:
+    """A driver restarting mid-response is «not yet», like one that does not answer."""
+    stub.raw_reply = reply
+
+    assert tasks.driver_ready(client_for(stub)) is False
+
+
 def test_driver_ready_is_false_with_a_warning_when_the_driver_is_unreachable(
     closed_url: str, caplog: pytest.LogCaptureFixture
 ) -> None:

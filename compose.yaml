@@ -497,9 +497,10 @@ services:
         limits:
           memory: 1G
     healthcheck:
-      # Compose convierte $$ en $: el shell expande el HOSTNAME del contenedor, que es el nombre con
-      # el que Airflow registra el job.
-      test: ["CMD-SHELL", 'airflow jobs check --job-type SchedulerJob --hostname "$${HOSTNAME}"']
+      # El servidor de salud del propio scheduler (AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK, puerto 8974,
+      # sin publicar): 200 si su latido es reciente. Casi gratis frente a `airflow jobs check`, que
+      # arranca un proceso de Python y consulta la base cada 30 s.
+      test: ["CMD-SHELL", "curl --fail --silent --output /dev/null http://localhost:8974/health"]
       interval: 30s
       timeout: 30s
       retries: 5

@@ -18,6 +18,7 @@ could point anywhere), and neither the errors nor :func:`repr` mention it. Both 
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import urllib.error
@@ -176,7 +177,7 @@ class ControlClient:
         )
         try:
             status, raw = _send(request, timeout_s)
-        except (urllib.error.URLError, OSError) as error:
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
             reason = getattr(error, "reason", None) or error
             raise ControlPlaneError(
                 f"cannot reach the control plane at {self._base_url} ({method} {where}): {reason}"
@@ -211,7 +212,9 @@ def _send(request: urllib.request.Request, timeout_s: float) -> tuple[int, bytes
     """Status and raw body of the answer, error statuses included.
 
     A failure to connect or to read, also while reading an error's body, raises
-    :class:`urllib.error.URLError` or :class:`OSError` for the caller to wrap.
+    :class:`urllib.error.URLError` or :class:`OSError` for the caller to wrap; a reply that
+    breaks off (a driver restarting mid-answer: a bad status line, a body shorter than its
+    length) raises :class:`http.client.HTTPException`.
     """
     try:
         with _OPENER.open(request, timeout=timeout_s) as response:

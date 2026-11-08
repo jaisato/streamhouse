@@ -26,6 +26,8 @@ class Stub:
     body: Any = field(default_factory=lambda: {"op": "optimize", "result": {}, "duration_ms": 5})
     headers: dict[str, str] = field(default_factory=dict)
     delay_s: float = 0.0
+    # Bytes written as the whole answer, then the connection closes: a broken HTTP reply.
+    raw_reply: bytes | None = None
 
 
 @pytest.fixture
@@ -43,6 +45,10 @@ def stub() -> Iterator[Stub]:
             )
             if state.delay_s:
                 time.sleep(state.delay_s)
+            if state.raw_reply is not None:
+                self.wfile.write(state.raw_reply)
+                self.close_connection = True
+                return
             raw = state.body if isinstance(state.body, bytes) else None
             payload = raw if raw is not None else json.dumps(state.body).encode()
             try:

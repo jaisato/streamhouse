@@ -65,6 +65,17 @@ def test_show_prints_an_aligned_row_per_table_and_warns_about_the_missing_one(
     )
 
 
+def test_show_runs_without_the_control_token(
+    lakehouse: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN")
+
+    result = CliRunner().invoke(app, ["lakehouse", "show", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert len(json.loads(result.stdout)["tables"]) == 2
+
+
 def test_show_json_has_exactly_the_documented_shape(lakehouse: dict[str, str]) -> None:
     result = CliRunner().invoke(app, ["lakehouse", "show", "--json"])
 
@@ -114,7 +125,8 @@ def test_show_without_settings_names_the_missing_variables(
     result = CliRunner().invoke(app, ["lakehouse", "show"])
 
     assert result.exit_code == 1
-    assert "STREAMHOUSE_STREAMING_CONTROL_TOKEN" in result.stderr
+    # Only the bucket of the streaming settings is read: the driver's token is not needed.
+    assert "STREAMHOUSE_STREAMING_CONTROL_TOKEN" not in result.stderr
     assert "STREAMHOUSE_S3_ACCESS_KEY" in result.stderr
 
 

@@ -182,6 +182,25 @@ def test_a_per_call_timeout_overrides_the_default(stub: Stub) -> None:
         client_for(stub).backfill(2, timeout_s=0.1)
 
 
+#: A driver restarting mid-answer: a garbled status line, or a body cut short of its length.
+BROKEN_REPLIES = {
+    "bad status line": b"garbage\r\n\r\n",
+    "incomplete read": b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{}",
+}
+
+
+@pytest.mark.parametrize("reply", BROKEN_REPLIES.values(), ids=BROKEN_REPLIES.keys())
+def test_a_broken_reply_raises_without_a_status(stub: Stub, reply: bytes) -> None:
+    stub.raw_reply = reply
+
+    with pytest.raises(ControlPlaneError) as caught:
+        client_for(stub).health()
+
+    assert caught.value.status is None
+    assert stub.url in str(caught.value)
+    assert TOKEN not in str(caught.value)
+
+
 def test_an_unreachable_driver_raises_naming_the_url_but_not_the_token(closed_url: str) -> None:
     with pytest.raises(ControlPlaneError) as caught:
         ControlClient(closed_url, TOKEN).health()

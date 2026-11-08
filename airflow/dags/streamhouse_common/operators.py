@@ -67,7 +67,7 @@ ALLOWED_ARGUMENTS = (
 ) | DOCKER_ARGUMENTS
 
 #: Names that look like a secret: they never go into the rendered ``environment``.
-SECRET_LIKE = re.compile(r"SECRET|TOKEN|PASSWORD|KEY", re.IGNORECASE)
+SECRET_LIKE = re.compile(r"SECRET|TOKEN|PASSWORD|KEY|PEPPER", re.IGNORECASE)
 
 #: Placeholder of the image until ``execute()`` reads it from ``STREAMHOUSE_APP_IMAGE``.
 UNRESOLVED_IMAGE = f"${IMAGE_ENV}"

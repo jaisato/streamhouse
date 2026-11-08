@@ -24,6 +24,25 @@ from streamhouse.config import (
 lakehouse_app = typer.Typer(help="Inspect the lakehouse tables.", no_args_is_help=True)
 
 
+#: Stands in for the control token in :func:`_table_settings`; nothing ever sends it.
+_NOT_SENT = "unused-by-the-lakehouse-commands"
+
+
+def _table_settings(errors: list[str]) -> StreamingSettings | None:
+    """The streaming settings for a command that only needs where the tables live.
+
+    ``show`` and ``reconcile`` read ``bucket`` and never call the driver's control plane, so they
+    do not need ``control_token``: Airflow's reconcile container never receives it
+    (``StreamhouseDockerOperator`` forwards only the S3 settings). The token is filled with a
+    placeholder that nothing sends; every other ``STREAMHOUSE_STREAMING_*`` is still validated.
+    """
+    try:
+        return StreamingSettings(control_token=SecretStr(_NOT_SENT))
+    except ValidationError as error:
+        errors.extend(describe_settings_error(error, StreamingSettings))
+        return None
+
+
 @lakehouse_app.command("show")
 def show(
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON instead of a table.")] = False,
@@ -35,7 +54,7 @@ def show(
     read from the ``_delta_log`` files (``delta_scan`` does not expose them).
     """
     errors: list[str] = []
-    streaming = load_settings(StreamingSettings, errors)
+    streaming = _table_settings(errors)
     s3 = load_settings(S3Settings, errors)
     if streaming is None or s3 is None:
         for line in errors:
@@ -144,25 +163,6 @@ def _default_producer_id() -> str | None:
     try:
         return ProducerSettings().producer_id
     except ValidationError:
-        return None
-
-
-#: Stands in for the control token in :func:`_table_settings`; nothing ever sends it.
-_NOT_SENT = "unused-by-the-lakehouse-commands"
-
-
-def _table_settings(errors: list[str]) -> StreamingSettings | None:
-    """The streaming settings for a command that only needs where the tables live.
-
-    ``reconcile`` reads ``bucket`` and never calls the driver's control plane, so it does not
-    need ``control_token``: Airflow's reconcile container never receives it
-    (``StreamhouseDockerOperator`` forwards only the S3 settings). The token is filled with a
-    placeholder that nothing sends; every other ``STREAMHOUSE_STREAMING_*`` is still validated.
-    """
-    try:
-        return StreamingSettings(control_token=SecretStr(_NOT_SENT))
-    except ValidationError as error:
-        errors.extend(describe_settings_error(error, StreamingSettings))
         return None
 
 
