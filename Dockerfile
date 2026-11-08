@@ -1,5 +1,6 @@
 # Imagen de la aplicación (CLI `streamhouse`): la usan `topics-init` y `producer` en compose.yaml, y las
-# tareas Docker de Airflow (`lakehouse_reconcile` lee Silver con DuckDB: extra lakehouse).
+# tareas Docker de Airflow (`lakehouse_reconcile` lee Silver con DuckDB: extra lakehouse; Gold con dbt y
+# las validaciones con Great Expectations: extra quality).
 # Dos etapas: la primera instala las dependencias con uv desde uv.lock; la segunda copia solo el
 # entorno virtual, sin uv, sin compiladores y sin caché. Sin JVM: Spark corre en su propia imagen.
 
@@ -15,14 +16,21 @@ ENV UV_COMPILE_BYTECODE=1 \
 
 WORKDIR /app
 
-# Primero solo las dependencias: esta capa se reutiliza mientras no cambie uv.lock.
+# Primero solo las dependencias: esta capa se reutiliza mientras no cambie uv.lock. En la misma capa se
+# descargan las extensiones de DuckDB (delta para delta_scan, httpfs para S3), con el DuckDB que fija
+# uv.lock: el contenedor corre sin red hacia extensions.duckdb.org, con el sistema de ficheros de solo
+# lectura y un usuario sin $HOME (el defecto de DuckDB es ~/.duckdb). STREAMHOUSE_DUCKDB_EXTENSION_DIRECTORY
+# apunta `duck.connect` a este directorio; su INSTALL las encuentra instaladas y no descarga nada.
 COPY pyproject.toml uv.lock ./
-RUN uv sync --locked --no-dev --no-install-project --no-editable --extra producer --extra serving --extra lakehouse
+RUN uv sync --locked --no-dev --no-install-project --no-editable --extra producer --extra serving --extra lakehouse --extra quality \
+    && /app/.venv/bin/python -c "import duckdb; con = duckdb.connect(); \
+con.execute(\"SET extension_directory='/app/duckdb-extensions'\"); \
+con.execute('INSTALL delta'); con.execute('INSTALL httpfs')"
 
 # Después el proyecto, instalado en el entorno virtual (no editable, para no depender de src/).
 COPY README.md LICENSE ./
 COPY src ./src
-RUN uv sync --locked --no-dev --no-editable --extra producer --extra serving --extra lakehouse
+RUN uv sync --locked --no-dev --no-editable --extra producer --extra serving --extra lakehouse --extra quality
 
 
 FROM python:3.12-slim-bookworm
@@ -36,11 +44,19 @@ RUN useradd --system --uid 10001 --user-group --no-create-home --shell /usr/sbin
 
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
+# De root y legibles por todos (umask 022): el usuario 10001 solo las carga.
+COPY --from=builder /app/duckdb-extensions /app/duckdb-extensions
 # Los defectos por defecto del simulador; compose.override.yaml monta encima la copia local.
 COPY config ./config
 
+# dbt escribe target/ y logs/ y el sistema de ficheros es de solo lectura: van al tmpfs de /tmp. GX no
+# envía analítica de uso.
 ENV PATH="/app/.venv/bin:$PATH" \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    STREAMHOUSE_DUCKDB_EXTENSION_DIRECTORY=/app/duckdb-extensions \
+    DBT_TARGET_PATH=/tmp/dbt/target \
+    DBT_LOG_PATH=/tmp/dbt/logs \
+    GX_ANALYTICS_ENABLED=false
 
 USER 10001
 

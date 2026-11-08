@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -446,4 +447,109 @@ def test_read_log_takes_the_protocol_from_the_newest_commit_after_the_checkpoint
 
     assert log == duck.DeltaLog(
         version=11, min_reader=3, min_writer=7, features=("deletionVectors",)
+    )
+
+
+# --- extension directory -------------------------------------------------------------------------
+
+
+class SpyConnection:
+    """A DuckDB connection that records its statements and their parameters, and runs nothing."""
+
+    def __init__(self) -> None:
+        self.statements: list[tuple[str, object]] = []
+        self.closed = False
+
+    def execute(self, sql: str, params: object = None) -> SpyConnection:
+        self.statements.append((sql, params))
+        return self
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture
+def spy(monkeypatch: pytest.MonkeyPatch) -> SpyConnection:
+    connection = SpyConnection()
+    monkeypatch.setattr(duck.duckdb, "connect", lambda: connection)
+    monkeypatch.delenv(duck.EXTENSION_DIRECTORY_ENV, raising=False)
+    return connection
+
+
+def test_an_extension_directory_is_set_before_any_install_or_load(spy: SpyConnection) -> None:
+    duck.connect(extension_directory="/app/duckdb-extensions")
+
+    statements = [sql for sql, _ in spy.statements]
+    assert statements[0] == "SET extension_directory = ?"
+    assert spy.statements[0][1] == ["/app/duckdb-extensions"]
+    assert statements[1:] == ["INSTALL delta", "LOAD delta"]
+
+
+def test_the_extension_directory_comes_from_the_environment_when_not_given(
+    spy: SpyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(duck.EXTENSION_DIRECTORY_ENV, "/baked/extensions")
+
+    duck.connect(_s3_settings())
+
+    assert spy.statements[0] == ("SET extension_directory = ?", ["/baked/extensions"])
+    installs = [sql for sql, _ in spy.statements if sql.startswith(("INSTALL", "LOAD"))]
+    assert installs == ["INSTALL delta", "LOAD delta", "INSTALL httpfs", "LOAD httpfs"]
+
+
+def test_the_argument_wins_over_the_environment(
+    spy: SpyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(duck.EXTENSION_DIRECTORY_ENV, "/from/env")
+
+    duck.connect(extension_directory="/from/argument")
+
+    assert spy.statements[0] == ("SET extension_directory = ?", ["/from/argument"])
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_without_a_directory_duckdb_keeps_its_default(
+    spy: SpyConnection, monkeypatch: pytest.MonkeyPatch, value: str | None
+) -> None:
+    if value is not None:
+        monkeypatch.setenv(duck.EXTENSION_DIRECTORY_ENV, value)
+
+    duck.connect()
+
+    assert [sql for sql, _ in spy.statements] == ["INSTALL delta", "LOAD delta"]
+
+
+def test_a_real_connection_installs_into_and_loads_from_the_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The extensions DuckDB already downloaded, copied into the directory: no network needed.
+    cache = duck.connect()
+    try:
+        [(default,)] = cache.execute("SELECT current_setting('extension_directory')").fetchall()
+    finally:
+        cache.close()
+    monkeypatch.delenv(duck.EXTENSION_DIRECTORY_ENV, raising=False)
+    target = tmp_path / "extensions"
+    shutil.copytree(Path(default).expanduser(), target)
+
+    con = duck.connect(extension_directory=str(target))
+    try:
+        [(directory,)] = con.execute("SELECT current_setting('extension_directory')").fetchall()
+        loaded = con.execute(
+            "SELECT extension_name, install_path FROM duckdb_extensions() WHERE loaded "
+            "AND extension_name = 'delta'"
+        ).fetchall()
+    finally:
+        con.close()
+
+    assert directory == str(target)
+    assert [name for name, _ in loaded] == ["delta"]
+    assert all(path.startswith(str(target)) for _, path in loaded)
+
+
+def _s3_settings() -> S3Settings:
+    return S3Settings(
+        endpoint="http://store.example.test:9000",
+        access_key=SecretStr(secrets.token_hex(10)),
+        secret_key=SecretStr(secrets.token_hex(20)),
     )
