@@ -319,6 +319,8 @@ def _handler_for(plane: ControlServer) -> type[BaseHTTPRequestHandler]:
                 status=status,
                 duration_ms=_ms_since(start),
             )
+            # The state is recorded before it is sent: a client that cuts the connection
+            # (BrokenPipe) leaves a recorded state that was never delivered.
             self._answer(status, body, headers)
 
         def _answer(self, status: int, body: dict[str, Any], headers: Mapping[str, str]) -> None:
