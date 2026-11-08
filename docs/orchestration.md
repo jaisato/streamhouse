@@ -71,7 +71,9 @@ Todos en UTC, con `catchup=False`, `max_active_runs=1`, `start_date` 2026-11-01 
 | `lakehouse_vacuum_weekly` | `30 3 * * 0` | `wait_for_driver` → `vacuum_tables` | `control_plane` | 60 min | 4, a 10 min | `POST /maintenance/vacuum?retain_hours=168` |
 | `orchestration_smoke` | manual | `app_image_version` | `docker_tasks` | 5 min | 0 | contenedor de la imagen de la aplicación con `--version`; el XCom es `streamhouse <versión>` |
 | `lakehouse_reconcile` | manual | `reconcile_run` | `docker_tasks` | 15 min | 0 | contenedor con `lakehouse reconcile --run-id … --producer-id … [--manifest …] --json` (DuckDB, del extra `lakehouse` de la imagen); el XCom es el informe JSON |
-| `silver_to_gold_dbt` | asset `silver` (tras cada `streaming_backfill`) | `dbt_build` | `docker_tasks` | 45 min | 2, a 10 min | contenedor con `gold build --target prod`: `dbt build` de los ocho marts de Gold y sus 87 tests; actualiza el asset `gold` |
+| `silver_to_gold_dbt` | asset `silver` (tras cada `streaming_backfill`) | `dbt_build` | `docker_tasks` | 45 min | 2, a 10 min | contenedor con `gold build --target prod`: `dbt build` de los ocho marts de Gold y sus 89 tests (85 de datos y 4 unitarios); actualiza el asset `gold` |
+| `quality_gx` | `0 4 * * *` | `validate_layers` | `docker_tasks` | 45 min | 2, a 10 min | contenedor con `quality validate --layer all --date <ayer>`: las ocho suites de Great Expectations sobre las cuatro capas, resultados y Data Docs en `s3://quality/`; falla si falla una expectativa `critical` ([quality.md](quality.md)) |
+| `art10_bias_report` | `30 4 * * *` | `art10_report` | `docker_tasks` | 30 min | 0 | contenedor con `quality art10-report --date <ayer> --fail-on-breach`: el informe del Art. 10 en `s3://quality/art10/`; falla con 3 si alguna métrica está en `breach`, no reintenta ([ai-act-art10-audit.md](ai-act-art10-audit.md)) |
 
 - **`wait_for_driver`**, el sensor antes de cada operación: `GET /health` cada 60 s, en modo `reschedule` (libera el
   hueco entre comprobaciones), hasta 15 minutos. Un 503 o un driver que no contesta es «todavía no»; un 401 (token
@@ -200,6 +202,7 @@ healthchecks; «control» es la retención y el OPTIMIZE de `lakehouse_maintenan
 | `docker-socket-proxy` | 64 MiB | 24–29 MiB | 24 MiB | 24–29 MiB | 30 MiB |
 | contenedor de tarea (`lakehouse_reconcile`) | 1 536 MiB | — | — | 162–166 MiB | 261 MiB (con caché) |
 | contenedor de tarea (`silver_to_gold_dbt`, PR 11) | 1 536 MiB | — | — | 207–214 MiB | 227 MiB (con caché) |
+| contenedor de tarea (`quality_gx`, un día a 50 ev/s, PR 12) | 1 536 MiB | — | — | 1 273 MiB (máx. muestreado) | 1 461 MiB (con caché) |
 
 - **Los picos del scheduler y del dag-processor eran sus healthchecks** (`airflow jobs check` arranca un proceso de
   Python cada 30 s, unos 100 MiB durante un par de segundos), y en el scheduler también los `airflow …` lanzados con
@@ -212,6 +215,8 @@ healthchecks; «control» es la retención y el OPTIMIZE de `lakehouse_maintenan
 - **Con Gold (PR 11)**, comprobado otra vez en un proyecto aparte durante media hora con una docena de ejecuciones de `dbt_build`: el
   api-server 216–271 MiB, el scheduler hasta 422 MiB, el dag-processor 186–296 MiB y el proxy 23–30 MiB, dentro de lo
   medido arriba. La reconstrucción no mueve la memoria de Airflow: el trabajo va en el contenedor de tarea.
+- **La validación de un día grande tiene poco margen en sus 1,5 GiB** (PR 12): un día a 50 ev/s, 3,2 millones de filas de
+  `silver_meter_values`, dio un pico del cgroup de 1 461 MiB, con caché ([quality.md](quality.md#memoria-y-volumen)).
 - **`airflow-init`** termina en unos 10 s (migración de una base vacía incluida); su límite de 512 MiB no se midió
   con `docker stats` por lo poco que vive.
 - **El driver de streaming no cambia con Airflow**: 1,76–2,46 GiB durante toda la prueba, con el pico (2,46 GiB) antes
@@ -243,6 +248,10 @@ En el stack local del 08-11-2026, como un proyecto de compose aparte y con la im
 | Pools | Al despausar a la vez, el backfill (5,3 s) terminó antes de que empezara la retención: `control_plane` no solapa operaciones. |
 | `silver_to_gold_dbt` (PR 11) | Al terminar `streaming_backfill`, el asset `silver` lanzó `silver_to_gold_dbt` 1 s después; `dbt_build` verde (`Done. PASS=100 WARN=0 ERROR=0`), ocho Parquet en `s3://lakehouse/gold/`, ninguna credencial en el log de la tarea. Recuentos, idempotencia y lector concurrente: [data-model.md](data-model.md#medido). |
 | Matar una tarea Docker (PR 11) | `dbt_build` marcada como fallida a media reconstrucción (con una imagen de prueba que alarga el build): el operador para el contenedor (`docker stop` 0,7 s, dbt sale con `KeyboardInterrupt`) y lo borra; `docker ps -a --filter label=org.streamhouse.task` vacío 4 s después. Con la imagen anterior a la PR, el contenedor ignoraba el SIGTERM, Docker lo mataba a los 10 s y se quedaba `Exited (137)` sin borrar. |
+| `silver_to_gold_dbt` (PR 12) | En un stack nuevo, disparado por el asset de `streaming_backfill` y otra vez a mano sobre 8 días de historia: `Done. PASS=102 WARN=0 ERROR=0`, con staging como tablas (5 *table models*) y los agregados leídos del bucket de streaming; 2,4 s de dbt con 19 minutos de datos y 5,9 s con 7,9 millones de eventos en el lakehouse. |
+| `quality_gx` (PR 12) | `make gx-validate DATE=<hoy>` sale con 0 (`quality validate ok`, 8 suites) en 15 s con un aviso real en `gold_fact_charging_session`; la tarea `validate_layers` en verde ejecutada con `airflow tasks test` sobre el día de hoy (una ejecución programada no puede validar hoy, ver el runbook). Un día sin Bronze (el `scheduled__` de un stack recién creado, y el de un día de historia sin ingesta ese día) falla por `bronze_events__profile` y `up_for_retry`: la tarea queda en rojo. Una copia de Gold con `session_key` nulos en un bucket aparte da `FAIL gold_fact_charging_session critical=1` y `Docker container failed: {'StatusCode': 1}`, sin tocar las tablas reales. |
+| `art10_bias_report` (PR 12) | En un stack sin marts: verde, las nueve métricas `insufficient_data`, informe en `s3://quality/art10/date=<ayer>/`. Con 8 días de historia generada (`--backfill-from/--backfill-to`): PSI y cuotas reales, y en rojo por `breach` cuando procede ([ai-act-art10-audit.md](ai-act-art10-audit.md#el-informe-sobre-datos-simulados)). |
+| Matar `validate_layers` (PR 12) | Marcada como fallida con el contenedor en marcha: `Server indicated the task shouldn't be running anymore`, `Stopping docker container`, y el contenedor desaparece 3 s después; `docker ps -a --filter label=org.streamhouse.task` vacío. |
 | La UI desde el host | Con `core`, `orchestration` y `compose.override.yaml`: `GET http://127.0.0.1:8088/auth/login` 200, `POST /auth/token` de `admin` 201, `GET /api/v2/dags` 200 (entonces seis DAG, los de la PR 10) con el token en la cabecera y también en la cookie `_token` que usa la UI, `GET /` y `GET /dags` 200; sin token 401 y con una contraseña errónea 401. |
 
 ## Runbook
@@ -258,6 +267,13 @@ En el stack local del 08-11-2026, como un proyecto de compose aparte y con la im
   quieres, despáusalo justo después de su hora.
 - **Espera hueco.** Una tarea `scheduled` que no avanza puede estar esperando el hueco de `control_plane` o de
   `docker_tasks`: mira en la UI (Admin → Pools) qué ocupa el hueco.
+- **Una fecha lógica futura nunca arranca.** `airflow dags trigger <dag> --logical-date <mañana>` crea la ejecución, pero
+  el scheduler de Airflow 3.3 la deja en `running` sin tareas y registra `Logical date is in future` cada segundo.
+  Bórrala en la UI (Browse → Dag Runs) o márcala como fallida. Las ejecuciones manuales sin fecha lógica (lo que
+  `airflow dags trigger` crea por defecto) no tienen `ds`: los DAG de calidad usan la fecha lógica o, si no la hay, el
+  instante del disparo. Una fecha lógica anterior al `start_date` de los DAG (2026-11-01) acaba en `success` sin lanzar
+  ninguna tarea (comprobado: la ejecución quedó en verde y sin log de tarea); para validar un día antiguo usa
+  `make gx-validate DATE=<día>` o `airflow tasks test`.
 - **El scheduler no está sano.** `make ps`; su healthcheck es `curl` a `localhost:8974/health`, su propio servidor de
   salud. Sus logs: `make airflow-logs`.
 

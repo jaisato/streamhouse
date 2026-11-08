@@ -8,6 +8,21 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
+- Fase 3, calidad de datos y Art. 10 ([ADR-0010](docs/adr/0010-great-expectations-y-metodologia-del-art-10.md),
+  [docs/quality.md](docs/quality.md), [docs/ai-act-art10-audit.md](docs/ai-act-art10-audit.md)):
+  - Great Expectations 1.24.1 en contexto efímero: ocho suites por capa (Bronze, Silver, agregados y Gold) con sus
+    perfiles, como código en `src/streamhouse/quality/suites.py`, con severidad `critical` o `warning` en cada
+    expectativa. Muestra determinista de 200 000 filas para las expectativas fila a fila; duplicados, filas y tasa
+    de cuarentena se miden sobre la partición entera con DuckDB.
+  - `streamhouse quality validate` y `art10-report` (`make gx-validate`, `make art10-report`), resultados en
+    `s3://quality/gx/results/date=<D>/`, Data Docs por capa en `s3://quality/data_docs/` e informe del Art. 10 en
+    `s3://quality/art10/date=<D>/`, con PSI, cuota por región frente a conectores, ausencias y tasa de malformados.
+    Cada métrica mira los días de su propia fuente.
+  - DAG `quality_gx` (04:00 UTC) y `art10_bias_report` (04:30 UTC) sobre el día anterior: fallan con una expectativa
+    `critical` o, el informe, con una métrica en `breach`. Una ejecución manual sin fecha lógica usa el día
+    anterior al disparo.
+  - Los comandos de un solo uso sustituyen solo la disposición por defecto de SIGTERM y paran también durante la
+    importación de Great Expectations. El informe del Art. 10 no falla antes de la primera construcción de Gold.
 - Fase 3, Gold con dbt 1.12.6 y DuckDB ([ADR-0009](docs/adr/0009-dbt-duckdb-y-marts-parquet.md),
   [docs/data-model.md](docs/data-model.md)):
   - Proyecto `dbt/` (dbt-duckdb 1.11.1, sin el plugin `delta`): fuentes `delta_scan` sobre `charging_sessions` y
