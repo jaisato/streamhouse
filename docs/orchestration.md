@@ -21,7 +21,7 @@ make airflow-logs                                            # init, api-server,
 | `airflow-apiserver` | UI y API REST (`/api/v2`) y la API de ejecución que usan las tareas. En local, `127.0.0.1:8088`. | `streamhouse` | 1 GiB |
 | `airflow-scheduler` | Planifica y ejecuta las tareas (`LocalExecutor`, `PARALLELISM=4`). Es el único con el token del plano de control, los ajustes S3 y la red `docker-api`. Sin puertos publicados. | `streamhouse`, `docker-api` | 1 GiB |
 | `airflow-dag-processor` | Analiza los DAG horneados en la imagen (`/opt/airflow/dags`). No necesita ningún secreto de streamhouse. | `streamhouse` | 768 MiB |
-| `docker-socket-proxy` | El único que monta el socket de Docker, de solo lectura; deja pasar lo que necesita el operador Docker y nada más (ver [Seguridad](#seguridad-del-socket-y-del-proxy)). | `docker-api` (interna) | 64 MiB |
+| `docker-socket-proxy` | El único que monta el socket de Docker, de solo lectura; deja pasar las familias de la API que usa el operador Docker (contenedores e imágenes, con escritura), lo que incluye más de lo que el operador pide: descargar imágenes y parar, borrar o leer los logs de cualquier contenedor (ver [Seguridad](#seguridad-del-socket-y-del-proxy)). | `docker-api` (interna) | 64 MiB |
 
 Los metadatos van al Postgres del perfil `core`, base y rol `airflow` (los crea `deploy/postgres/init` al crear el
 volumen, con `AIRFLOW_DB_PASSWORD`). No hay triggerer: ninguna tarea es diferible y los sensores usan
@@ -51,7 +51,7 @@ con valores fijos o los de `.env`:
 | `STREAMHOUSE_ORCHESTRATION_CONTROL_URL` | `http://streaming:8090` | El plano de control dentro de la red de compose. |
 | `STREAMHOUSE_APP_IMAGE` | `${STREAMHOUSE_IMAGE:-streamhouse-app}:${IMAGE_TAG:-local}` | La imagen de las tareas Docker; nunca se descarga: si falta, la tarea falla y pide `make docker-build`. |
 | `STREAMHOUSE_DOCKER_URL` | `tcp://docker-socket-proxy:2375` | El proxy del socket. |
-| `STREAMHOUSE_DOCKER_NETWORK` | `streamhouse` | La red de los contenedores de tarea (la red por defecto de compose tiene ese nombre fijo). |
+| `STREAMHOUSE_DOCKER_NETWORK` | `streamhouse` | La red de los contenedores de tarea (la red por defecto de compose tiene ese nombre fijo). Un proyecto que renombre esa red (como hacen `make chaos` y `make perf`) y active `orchestration` tiene que cambiar también este valor, o las tareas Docker arrancarán en una red equivocada. |
 | `STREAMHOUSE_S3_*`, `STREAMHOUSE_STREAMING_BUCKET`, `STREAMHOUSE_LOG_LEVEL` | los de `.env` o los valores por defecto de `S3Settings` | Se copian en privado a cada contenedor de tarea (`schedules.FORWARDED_ENV`); el token del plano de control no se copia nunca. |
 
 El token y la URL del plano de control viven en el entorno del scheduler, no en Variables ni Connections de Airflow:
@@ -100,6 +100,11 @@ Sale con 1, y la tarea falla, si falta o sobra algún evento o si un malformado 
 parado. El `run_id` es el que imprime el productor al arrancar (o el que se le pasa con `--run-id`) y el nombre del
 directorio del manifiesto en `s3://lakehouse/manifests/`.
 
+- **Cada ejecución descarga las extensiones `delta` y `httpfs` de DuckDB** desde `extensions.duckdb.org`: el
+  contenedor es nuevo cada vez y la imagen aún no las trae (la PR 11 las hornea). Necesita salida a Internet; sin ella
+  (o con un proxy que la filtre), la tarea falla con un error de DuckDB al cargar la extensión que no parece tener
+  que ver con la red.
+
 ## Pools, reintentos y el 409
 
 - **`control_plane`, 1 hueco.** Las cuatro tareas que llaman al plano de control (backfill, retención, OPTIMIZE,
@@ -120,8 +125,10 @@ directorio del manifiesto en `s3://lakehouse/manifests/`.
   sistema de ficheros de solo lectura y `no-new-privileges`. Está solo en la red `docker-api` (`internal: true`, sin
   salida), a la que solo llega el scheduler: desde el api-server o el dag-processor el nombre `docker-socket-proxy` ni
   siquiera resuelve.
-- **Lo que deja pasar**: `CONTAINERS=1`, `IMAGES=1`, `POST=1`, `ALLOW_START=1`, `ALLOW_STOP=1`; `EVENTS=0`. El resto
-  de la API queda denegado (403). Medido desde el scheduler:
+- **Lo que deja pasar**: `CONTAINERS=1`, `IMAGES=1`, `POST=1`, `ALLOW_START=1`, `ALLOW_STOP=1`; `EVENTS=0`. Son
+  familias enteras de la API: con `POST`, `IMAGES` también permite descargar imágenes y `CONTAINERS` parar, borrar o
+  leer los logs de cualquier contenedor del host, no solo los de las tareas. El resto de la API queda denegado (403).
+  Medido desde el scheduler:
 
   | Petición | Respuesta |
   |---|---|
@@ -177,10 +184,14 @@ healthchecks; «control» es la retención y el OPTIMIZE de `lakehouse_maintenan
 | `docker-socket-proxy` | 64 MiB | 24–29 MiB | 24 MiB | 24–29 MiB | 30 MiB |
 | contenedor de tarea (`lakehouse_reconcile`) | 1 536 MiB | — | — | 162–166 MiB | 261 MiB (con caché) |
 
-- **Los picos del scheduler y del dag-processor son sus healthchecks** (`airflow jobs check` arranca un proceso de
+- **Los picos del scheduler y del dag-processor eran sus healthchecks** (`airflow jobs check` arranca un proceso de
   Python cada 30 s, unos 100 MiB durante un par de segundos), y en el scheduler también los `airflow …` lanzados con
-  `docker compose exec` durante la prueba, que cuentan en su cgroup. Ninguno pasa del 60 % de su límite, así que los
-  límites no cambian.
+  `docker compose exec` durante la prueba, que cuentan en su cgroup: los 593 MiB del scheduler están inflados por
+  los dos. Ninguno pasa del 60 % de su límite, así que los límites no cambian.
+- **El scheduler ya no usa la CLI para su healthcheck**: `curl` a su servidor de salud (`localhost:8974/health`, que
+  enciende `AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK`), casi gratis. Medido después del cambio, con `core` y
+  `orchestration` y los DAG en pausa: 233–290 MiB durante un minuto, 298 MiB de pico del cgroup. El dag-processor
+  sigue con `airflow jobs check`, porque no tiene servidor de salud.
 - **`airflow-init`** termina en unos 10 s (migración de una base vacía incluida); su límite de 512 MiB no se midió
   con `docker stats` por lo poco que vive.
 - **El driver de streaming no cambia con Airflow**: 1,76–2,46 GiB durante toda la prueba, con el pico (2,46 GiB) antes
@@ -210,6 +221,7 @@ En el stack local del 08-11-2026, como un proyecto de compose aparte y con la im
 | `lakehouse_vacuum_weekly` | Verde; `POST /maintenance/vacuum` 200 en 146 s. |
 | Proxy desde el scheduler | La matriz de [Seguridad](#seguridad-del-socket-y-del-proxy); desde el api-server y el dag-processor, `docker-socket-proxy` no resuelve. |
 | Pools | Al despausar a la vez, el backfill (5,3 s) terminó antes de que empezara la retención: `control_plane` no solapa operaciones. |
+| La UI desde el host | Con `core`, `orchestration` y `compose.override.yaml`: `GET http://127.0.0.1:8088/auth/login` 200, `POST /auth/token` de `admin` 201, `GET /api/v2/dags` 200 (seis DAG) con el token en la cabecera y también en la cookie `_token` que usa la UI, `GET /` y `GET /dags` 200; sin token 401 y con una contraseña errónea 401. |
 
 ## Runbook
 
@@ -224,8 +236,8 @@ En el stack local del 08-11-2026, como un proyecto de compose aparte y con la im
   quieres, despáusalo justo después de su hora.
 - **Espera hueco.** Una tarea `scheduled` que no avanza puede estar esperando el hueco de `control_plane` o de
   `docker_tasks`: mira en la UI (Admin → Pools) qué ocupa el hueco.
-- **El scheduler no está sano.** `make ps`; su healthcheck es `airflow jobs check --job-type SchedulerJob`. Sus logs:
-  `make airflow-logs`.
+- **El scheduler no está sano.** `make ps`; su healthcheck es `curl` a `localhost:8974/health`, su propio servidor de
+  salud. Sus logs: `make airflow-logs`.
 
 ### Un DAG atascado
 
@@ -234,6 +246,14 @@ ejecutando aunque Airflow la mate (las operaciones son síncronas y no se cancel
 `maintenance_finished` (`make streaming-logs`) antes de lanzar otra, o recibirá 409. Para marcarla como fallida:
 UI → la tarea → *Mark as failed*, o `airflow tasks clear` para repetirla. El `execution_timeout` la corta sola (30 o
 60 minutos).
+
+Si el proceso que ejecuta una tarea Docker muere de golpe (un `SIGKILL`, un scheduler que se reinicia), su contenedor
+puede quedarse: Docker no lo borra solo, porque `auto_remove` lo aplica el operador al terminar. Búscalos y bórralos:
+
+```bash
+docker ps -a --filter label=org.streamhouse.task
+docker rm -f <id>
+```
 
 ### El plano de control no contesta
 
@@ -270,6 +290,9 @@ El log de la tarea tiene la misma línea y, si falló, el error del contenedor.
 
 ### Avisos que no son un error
 
+- `SimpleAuthManager is active but the deployment shape looks like production` en cada arranque del api-server: lo
+  avisa porque la base es Postgres. Es esperado en local; el gestor se revisa antes de publicar la UI
+  ([ADR-0008](adr/0008-airflow-por-componentes-y-proxy-del-socket.md)).
 - `Could not import graphviz` al usar la CLI `airflow dags …`: la imagen no trae graphviz; solo hace falta para
   `airflow dags show`.
 - `determine_kwargs … is deprecated` en el log de las tareas `@task`: viene del provider `standard` de Airflow 3.3.2.

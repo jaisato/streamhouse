@@ -34,7 +34,12 @@ entre comprobaciones. Los metadatos van al Postgres que ya existe, base y rol `a
 `AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS=admin:admin,demo:viewer`. `airflow-init` escribe sus contraseñas
 (`AIRFLOW_ADMIN_PASSWORD` y `AIRFLOW_DEMO_PASSWORD` de `.env`) en un fichero con permisos 600 del volumen
 `airflow-auth`, sin pasarlas nunca por la línea de comandos ni por los logs. `demo` es el usuario de la demo: ve los
-DAG, sus ejecuciones y sus logs, y la API le responde 403 si intenta lanzar, despausar o cambiar algo.
+DAG, sus ejecuciones y sus logs, y la API le responde 403 si intenta lanzar, despausar o cambiar algo. Airflow lo da
+por un gestor de desarrollo: guarda las contraseñas en claro (aquí, el fichero del volumen `airflow-auth`) y, con una
+base que no es SQLite, `_looks_like_production()` hace que el api-server avise en cada arranque de que la instalación
+parece de producción. Basta para la demo local y el lector `demo`; se vuelve a decidir (FAB, Keycloak u otro gestor)
+antes de exponer `airflow.streamhouse.jasato.com` en la fase 5, como pide el fallo B.2 («confirmar antes de la
+PR 18»).
 
 **Las tareas del plano de control son `@task` de Python** con `ControlClient`
 (`streamhouse.orchestration.control_client`, biblioteca estándar, sin provider HTTP). El token y la URL llegan por el
@@ -106,7 +111,7 @@ fase 3.
 - **CeleryExecutor con Redis.** Dos servicios más (broker y worker) para una carga de unas pocas tareas por hora;
   `LocalExecutor` con `PARALLELISM=4` sobra.
 - **FAB auth manager con usuarios y roles en la base.** Pide el provider FAB y su modelo de permisos; para dos usuarios
-  fijos (admin y un lector) `SimpleAuthManager` basta.
+  fijos (admin y un lector) en local `SimpleAuthManager` basta. Es la candidata cuando la UI salga a Internet (fase 5).
 - **El provider HTTP (`HttpOperator`) con una Connection.** Pondría el token en una Connection de la base, gestionada
   desde la UI, y su manejo de un 409 es el mismo fallo genérico; `ControlClient` ya existía (lo usa la CLI) y
   distingue 409, 503 y 401.
