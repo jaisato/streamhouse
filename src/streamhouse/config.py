@@ -265,6 +265,30 @@ class StreamingSettings(BaseSettings):
         return None if isinstance(value, str) and not value.strip() else value
 
 
+class ReferenceSettings(BaseSettings):
+    """Only where the producer exports the reference tables (``STREAMHOUSE_STREAMING_*``).
+
+    The same variable and rules as :attr:`StreamingSettings.reference_prefix`, for readers of the
+    reference that are not the streaming job (``streamhouse gold build``) and so have none of its
+    required settings, such as the control token.
+    """
+
+    model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_STREAMING_")
+
+    reference_prefix: str = Field(
+        default=StreamingSettings.model_fields["reference_prefix"].default,
+        pattern=r"^[A-Za-z0-9._-]+$",
+    )
+
+    @field_validator("reference_prefix")
+    @classmethod
+    def _segment_is_not_a_relative_path(cls, value: str) -> str:
+        """``.`` and ``..`` match the pattern but would point at the bucket's root or above it."""
+        if set(value) == {"."}:
+            raise ValueError("must not be only dots")
+        return value
+
+
 class DatabaseSettings(BaseSettings):
     """Postgres connection of the application database (``STREAMHOUSE_DB_*``)."""
 

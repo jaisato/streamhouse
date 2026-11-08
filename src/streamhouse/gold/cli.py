@@ -4,10 +4,12 @@ dbt is imported inside the command (``dbt_runner``): the producer image's ``stre
 never loads it. Two targets:
 
 - ``prod`` (containers and ``make gold-build``): the lakehouse bucket of ``S3Settings``,
-  ``s3://<lakehouse>``, with the marts written to ``s3://<lakehouse>/gold``.
+  ``s3://<lakehouse>``, with the reference under ``STREAMHOUSE_STREAMING_REFERENCE_PREFIX``
+  (``ReferenceSettings``) and the marts written to ``s3://<lakehouse>/gold``.
 - ``ci`` (a repository checkout and ``make dbt-test``): the versioned tables of
   ``tests/fixtures/lakehouse``, without S3, with the marts written to ``target/gold`` under the
-  working directory. The image has no ``tests/``; there ``--fixtures`` must name them.
+  working directory. The image has no ``tests/``; there ``--fixtures`` must name them. The
+  fixtures keep the reference under ``reference/`` whatever the streaming settings say.
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ from typing import Annotated, Literal
 
 import typer
 
-from streamhouse.config import S3Settings, load_settings
+from streamhouse.config import ReferenceSettings, S3Settings, load_settings
 
 gold_app = typer.Typer(help="Build the Gold star schema with dbt.", no_args_is_help=True)
 
@@ -73,6 +75,7 @@ def build(
     project = (project_dir or (checkout / "dbt" if checkout else Path("dbt"))).resolve()
     extension_directory = os.environ.get(EXTENSION_DIRECTORY_ENV, "")
     s3: S3Settings | None = None
+    reference_prefix: str | None = None
     if target is GoldTarget.ci:
         if fixtures is not None:
             lakehouse = fixtures.resolve()
@@ -92,10 +95,12 @@ def build(
     else:
         errors: list[str] = []
         s3 = load_settings(S3Settings, errors)
-        if s3 is None:
+        reference = load_settings(ReferenceSettings, errors)
+        if s3 is None or reference is None:
             for line in errors:
                 typer.echo(line, err=True)
             raise typer.Exit(code=1)
+        reference_prefix = reference.reference_prefix
         lakehouse_uri = f"s3://{s3.lakehouse_bucket}"
         external_root = f"{lakehouse_uri}/gold"
 
@@ -106,7 +111,13 @@ def build(
         target=name,
         select=select,
         project_dir=project,
-        environ=dbt_runner.dbt_environment(s3, lakehouse_uri, external_root, extension_directory),
+        environ=dbt_runner.dbt_environment(
+            s3,
+            lakehouse_uri,
+            external_root,
+            extension_directory,
+            reference_prefix=reference_prefix or dbt_runner.DEFAULT_REFERENCE_PREFIX,
+        ),
     )
     if code != 0:
         typer.echo(f"gold build failed (target {name}): see dbt's output above", err=True)

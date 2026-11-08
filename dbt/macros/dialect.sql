@@ -4,6 +4,10 @@
   Cada macro despacha a duckdb__ (targets prod y ci) o databricks__ (PR 20). Todo en UTC,
   independientemente de la zona de la sesión: DuckDB pasa el TIMESTAMP WITH TIME ZONE a UTC con
   timezone('UTC', ...); Databricks, con convert_timezone('UTC', ...).
+
+  date_key y time_key esperan un instante, TIMESTAMP WITH TIME ZONE (TIMESTAMPTZ), como las columnas
+  de las fuentes Delta. Con un TIMESTAMP sin zona, DuckDB lo interpretaría en la zona de la sesión
+  antes de pasarlo a UTC: los perfiles fijan TimeZone UTC, pero la clave dependería de ese ajuste.
 #}
 
 {#

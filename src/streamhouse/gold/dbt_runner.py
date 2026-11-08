@@ -1,9 +1,11 @@
 """Run dbt in-process on the Gold project with the environment its profiles and sources read.
 
-``dbt/profiles.yml`` and ``dbt/models/staging/_sources.yml`` take every location and credential
-from ``STREAMHOUSE_DBT_*`` variables (:func:`dbt_environment`). :func:`build_gold` sets them in
-``os.environ`` only while dbt runs, then puts back what was there: the S3 credentials never stay
-in the process environment, and nothing here prints or logs them.
+``dbt/profiles.yml`` and ``dbt/models/staging/_sources.yml`` take every location from
+``STREAMHOUSE_DBT_*`` variables and the S3 credentials from ``DBT_ENV_SECRET_STREAMHOUSE_S3_*``
+(:func:`dbt_environment`): dbt scrubs the values of ``DBT_ENV_SECRET_*`` variables from its logs and
+error messages. :func:`build_gold` sets them in ``os.environ`` only while dbt runs, then puts back
+what was there: the S3 credentials never stay in the process environment, and nothing here prints
+or logs them.
 """
 
 from __future__ import annotations
@@ -22,6 +24,11 @@ from streamhouse.logging import get_logger
 
 _log = get_logger(__name__)
 
+#: The prefix dbt scrubs from its output: the variables that carry a credential start with it.
+SECRET_PREFIX = "DBT_ENV_SECRET_"  # noqa: S105 - a variable-name prefix, not a secret
+#: The reference prefix of the ``ci`` fixtures (``tests/fixtures/lakehouse/reference``).
+DEFAULT_REFERENCE_PREFIX = "reference"
+
 #: Where dbt writes its compiled project and its logs, when set (the image points both at its
 #: tmpfs, /tmp/dbt/...); otherwise ``target/`` and ``logs/`` inside the project.
 TARGET_PATH_ENV = "DBT_TARGET_PATH"
@@ -29,18 +36,26 @@ LOG_PATH_ENV = "DBT_LOG_PATH"
 
 
 def dbt_environment(
-    s3: S3Settings | None, lakehouse_uri: str, external_root: str, extension_directory: str
+    s3: S3Settings | None,
+    lakehouse_uri: str,
+    external_root: str,
+    extension_directory: str,
+    *,
+    reference_prefix: str = DEFAULT_REFERENCE_PREFIX,
 ) -> dict[str, str]:
-    """The ``STREAMHOUSE_DBT_*`` variables of the profiles and the sources.
+    """The variables the profiles and the sources read.
 
     ``lakehouse_uri`` is the root the sources read under (``s3://<lakehouse>`` or a local
-    directory), ``external_root`` where the ``external`` marts are written, and
-    ``extension_directory`` DuckDB's (empty: its default). With ``s3``, the secret of the ``prod``
-    target: the endpoint without its scheme and ``use_ssl`` from the scheme, as
-    :func:`streamhouse.lakehouse.duck.connect` does.
+    directory), ``reference_prefix`` the directory of the reference tables under it,
+    ``external_root`` where the ``external`` marts are written, and ``extension_directory``
+    DuckDB's (empty: its default). With ``s3``, the secret of the ``prod`` target: the endpoint
+    without its scheme and ``use_ssl`` from the scheme, as
+    :func:`streamhouse.lakehouse.duck.connect` does, and the two credentials under
+    :data:`SECRET_PREFIX`.
     """
     environ = {
         "STREAMHOUSE_DBT_LAKEHOUSE_URI": lakehouse_uri,
+        "STREAMHOUSE_DBT_REFERENCE_PREFIX": reference_prefix,
         "STREAMHOUSE_DBT_EXTERNAL_ROOT": external_root,
         "STREAMHOUSE_DBT_EXTENSION_DIRECTORY": extension_directory,
     }
@@ -50,8 +65,8 @@ def dbt_environment(
             "STREAMHOUSE_DBT_S3_ENDPOINT": endpoint.netloc,
             "STREAMHOUSE_DBT_S3_USE_SSL": "true" if endpoint.scheme == "https" else "false",
             "STREAMHOUSE_DBT_S3_REGION": s3.region,
-            "STREAMHOUSE_DBT_S3_KEY_ID": s3.access_key.get_secret_value(),
-            "STREAMHOUSE_DBT_S3_SECRET": s3.secret_key.get_secret_value(),
+            f"{SECRET_PREFIX}STREAMHOUSE_S3_KEY_ID": s3.access_key.get_secret_value(),
+            f"{SECRET_PREFIX}STREAMHOUSE_S3_SECRET": s3.secret_key.get_secret_value(),
         }
     return environ
 

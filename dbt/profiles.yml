@@ -1,5 +1,7 @@
-# Perfiles de dbt-duckdb. `streamhouse gold build` pone las variables STREAMHOUSE_DBT_* solo durante
-# la ejecución de dbt (src/streamhouse/gold/dbt_runner.py); a mano hay que exportarlas.
+# Perfiles de dbt-duckdb. `streamhouse gold build` pone las variables STREAMHOUSE_DBT_* y
+# DBT_ENV_SECRET_STREAMHOUSE_S3_* solo durante la ejecución de dbt (src/streamhouse/gold/dbt_runner.py);
+# a mano hay que exportarlas. Las credenciales de S3 van en DBT_ENV_SECRET_*: dbt borra el valor de esas
+# variables de sus registros y de sus mensajes de error.
 #
 # Todo es UTC: DuckDB devuelve TIMESTAMP WITH TIME ZONE en la zona de la sesión, que por defecto es
 # la de la máquina.
@@ -22,8 +24,8 @@ streamhouse:
         TimeZone: UTC
       secrets:
         - type: s3
-          key_id: "{{ env_var('STREAMHOUSE_DBT_S3_KEY_ID') }}"
-          secret: "{{ env_var('STREAMHOUSE_DBT_S3_SECRET') }}"
+          key_id: "{{ env_var('DBT_ENV_SECRET_STREAMHOUSE_S3_KEY_ID') }}"
+          secret: "{{ env_var('DBT_ENV_SECRET_STREAMHOUSE_S3_SECRET') }}"
           region: "{{ env_var('STREAMHOUSE_DBT_S3_REGION') }}"
           endpoint: "{{ env_var('STREAMHOUSE_DBT_S3_ENDPOINT') }}"
           use_ssl: "{{ env_var('STREAMHOUSE_DBT_S3_USE_SSL') }}"

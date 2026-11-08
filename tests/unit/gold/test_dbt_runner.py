@@ -61,14 +61,41 @@ def test_the_environment_derives_the_endpoint_and_ssl_like_the_duckdb_secret() -
 
     assert environ == {
         "STREAMHOUSE_DBT_LAKEHOUSE_URI": "s3://lakehouse",
+        "STREAMHOUSE_DBT_REFERENCE_PREFIX": "reference",
         "STREAMHOUSE_DBT_EXTERNAL_ROOT": "s3://lakehouse/gold",
         "STREAMHOUSE_DBT_EXTENSION_DIRECTORY": "/app/duckdb-extensions",
         "STREAMHOUSE_DBT_S3_ENDPOINT": "objectstore:8333",
         "STREAMHOUSE_DBT_S3_USE_SSL": "false",
         "STREAMHOUSE_DBT_S3_REGION": "eu-south-2",
-        "STREAMHOUSE_DBT_S3_KEY_ID": s3.access_key.get_secret_value(),
-        "STREAMHOUSE_DBT_S3_SECRET": s3.secret_key.get_secret_value(),
+        "DBT_ENV_SECRET_STREAMHOUSE_S3_KEY_ID": s3.access_key.get_secret_value(),
+        "DBT_ENV_SECRET_STREAMHOUSE_S3_SECRET": s3.secret_key.get_secret_value(),
     }
+
+
+def test_every_credential_goes_in_a_variable_dbt_scrubs() -> None:
+    """dbt removes the values of ``DBT_ENV_SECRET_*`` variables from its logs and errors."""
+    s3 = _s3()
+    credentials = {s3.access_key.get_secret_value(), s3.secret_key.get_secret_value()}
+
+    environ = dbt_runner.dbt_environment(s3, "s3://lakehouse", "s3://lakehouse/gold", "")
+
+    carrying = {name for name, value in environ.items() if value in credentials}
+    assert len(carrying) == 2
+    assert all(name.startswith(dbt_runner.SECRET_PREFIX) for name in carrying)
+    assert dbt_runner.SECRET_PREFIX == "DBT_ENV_SECRET_"
+    profiles = (PROJECT / "profiles.yml").read_text()
+    for name in carrying:
+        assert f"env_var('{name}')" in profiles
+
+
+def test_the_reference_prefix_is_passed_to_the_sources() -> None:
+    environ = dbt_runner.dbt_environment(
+        None, "/fixtures", "/out/gold", "", reference_prefix="ref-2"
+    )
+
+    assert environ["STREAMHOUSE_DBT_REFERENCE_PREFIX"] == "ref-2"
+    sources = (PROJECT / "models" / "staging" / "_sources.yml").read_text()
+    assert "{{ env_var('STREAMHOUSE_DBT_REFERENCE_PREFIX', 'reference') }}/{name}" in sources
 
 
 def test_an_https_endpoint_turns_ssl_on() -> None:
@@ -85,6 +112,7 @@ def test_without_s3_there_are_no_credentials() -> None:
 
     assert environ == {
         "STREAMHOUSE_DBT_LAKEHOUSE_URI": "/fixtures",
+        "STREAMHOUSE_DBT_REFERENCE_PREFIX": "reference",
         "STREAMHOUSE_DBT_EXTERNAL_ROOT": "/out/gold",
         "STREAMHOUSE_DBT_EXTENSION_DIRECTORY": "",
     }
@@ -101,7 +129,7 @@ class FakeResult:
 
 
 class FakeRunner:
-    """Records each invocation and the ``STREAMHOUSE_DBT_*`` variables it saw."""
+    """Records each invocation and the variables of the profiles and sources it saw."""
 
     calls: ClassVar[list[tuple[list[str], dict[str, str]]]] = []
     success: ClassVar[bool] = True
@@ -110,7 +138,11 @@ class FakeRunner:
     exception: ClassVar[BaseException | None] = RuntimeError("x")
 
     def invoke(self, args: list[str]) -> FakeResult:
-        seen = {k: v for k, v in os.environ.items() if k.startswith("STREAMHOUSE_DBT_")}
+        seen = {
+            k: v
+            for k, v in os.environ.items()
+            if k.startswith(("STREAMHOUSE_DBT_", dbt_runner.SECRET_PREFIX))
+        }
         FakeRunner.calls.append((list(args), seen))
         if FakeRunner.raises is not None:
             raise FakeRunner.raises
@@ -271,7 +303,14 @@ def test_prod_builds_from_the_lakehouse_bucket_without_echoing_the_credentials(
     assert seen["STREAMHOUSE_DBT_EXTENSION_DIRECTORY"] == "/app/duckdb-extensions"
     assert seen["STREAMHOUSE_DBT_S3_ENDPOINT"] == "objectstore:8333"
     assert seen["STREAMHOUSE_DBT_S3_USE_SSL"] == "false"
-    assert seen["STREAMHOUSE_DBT_S3_SECRET"] == secret
+    assert seen["STREAMHOUSE_DBT_REFERENCE_PREFIX"] == "reference"
+    assert seen["DBT_ENV_SECRET_STREAMHOUSE_S3_KEY_ID"] == access
+    assert seen["DBT_ENV_SECRET_STREAMHOUSE_S3_SECRET"] == secret
+    # Only the variables dbt scrubs carry the credentials.
+    assert {name for name, value in seen.items() if value in {access, secret}} == {
+        "DBT_ENV_SECRET_STREAMHOUSE_S3_KEY_ID",
+        "DBT_ENV_SECRET_STREAMHOUSE_S3_SECRET",
+    }
     captured = capfd.readouterr()
     for text in (result.output, caplog.text, captured.out, captured.err):
         assert secret not in text
@@ -288,6 +327,33 @@ def test_prod_without_credentials_names_the_missing_variables(
     assert fake.calls == []
 
 
+def test_prod_reads_the_reference_where_the_streaming_settings_put_it(
+    fake: type[FakeRunner], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _prod_env(monkeypatch)
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_REFERENCE_PREFIX", "ref-2")
+
+    result = runner.invoke(app, ["gold", "build", "--target", "prod"])
+
+    assert result.exit_code == 0, result.output
+    [(_, seen)] = fake.calls
+    assert seen["STREAMHOUSE_DBT_REFERENCE_PREFIX"] == "ref-2"
+
+
+@pytest.mark.parametrize("prefix", ["..", "a/b"])
+def test_prod_refuses_a_reference_prefix_that_is_not_one_segment(
+    fake: type[FakeRunner], monkeypatch: pytest.MonkeyPatch, prefix: str
+) -> None:
+    _prod_env(monkeypatch)
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_REFERENCE_PREFIX", prefix)
+
+    result = runner.invoke(app, ["gold", "build", "--target", "prod"])
+
+    assert result.exit_code == 1
+    assert "STREAMHOUSE_STREAMING_REFERENCE_PREFIX" in result.output
+    assert fake.calls == []
+
+
 def test_a_failed_build_exits_one(fake: type[FakeRunner], monkeypatch: pytest.MonkeyPatch) -> None:
     _prod_env(monkeypatch)
     fake.success = False
@@ -300,8 +366,11 @@ def test_a_failed_build_exits_one(fake: type[FakeRunner], monkeypatch: pytest.Mo
 
 
 def test_ci_reads_the_versioned_fixtures_and_writes_under_the_working_directory(
-    fake: type[FakeRunner], tmp_path: Path
+    fake: type[FakeRunner], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # The fixtures keep their reference/ layout whatever the streaming settings say.
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_REFERENCE_PREFIX", "ref-2")
+
     result = runner.invoke(app, ["gold", "build", "--target", "ci"])
 
     assert result.exit_code == 0, result.output
@@ -309,6 +378,7 @@ def test_ci_reads_the_versioned_fixtures_and_writes_under_the_working_directory(
     assert args[:3] == ["build", "--target", "ci"]
     assert seen == {
         "STREAMHOUSE_DBT_LAKEHOUSE_URI": str(FIXTURES),
+        "STREAMHOUSE_DBT_REFERENCE_PREFIX": "reference",
         # The tests run in tmp_path (conftest): `make dbt-test` runs at the repository root.
         "STREAMHOUSE_DBT_EXTERNAL_ROOT": str(tmp_path / "target" / "gold"),
         "STREAMHOUSE_DBT_EXTENSION_DIRECTORY": "",
