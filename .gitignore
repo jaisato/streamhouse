@@ -28,6 +28,8 @@ data/
 checkpoints/
 manifests/
 reference/
+# Informe y ficheros de `make chaos`
+chaos-report*
 spark-warehouse/
 metastore_db/
 derby.log

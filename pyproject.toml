@@ -91,7 +91,7 @@ known-first-party = ["streamhouse"]
 python_version = "3.12"
 strict = true
 warn_unreachable = true
-files = ["src"]
+files = ["src", "scripts/chaos.py"]
 plugins = ["pydantic.mypy"]
 
 [tool.pydantic-mypy]

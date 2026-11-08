@@ -17,8 +17,14 @@ HADOLINT_IMAGE := hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e13
 RATE ?= 50
 # Horas de Bronze que revisa `make backfill`.
 HOURS ?= 24
+# Fichero de entorno que lee compose en `make chaos` (el guion no lo lee).
+ENV_FILE ?= .env
+# Semilla y duración del guion de caos (`make chaos`, `make chaos-plan`).
+SEED ?= 42
+MINUTES ?= 6
+CHAOS_ARGS = --seed $(SEED) --minutes $(MINUTES) --env-file $(ENV_FILE)
 
-.PHONY: help install lock lint format typecheck test test-integration bench audit repo-checks ci clean env up down down-volumes ps logs streaming-logs smoke s3-compat schemas docker-build docker-build-spark hadolint topics produce lakehouse-show optimize vacuum retention backfill streaming-health
+.PHONY: help install lock lint format typecheck test test-integration bench audit repo-checks ci clean env up down down-volumes ps logs streaming-logs smoke s3-compat schemas docker-build docker-build-spark hadolint topics produce lakehouse-show optimize vacuum retention backfill streaming-health chaos chaos-plan
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -127,6 +133,13 @@ backfill: ## Rellena Silver con los eventos tardíos de las últimas HOURS=<hora
 
 streaming-health: ## Salud de cada query del driver de streaming y último mantenimiento (sale con 1 si alguna no está sana)
 	$(UV) run streamhouse streaming control health
+
+# Proyecto de compose aislado (streamhouse-chaos), volúmenes nuevos y sin puertos en el host: no toca el stack local.
+chaos: docker-build docker-build-spark ## Caos reproducible: tumba worker, driver y broker, rellena y reconcilia (unos 12 min; informe en chaos-report.json)
+	$(UV) run python scripts/chaos.py $(CHAOS_ARGS)
+
+chaos-plan: ## Imprime el guion de `make chaos` (instantes de cada caída y comandos) sin ejecutar nada
+	$(UV) run python scripts/chaos.py $(CHAOS_ARGS) --plan
 
 smoke: ## Comprueba que Kafka, el almacén S3 y Postgres responden (lee .env; requiere make up)
 	$(UV) run streamhouse ops smoke

@@ -112,6 +112,27 @@ borró.
    manifiesto del simulador con Silver y exige cero pérdidas, los contará como perdidos: es correcto, y la ventana
    anotada es lo que explica ese fallo.
 
+### Caos
+
+`make chaos` ([Caos reproducible](runbook.md#caos-reproducible) en el runbook) lo comprueba con cifras. Levanta un
+proyecto de compose aislado, produce 6 minutos a 200 eventos/s y mata con `SIGKILL` el worker, el driver y el broker
+en instantes fijados por la semilla. Después espera a que cada uno vuelva, drena, lanza el backfill y reconcilia el
+manifiesto con Silver. Ejecución de referencia (semilla 42, 8 de noviembre de 2026; otra ejecución con la misma semilla dio
+los mismos tiempos con menos de 0,5 s de diferencia):
+
+| Servicio | Caída (s desde el inicio) | De `SIGKILL` a `healthy` |
+|---|---|---|
+| `spark-worker` | 95,4 | 5,9 s |
+| `streaming` | 163,3 | 53,0 s |
+| `kafka` | 264,7 | 24,2 s |
+
+El productor entregó los 69 232 registros (0 fallidos, pese a los 24 s sin broker). El drenaje acabó 74 s después de
+que terminara el productor. El backfill leyó las 69 232 filas de Bronze en 6,2 s y no insertó ninguna. La
+reconciliación salió `ok`: los 68 220 eventos esperados están en Silver exactamente una vez (0 perdidos, 0
+duplicados, 0 `pending_late`) y los 311 malformados están en la cuarentena. Picos de memoria: worker 2,6 GiB, driver
+1,9 GiB, Kafka 506 MiB, SeaweedFS 490 MiB y master 284 MiB. Qué hacer cuando cae cada pieza, y en el caso de la
+retención, está en el [runbook](runbook.md#recuperación).
+
 ## La tabla Bronze
 
 `bronze_events`, en `s3a://lakehouse/bronze/events`, guarda cada registro de Kafka tal cual, con sus metadatos:
