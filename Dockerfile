@@ -1,6 +1,6 @@
 # Imagen de la aplicación (CLI `streamhouse`): la usan `topics-init` y `producer` en compose.yaml, y las
 # tareas Docker de Airflow (`lakehouse_reconcile` lee Silver con DuckDB: extra lakehouse; Gold con dbt y
-# las validaciones con Great Expectations: extra quality).
+# el proyecto dbt/, y las validaciones con Great Expectations: extra quality).
 # Dos etapas: la primera instala las dependencias con uv desde uv.lock; la segunda copia solo el
 # entorno virtual, sin uv, sin compiladores y sin caché. Sin JVM: Spark corre en su propia imagen.
 
@@ -48,6 +48,9 @@ COPY --from=builder /app/.venv /app/.venv
 COPY --from=builder /app/duckdb-extensions /app/duckdb-extensions
 # Los defectos por defecto del simulador; compose.override.yaml monta encima la copia local.
 COPY config ./config
+# El proyecto dbt de Gold (`streamhouse gold build --target prod` lo busca en ./dbt): de root y de solo
+# lectura para el usuario 10001; target/ y logs/ van al tmpfs (DBT_TARGET_PATH y DBT_LOG_PATH).
+COPY dbt ./dbt
 
 # dbt escribe target/ y logs/ y el sistema de ficheros es de solo lectura: van al tmpfs de /tmp. GX no
 # envía analítica de uso.

@@ -40,6 +40,8 @@ derby.log
 dbt/target/
 dbt/logs/
 dbt/dbt_packages/
+# Marts de `make dbt-test` (dbt --target ci escribe en target/gold del directorio de trabajo)
+/target/
 gx/uncommitted/
 
 # Terraform

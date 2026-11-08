@@ -1,0 +1,27 @@
+-- Sesiones de carga tal como las deja el MERGE del driver (una fila por session_id).
+select
+    session_id,
+    charge_point_id,
+    connector_id,
+    region,
+    site_id,
+    driver_pseudo_id,
+    pepper_version,
+    id_tag_type,
+    tariff_id,
+    started_at,
+    ended_at,
+    stop_reason,
+    meter_start_wh,
+    meter_stop_wh,
+    energy_kwh,
+    price_energy,
+    price_time,
+    price_total,
+    vat_rate,
+    payment_method,
+    payment_status,
+    receipt_id,
+    updated_at,
+    start_date
+from {{ source('lakehouse', 'charging_sessions') }}

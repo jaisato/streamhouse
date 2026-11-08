@@ -1,0 +1,30 @@
+# Proyecto dbt de Gold: esquema en estrella sobre el lakehouse, leído con DuckDB (ADR-0009).
+# `streamhouse gold build` lo ejecuta con profiles.yml de este mismo directorio.
+name: streamhouse
+version: "0.1.0"
+config-version: 2
+require-dbt-version: [">=1.12.0", "<1.13.0"]
+profile: streamhouse
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+test-paths: ["tests"]
+# target-path y log-path llegan siempre por la línea de órdenes (dbt_runner): target/ y logs/ aquí
+# en un clon, /tmp/dbt/... en la imagen (sistema de ficheros de solo lectura).
+clean-targets: ["target", "logs"]
+
+# Las macros de dialecto (macros/keys.sql y dialect.sql) despachan en el espacio de nombres del
+# proyecto: duckdb__ hoy, databricks__ para el target de la PR 20.
+dispatch:
+  - macro_namespace: streamhouse
+    search_order: ["streamhouse"]
+
+flags:
+  send_anonymous_usage_stats: false
+  use_colors: false
+
+models:
+  streamhouse:
+    # Staging: vistas finas sobre las fuentes Delta y Parquet; nunca se escriben.
+    staging:
+      +materialized: view

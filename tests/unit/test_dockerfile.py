@@ -14,7 +14,7 @@ DOCKERFILE = (ROOT / "Dockerfile").read_text()
 INSTRUCTIONS = [
     line.strip() for line in DOCKERFILE.splitlines() if line.strip() and not line.startswith("#")
 ]
-ALLOWED_IN_CONTEXT = {"pyproject.toml", "uv.lock", "README.md", "LICENSE", "src", "config"}
+ALLOWED_IN_CONTEXT = {"pyproject.toml", "uv.lock", "README.md", "LICENSE", "src", "config", "dbt"}
 
 
 def _dockerignore() -> list[str]:
@@ -38,10 +38,14 @@ def test_the_build_context_is_closed_by_default_and_opens_only_what_the_image_ne
 
     assert patterns[0] == "*"
     assert {pattern.removeprefix("!").rstrip("/") for pattern in opened} == ALLOWED_IN_CONTEXT
-    # The only thing closed again are the bytecode caches a local run leaves inside src/.
+    # Closed again: the bytecode caches a local run leaves inside src/ and what dbt writes next
+    # to its project (compiled SQL, logs, packages).
     assert [pattern for pattern in patterns[1:] if pattern not in opened] == [
         "**/__pycache__/",
         "**/*.py[cod]",
+        "dbt/target/",
+        "dbt/logs/",
+        "dbt/dbt_packages/",
     ]
 
 
@@ -153,3 +157,15 @@ def test_the_lakehouse_extra_brings_duckdb_without_spark() -> None:
     assert names == {"duckdb", "pyarrow"}
     duckdb = {r for r in extras["lakehouse"] if r.startswith("duckdb")}
     assert duckdb == {r for r in extras["streaming"] if r.startswith("duckdb")}
+
+
+def test_the_dbt_project_ships_in_the_runtime_image() -> None:
+    """``streamhouse gold build --target prod`` runs the project at /app/dbt (the WORKDIR's dbt/):
+    copied into the runtime stage, root-owned and world-readable, never writable by 10001."""
+    runtime = _runtime_stage()
+
+    assert "COPY dbt ./dbt" in [line.strip() for line in runtime.splitlines()]
+    assert "WORKDIR /app" in runtime
+    assert "--chown" not in runtime
+    assert (ROOT / "dbt" / "dbt_project.yml").is_file()
+    assert (ROOT / "dbt" / "profiles.yml").is_file()
