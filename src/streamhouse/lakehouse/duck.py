@@ -39,6 +39,15 @@ def delta_uri(uri: str) -> str:
     return "s3://" + uri.removeprefix("s3a://") if uri.startswith("s3a://") else uri
 
 
+def parquet_glob(directory: str) -> str:
+    """The pattern for ``read_parquet`` over the ``.parquet`` files directly under ``directory``.
+
+    Only for ``read_parquet``, which reports "No files found" when nothing matches. Never feed it
+    to ``glob()`` to test existence: on S3 that answers for keys that are not there.
+    """
+    return delta_uri(directory).rstrip("/") + "/*.parquet"
+
+
 def _create_secret(con: duckdb.DuckDBPyConnection, s3: S3Settings) -> None:
     endpoint = urlsplit(s3.endpoint)
     # Prepared parameters: the credentials never become text that could reach a log.

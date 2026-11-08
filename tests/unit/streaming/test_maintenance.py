@@ -442,6 +442,7 @@ def test_backfill_inserts_what_silver_lacks_once_and_quarantines_the_invalid_onc
     assert first.quarantined == 1
     assert first.skipped_by_txn == {}
     assert first.note is None
+    assert first.silver_watermark_ms == int((NOW - timedelta(minutes=30)).timestamp() * 1000)
     assert first.duration_ms >= 0
     assert str(backfilled.late.event_id) in backfilled.heartbeat_ids
     assert len(backfilled.quarantined_offsets) == 1
@@ -573,6 +574,7 @@ def test_backfill_does_nothing_until_silver_has_consumed_a_version(
     assert (result.scanned, result.inserted_by_type, result.quarantined) == (0, {}, 0)
     assert result.note is not None
     assert note in result.note
+    assert result.silver_watermark_ms is None  # no bound was used
     assert ops.last is not None
     assert ops.last["result"]["note"] == result.note
 
@@ -1014,7 +1016,8 @@ def test_a_finished_backfill_is_recorded_as_json(spark: SparkSession, ctx: FakeC
 
     result = ops.backfill(1)
 
-    assert result == BackfillResult(0, {}, 0, result.duration_ms)
+    watermark_ms = int(NOW.timestamp() * 1000)
+    assert result == BackfillResult(0, {}, 0, result.duration_ms, silver_watermark_ms=watermark_ms)
     assert ops.last is not None
     assert ops.last["result"] == {
         "scanned": 0,
@@ -1023,6 +1026,7 @@ def test_a_finished_backfill_is_recorded_as_json(spark: SparkSession, ctx: FakeC
         "duration_ms": result.duration_ms,
         "skipped_by_txn": {},
         "note": None,
+        "silver_watermark_ms": watermark_ms,
     }
     json.dumps(ops.last)
 

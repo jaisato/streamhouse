@@ -12,6 +12,12 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   ([ADR-0005](docs/adr/0005-un-solo-escritor-delta-y-driver-unico.md),
   [ADR-0006](docs/adr/0006-silver-valida-con-el-decodificador-del-contrato.md),
   [ADR-0007](docs/adr/0007-ventanas-sesiones-y-backfill.md), [docs/streaming.md](docs/streaming.md)):
+  - Reconciliador manifiesto–Silver (`streamhouse.lakehouse.reconcile`) y `streamhouse lakehouse reconcile --run-id X
+    [--manifest URI] [--late-cutoff ISO] [--producer-id ID] [--json]`: con DuckDB, sin Spark, compara el manifiesto de una
+    ejecución del productor con las seis tablas de Silver y la cuarentena (ids esperados, perdidos, duplicados y
+    malformados en cuarentena). Sale con código 1 si falta o sobra algo; los eventos esperados con tiempo real posterior
+    al corte (`--late-cutoff`, el `silver_watermark_ms` del backfill, campo nuevo de `BackfillResult`) son
+    `pending_late`: aviso, no fallo.
   - Agregados, sesiones y plano de control ([ADR-0007](docs/adr/0007-ventanas-sesiones-y-backfill.md)). Compose
     arranca las cinco queries (`--queries bronze,silver,cp_metrics_1m,site_power_15m,charging_sessions`) y
     `streamhouse lakehouse show` lista las once tablas (Bronze, las seis de Silver, la cuarentena y los tres agregados

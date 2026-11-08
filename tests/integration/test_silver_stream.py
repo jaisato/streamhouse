@@ -32,6 +32,7 @@ from streamhouse.config import KafkaSettings, S3Settings, StreamingSettings
 from streamhouse.contracts.serde import ContractErrorReason
 from streamhouse.contracts.topics import ALL_TOPICS, DLQ_TOPIC
 from streamhouse.lakehouse import duck
+from streamhouse.lakehouse.reconcile import reconcile
 from streamhouse.lakehouse.specs import (
     KNOWN_TABLES,
     SILVER_BY_TYPE,
@@ -213,6 +214,18 @@ def test_silver_matches_the_manifest_and_the_dlq_matches_the_quarantine(
         for spec in (SILVER_METER_VALUES, SILVER_QUARANTINE):
             spark_count = spark_s3.read.format("delta").load(ctx.uri(spec)).count()
             assert duck.count_rows(con, ctx.uri(spec)) == spark_count, spec.name
+        # The reconciler (DuckDB, no Spark) agrees with the exact comparisons above.
+        uris = {event_type.value: ctx.uri(spec) for event_type, spec in SILVER_BY_TYPE.items()}
+        uris["quarantine"] = ctx.uri(SILVER_QUARANTINE)
+        reconciled = reconcile(con, str(tmp_path / "manifest"), "itest", uris, producer_id="test")
+        assert reconciled.ok, reconciled.render()
+        assert reconciled.missing == []
+        assert reconciled.duplicated == []
+        assert reconciled.pending_late == 0
+        assert reconciled.quarantined_expected == malformed
+        assert reconciled.quarantined_found == reconciled.quarantined_expected
+        assert sum(reconciled.expected_by_type.values()) == len(emitted)
+        assert reconciled.found_by_type == reconciled.expected_by_type
     finally:
         con.close()
     heap_used, heap_max = jvm_heap_mb(spark_s3)

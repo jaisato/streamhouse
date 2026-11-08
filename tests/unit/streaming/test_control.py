@@ -104,7 +104,11 @@ class FakeOps:
 
     def backfill(self, hours: int) -> BackfillResult:
         result = BackfillResult(
-            scanned=10, inserted_by_type={"Heartbeat": 2}, quarantined=1, duration_ms=50
+            scanned=10,
+            inserted_by_type={"Heartbeat": 2},
+            quarantined=1,
+            duration_ms=50,
+            silver_watermark_ms=1_700_000_000_000,
         )
         return cast(BackfillResult, self._run("backfill", result, hours=hours))
 
@@ -391,6 +395,7 @@ def test_backfill_takes_the_hours_and_returns_the_result_as_json(plane: Plane) -
         "duration_ms": 50,
         "skipped_by_txn": {},
         "note": None,
+        "silver_watermark_ms": 1_700_000_000_000,
     }
     assert plane.ops.calls == [("backfill", {"hours": 6})]
     assert call(plane, "POST", "/backfill")[0] == 200

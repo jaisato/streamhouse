@@ -1,4 +1,4 @@
-"""``streamhouse lakehouse show``: what each known Delta table holds, read through DuckDB.
+"""``streamhouse lakehouse show`` and ``reconcile``: the Delta tables, read through DuckDB.
 
 DuckDB is imported inside the command so that importing the CLI works without the optional
 extras; the table specifications need neither PySpark nor Delta.
@@ -7,11 +7,12 @@ extras; the table specifications need neither PySpark nor Delta.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
 import typer
 
-from streamhouse.config import S3Settings, StreamingSettings, load_settings
+from streamhouse.config import ProducerSettings, S3Settings, StreamingSettings, load_settings
 
 lakehouse_app = typer.Typer(help="Inspect the lakehouse tables.", no_args_is_help=True)
 
@@ -109,3 +110,110 @@ def _render(entries: list[dict[str, Any]]) -> list[str]:
         "  ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip()
         for row in rows
     ]
+
+
+def _parse_cutoff(value: str | None) -> datetime | None:
+    """An ISO 8601 instant (no offset means UTC), or a usage error."""
+    if value is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise typer.BadParameter(f"{value!r} is not an ISO 8601 date and time") from None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _default_producer_id() -> str | None:
+    """The configured ``producer_id`` of the simulator, or ``None`` if its settings do not load."""
+    from pydantic import ValidationError
+
+    try:
+        return ProducerSettings().producer_id
+    except ValidationError:
+        return None
+
+
+@lakehouse_app.command("reconcile")
+def reconcile_command(
+    run_id: Annotated[str, typer.Option("--run-id", help="The producer run to check.")],
+    manifest: Annotated[
+        str | None,
+        typer.Option(
+            help="Where the manifests live: a path or URI holding <run-id>/part-*.parquet "
+            "(default: s3://<lakehouse bucket>/manifests)."
+        ),
+    ] = None,
+    late_cutoff: Annotated[
+        str | None,
+        typer.Option(
+            "--late-cutoff",
+            help="ISO 8601 instant (no offset means UTC), the 'silver_watermark_ms' of the last "
+            "backfill: expected events from then on that Silver lacks are pending, not missing.",
+        ),
+    ] = None,
+    producer_id: Annotated[
+        str | None,
+        typer.Option(
+            "--producer-id",
+            help="Count only quarantine rows with this producer_id header (default: the "
+            "simulator's STREAMHOUSE_PRODUCER_PRODUCER_ID; none if it is not configured, "
+            "which counts every row: only right for an isolated run).",
+        ),
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON instead of text.")] = False,
+) -> None:
+    """Check that Silver and the quarantine hold exactly what a producer run emitted.
+
+    Compares the run's manifest with the six Silver tables and the quarantine through DuckDB.
+    Exits 1 when an event is missing or duplicated or a malformed record is not quarantined;
+    expected events that a backfill cannot restore yet (``--late-cutoff``) only print a warning.
+    """
+    cutoff = _parse_cutoff(late_cutoff)
+    errors: list[str] = []
+    streaming = load_settings(StreamingSettings, errors)
+    s3 = load_settings(S3Settings, errors)
+    if streaming is None or s3 is None:
+        for line in errors:
+            typer.echo(line, err=True)
+        raise typer.Exit(code=1)
+
+    import duckdb
+
+    from streamhouse.lakehouse import duck
+    from streamhouse.lakehouse import reconcile as reconciler
+    from streamhouse.lakehouse.specs import SILVER_BY_TYPE, SILVER_QUARANTINE, table_uri
+
+    uris = {
+        event_type.value: table_uri(streaming, spec) for event_type, spec in SILVER_BY_TYPE.items()
+    }
+    uris[reconciler.QUARANTINE] = table_uri(streaming, SILVER_QUARANTINE)
+    try:
+        con = duck.connect(s3)
+        try:
+            result = reconciler.reconcile(
+                con,
+                manifest or f"s3://{s3.lakehouse_bucket}/manifests",
+                run_id,
+                uris,
+                late_cutoff=cutoff,
+                producer_id=producer_id if producer_id is not None else _default_producer_id(),
+            )
+        finally:
+            con.close()
+    except (RuntimeError, ValueError, duckdb.Error) as error:
+        typer.echo(f"lakehouse reconcile failed: {error}", err=True)
+        raise typer.Exit(code=1) from None
+
+    if as_json:
+        typer.echo(json.dumps(result.to_dict()))
+    else:
+        for line in result.render():
+            typer.echo(line)
+    if result.pending_late:
+        typer.echo(
+            f"warning: {result.pending_late} expected event(s) are newer than the late cutoff "
+            "and may still arrive: not counted as missing",
+            err=True,
+        )
+    if not result.ok:
+        raise typer.Exit(code=1)

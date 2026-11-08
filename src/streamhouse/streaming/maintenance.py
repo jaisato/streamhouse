@@ -140,7 +140,10 @@ class BackfillResult:
 
     ``skipped_by_txn`` counts, per event type (or ``quarantine``), rows Delta did not append
     because their ``txnVersion`` was not above the last one recorded; ``note`` says why nothing
-    was read, when that is the case.
+    was read, when that is the case. ``silver_watermark_ms`` is the watermark ``W`` (epoch
+    milliseconds, Silver's ``batchWatermarkMs``) the backfill used as its bound: only events with
+    ``event_time < W`` were re-inserted, so the reconciler takes it as ``--late-cutoff``; ``None``
+    when nothing was read.
     """
 
     scanned: int
@@ -149,6 +152,7 @@ class BackfillResult:
     duration_ms: int
     skipped_by_txn: dict[str, int] = field(default_factory=dict)
     note: str | None = None
+    silver_watermark_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -457,7 +461,14 @@ class MaintenanceOps:
             silver_batch=position.batch,
             watermark=position.watermark.isoformat(),
         )
-        return BackfillResult(scanned, inserted, quarantined, _ms_since(start), skipped)
+        return BackfillResult(
+            scanned,
+            inserted,
+            quarantined,
+            _ms_since(start),
+            skipped,
+            silver_watermark_ms=round(position.watermark.timestamp() * 1000),
+        )
 
     def _insert_valid(
         self, valid: DataFrame, version: int, skipped: dict[str, int]
