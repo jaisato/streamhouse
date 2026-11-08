@@ -2,7 +2,9 @@
 
 It runs a one-off ``streamhouse`` command in the application image with every risky knob fixed:
 no host mounts, no privileges, an unprivileged user, a memory cap, one task container at a time
-(pool ``docker_tasks``), and never an image pull. Arguments are an allowlist: ``task_id``,
+(pool ``docker_tasks``), and never an image pull. ``command`` holds the arguments of the image's
+``streamhouse`` entrypoint: a list, or a templated string that docker-py splits with ``shlex``
+(no shell is involved). Arguments are an allowlist: ``task_id``,
 ``command``, the ``BaseOperator`` ones (``retries``, ``execution_timeout``, ``outlets``…) and
 ``environment``, ``container_name``, ``working_dir``, ``skip_on_exit_code``, ``xcom_all`` and
 ``do_xcom_push``; any other ``DockerOperator`` knob (``entrypoint``, ``port_bindings``,
@@ -74,7 +76,7 @@ UNRESOLVED_IMAGE = f"${IMAGE_ENV}"
 class StreamhouseDockerOperator(DockerOperator):
     """Run ``streamhouse <command>`` in the application image, with the safe values fixed."""
 
-    def __init__(self, *, task_id: str, command: list[str], **kwargs: Any) -> None:
+    def __init__(self, *, task_id: str, command: list[str] | str, **kwargs: Any) -> None:
         rejected = sorted(kwargs.keys() - ALLOWED_ARGUMENTS)
         if rejected:
             raise TypeError(

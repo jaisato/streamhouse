@@ -35,8 +35,9 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
 
+      # El grupo airflow solo lo usan los tests de los DAG (tests/dags); el resto no lo importa.
       - name: Instalar dependencias (uv.lock)
-        run: uv sync --locked --all-extras
+        run: uv sync --locked --all-extras --group airflow
 
       # Los tests de Spark resuelven los jars (Kafka, S3A, Delta) con Ivy; la caché evita bajarlos en cada run.
       - name: Caché de Ivy (jars de Spark)
@@ -64,6 +65,12 @@ jobs:
       - name: Tests unitarios con cobertura (mínimo 85 %)
         id: tests
         run: uv run pytest --cov --cov-report=term-missing
+
+      # Integridad de airflow/dags (DagBag sin entorno), horarios, pools, timeouts y las tareas
+      # contra un plano de control falso. Fuera de la cobertura: tests/dags no es código de src/.
+      - name: Tests de los DAG (Airflow)
+        id: dags
+        run: make test-dags
 
       # Micro-benchmarks sin cobertura. La comparación falla si una media pasa de 3 veces la de
       # tests/perf/baseline.json; sin referencia, o medida en otra arquitectura u otro sistema, solo

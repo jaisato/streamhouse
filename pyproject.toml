@@ -91,7 +91,7 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "PT", "S"]
 "src/streamhouse/producer/*.py" = ["S311"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["streamhouse"]
+known-first-party = ["streamhouse", "streamhouse_common"]
 
 [tool.mypy]
 python_version = "3.12"

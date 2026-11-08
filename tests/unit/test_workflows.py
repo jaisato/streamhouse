@@ -338,3 +338,30 @@ def test_the_makefile_saves_the_benchmark_reference_where_ci_reads_it() -> None:
     makefile = (ROOT / "Makefile").read_text()
 
     assert "--benchmark-json=tests/perf/baseline.json" in makefile
+
+
+def test_ci_installs_the_airflow_group_for_the_dag_tests() -> None:
+    steps = _spark_job("ci.yml", "quality")["steps"]
+    install = next(step for step in steps if step.get("name") == "Instalar dependencias (uv.lock)")
+
+    assert install["run"] == "uv sync --locked --all-extras --group airflow"
+
+
+def test_ci_runs_the_dag_tests_after_the_unit_tests_and_before_the_benchmarks() -> None:
+    steps = _spark_job("ci.yml", "quality")["steps"]
+    names = [step.get("id") for step in steps]
+    dags = steps[names.index("dags")]
+
+    assert dags["name"] == "Tests de los DAG (Airflow)"
+    assert dags["run"] == "make test-dags"
+    assert names.index("tests") < names.index("dags") < names.index("bench")
+
+
+def test_the_makefile_runs_the_dag_tests_by_path() -> None:
+    # testpaths is tests/unit: without the explicit path pytest would not collect tests/dags.
+    makefile = (ROOT / "Makefile").read_text()
+    recipe = re.search(r"^test-dags:.*\n((?:\t.*\n)+)", makefile, re.M)
+
+    assert recipe is not None
+    assert recipe.group(1).strip() == "$(UV) run pytest tests/dags"
+    assert re.search(r"^\.PHONY:.* test-dags( |$)", makefile, re.M)

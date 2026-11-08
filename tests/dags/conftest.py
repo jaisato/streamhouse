@@ -9,11 +9,15 @@ environment first and the module fixtures import afterwards.
 from __future__ import annotations
 
 import importlib
+import os
 from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
+
+from streamhouse.orchestration.schedules import CONTROL_PLANE_POOL, DOCKER_TASKS_POOL
 
 ROOT = Path(__file__).resolve().parents[2]
 DAGS = ROOT / "airflow" / "dags"
@@ -43,3 +47,24 @@ def operators(airflow_home: Path) -> ModuleType:
 def assets(airflow_home: Path) -> ModuleType:
     """``streamhouse_common.assets``, imported once Airflow is configured."""
     return importlib.import_module("streamhouse_common.assets")
+
+
+@pytest.fixture(scope="session")
+def dagbag(airflow_home: Path) -> Iterator[Any]:
+    """The DAG folder parsed as the DAG processor does: without any ``STREAMHOUSE_*`` variable.
+
+    ``known_pools`` turns a task in a pool that ``init.sh`` does not create into a DAG warning.
+    """
+    from airflow.dag_processing.dagbag import DagBag
+
+    patch = pytest.MonkeyPatch()
+    for name in list(os.environ):
+        if name.startswith("STREAMHOUSE_"):
+            patch.delenv(name)
+    try:
+        yield DagBag(
+            dag_folder=str(DAGS),
+            known_pools={"default_pool", CONTROL_PLANE_POOL, DOCKER_TASKS_POOL},
+        )
+    finally:
+        patch.undo()

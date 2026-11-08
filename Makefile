@@ -28,7 +28,7 @@ PERF_RATES ?= 500,1000,2000
 SOAK ?= 0
 PERF_ARGS = --rates=$(PERF_RATES) --minutes $(MINUTES) --soak $(SOAK) --env-file $(ENV_FILE)
 
-.PHONY: help install lock lint format typecheck test test-integration bench bench-save perf audit repo-checks ci clean env up down down-volumes ps logs streaming-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show optimize vacuum retention backfill streaming-health chaos chaos-plan
+.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf audit repo-checks ci clean env up down down-volumes ps logs streaming-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show optimize vacuum retention backfill streaming-health chaos chaos-plan
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -57,6 +57,10 @@ schemas: ## Regenera schemas/*.v1.json desde los modelos de eventos (tras cambia
 
 test: ## Tests unitarios con cobertura (mínimo 85 %)
 	$(UV) run pytest --cov --cov-report=term-missing
+
+# testpaths es tests/unit: la ruta explícita es necesaria. Sin el grupo airflow los tests se omiten.
+test-dags: ## Tests de los DAG de Airflow: integridad, horarios, pools y tareas (requiere `uv sync --group airflow`)
+	$(UV) run pytest tests/dags
 
 test-integration: ## Tests de integración con Kafka, SeaweedFS y Postgres reales en contenedores (requiere Docker)
 	$(UV) run pytest -m integration tests/integration
