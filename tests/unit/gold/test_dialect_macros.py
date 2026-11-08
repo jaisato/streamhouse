@@ -18,7 +18,14 @@ ROOT = Path(__file__).resolve().parents[3]
 MACROS = ROOT / "dbt" / "macros"
 EXPECTED = {
     "keys.sql": ("surrogate_key", "unknown_key"),
-    "dialect.sql": ("date_key", "time_key", "minutes_between", "date_spine"),
+    "dialect.sql": (
+        "date_key",
+        "time_key",
+        "minutes_between",
+        "date_spine",
+        "utc_date",
+        "iso_day_of_week",
+    ),
 }
 DIALECTS = ("duckdb", "databricks")
 _MACRO = re.compile(
@@ -68,6 +75,8 @@ def test_the_databricks_bodies_use_its_functions() -> None:
     assert "date_format(" in dialect["databricks__time_key"][1]
     assert "sequence(" in dialect["databricks__date_spine"][1]
     assert "explode(" in dialect["databricks__date_spine"][1]
+    assert "convert_timezone('UTC'" in dialect["databricks__utc_date"][1]
+    assert "DAYOFWEEK_ISO" in dialect["databricks__iso_day_of_week"][1]
     for name, (_, body) in {**keys, **dialect}.items():
         if name.startswith("databricks__"):
             assert "strftime" not in body, name
@@ -94,7 +103,11 @@ select
   {{ streamhouse.unknown_key() }} = {{ streamhouse.surrogate_key(["'__unknown__'"]) }}
     as unknown_is_its_surrogate,
   (select count(*) from ({{ spine }})) as days,
-  (select min(date_day) from ({{ spine }})) as first_day
+  (select min(date_day) from ({{ spine }})) as first_day,
+  {{ streamhouse.utc_date(at) }} as utc_date,
+  {{ streamhouse.utc_date(no_ts) }} as null_utc_date,
+  {{ streamhouse.iso_day_of_week("date '2026-11-01'") }} as sunday,
+  {{ streamhouse.iso_day_of_week("date '2026-11-02'") }} as monday
 """
 
 
@@ -145,3 +158,7 @@ def test_the_duckdb_bodies_compute_utc_keys_and_null_safe_surrogates(
     assert row["unknown_is_its_surrogate"] is True
     assert int(row["days"]) == 3
     assert str(row["first_day"]) == "2026-10-31"
+    # 00:58 of the 2nd in Madrid, but the 1st in UTC.
+    assert str(row["utc_date"]) == "2026-11-01"
+    assert row["null_utc_date"] is None
+    assert (int(row["sunday"]), int(row["monday"])) == (7, 1)

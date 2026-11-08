@@ -28,3 +28,9 @@ models:
     # Staging: vistas finas sobre las fuentes Delta y Parquet; nunca se escriben.
     staging:
       +materialized: view
+    # Marts: el esquema en estrella, un Parquet por modelo en <external_root>/<modelo>.parquet,
+    # reconstruido entero en cada ejecución (ADR-0009). Sin partition_by: sustituir un objeto de S3
+    # es atómico, así que un lector ve la versión anterior o la nueva.
+    marts:
+      +materialized: external
+      +format: parquet

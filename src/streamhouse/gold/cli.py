@@ -91,7 +91,10 @@ def build(
         if not lakehouse.is_dir():
             typer.echo(f"gold build: no fixtures directory at {lakehouse}", err=True)
             raise typer.Exit(code=1)
-        lakehouse_uri, external_root = str(lakehouse), str(Path("target", "gold").resolve())
+        # DuckDB's COPY ... TO writes the file but does not create its directory.
+        gold = Path("target", "gold").resolve()
+        gold.mkdir(parents=True, exist_ok=True)
+        lakehouse_uri, external_root = str(lakehouse), str(gold)
     else:
         errors: list[str] = []
         s3 = load_settings(S3Settings, errors)

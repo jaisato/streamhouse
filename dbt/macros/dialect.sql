@@ -76,3 +76,35 @@
     cast({{ start_date }} as date), cast({{ end_date }} as date), interval 1 day
   )) as date_day
 {%- endmacro %}
+
+{#
+  utc_date(ts): la fecha (DATE) del instante ts en UTC; NULL si ts es NULL. Como date_key, espera
+  un TIMESTAMPTZ.
+#}
+{% macro utc_date(ts) -%}
+  {{ return(adapter.dispatch('utc_date', 'streamhouse')(ts)) }}
+{%- endmacro %}
+
+{% macro duckdb__utc_date(ts) -%}
+  cast(timezone('UTC', {{ ts }}) as date)
+{%- endmacro %}
+
+{% macro databricks__utc_date(ts) -%}
+  to_date(convert_timezone('UTC', {{ ts }}))
+{%- endmacro %}
+
+{#
+  iso_day_of_week(d): el día de la semana ISO 8601 (INTEGER) de la fecha d, de 1 (lunes) a 7
+  (domingo). dayofweek no sirve: DuckDB cuenta el domingo como 0 y Databricks como 1.
+#}
+{% macro iso_day_of_week(d) -%}
+  {{ return(adapter.dispatch('iso_day_of_week', 'streamhouse')(d)) }}
+{%- endmacro %}
+
+{% macro duckdb__iso_day_of_week(d) -%}
+  cast(isodow({{ d }}) as integer)
+{%- endmacro %}
+
+{% macro databricks__iso_day_of_week(d) -%}
+  cast(extract(DAYOFWEEK_ISO from {{ d }}) as int)
+{%- endmacro %}

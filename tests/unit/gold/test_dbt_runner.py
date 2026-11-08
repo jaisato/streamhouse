@@ -384,6 +384,8 @@ def test_ci_reads_the_versioned_fixtures_and_writes_under_the_working_directory(
         "STREAMHOUSE_DBT_EXTENSION_DIRECTORY": "",
     }
     assert "gold build ok (target ci)" in result.output
+    # DuckDB's COPY does not create the directory of the external marts.
+    assert (tmp_path / "target" / "gold").is_dir()
 
 
 def test_ci_takes_other_fixtures_and_project(fake: type[FakeRunner], tmp_path: Path) -> None:
