@@ -24,9 +24,10 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
       la cuarentena; con él, cuenta solo las filas de ese productor cuyo `kafka_timestamp` (la hora de emisión que
       pone el productor, también en un backfill) cae entre la primera y la última emisión de la ejecución, redondeadas
       hacia fuera al milisegundo, así que varias ejecuciones del simulador sobre el mismo stack se reconcilian cada una
-      con lo suyo (solo se mezclan dos del mismo productor cuyas emisiones se solapan). El reconciliador ya no importa el paquete del productor (el nombre del fallo `MALFORMED` vive en
-      `streamhouse.contracts.enums`) y `streamhouse.producer.faults` importa PyYAML solo al leer el YAML: fallaba en la
-      imagen de Spark, que no trae PyYAML. El test de integración de Silver lo usa.
+      con lo suyo (solo se mezclan dos del mismo productor cuyas emisiones se solapan). El reconciliador ya no importa
+      el paquete del productor (el nombre del fallo `MALFORMED` vive en `streamhouse.contracts.enums`) y
+      `streamhouse.producer.faults` importa PyYAML solo al leer el YAML: fallaba en la imagen de Spark, que no trae
+      PyYAML. El test de integración de Silver lo usa.
     - Caos reproducible (`scripts/chaos.py`, `make chaos`, `make chaos-plan`; `SEED`, `MINUTES` y `ENV_FILE`): en un
       proyecto de compose aislado (`streamhouse-chaos`, volúmenes nuevos, sin puertos en el host), produce 6 minutos a
       200 eventos/s, mata con `SIGKILL` `spark-worker`, `streaming` y `kafka` en instantes fijados por la semilla, mide
@@ -53,21 +54,21 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
       de Kafka a Bronze, duraciones de los lotes de las cinco queries (del log del driver) y memoria y CPU
       (`docker stats` de los contenedores del proyecto); `SOAK=45` añade una prueba de resistencia. Informes JSON en
       `perf/` (fuera de git); los de las cifras publicadas (antes y después a 1 000 ev/s, la matriz, el techo de
-      2 450 ev/s y la prueba de resistencia), versionados en `docs/perf/` con un README que dice cómo regenerarlos. Las piezas que manejan el stack aislado viven en `scripts/_stack.py`, compartido con
-      `scripts/chaos.py`. El driver registra `max_offsets_behind_latest` (el retraso de Kafka en offsets de la fuente
-      de Bronze) en cada línea `query_progress` y en `last_progress` de `/queries` y `/health`, y `make perf` lo
-      resume como `kafka_lag_offsets`. Medido en local: latencia p50 de 16,5 a 17,9 s y p95 de unos 24 s a las tres
-      tasas, todas sostenidas, y también a 2 450 ev/s (el techo del simulador; el worker, cerca de saturar sus dos
-      ranuras de tarea con 189 % de CPU media: el contenedor no tiene límite de CPU, y sus picos por encima de 200 %,
-      de 229 a 282 % en la matriz y 332 % en la prueba de resistencia, son de los procesos de Python y de la JVM).
-      Driver estable en 45 minutos (2,1–2,65 GiB); el worker llega a 3,45 de 3,5 GB, todavía subiendo: queda abierto
-      para la PR 10.
+      2 450 ev/s y la prueba de resistencia), versionados en `docs/perf/` con un README que dice cómo regenerarlos. Las
+      piezas que manejan el stack aislado viven en `scripts/_stack.py`, compartido con `scripts/chaos.py`. El driver
+      registra `max_offsets_behind_latest` (el retraso de Kafka en offsets de la fuente de Bronze) en cada línea
+      `query_progress` y en `last_progress` de `/queries` y `/health`, y `make perf` lo resume como `kafka_lag_offsets`.
+      Medido en local: latencia p50 de 16,5 a 17,9 s y p95 de unos 24 s a las tres tasas, todas sostenidas, y también a
+      2 450 ev/s (el techo del simulador; el worker, cerca de saturar sus dos ranuras de tarea con 189 % de CPU media:
+      el contenedor no tiene límite de CPU, y sus picos por encima de 200 %, de 229 a 282 % en la matriz y 332 % en la
+      prueba de resistencia, son de los procesos de Python y de la JVM). Driver estable en 45 minutos (2,1–2,65 GiB); el
+      worker llega a 3,45 de 3,5 GB, todavía subiendo: queda abierto para la PR 10.
     - Micro-benchmarks de Silver (`tests/perf/test_bench_silver.py`: `typed_payload` y `write_silver_batch` sobre
       20 000 filas, junto al del decodificador de `make bench`) y `make bench-save`. El job Calidad del CI los ejecuta
       y `scripts/bench_compare.py` falla si una media pasa de 3 veces la de `tests/perf/baseline.json` (sin
       referencia, o medida en otra arquitectura u otro sistema operativo, solo avisa; otro modelo de CPU, como los
-      EPYC y Xeon que alternan los runners de GitHub, se compara igual y solo se anota); el `benchmark.json` queda como artefacto 14 días. La referencia
-      nace en el runner: cómo regenerarla, en `CONTRIBUTING.md`.
+      EPYC y Xeon que alternan los runners de GitHub, se compara igual y solo se anota); el `benchmark.json` queda como
+      artefacto 14 días. La referencia nace en el runner: cómo regenerarla, en `CONTRIBUTING.md`.
     - La suite unitaria baja de 714 a 349 s con cobertura 100 %: la fixture `spark` fija `snapshotPartitions` a 2 (en
       las tablas minúsculas de los tests, el shuffle de 50 particiones de Delta era casi todo el tiempo). El backfill
       lee el historial una sola vez para contar `skipped_by_txn` (un commit concurrente ya no desplaza el commit
