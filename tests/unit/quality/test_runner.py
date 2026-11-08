@@ -9,7 +9,9 @@ from pathlib import Path
 
 import great_expectations.expectations as gxe
 import pandas as pd
+import pytest
 
+from streamhouse.quality import runner
 from streamhouse.quality.runner import QualityRun, SuiteResult, SuiteSpec, run_suites
 
 DAY = date(2026, 11, 2)
@@ -176,3 +178,21 @@ def test_data_docs_are_generated_when_a_directory_is_given(tmp_path: Path) -> No
 def test_no_files_are_written_without_a_docs_directory(tmp_path: Path) -> None:
     _run([WARNING_FAILS])
     assert list(tmp_path.iterdir()) == []
+
+
+def test_gx_analytics_are_off_in_code_whatever_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The image sets ``GX_ANALYTICS_ENABLED=false``; the code must not depend on it."""
+    monkeypatch.delenv("GX_ANALYTICS_ENABLED", raising=False)
+    contexts: list[object] = []
+    real = runner.gx.get_context
+
+    def spy(**options: object) -> object:
+        context = real(**options)
+        contexts.append(context)
+        return context
+
+    monkeypatch.setattr(runner.gx, "get_context", spy)
+    _run([WARNING_FAILS])
+    assert [context.variables.analytics_enabled for context in contexts] == [False]  # type: ignore[attr-defined]

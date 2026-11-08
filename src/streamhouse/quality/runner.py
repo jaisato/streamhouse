@@ -29,6 +29,7 @@ from great_expectations.core.expectation_suite import ExpectationSuite
 from great_expectations.core.run_identifier import RunIdentifier
 from great_expectations.core.validation_definition import ValidationDefinition
 from great_expectations.data_context.types.base import ProgressBarsConfig
+from great_expectations.expectations.expectation_configuration import ExpectationConfiguration
 from great_expectations.expectations.metadata_types import FailureSeverity
 
 from streamhouse.quality.frames import Layer
@@ -44,9 +45,6 @@ if TYPE_CHECKING:
     from great_expectations.data_context.store.store import DataDocsSiteConfigTypedDict
     from great_expectations.datasource.fluent.pandas_datasource import PandasDatasource
     from great_expectations.expectations.expectation import Expectation
-    from great_expectations.expectations.expectation_configuration import (
-        ExpectationConfiguration,
-    )
 
 _SITE = "local"
 _ASSET_BATCH = "whole_frame"
@@ -116,6 +114,7 @@ def run_suites(
     """
     context: EphemeralDataContext = gx.get_context(mode="ephemeral")
     context.variables.progress_bars = ProgressBarsConfig(globally=False)
+    context.variables.analytics_enabled = False  # in code, not only through the image's variable
     if docs_dir is not None:
         docs_dir.mkdir(parents=True, exist_ok=True)
         context.add_data_docs_site(site_name=_SITE, site_config=_site_config(docs_dir))
@@ -190,7 +189,7 @@ def _summarise(spec: SuiteSpec, validation: ExpectationSuiteValidationResult) ->
         evaluated=len(validation.results),
         critical_failures=critical,
         warning_failures=len(failures) - critical,
-        failed=tuple(sorted(_label(result) for result in failures)),
+        failed=tuple(sorted(expectation_label(_configuration(result)) for result in failures)),
     )
 
 
@@ -203,9 +202,17 @@ def _severity(result: ExpectationValidationResult) -> FailureSeverity:
     return _configuration(result).severity
 
 
-def _label(result: ExpectationValidationResult) -> str:
-    """``expectation_type[column]`` or ``expectation_type[a,b]``; no bracket for table checks."""
-    configuration = _configuration(result)
+def expectation_label(expectation: Expectation | ExpectationConfiguration) -> str:
+    """``expectation_type[column]`` or ``expectation_type[a,b]``; no bracket for table checks.
+
+    The label :attr:`SuiteResult.failed` uses for a failing expectation, of an expectation as
+    declared in a suite or of its configuration.
+    """
+    configuration = (
+        expectation
+        if isinstance(expectation, ExpectationConfiguration)
+        else expectation.configuration
+    )
     kwargs = configuration.kwargs
     columns = [kwargs[key] for key in ("column", "column_A", "column_B") if key in kwargs]
     columns.extend(kwargs.get("column_list", ()))

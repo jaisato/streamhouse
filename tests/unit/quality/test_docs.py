@@ -107,3 +107,19 @@ def test_the_filesystem_comes_from_the_s3_settings(
     monkeypatch.setattr(docs, "s3_filesystem", build)
     docs.upload_directory(site, s3_settings, "quality", "data_docs")
     assert seen == [s3_settings]
+
+
+def test_symbolic_links_are_not_uploaded_and_not_followed(
+    site: Path, fake: _FakeS3, s3_settings: S3Settings, tmp_path: Path
+) -> None:
+    """A link could point outside the site (a secret, a whole directory): it is skipped."""
+    secret = tmp_path / "secret.txt"
+    secret.write_text("secret")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "inside.txt").write_text("inside")
+    (site / "link.txt").symlink_to(secret)
+    (site / "static" / "dir-link").symlink_to(outside, target_is_directory=True)
+    uploaded = docs.upload_directory(site, s3_settings, "quality", "data_docs")
+    assert uploaded == len(CONTENT)
+    assert set(fake.metadata) == {f"quality/data_docs/{name}" for name in CONTENT}

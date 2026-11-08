@@ -2,7 +2,7 @@
 
 The fixtures hold three UTC days, 2026-11-01 to 2026-11-03 (``tests/fixtures/lakehouse/README.md``);
 the tests use 2026-11-02. Gold comes from one real ``gold build --target ci``, built once for the
-module in its own directory, as in ``tests/unit/gold/test_marts.py``.
+session by the ``gold`` fixture of ``conftest.py``.
 """
 
 # The SQL here interpolates only fixture paths and dates.
@@ -11,10 +11,8 @@ module in its own directory, as in ``tests/unit/gold/test_marts.py``.
 from __future__ import annotations
 
 import json
-import os
 import shutil
 from collections.abc import Iterator
-from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -23,18 +21,20 @@ import pandas as pd
 import pytest
 import yaml
 from pandas.testing import assert_frame_equal
-from typer.testing import CliRunner
 
-from streamhouse.cli import app
 from streamhouse.lakehouse import duck
 from streamhouse.quality import frames
 from streamhouse.quality.frames import load_layer
+from tests.unit.quality.conftest import Gold
 
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURES = ROOT / "tests" / "fixtures" / "lakehouse"
 MARTS_YML = ROOT / "dbt" / "models" / "marts" / "_marts.yml"
 DAY = date(2026, 11, 2)
 PROFILE = frames.PROFILE_SUFFIX
+#: The ``receipt_first`` session (fixtures README): a receipt, no start yet, updated on 2026-11-03.
+RECEIPT_FIRST = "01a19cc6-3d80-7000-8000-5e5500000014"
+RECEIPT_FIRST_UPDATED = date(2026, 11, 3)
 SUITES_BY_LAYER = {
     "bronze": {"bronze_events"},
     "silver": {"silver_meter_values", "silver_payment_receipts", "silver_quarantine"},
@@ -47,28 +47,6 @@ def con() -> Iterator[duckdb.DuckDBPyConnection]:
     connection = duck.connect()
     yield connection
     connection.close()
-
-
-@dataclass(frozen=True)
-class Gold:
-    root: Path
-    exit_code: int
-    output: str
-
-
-@pytest.fixture(scope="module")
-def gold(tmp_path_factory: pytest.TempPathFactory) -> Gold:
-    """One real ``gold build --target ci`` for the module: marts in ``<tmp>/target/gold``."""
-    root = tmp_path_factory.mktemp("gold")
-    with pytest.MonkeyPatch.context() as patch:
-        for name in list(os.environ):
-            if name.startswith("STREAMHOUSE_"):
-                patch.delenv(name)
-        patch.chdir(root)
-        patch.setenv("DBT_TARGET_PATH", str(root / "dbt-target"))
-        patch.setenv("DBT_LOG_PATH", str(root / "dbt-logs"))
-        result = CliRunner().invoke(app, ["gold", "build", "--target", "ci"])
-    return Gold(root / "target" / "gold", result.exit_code, result.output)
 
 
 def _load(
@@ -197,6 +175,87 @@ def test_the_bronze_profile_counts_the_quarantined_records_of_the_day(
     assert profile.to_dict("records") == [{"rows": 75, "duplicate_keys": 0, "quarantine_rows": 1}]
     clean_day = _load(con, "bronze", date(2026, 11, 3))[f"bronze_events{PROFILE}"]
     assert clean_day["quarantine_rows"].item() == 0
+
+
+def test_the_quarantine_profile_has_the_rate_over_the_bronze_records_of_the_day(
+    con: duckdb.DuckDBPyConnection,
+) -> None:
+    profile = _load(con, "silver")[f"silver_quarantine{PROFILE}"]
+    assert profile.to_dict("records") == [
+        {
+            "rows": 1,
+            "duplicate_keys": 0,
+            "quarantine_rows": 1,
+            "bronze_rows": 75,
+            "quarantine_rate": pytest.approx(1 / 75),
+        }
+    ]
+
+
+def test_the_quarantine_rate_is_zero_when_the_day_has_no_bronze_records(
+    con: duckdb.DuckDBPyConnection,
+) -> None:
+    profile = _load(con, "silver", date(2026, 10, 1))[f"silver_quarantine{PROFILE}"]
+    assert profile.to_dict("records") == [
+        {
+            "rows": 0,
+            "duplicate_keys": 0,
+            "quarantine_rows": 0,
+            "bronze_rows": 0,
+            "quarantine_rate": 0.0,
+        }
+    ]
+
+
+# --- sessions whose start has not arrived ---------------------------------------------------------
+
+
+def test_a_session_without_start_is_loaded_on_the_day_it_was_last_updated(
+    con: duckdb.DuckDBPyConnection,
+) -> None:
+    for day in (date(2026, 11, 1), DAY):
+        loaded = _load(con, "aggregates", day)
+        assert RECEIPT_FIRST not in set(loaded["aggregates_charging_sessions"]["session_id"])
+    loaded = _load(con, "aggregates", RECEIPT_FIRST_UPDATED)
+    sessions = loaded["aggregates_charging_sessions"]
+    pending = sessions[sessions["session_id"] == RECEIPT_FIRST]
+    assert len(pending) == 1
+    assert pending["start_date"].isna().all()
+    assert pending["started_at"].isna().all()
+    profile = loaded[f"aggregates_charging_sessions{PROFILE}"]
+    assert profile.to_dict("records") == [{"rows": len(sessions), "duplicate_keys": 0}]
+    assert sessions["started_at"].notna().sum() == len(sessions) - 1
+
+
+def test_a_session_updated_late_is_loaded_with_its_start_day_not_twice(
+    con: duckdb.DuckDBPyConnection,
+) -> None:
+    """``late_completion`` starts and is updated on 2026-11-03: the start date is what loads it."""
+    sessions = _load(con, "aggregates", RECEIPT_FIRST_UPDATED)["aggregates_charging_sessions"]
+    assert sessions["session_id"].is_unique
+    assert sessions["start_date"].dropna().dt.date.unique().tolist() == [RECEIPT_FIRST_UPDATED]
+
+
+def test_gold_loads_a_session_without_start_on_the_day_it_was_last_updated(
+    con: duckdb.DuckDBPyConnection, gold: Gold
+) -> None:
+    assert gold.exit_code == 0, gold.output
+    for day in (date(2026, 11, 1), DAY):
+        facts = load_layer(con, "gold", lakehouse_uri="/absent", gold_root=str(gold.root), day=day)[
+            "gold_fact_charging_session"
+        ]
+        assert RECEIPT_FIRST not in set(facts["session_id"])
+    loaded = load_layer(
+        con, "gold", lakehouse_uri="/absent", gold_root=str(gold.root), day=RECEIPT_FIRST_UPDATED
+    )
+    facts = loaded["gold_fact_charging_session"]
+    pending = facts[facts["session_id"] == RECEIPT_FIRST]
+    assert pending["start_date_key"].tolist() == [-1]
+    assert set(facts["start_date_key"]) == {20261103, -1}
+    assert loaded[f"gold_fact_charging_session{PROFILE}"]["rows"].item() == len(facts)
+    # The meter readings are partitioned by their own minute: no such rule there.
+    readings = loaded["gold_fact_meter_reading_1min"]
+    assert set(readings["date_key"]) == {20261103}
 
 
 def _append_copies_of_the_first_event(

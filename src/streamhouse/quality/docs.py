@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import mimetypes
+import os
+from collections.abc import Iterator
 from pathlib import Path
 
 from streamhouse.config import S3Settings
@@ -16,11 +18,12 @@ def upload_directory(local: Path, s3: S3Settings, bucket: str, prefix: str) -> i
 
     Each key keeps the file's path relative to ``local`` and gets the ``Content-Type`` of its
     extension, so a browser opens the site directly from the store. Existing objects with the
-    same key are replaced; others are left alone.
+    same key are replaced; others are left alone. Symbolic links, to files or to directories, are
+    skipped and never followed: a link could lead outside the site.
     """
     filesystem = s3_filesystem(s3)
     base = "/".join(part for part in (bucket, prefix.strip("/")) if part)
-    files = sorted(path for path in local.rglob("*") if path.is_file())
+    files = sorted(_regular_files(local))
     for path in files:
         key = f"{base}/{path.relative_to(local).as_posix()}"
         metadata = {"Content-Type": _content_type(path)}
@@ -33,3 +36,12 @@ def upload_directory(local: Path, s3: S3Settings, bucket: str, prefix: str) -> i
 def _content_type(path: Path) -> str:
     guessed, _encoding = mimetypes.guess_type(path.name, strict=False)
     return guessed or _DEFAULT_CONTENT_TYPE
+
+
+def _regular_files(local: Path) -> Iterator[Path]:
+    # os.walk does not descend into linked directories, which it lists among the directories.
+    for directory, _directories, names in os.walk(local, followlinks=False):
+        for name in names:
+            path = Path(directory) / name
+            if not path.is_symlink():
+                yield path

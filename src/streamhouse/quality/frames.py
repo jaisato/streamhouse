@@ -7,8 +7,15 @@ For each table of a layer :func:`load_layer` returns two frames, keyed by suite 
   a small container still validates; the marts (:data:`Layer` ``gold``) are read whole.
 - ``<suite>__profile`` (:data:`PROFILE_SUFFIX`), one row of table invariants computed by DuckDB
   over the whole partition, not the sample: ``rows``, ``duplicate_keys`` (keys of the table seen
-  more than once, ignoring rows with a NULL key column) and, in Bronze, ``quarantine_rows`` (the
-  records of ``silver_quarantine`` with the same ``ingest_date``).
+  more than once, ignoring rows with a NULL key column). Bronze adds ``quarantine_rows`` (the
+  records of ``silver_quarantine`` with the same ``ingest_date``), and the quarantine's own profile
+  ``quarantine_rows`` (its ``rows``), ``bronze_rows`` and ``quarantine_rate`` (their ratio, 0.0 on a
+  day without Bronze records).
+
+A session whose start has not arrived (a receipt came first) has no start date, so no day's start
+partition holds it. The session tables (``aggregates_charging_sessions`` and
+``gold_fact_charging_session``) therefore also load, on the day of its ``updated_at``, every session
+with an unknown start: otherwise nothing would ever validate those rows.
 
 Bronze, Silver and the aggregates are Delta tables under ``lakehouse_uri`` (in production the
 streaming bucket); the marts are Parquet files under ``gold_root`` (in production
@@ -64,12 +71,23 @@ class _Table:
     key: tuple[str, ...]
     is_gold: bool = False
     hidden: tuple[str, ...] = ()
+    #: SQL that is true for a session whose start is unknown: the table also loads those rows on
+    #: the UTC day of their ``updated_at``.
+    unstarted: str | None = None
 
     def uri(self, *, lakehouse_uri: str, gold_root: str) -> str:
         if self.is_gold:
             return duck.delta_uri(f"{gold_root.rstrip('/')}/{self.location}.parquet")
         return duck.delta_uri(f"{lakehouse_uri.rstrip('/')}/{self.location}")
 
+
+_BRONZE = _Table(
+    "bronze_events",
+    BRONZE_EVENTS.path,
+    "ingest_date",
+    ("topic", "partition", "offset"),
+    hidden=_RAW_PAYLOAD,
+)
 
 _QUARANTINE = _Table(
     "silver_quarantine",
@@ -80,15 +98,7 @@ _QUARANTINE = _Table(
 )
 
 _LAYERS: dict[Layer, tuple[_Table, ...]] = {
-    "bronze": (
-        _Table(
-            "bronze_events",
-            BRONZE_EVENTS.path,
-            "ingest_date",
-            ("topic", "partition", "offset"),
-            hidden=_RAW_PAYLOAD,
-        ),
-    ),
+    "bronze": (_BRONZE,),
     "silver": (
         _Table("silver_meter_values", SILVER_METER_VALUES.path, "event_date", ("event_id",)),
         _Table(
@@ -104,7 +114,11 @@ _LAYERS: dict[Layer, tuple[_Table, ...]] = {
             ("charge_point_id", "connector_id", "window_start"),
         ),
         _Table(
-            "aggregates_charging_sessions", CHARGING_SESSIONS.path, "start_date", ("session_id",)
+            "aggregates_charging_sessions",
+            CHARGING_SESSIONS.path,
+            "start_date",
+            ("session_id",),
+            unstarted='"start_date" IS NULL',
         ),
     ),
     "gold": (
@@ -114,6 +128,7 @@ _LAYERS: dict[Layer, tuple[_Table, ...]] = {
             "start_date_key",
             ("session_key",),
             is_gold=True,
+            unstarted='"start_date_key" = -1',
         ),
         _Table(
             "gold_fact_meter_reading_1min",
@@ -140,14 +155,23 @@ def load_layer(
     frames: dict[str, pd.DataFrame] = {}
     for table in _LAYERS[layer]:
         uri = table.uri(lakehouse_uri=lakehouse_uri, gold_root=gold_root)
-        value = _date_key(day) if table.is_gold else day
-        frames[table.suite] = _rows(con, table, uri, value, sample_size)
-        profile = _profile(con, table, uri, value)
-        if layer == "bronze":
+        frames[table.suite] = _rows(con, table, uri, day, sample_size)
+        profile = _profile(con, table, uri, day)
+        if table is _BRONZE:
             quarantine_uri = _QUARANTINE.uri(lakehouse_uri=lakehouse_uri, gold_root=gold_root)
             profile["quarantine_rows"] = _count(con, _QUARANTINE, quarantine_uri, day)
+        elif table is _QUARANTINE:
+            bronze_uri = _BRONZE.uri(lakehouse_uri=lakehouse_uri, gold_root=gold_root)
+            profile["quarantine_rows"] = profile["rows"]
+            profile["bronze_rows"] = _count(con, _BRONZE, bronze_uri, day)
+            profile["quarantine_rate"] = _rate(profile["quarantine_rows"], profile["bronze_rows"])
         frames[f"{table.suite}{PROFILE_SUFFIX}"] = profile
     return frames
+
+
+def _rate(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
+    """``numerator / denominator`` as floats, 0.0 where the denominator is zero."""
+    return (numerator / denominator.where(denominator > 0)).fillna(0.0).astype("float64")
 
 
 def _configure_session(con: duckdb.DuckDBPyConnection) -> None:
@@ -168,6 +192,22 @@ def _date_key(day: date) -> int:
     return day.year * 10_000 + day.month * 100 + day.day
 
 
+def _partition_filter(table: _Table, day: date) -> tuple[str, list[date | int]]:
+    """The ``WHERE`` condition (with ``?`` markers) that picks ``day``'s rows, and its parameters.
+
+    The partition column equals ``day`` (``yyyymmdd`` in Gold); a session table also takes the
+    sessions whose start is unknown and whose ``updated_at`` falls on ``day`` (see the module).
+    """
+    value = _date_key(day) if table.is_gold else day
+    condition = f"{_q(table.partition)} = ?"
+    if table.unstarted is None:
+        return condition, [value]
+    return (
+        f'({condition} OR ({table.unstarted} AND CAST("updated_at" AS DATE) = ?))',
+        [value, day],
+    )
+
+
 def _scan(table: _Table) -> str:
     return "read_parquet(?)" if table.is_gold else "delta_scan(?)"
 
@@ -180,7 +220,7 @@ def _rows(
     con: duckdb.DuckDBPyConnection,
     table: _Table,
     uri: str,
-    value: date | int,
+    day: date,
     sample_size: int,
 ) -> pd.DataFrame:
     """The row-by-row frame: the marts whole, the other tables through the seeded reservoir sample.
@@ -193,32 +233,33 @@ def _rows(
     projection = "*"
     if table.hidden:
         projection = f"* EXCLUDE ({', '.join(_q(c) for c in table.hidden)})"
-    partition = f"SELECT {projection} FROM {_scan(table)} WHERE {_q(table.partition)} = ?"
+    condition, parameters = _partition_filter(table, day)
+    partition = f"SELECT {projection} FROM {_scan(table)} WHERE {condition}"
     sample = ""
     if not table.is_gold:
         sample = f" USING SAMPLE reservoir({int(sample_size)} ROWS) REPEATABLE ({_SAMPLE_SEED})"
     order = ", ".join(_q(column) for column in table.key)
     query = f"SELECT * FROM ({partition}){sample} ORDER BY {order}"
-    return con.execute(query, [uri, value]).df()
+    return con.execute(query, [uri, *parameters]).df()
 
 
-def _profile(
-    con: duckdb.DuckDBPyConnection, table: _Table, uri: str, value: date | int
-) -> pd.DataFrame:
+def _profile(con: duckdb.DuckDBPyConnection, table: _Table, uri: str, day: date) -> pd.DataFrame:
     """One row: the partition's ``rows`` and the keys seen more than once (``duplicate_keys``)."""
     keys = ", ".join(_q(column) for column in table.key)
     not_null = " AND ".join(f"{_q(column)} IS NOT NULL" for column in table.key)
+    condition, parameters = _partition_filter(table, day)
     query = (
         "SELECT coalesce(sum(n), 0)::BIGINT AS rows, "
         f"count(*) FILTER (WHERE n > 1 AND {not_null})::BIGINT AS duplicate_keys "
         f"FROM (SELECT {keys}, count(*) AS n FROM {_scan(table)} "
-        f"WHERE {_q(table.partition)} = ? GROUP BY {keys})"
+        f"WHERE {condition} GROUP BY {keys})"
     )
-    return con.execute(query, [uri, value]).df()
+    return con.execute(query, [uri, *parameters]).df()
 
 
-def _count(con: duckdb.DuckDBPyConnection, table: _Table, uri: str, value: date | int) -> int:
+def _count(con: duckdb.DuckDBPyConnection, table: _Table, uri: str, day: date) -> int:
+    condition, parameters = _partition_filter(table, day)
     rows = con.execute(
-        f"SELECT count(*) FROM {_scan(table)} WHERE {_q(table.partition)} = ?", [uri, value]
+        f"SELECT count(*) FROM {_scan(table)} WHERE {condition}", [uri, *parameters]
     ).fetchone()
     return int(rows[0]) if rows else 0
