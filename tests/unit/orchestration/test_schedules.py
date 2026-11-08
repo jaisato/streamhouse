@@ -19,6 +19,8 @@ def test_the_dag_schedules() -> None:
         "orchestration_smoke": None,
         "lakehouse_reconcile": None,
         "silver_to_gold_dbt": "asset:silver",
+        "quality_gx": "0 4 * * *",
+        "art10_bias_report": "30 4 * * *",
     }
 
 

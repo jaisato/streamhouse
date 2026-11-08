@@ -20,6 +20,7 @@ from streamhouse.config import (
     describe_settings_error,
     load_settings,
 )
+from streamhouse.signals import sigterm_interrupts
 
 lakehouse_app = typer.Typer(help="Inspect the lakehouse tables.", no_args_is_help=True)
 
@@ -68,43 +69,44 @@ def show(
 
     entries: list[dict[str, Any]] = []
     try:
-        con = duck.connect(s3)
-        try:
-            for spec in KNOWN_TABLES:
-                uri = table_uri(streaming, spec)
-                log = duck.read_log(con, uri)
-                if log is None:
-                    typer.echo(f"warning: {spec.name} does not exist yet at {uri}", err=True)
+        with sigterm_interrupts():
+            con = duck.connect(s3)
+            try:
+                for spec in KNOWN_TABLES:
+                    uri = table_uri(streaming, spec)
+                    log = duck.read_log(con, uri)
+                    if log is None:
+                        typer.echo(f"warning: {spec.name} does not exist yet at {uri}", err=True)
+                        entries.append(
+                            {
+                                "name": spec.name,
+                                "uri": uri,
+                                "rows": None,
+                                "protocol": None,
+                                "version": None,
+                            }
+                        )
+                        continue
+                    protocol = (
+                        None
+                        if log.min_reader is None or log.min_writer is None
+                        else {
+                            "min_reader": log.min_reader,
+                            "min_writer": log.min_writer,
+                            "features": list(log.features),
+                        }
+                    )
                     entries.append(
                         {
                             "name": spec.name,
                             "uri": uri,
-                            "rows": None,
-                            "protocol": None,
-                            "version": None,
+                            "rows": duck.count_rows(con, uri),
+                            "protocol": protocol,
+                            "version": log.version,
                         }
                     )
-                    continue
-                protocol = (
-                    None
-                    if log.min_reader is None or log.min_writer is None
-                    else {
-                        "min_reader": log.min_reader,
-                        "min_writer": log.min_writer,
-                        "features": list(log.features),
-                    }
-                )
-                entries.append(
-                    {
-                        "name": spec.name,
-                        "uri": uri,
-                        "rows": duck.count_rows(con, uri),
-                        "protocol": protocol,
-                        "version": log.version,
-                    }
-                )
-        finally:
-            con.close()
+            finally:
+                con.close()
     except (RuntimeError, duckdb.Error) as error:
         typer.echo(f"lakehouse show failed: {error}", err=True)
         raise typer.Exit(code=1) from None
@@ -228,18 +230,19 @@ def reconcile_command(
         if producer_id is None:
             typer.echo("note: no producer_id: counting every quarantine row", err=True)
     try:
-        con = duck.connect(s3)
-        try:
-            result = reconciler.reconcile(
-                con,
-                manifest or f"s3://{s3.lakehouse_bucket}/manifests",
-                run_id,
-                uris,
-                late_cutoff=cutoff,
-                producer_id=producer_id,
-            )
-        finally:
-            con.close()
+        with sigterm_interrupts():
+            con = duck.connect(s3)
+            try:
+                result = reconciler.reconcile(
+                    con,
+                    manifest or f"s3://{s3.lakehouse_bucket}/manifests",
+                    run_id,
+                    uris,
+                    late_cutoff=cutoff,
+                    producer_id=producer_id,
+                )
+            finally:
+                con.close()
     except (RuntimeError, ValueError, duckdb.Error) as error:
         typer.echo(f"lakehouse reconcile failed: {error}", err=True)
         raise typer.Exit(code=1) from None

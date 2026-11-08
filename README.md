@@ -68,7 +68,11 @@ Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md
 - [Streaming](docs/streaming.md): el driver de Spark, las tablas Bronze y Silver, la cuarentena y la DLQ, los agregados por conector, sitio y sesión, el plano de control (mantenimiento y backfill), el latido y cómo inspeccionar el lakehouse.
 - [Modelo de datos](docs/data-model.md): Gold, el esquema en estrella de dbt (dos hechos y seis dimensiones), sus
   claves, sus tests, cómo consultarlo y lo medido.
-- [Orquestación](docs/orchestration.md): Airflow, sus siete DAG, los pools y el 409, el proxy del socket de Docker,
+- [Calidad de datos](docs/quality.md): las suites de Great Expectations por capa, dónde quedan los resultados y las
+  Data Docs, cómo leer un fallo y cómo añadir una expectativa.
+- [Auditoría del Art. 10](docs/ai-act-art10-audit.md): qué mira el informe de representatividad y sesgos, su
+  metodología y sus límites (sin valor de asesoramiento legal).
+- [Orquestación](docs/orchestration.md): Airflow, sus nueve DAG, los pools y el 409, el proxy del socket de Docker,
   los usuarios `admin` y `demo`, la memoria medida y qué hacer cuando un DAG se atasca.
 - [Runbook](docs/runbook.md): arrancar y parar, salud, recuperación de cada pieza, backfill, reinicios, mantenimiento,
   caos y rendimiento.
@@ -84,7 +88,7 @@ Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md
 | 0 Fundaciones: tooling y CI | hecha |
 | 1 Plataforma local, contratos de eventos y simulador | hecha |
 | 2 Streaming: Bronze, Silver, agregaciones, resiliencia | hecha (abierto: memoria del worker en ejecuciones largas) |
-| 3 Orquestación, modelado y calidad | en curso: Airflow con el backfill y el mantenimiento (PR 10) y Gold con dbt tras cada backfill (PR 11); calidad, pendiente |
+| 3 Orquestación, modelado y calidad | en curso: Airflow con el backfill y el mantenimiento (PR 10), Gold con dbt tras cada backfill (PR 11) y calidad de datos con Great Expectations más el informe del Art. 10 (PR 12) |
 | 4 API de portabilidad y cuadro de mando | pendiente |
 | 5 Producción: observabilidad, infraestructura, despliegue | pendiente |
 | 6 Databricks y cierre | pendiente |

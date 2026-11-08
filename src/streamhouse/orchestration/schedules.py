@@ -31,6 +31,10 @@ DAG_SCHEDULES: Mapping[str, str | None] = MappingProxyType(
         "lakehouse_reconcile": None,
         # Gold is rebuilt after every backfill run, which updates the silver asset each hour.
         "silver_to_gold_dbt": "asset:silver",
+        # Each checks yesterday (UTC); the report starts half an hour after the validation (both
+        # share the one slot of the pool docker_tasks, so a long validation delays the report).
+        "quality_gx": "0 4 * * *",
+        "art10_bias_report": "30 4 * * *",
     }
 )
 

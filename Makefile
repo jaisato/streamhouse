@@ -29,7 +29,7 @@ PERF_RATES ?= 500,1000,2000
 SOAK ?= 0
 PERF_ARGS = --rates=$(PERF_RATES) --minutes $(MINUTES) --soak $(SOAK) --env-file $(ENV_FILE)
 
-.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf audit repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build optimize vacuum retention backfill streaming-health chaos chaos-plan
+.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf audit repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize vacuum retention backfill streaming-health chaos chaos-plan
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -156,6 +156,17 @@ dbt-test: ## dbt build --target ci sobre los fixtures del lakehouse: modelos y t
 
 gold-build: ## dbt build --target prod: Gold desde el lakehouse de S3 a s3://<lakehouse>/gold (lee .env; requiere make up)
 	$(UV) run streamhouse gold build --target prod
+
+# Día (UTC, AAAA-MM-DD) de `make gx-validate` y `make art10-report`; el DAG diario valida el de ayer.
+DATE ?=
+
+gx-validate: ## Great Expectations sobre las cuatro capas de DATE=<AAAA-MM-DD> (lee .env; requiere make up); sale con 1 si falla una expectativa crítica
+	@test -n "$(DATE)" || { echo "uso: make gx-validate DATE=AAAA-MM-DD" >&2; exit 2; }
+	$(UV) run streamhouse quality validate --layer all --date $(DATE)
+
+art10-report: ## Informe del Art. 10 de DATE=<AAAA-MM-DD> frente a los 7 días anteriores en s3://<quality>/art10/ (lee .env; requiere make up)
+	@test -n "$(DATE)" || { echo "uso: make art10-report DATE=AAAA-MM-DD" >&2; exit 2; }
+	$(UV) run streamhouse quality art10-report --date $(DATE)
 
 # Plano de control del driver (perfil streaming): una operación a la vez; responde 409 si ya hay otra en curso.
 optimize: ## OPTIMIZE de las tablas (Z-order donde toca; charging_sessions solo antes de hoy) en el driver de streaming

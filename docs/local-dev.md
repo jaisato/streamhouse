@@ -58,6 +58,8 @@ OK     postgres       6 ms  postgres localhost:5432/streamhouse: PostgreSQL 17.1
 | `make test-dags` | Tests de los DAG (`tests/dags`, con el grupo `airflow`): integridad, horarios, pools, plazos y la lista blanca del operador Docker. Unos segundos; forma parte de `make ci`. |
 | `make dbt-test` | `streamhouse gold build --target ci`: `dbt build` de Gold sobre las tablas pequeñas de `tests/fixtures/lakehouse`, sin S3 ni stack, con los marts en `target/gold/`. Unos 5 s; forma parte de `make ci` y es un paso del CI. Ver [Gold](#gold-dbt). |
 | `make gold-build` | `streamhouse gold build --target prod`: Gold desde el lakehouse de S3 a `s3://lakehouse/gold/`, con el `.env`. Necesita `make up` y el perfil `streaming` (o datos ya escritos). Es lo mismo que hace el DAG `silver_to_gold_dbt`. |
+| `make gx-validate DATE=<día>` | Great Expectations sobre las cuatro capas de ese día UTC (`streamhouse quality validate --layer all`), con el `.env`: resultados y Data Docs en `s3://quality/`. Sale con 1 si falla una expectativa `critical` y con 2 si no se puede leer una tabla o subir el resultado ([quality.md](quality.md)). Necesita `make up`. |
+| `make art10-report DATE=<día>` | Informe de representatividad y sesgos del Art. 10 de ese día frente a los 7 anteriores (`streamhouse quality art10-report`), en `s3://quality/art10/`. Ver [ai-act-art10-audit.md](ai-act-art10-audit.md). Necesita `make up`. |
 | `make lakehouse-fixtures` | Regenera `tests/fixtures/lakehouse` con Spark local (Java 17 o 21): las tablas Delta y de referencia que lee `--target ci`. Los tests comparan una regeneración con lo versionado. |
 | `make lakehouse-show` | Lista las once tablas del lakehouse con sus filas, versión y protocolo (`streamhouse lakehouse show`, con DuckDB y el `.env`). Necesita `make up`. |
 | `make streaming-health` | Salud de cada query del driver de streaming y el último mantenimiento (`GET /health` del plano de control); sale con 1 si alguna no está sana. Necesita el perfil `streaming`. |
@@ -208,6 +210,19 @@ o en la red de compose, con `docker compose run --rm --no-deps producer produce 
 haga falta). Imprime los totales (`produced`, `delivered`, `failed`) en JSON y sale con 1 si algún registro no se
 entregó.
 
+Si generas varios días de historia para probar el informe del Art. 10 ([quality.md](quality.md),
+[ai-act-art10-audit.md](ai-act-art10-audit.md)), hay dos cosas que tener en cuenta. La **retención**: el broker borra por retención los mensajes
+más antiguos que la de su topic (`ev.telemetry.heartbeat`, 2 días; los demás, de 7 a 30), y el tiempo de un backfill es
+virtual; sube `retention.ms` del topic en ese proyecto antes de producir, con
+`kafka-configs.sh --alter --entity-type topics --entity-name <topic> --add-config retention.ms=<ms>`. Y el **orden**:
+el driver debe consumir cada backfill hasta el final antes de que empiece el siguiente, porque las marcas de agua
+descartan como tardío lo que llegue con un tiempo de evento menor que el ya visto (produce primero la historia más
+antigua y comprueba con `make lakehouse-show` que Bronze y Silver dejaron de crecer). Si mezclas dos backfills en el
+topic, Spark los lee a la vez por particiones y la marca de agua tira gran parte del más antiguo. Y el **tamaño de la
+ventana** del backfill horario: una ventana de 2 horas que contenga millones de registros (toda una historia ingerida de
+golpe, 7,87 M filas) mató al ejecutor de Spark por memoria (código de salida 52); a 50 ev/s una hora son unos 180 000
+registros y cabe sin problema.
+
 ### La imagen
 
 `make docker-build` construye `streamhouse-app:local` (`Dockerfile` en dos etapas: uv resuelve `uv.lock` con `--locked`
@@ -219,6 +234,16 @@ PyArrow), más el proyecto dbt (`/app/dbt`) y las extensiones `httpfs` y `delta`
 `quality` añade cerca de 1 GB (las extensiones, 107 MB). El contexto de construcción lo
 cierra `.dockerignore`: ni `.env` ni `.git` entran en una capa. `make hadolint` comprueba el `Dockerfile`, y el CI lo
 hace en cada PR; la imagen solo se construye en `integration.yml`, al fusionar en `main`.
+
+## Calidad de datos y Art. 10
+
+Con datos en el lakehouse (`make up` y el perfil `streaming`), `make gx-validate DATE=<día>` valida las cuatro capas
+de ese día y deja resultados y Data Docs en `s3://quality/`; `make art10-report DATE=<día>` escribe el informe del
+Art. 10. `--source ci` (`uv run streamhouse quality validate --date 2026-11-02 --source ci`, después de `make dbt-test`)
+valida las tablas de `tests/fixtures/lakehouse` sin S3 y deja la salida en `target/quality/`. Las suites, las severidades,
+los códigos de salida y cómo leer un fallo están en [quality.md](quality.md); la metodología del Art. 10, en
+[ai-act-art10-audit.md](ai-act-art10-audit.md). Los DAG `quality_gx` y `art10_bias_report` lo hacen cada día a las
+04:00 y 04:30 UTC sobre el día anterior, en contenedores de la imagen de la aplicación.
 
 ## Streaming (perfil `streaming`)
 

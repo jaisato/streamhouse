@@ -253,6 +253,8 @@ class TerminatedRunner:
     """Gets a SIGTERM in the middle of the build and, like dbtRunner, returns what it raised."""
 
     def invoke(self, args: list[str]) -> FakeResult:
+        # Without the helper the SIGTERM below would kill pytest: check before sending it.
+        assert signal.getsignal(signal.SIGTERM) is signal.default_int_handler
         try:
             os.kill(os.getpid(), signal.SIGTERM)
             for _ in range(100):  # the handler runs between bytecodes, well before this ends
@@ -268,8 +270,7 @@ def test_a_sigterm_stops_the_build_like_ctrl_c_and_the_handler_is_restored(
     # The task container runs `streamhouse` as PID 1, which ignores a SIGTERM it does not handle:
     # `docker stop` (Airflow killing the task) would wait for its grace period. During the build a
     # SIGTERM interrupts dbt like Ctrl+C, so the container exits at once.
-    received: list[int] = []
-    previous = signal.signal(signal.SIGTERM, lambda signum, _frame: received.append(signum))
+    previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
     monkeypatch.setattr(dbt_runner, "dbtRunner", TerminatedRunner)
     try:
         with capture_logs() as logs:
@@ -279,10 +280,8 @@ def test_a_sigterm_stops_the_build_like_ctrl_c_and_the_handler_is_restored(
         signal.signal(signal.SIGTERM, previous)
 
     assert code == 1
-    assert received == []
     assert [log["error"] for log in logs] == ["KeyboardInterrupt"]
-    assert handler_after is not signal.default_int_handler
-    assert callable(handler_after)
+    assert handler_after is signal.SIG_DFL
 
 
 def test_a_failed_build_returns_one_and_logs_only_the_error_type(
