@@ -951,12 +951,14 @@ def test_streaming_run_restores_the_handlers_when_the_driver_fails(
 def test_the_gold_build_help_imports_neither_dbt_nor_duckdb() -> None:
     # The producer image runs `streamhouse --help`; dbt is imported by the build, not the CLI.
     code = (
-        "import sys\n"
+        "import re, sys\n"
         "from typer.testing import CliRunner\n"
         "from streamhouse.cli import app\n"
         "result = CliRunner().invoke(app, ['gold', 'build', '--help'])\n"
         "assert result.exit_code == 0, result.output\n"
-        "assert '--target' in result.output, result.output\n"
+        # Typer forces colour on GitHub Actions and rich splits '--target' with ANSI codes.
+        f"plain = re.sub({_ANSI.pattern!r}, '', result.output)\n"
+        "assert '--target' in plain, plain\n"
         "loaded = {'dbt', 'duckdb'} & set(sys.modules)\n"
         "assert not loaded, loaded\n"
     )

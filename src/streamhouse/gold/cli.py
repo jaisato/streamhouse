@@ -3,9 +3,10 @@
 dbt is imported inside the command (``dbt_runner``): the producer image's ``streamhouse --help``
 never loads it. Two targets:
 
-- ``prod`` (containers and ``make gold-build``): the lakehouse bucket of ``S3Settings``,
-  ``s3://<lakehouse>``, with the reference under ``STREAMHOUSE_STREAMING_REFERENCE_PREFIX``
-  (``ReferenceSettings``) and the marts written to ``s3://<lakehouse>/gold``.
+- ``prod`` (containers and ``make gold-build``): the aggregates the driver writes in the streaming
+  bucket (``STREAMHOUSE_STREAMING_BUCKET``, ``StreamingLocationSettings``); the reference under
+  ``STREAMHOUSE_STREAMING_REFERENCE_PREFIX`` and the marts (``s3://<lakehouse>/gold``) in the
+  lakehouse bucket of ``S3Settings``.
 - ``ci`` (a repository checkout and ``make dbt-test``): the versioned tables of
   ``tests/fixtures/lakehouse``, without S3, with the marts written to ``target/gold`` under the
   working directory. The image has no ``tests/``; there ``--fixtures`` must name them. The
@@ -21,7 +22,7 @@ from typing import Annotated, Literal
 
 import typer
 
-from streamhouse.config import ReferenceSettings, S3Settings, load_settings
+from streamhouse.config import S3Settings, StreamingLocationSettings, load_settings
 
 gold_app = typer.Typer(help="Build the Gold star schema with dbt.", no_args_is_help=True)
 
@@ -94,17 +95,18 @@ def build(
         # DuckDB's COPY ... TO writes the file but does not create its directory.
         gold = Path("target", "gold").resolve()
         gold.mkdir(parents=True, exist_ok=True)
-        lakehouse_uri, external_root = str(lakehouse), str(gold)
+        lakehouse_uri, aggregates_uri, external_root = str(lakehouse), str(lakehouse), str(gold)
     else:
         errors: list[str] = []
         s3 = load_settings(S3Settings, errors)
-        reference = load_settings(ReferenceSettings, errors)
-        if s3 is None or reference is None:
+        location = load_settings(StreamingLocationSettings, errors)
+        if s3 is None or location is None:
             for line in errors:
                 typer.echo(line, err=True)
             raise typer.Exit(code=1)
-        reference_prefix = reference.reference_prefix
+        reference_prefix = location.reference_prefix
         lakehouse_uri = f"s3://{s3.lakehouse_bucket}"
+        aggregates_uri = f"s3://{location.bucket}"
         external_root = f"{lakehouse_uri}/gold"
 
     from streamhouse.gold import dbt_runner
@@ -117,6 +119,7 @@ def build(
         environ=dbt_runner.dbt_environment(
             s3,
             lakehouse_uri,
+            aggregates_uri,
             external_root,
             extension_directory,
             reference_prefix=reference_prefix or dbt_runner.DEFAULT_REFERENCE_PREFIX,

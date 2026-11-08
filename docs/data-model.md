@@ -13,11 +13,13 @@ fichero Parquet por modelo en `s3://lakehouse/gold/<modelo>.parquet`. Por qué e
 | `aggregates/cp_metrics_1m` | Un conector y un minuto cerrado: energía, potencia y estado de carga | `delta_scan(...)` |
 | `reference/charge_points`, `reference/sites`, `reference/tariffs` | Las tablas de referencia que exporta el productor al arrancar (Parquet sin log de Delta) | `read_parquet(...)` |
 
-Las rutas salen de `meta.external_location` en `dbt/models/staging/_sources.yml`, con la raíz del lakehouse y el
-prefijo de la referencia en variables (`STREAMHOUSE_DBT_LAKEHOUSE_URI`, `STREAMHOUSE_DBT_REFERENCE_PREFIX`). En
-`--target ci` la raíz es `tests/fixtures/lakehouse`, unas tablas pequeñas versionadas que genera
-`make lakehouse-fixtures` con el Spark del proyecto. Encima de las fuentes hay cinco vistas de staging (`stg_*`), que
-solo renombran y tipan; nunca se escriben.
+Las rutas salen de `meta.external_location` en `dbt/models/staging/_sources.yml`, con la raíz de los agregados
+(`STREAMHOUSE_DBT_AGGREGATES_URI`, `s3://<bucket de streaming>`: donde los escribe el driver), la de la referencia
+(`STREAMHOUSE_DBT_LAKEHOUSE_URI`, `s3://<lakehouse>`) y su prefijo (`STREAMHOUSE_DBT_REFERENCE_PREFIX`) en
+variables. En `--target ci` las dos raíces son `tests/fixtures/lakehouse`, unas tablas pequeñas versionadas que genera
+`make lakehouse-fixtures` con el Spark del proyecto. Encima de las fuentes hay cinco tablas de staging (`stg_*`), que
+solo renombran y tipan: una instantánea de las fuentes por ejecución, porque el driver sigue escribiendo mientras dbt
+construye y así los marts y los tests leen todos los mismos datos (ADR-0009).
 
 ## Los modelos y su grano
 
@@ -244,7 +246,7 @@ conector por minuto de reloj).
 |---|---|
 | Datos | 11 minutos de lecturas: 4 450 filas en `cp_metrics_1m`, 484 sesiones en `charging_sessions` |
 | Tarea `dbt_build` en Airflow (del inicio al fin de la tarea, contenedor incluido) | 6,3–8,2 s en seis ejecuciones |
-| `dbt build` dentro del contenedor | 1,9–2,5 s («Finished running 8 external models, 83 data tests, 4 unit tests, 5 view models»); el resto es el arranque del contenedor y el análisis completo del proyecto (unos 2 s, sin análisis parcial) |
+| `dbt build` dentro del contenedor | 1,9–2,5 s («Finished running 8 external models, 83 data tests, 4 unit tests, 5 view models» (entonces staging eran vistas; ahora son 5 table models)); el resto es el arranque del contenedor y el análisis completo del proyecto (unos 2 s, sin análisis parcial) |
 | Memoria del contenedor de tarea | 227 MiB de pico del cgroup (`memory.peak`, caché incluida); 207–214 MiB en `docker stats`. Límite, 1 536 MiB |
 | Recuentos | `fact_charging_session` 484 = 484 `session_id` distintos en `charging_sessions`; `fact_meter_reading_1min` 4 450 = filas de `cp_metrics_1m` |
 | Dos reconstrucciones seguidas sin datos nuevos | Los mismos recuentos y la misma suma de `hash` por columna en los ocho marts, y los mismos tamaños de fichero |

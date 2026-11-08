@@ -162,6 +162,8 @@ _WATERMARK_PATTERN = re.compile(r"^\d+ (second|minute|hour|day)s?$")
 PATH_SEGMENT_PATTERN = r"^[A-Za-z0-9._-]+$"
 #: Where the producer exports the reference tables unless told otherwise (``<prefix>/<table>``).
 DEFAULT_REFERENCE_PREFIX = "reference"
+#: The bucket of the streaming driver (checkpoints and Delta tables) unless told otherwise.
+DEFAULT_STREAMING_BUCKET = "lakehouse"
 
 
 def _not_only_dots(value: str) -> str:
@@ -191,7 +193,7 @@ class StreamingSettings(BaseSettings):
     model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_STREAMING_")
 
     master: str = "local[2]"
-    bucket: str = "lakehouse"
+    bucket: str = DEFAULT_STREAMING_BUCKET
     checkpoint_prefix: str = "_checkpoints"
     trigger_seconds: int = Field(default=5, gt=0)
     jars_baked: bool = False
@@ -274,16 +276,19 @@ class StreamingSettings(BaseSettings):
         return None if isinstance(value, str) and not value.strip() else value
 
 
-class ReferenceSettings(BaseSettings):
-    """Only where the producer exports the reference tables (``STREAMHOUSE_STREAMING_*``).
+class StreamingLocationSettings(BaseSettings):
+    """Only where the streaming job and the producer put their data (``STREAMHOUSE_STREAMING_*``).
 
-    The same variable and rules as :attr:`StreamingSettings.reference_prefix`, for readers of the
-    reference that are not the streaming job (``streamhouse gold build``) and so have none of its
+    The bucket of the Delta tables the driver writes (:attr:`StreamingSettings.bucket`) and the
+    prefix of the reference tables the producer exports
+    (:attr:`StreamingSettings.reference_prefix`), with the same variables, defaults and rules, for
+    readers that are not the streaming job (``streamhouse gold build``) and so have none of its
     required settings, such as the control token.
     """
 
     model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_STREAMING_")
 
+    bucket: str = DEFAULT_STREAMING_BUCKET
     reference_prefix: str = Field(default=DEFAULT_REFERENCE_PREFIX, pattern=PATH_SEGMENT_PATTERN)
 
     @field_validator("reference_prefix")

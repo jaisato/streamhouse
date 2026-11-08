@@ -119,9 +119,8 @@ def test_the_duckdb_bodies_compute_utc_keys_and_null_safe_surrogates(
     from streamhouse.gold import dbt_runner
 
     project = ROOT / "dbt"
-    environ = dbt_runner.dbt_environment(
-        None, str(ROOT / "tests" / "fixtures" / "lakehouse"), str(tmp_path / "gold"), ""
-    )
+    fixtures = str(ROOT / "tests" / "fixtures" / "lakehouse")
+    environ = dbt_runner.dbt_environment(None, fixtures, fixtures, str(tmp_path / "gold"), "")
     for name, value in environ.items():
         monkeypatch.setenv(name, value)
     # The machine's zone must not leak into the keys (DuckDB's default is the local zone).

@@ -31,7 +31,16 @@ en `dbt/` horneado en la imagen de la aplicación (extra `quality`).
   incrementales en modelos `external`, y la reconstrucción completa refleja por construcción las sesiones que el
   `MERGE` de `charging_sessions` reescribe, también con lo que trae el backfill. Lo que el backfill mete en Silver y
   `cp_metrics_1m` ya no admite (pasada su marca de agua) tampoco llega a `fact_meter_reading_1min`, que lee el
-  agregado: recalcular esos minutos desde Silver queda abierto. Staging son vistas.
+  agregado: recalcular esos minutos desde Silver queda abierto.
+- **Staging es una instantánea de la ejecución (tablas), no vistas.** El diseño original decía «staging como
+  vistas», pero el driver sigue escribiendo mientras `dbt build` corre: con vistas, cada `ref()` repetiría el
+  `delta_scan` y una sesión confirmada después de escribir `fact_charging_session` haría fallar
+  `assert_every_session_in_fact` en una construcción correcta. Con `+materialized: table` en `staging`, los marts y
+  los tests leen todos la misma copia, tomada al empezar la ejecución en su `.duckdb`. Se prefirió a fijar la versión
+  de Delta de cada tabla (`delta_scan` con versión), que necesitaría resolverla antes y pasarla por una variable a
+  cada fuente, y no cubriría la referencia en Parquet. Por eso ni los marts ni los tests singulares usan `source()`
+  (un test lo comprueba). El coste es copiar los agregados una vez por ejecución, pequeño frente a la reconstrucción
+  de los marts.
 - **Un fichero por mart**, `s3://lakehouse/gold/<modelo>.parquet`, sin `partition_by`: sustituir un objeto en S3 es
   atómico, así que un lector ve la versión anterior o la nueva, nunca una mezcla.
 - **Multi-dialecto en macros** con `adapter.dispatch(..., "streamhouse")` (`duckdb__` y `databricks__`): claves
@@ -41,10 +50,11 @@ en `dbt/` horneado en la imagen de la aplicación (extra `quality`).
 - **Modelo**: `fact_charging_session` (una fila por `session_id`), `fact_meter_reading_1min` (una por conector y minuto
   cerrado de `cp_metrics_1m`), `dim_charge_point`, `dim_site`, `dim_driver` (solo el seudónimo `driver_pseudo_id`),
   `dim_tariff`, `dim_date` y `dim_time` ([data-model.md](../data-model.md)).
-- **Dos targets.** `prod` lee `s3://<lakehouse>` y escribe en `s3://<lakehouse>/gold`; `ci` lee tablas Delta y
+- **Dos targets.** `prod` lee los agregados de `s3://<bucket de streaming>` (`STREAMHOUSE_STREAMING_BUCKET`, donde los escribe el
+  driver), la referencia de `s3://<lakehouse>` y escribe en `s3://<lakehouse>/gold`; `ci` lee tablas Delta y
   Parquet pequeñas versionadas en `tests/fixtures/lakehouse` (generadas con el Spark del proyecto, mismo
   `ensure_table` y mismo protocolo) y escribe en `target/gold`. El CI ejecuta `make dbt-test`; `make ci` también.
-- **El entorno de dbt lo deriva la CLI**, en su proceso, de `S3Settings` y `ReferenceSettings`: las rutas en
+- **El entorno de dbt lo deriva la CLI**, en su proceso, de `S3Settings` y `StreamingLocationSettings`: las rutas en
   `STREAMHOUSE_DBT_*` y las credenciales en `DBT_ENV_SECRET_STREAMHOUSE_S3_KEY_ID` y `…_SECRET`, que dbt borra de sus
   registros y mensajes de error. Solo existen mientras dbt corre. Al contenedor de tarea le basta
   `schedules.FORWARDED_ENV`, al que esta PR añade `STREAMHOUSE_STREAMING_REFERENCE_PREFIX`: en compose, el productor,

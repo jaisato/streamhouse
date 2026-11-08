@@ -39,6 +39,7 @@ LOG_PATH_ENV = "DBT_LOG_PATH"
 def dbt_environment(
     s3: S3Settings | None,
     lakehouse_uri: str,
+    aggregates_uri: str,
     external_root: str,
     extension_directory: str,
     *,
@@ -46,16 +47,18 @@ def dbt_environment(
 ) -> dict[str, str]:
     """The variables the profiles and the sources read.
 
-    ``lakehouse_uri`` is the root the sources read under (``s3://<lakehouse>`` or a local
-    directory), ``reference_prefix`` the directory of the reference tables under it,
-    ``external_root`` where the ``external`` marts are written, and ``extension_directory``
-    DuckDB's (empty: its default). With ``s3``, the secret of the ``prod`` target: the endpoint
-    without its scheme and ``use_ssl`` from the scheme, as
+    ``lakehouse_uri`` is the root the reference is read under (``s3://<lakehouse>`` or a local
+    directory), ``reference_prefix`` the directory of its tables, ``aggregates_uri`` the root of
+    the Delta aggregates (``s3://<streaming bucket>``, which is not the lakehouse bucket unless
+    both settings say so), ``external_root`` where the ``external`` marts are written, and
+    ``extension_directory`` DuckDB's (empty: its default). With ``s3``, the secret of the ``prod``
+    target: the endpoint without its scheme and ``use_ssl`` from the scheme, as
     :func:`streamhouse.lakehouse.duck.connect` does, and the two credentials under
     :data:`SECRET_PREFIX`.
     """
     environ = {
         "STREAMHOUSE_DBT_LAKEHOUSE_URI": lakehouse_uri,
+        "STREAMHOUSE_DBT_AGGREGATES_URI": aggregates_uri,
         "STREAMHOUSE_DBT_REFERENCE_PREFIX": reference_prefix,
         "STREAMHOUSE_DBT_EXTERNAL_ROOT": external_root,
         "STREAMHOUSE_DBT_EXTENSION_DIRECTORY": extension_directory,

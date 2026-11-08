@@ -17,7 +17,7 @@ import typer.main
 import yaml
 
 from streamhouse.cli import app
-from streamhouse.config import ReferenceSettings, S3Settings, StreamingSettings
+from streamhouse.config import S3Settings, StreamingLocationSettings, StreamingSettings
 from streamhouse.orchestration import schedules
 from streamhouse.orchestration import versions as orchestration_versions
 from streamhouse.streaming import versions
@@ -858,7 +858,7 @@ def test_the_forwarded_defaults_of_the_scheduler_are_the_settings_defaults() -> 
     }
     defaults["STREAMHOUSE_STREAMING_BUCKET"] = str(StreamingSettings.model_fields["bucket"].default)
     defaults["STREAMHOUSE_STREAMING_REFERENCE_PREFIX"] = str(
-        ReferenceSettings.model_fields["reference_prefix"].default
+        StreamingLocationSettings.model_fields["reference_prefix"].default
     )
 
     for name, default in defaults.items():

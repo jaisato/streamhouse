@@ -2,15 +2,17 @@ version: 2
 
 # Las fuentes son de solo lectura (un solo escritor Delta: el driver de streaming). DuckDB las lee
 # con delta_scan y read_parquet en external_location (dbt-duckdb, sin el plugin delta). {name} es el
-# nombre de cada tabla; STREAMHOUSE_DBT_LAKEHOUSE_URI es s3://<lakehouse> (prod) o la ruta absoluta
-# de tests/fixtures/lakehouse (ci). STREAMHOUSE_DBT_REFERENCE_PREFIX es el prefijo donde el productor
-# exporta la referencia (STREAMHOUSE_STREAMING_REFERENCE_PREFIX en prod; reference en ci).
+# nombre de cada tabla. Los agregados están donde los escribe el driver: STREAMHOUSE_DBT_AGGREGATES_URI
+# es s3://<bucket de streaming> (STREAMHOUSE_STREAMING_BUCKET) en prod. La referencia, donde la exporta
+# el productor: STREAMHOUSE_DBT_LAKEHOUSE_URI es s3://<lakehouse> (STREAMHOUSE_S3_LAKEHOUSE_BUCKET) en
+# prod y STREAMHOUSE_DBT_REFERENCE_PREFIX su prefijo (STREAMHOUSE_STREAMING_REFERENCE_PREFIX; reference
+# en ci). En ci las dos URI son la ruta absoluta de tests/fixtures/lakehouse.
 sources:
   - name: lakehouse
     description: Agregados Delta que escribe el driver de streaming.
     config:
       meta:
-        external_location: "delta_scan('{{ env_var('STREAMHOUSE_DBT_LAKEHOUSE_URI') }}/aggregates/{name}')"
+        external_location: "delta_scan('{{ env_var('STREAMHOUSE_DBT_AGGREGATES_URI') }}/aggregates/{name}')"
     tables:
       - name: charging_sessions
         description: >

@@ -11,12 +11,13 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 - Fase 3, Gold con dbt 1.12.6 y DuckDB ([ADR-0009](docs/adr/0009-dbt-duckdb-y-marts-parquet.md),
   [docs/data-model.md](docs/data-model.md)):
   - Proyecto `dbt/` (dbt-duckdb 1.11.1, sin el plugin `delta`): fuentes `delta_scan` sobre `charging_sessions` y
-    `cp_metrics_1m` y `read_parquet` sobre la referencia, cinco vistas de staging y un esquema en estrella de ocho
+    `cp_metrics_1m` y `read_parquet` sobre la referencia, cinco tablas de staging y un esquema en estrella de ocho
     marts `external`, un Parquet por modelo en `s3://lakehouse/gold/`, reconstruidos enteros en cada ejecución:
     `fact_charging_session`, `fact_meter_reading_1min`, `dim_charge_point`, `dim_site`, `dim_driver` (solo el
     seudónimo), `dim_tariff`, `dim_date` y `dim_time`. Claves suplentes `md5`, miembro desconocido en cada dimensión,
     fechas `yyyymmdd` y horas `hhmm` en UTC, y las diferencias de dialecto en macros `duckdb__`/`databricks__`.
   - `fact_charging_session.region` (la de la sesión) llega a Gold y los puntos sin referencia la toman de sus sesiones.
+  - `gold build` lee los agregados del bucket de streaming y staging es una instantánea de la ejecución (tablas).
   - 85 tests de datos (con el genérico propio `non_negative` y los enumerados del contrato), tres singulares y cuatro
     unitarios, que corren sobre los modelos `external`.
   - `streamhouse gold build --target prod|ci [--select …]`: dbt en el mismo proceso, con el entorno derivado de los

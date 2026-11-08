@@ -10,9 +10,10 @@ from typer.testing import CliRunner
 from streamhouse.cli import app
 from streamhouse.config import (
     DEFAULT_REFERENCE_PREFIX,
+    DEFAULT_STREAMING_BUCKET,
     PATH_SEGMENT_PATTERN,
-    ReferenceSettings,
     Settings,
+    StreamingLocationSettings,
     StreamingSettings,
     get_settings,
 )
@@ -144,7 +145,7 @@ def test_cli_applies_log_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     assert logging.getLogger().level == logging.ERROR
 
 
-# --- the reference prefix: StreamingSettings and ReferenceSettings read the same variable -------
+# --- the reference prefix: StreamingSettings and StreamingLocationSettings share the variable ---
 
 REFERENCE_PREFIXES = ["reference", "ref-2.b_c", "", ".", "..", "ref/2", "../bronze", "ref 2", "réf"]
 
@@ -159,10 +160,22 @@ def _accepts(model: type[BaseSettings], prefix: str) -> bool:
 
 @pytest.mark.parametrize("prefix", REFERENCE_PREFIXES)
 def test_both_settings_accept_and_refuse_the_same_reference_prefixes(prefix: str) -> None:
-    streaming, reference = _accepts(StreamingSettings, prefix), _accepts(ReferenceSettings, prefix)
+    streaming, reference = (
+        _accepts(StreamingSettings, prefix),
+        _accepts(StreamingLocationSettings, prefix),
+    )
 
     assert streaming == reference
     assert streaming == (prefix in {"reference", "ref-2.b_c"})
+
+
+def test_both_settings_share_the_streaming_bucket_default() -> None:
+    assert (
+        StreamingSettings.model_fields["bucket"].default
+        == StreamingLocationSettings.model_fields["bucket"].default
+        == DEFAULT_STREAMING_BUCKET
+    )
+    assert StreamingLocationSettings(_env_file=None).bucket == DEFAULT_STREAMING_BUCKET
 
 
 def test_both_settings_share_the_reference_prefix_default_and_pattern() -> None:
@@ -171,12 +184,12 @@ def test_both_settings_share_the_reference_prefix_default_and_pattern() -> None:
 
     assert (
         StreamingSettings.model_fields["reference_prefix"].default
-        == ReferenceSettings.model_fields["reference_prefix"].default
+        == StreamingLocationSettings.model_fields["reference_prefix"].default
         == DEFAULT_REFERENCE_PREFIX
     )
     assert (
         pattern(StreamingSettings, "reference_prefix")
-        == pattern(ReferenceSettings, "reference_prefix")
+        == pattern(StreamingLocationSettings, "reference_prefix")
         == pattern(StreamingSettings, "silver_checkpoint_name")
         == PATH_SEGMENT_PATTERN
     )

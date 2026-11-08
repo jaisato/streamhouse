@@ -30,9 +30,12 @@ flags:
 
 models:
   streamhouse:
-    # Staging: vistas finas sobre las fuentes Delta y Parquet; nunca se escriben.
+    # Staging: una instantánea de las fuentes Delta y Parquet por ejecución (tablas del .duckdb de la
+    # ejecución, nunca un mart). El driver sigue escribiendo mientras dbt construye: con vistas, cada
+    # lectura volvería a hacer delta_scan y un test podría ver sesiones que el hecho, construido antes,
+    # no tiene. Los marts y los tests singulares leen solo ref() de staging (ADR-0009).
     staging:
-      +materialized: view
+      +materialized: table
     # Marts: el esquema en estrella, un Parquet por modelo en <external_root>/<modelo>.parquet,
     # reconstruido entero en cada ejecución (ADR-0009). Sin partition_by: sustituir un objeto de S3
     # es atómico, así que un lector ve la versión anterior o la nueva.

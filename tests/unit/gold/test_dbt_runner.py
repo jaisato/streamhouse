@@ -58,11 +58,12 @@ def test_the_environment_derives_the_endpoint_and_ssl_like_the_duckdb_secret() -
     s3 = _s3()
 
     environ = dbt_runner.dbt_environment(
-        s3, "s3://lakehouse", "s3://lakehouse/gold", "/app/duckdb-extensions"
+        s3, "s3://lakehouse", "s3://streaming", "s3://lakehouse/gold", "/app/duckdb-extensions"
     )
 
     assert environ == {
         "STREAMHOUSE_DBT_LAKEHOUSE_URI": "s3://lakehouse",
+        "STREAMHOUSE_DBT_AGGREGATES_URI": "s3://streaming",
         "STREAMHOUSE_DBT_REFERENCE_PREFIX": "reference",
         "STREAMHOUSE_DBT_EXTERNAL_ROOT": "s3://lakehouse/gold",
         "STREAMHOUSE_DBT_EXTENSION_DIRECTORY": "/app/duckdb-extensions",
@@ -79,7 +80,9 @@ def test_every_credential_goes_in_a_variable_dbt_scrubs() -> None:
     s3 = _s3()
     credentials = {s3.access_key.get_secret_value(), s3.secret_key.get_secret_value()}
 
-    environ = dbt_runner.dbt_environment(s3, "s3://lakehouse", "s3://lakehouse/gold", "")
+    environ = dbt_runner.dbt_environment(
+        s3, "s3://lakehouse", "s3://lakehouse", "s3://lakehouse/gold", ""
+    )
 
     carrying = {name for name, value in environ.items() if value in credentials}
     assert len(carrying) == 2
@@ -92,7 +95,7 @@ def test_every_credential_goes_in_a_variable_dbt_scrubs() -> None:
 
 def test_the_reference_prefix_is_passed_to_the_sources() -> None:
     environ = dbt_runner.dbt_environment(
-        None, "/fixtures", "/out/gold", "", reference_prefix="ref-2"
+        None, "/fixtures", "/fixtures", "/out/gold", "", reference_prefix="ref-2"
     )
 
     assert environ["STREAMHOUSE_DBT_REFERENCE_PREFIX"] == "ref-2"
@@ -102,7 +105,11 @@ def test_the_reference_prefix_is_passed_to_the_sources() -> None:
 
 def test_an_https_endpoint_turns_ssl_on() -> None:
     environ = dbt_runner.dbt_environment(
-        _s3("https://store.example.test"), "s3://lakehouse", "s3://lakehouse/gold", ""
+        _s3("https://store.example.test"),
+        "s3://lakehouse",
+        "s3://lakehouse",
+        "s3://lakehouse/gold",
+        "",
     )
 
     assert environ["STREAMHOUSE_DBT_S3_ENDPOINT"] == "store.example.test"
@@ -110,10 +117,11 @@ def test_an_https_endpoint_turns_ssl_on() -> None:
 
 
 def test_without_s3_there_are_no_credentials() -> None:
-    environ = dbt_runner.dbt_environment(None, "/fixtures", "/out/gold", "")
+    environ = dbt_runner.dbt_environment(None, "/fixtures", "/fixtures", "/out/gold", "")
 
     assert environ == {
         "STREAMHOUSE_DBT_LAKEHOUSE_URI": "/fixtures",
+        "STREAMHOUSE_DBT_AGGREGATES_URI": "/fixtures",
         "STREAMHOUSE_DBT_REFERENCE_PREFIX": "reference",
         "STREAMHOUSE_DBT_EXTERNAL_ROOT": "/out/gold",
         "STREAMHOUSE_DBT_EXTENSION_DIRECTORY": "",
@@ -215,7 +223,9 @@ def test_the_environment_is_applied_only_during_the_call(
     fake: type[FakeRunner], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("STREAMHOUSE_DBT_EXTERNAL_ROOT", "before")
-    environ = dbt_runner.dbt_environment(_s3(), "s3://lakehouse", "s3://lakehouse/gold", "")
+    environ = dbt_runner.dbt_environment(
+        _s3(), "s3://lakehouse", "s3://lakehouse", "s3://lakehouse/gold", ""
+    )
     outside = dict(os.environ)
 
     dbt_runner.build_gold(target="prod", project_dir=tmp_path, environ=environ)
@@ -337,6 +347,8 @@ def test_prod_builds_from_the_lakehouse_bucket_without_echoing_the_credentials(
     assert args[args.index("--project-dir") + 1] == str(PROJECT)
     assert args[-2:] == ["--select", "marts"]
     assert seen["STREAMHOUSE_DBT_LAKEHOUSE_URI"] == "s3://lake"
+    # Without STREAMHOUSE_STREAMING_BUCKET the aggregates are in the default streaming bucket.
+    assert seen["STREAMHOUSE_DBT_AGGREGATES_URI"] == "s3://lakehouse"
     assert seen["STREAMHOUSE_DBT_EXTERNAL_ROOT"] == "s3://lake/gold"
     assert seen["STREAMHOUSE_DBT_EXTENSION_DIRECTORY"] == "/app/duckdb-extensions"
     assert seen["STREAMHOUSE_DBT_S3_ENDPOINT"] == "objectstore:8333"
@@ -363,6 +375,29 @@ def test_prod_without_credentials_names_the_missing_variables(
     assert result.exit_code == 1
     assert "STREAMHOUSE_S3_ACCESS_KEY" in result.output
     assert fake.calls == []
+
+
+def test_prod_reads_the_aggregates_from_the_streaming_bucket_and_the_rest_from_the_lakehouse(
+    fake: type[FakeRunner], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _prod_env(monkeypatch)
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_BUCKET", "streaming")
+
+    result = runner.invoke(app, ["gold", "build", "--target", "prod"])
+
+    assert result.exit_code == 0, result.output
+    [(_, seen)] = fake.calls
+    # The driver writes the aggregates to the streaming bucket (lakehouse.specs.table_uri) ...
+    assert seen["STREAMHOUSE_DBT_AGGREGATES_URI"] == "s3://streaming"
+    # ... the producer's reference and the marts live in the S3 lakehouse bucket.
+    assert seen["STREAMHOUSE_DBT_LAKEHOUSE_URI"] == "s3://lake"
+    assert seen["STREAMHOUSE_DBT_EXTERNAL_ROOT"] == "s3://lake/gold"
+    sources = (PROJECT / "models" / "staging" / "_sources.yml").read_text()
+    assert "env_var('STREAMHOUSE_DBT_AGGREGATES_URI') }}/aggregates/{name}" in sources
+    assert (
+        "env_var('STREAMHOUSE_DBT_LAKEHOUSE_URI') }}/{{ env_var('STREAMHOUSE_DBT_REFERENCE"
+        in sources
+    )
 
 
 def test_prod_reads_the_reference_where_the_streaming_settings_put_it(
@@ -416,6 +451,7 @@ def test_ci_reads_the_versioned_fixtures_and_writes_under_the_working_directory(
     assert args[:3] == ["build", "--target", "ci"]
     assert seen == {
         "STREAMHOUSE_DBT_LAKEHOUSE_URI": str(FIXTURES),
+        "STREAMHOUSE_DBT_AGGREGATES_URI": str(FIXTURES),
         "STREAMHOUSE_DBT_REFERENCE_PREFIX": "reference",
         # The tests run in tmp_path (conftest): `make dbt-test` runs at the repository root.
         "STREAMHOUSE_DBT_EXTERNAL_ROOT": str(tmp_path / "target" / "gold"),
@@ -487,7 +523,7 @@ def test_make_runs_the_gold_build(target: str, command: str) -> None:
 # --- a real dbt build of staging over the fixtures -------------------------------------------
 
 
-def test_a_real_ci_build_of_staging_builds_the_five_views_and_passes_their_tests(
+def test_a_real_ci_build_of_staging_builds_the_five_tables_and_passes_their_tests(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target = tmp_path / "dbt-target"
@@ -507,4 +543,13 @@ def test_a_real_ci_build_of_staging_builds_the_five_views_and_passes_their_tests
     manifest = json.loads((target / "manifest.json").read_text())
     for name in STAGING:
         node = manifest["nodes"][f"model.streamhouse.{name}"]
-        assert node["config"]["materialized"] == "view", name
+        assert node["config"]["materialized"] == "table", name
+
+
+def test_no_mart_and_no_singular_test_reads_a_source_directly() -> None:
+    """Staging is the run-local snapshot: reading ``source()`` elsewhere would see the driver's
+    later commits and could disagree with the marts built earlier in the same run."""
+    readers = [*(PROJECT / "models" / "marts").rglob("*.sql"), *(PROJECT / "tests").rglob("*.sql")]
+
+    assert readers
+    assert [path.name for path in readers if "source(" in path.read_text()] == []
