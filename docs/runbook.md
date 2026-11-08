@@ -1,15 +1,49 @@
 # Runbook
 
-Qué hacer cuando algo del stack se cae. La arquitectura del streaming está en [streaming.md](streaming.md) y la
-plataforma local en [local-dev.md](local-dev.md).
+El punto de entrada del operador del streaming (fase 2): cómo se arranca y se para, cómo se sabe que está sano, qué
+hacer cuando cae cada pieza, los tardíos y el backfill, los reinicios, el mantenimiento y las pruebas de caos y de
+rendimiento. Qué garantiza el pipeline y qué no, en [Garantías y límites](streaming.md#garantías-y-límites); cómo
+funciona por dentro, en [streaming.md](streaming.md); la plataforma local, en [local-dev.md](local-dev.md).
+
+## Arrancar y parar
+
+```bash
+COMPOSE_PROFILES=core,streaming make up    # infraestructura, productor, Spark y driver; espera a que estén healthy
+make ps                                    # estado de cada servicio, también de los parados
+docker compose stop streaming              # para el driver (SIGTERM): detiene cada query y sale con 0
+COMPOSE_PROFILES=core,streaming docker compose up -d streaming    # lo vuelve a arrancar
+make down                                  # para todo y conserva los datos
+make down-volumes                          # para todo y lo borra: Kafka, el almacén y Postgres vuelven vacíos
+```
+
+- **Parada limpia.** `docker compose stop streaming` sale con 0 (medido: 5 s, dentro de los 60 s de
+  `stop_grace_period`). El micro-lote en curso se interrumpe y, al volver a arrancar, se repite desde el checkpoint sin
+  dejar filas repetidas ([Checkpoints y reinicios](streaming.md#checkpoints-y-reinicios)).
+- **Lo que paras tú se queda parado.** `restart: unless-stopped` solo levanta lo que muere solo; lo que paras con
+  `docker stop`, `docker kill` o `docker compose stop` espera a que lo arranques.
+- **Un solo driver.** No escales el servicio `streaming` ni arranques otro driver contra el mismo bucket: cada tabla
+  Delta tiene un único escritor ([Un único escritor por tabla](streaming.md#un-único-escritor-por-tabla)).
+- **El token.** El perfil `streaming` no arranca sin `STREAMHOUSE_STREAMING_CONTROL_TOKEN` en `.env` (`make env` la
+  genera; en un `.env` anterior, `openssl rand -hex 24`).
+
+## Salud
+
+| Señal | Comando | Qué dice |
+|---|---|---|
+| Healthcheck de compose | `make ps` | `healthy` si el latido (`/tmp/heartbeat`) tiene menos de 60 s; el driver solo lo escribe si cada query progresó dentro de su ventana |
+| `GET /health` | `make streaming-health` | 200 si las cinco queries han arrancado y progresan, y 503 con la que falla si no; también el mantenimiento en curso y el último. La CLI sale con 1 si no es 200 |
+| Log del driver | `make streaming-logs` | Una línea `query_progress` por micro-lote con datos (filas, duración y, en `bronze`, `max_offsets_behind_latest`); `heartbeat_withheld` es una query que no progresa y `query_terminated`, una que ha fallado |
+| Las tablas | `make lakehouse-show` | Las once tablas con sus filas, su versión y su protocolo |
+
+Un `heartbeat_withheld` suelto durante el primer lote tras arrancar, una ráfaga del productor o un `OPTIMIZE` es
+normal y no tumba el healthcheck ([Salud: el latido](streaming.md#salud-el-latido)). Cómo saber si Silver va al día,
+en [Lo que tienes que saber como operador](streaming.md#lo-que-tienes-que-saber-como-operador).
 
 ## Recuperación
 
 Todos los servicios de larga duración de compose llevan `restart: unless-stopped` y un healthcheck. Si un proceso muere
-(un `OOMKilled`, un fallo de la JVM, un `SIGKILL`), Docker lo vuelve a arrancar solo. Ojo con una excepción: lo que
-paras tú (`docker stop`, `docker kill`, `docker compose stop`) se queda parado hasta que lo arrancas tú, porque
-Docker lo marca como parado a mano. Las cifras de recuperación son las del guion de caos
-([Caos reproducible](#caos-reproducible)), medidas en local a 200 eventos/s.
+(un `OOMKilled`, un fallo de la JVM, un `SIGKILL`), Docker lo vuelve a arrancar solo. Las cifras de recuperación son
+las del guion de caos ([Caos reproducible](#caos-reproducible)), medidas en local a 200 eventos/s.
 
 ### Muere el worker de Spark
 
@@ -30,9 +64,9 @@ sale con 1 y compose lo reinicia: es el caso siguiente.
 
 **Qué pasa.** Mueren las cinco queries y el plano de control. Compose arranca otro driver, que borra el latido viejo,
 crea la sesión y arranca cada query tras su último lote confirmado. El micro-lote interrumpido se repite, y nada se
-duplica: Bronze y los agregados usan el número de lote del sink de Delta, y Silver y las sesiones, su
-`txnAppId`/`txnVersion` ([Idempotencia](streaming.md#idempotencia-y-reinicio-del-checkpoint)). La DLQ es al menos una
-vez: un rechazado puede salir dos veces en `ev.dlq`, pero nunca dos veces en la cuarentena.
+duplica: Bronze usa el número de lote del sink de Delta; Silver y los agregados de ventana, `txnAppId`/`txnVersion` en
+sus `append`, y las sesiones, en su `MERGE` ([Exactamente una vez](streaming.md#exactamente-una-vez)). La DLQ es al
+menos una vez: un rechazado puede salir dos veces en `ev.dlq`, pero nunca dos veces en la cuarentena.
 
 **Qué ves.** `streaming` pasa por `health: starting` hasta el primer latido de la nueva ejecución (medido: 41,9 s
 desde el `SIGKILL` hasta `healthy`). Mientras tanto, `make streaming-health` no llega al plano de control. Kafka y
@@ -55,37 +89,125 @@ seguir `healthy`: un lote vacío también cuenta como progreso.
 pudo entregar: salen en su resumen (`failed`) y en el manifiesto como no entregados, así que el reconciliador no los
 espera. Un broker que no arranca suele ser disco lleno o un volumen dañado: mira `docker compose logs kafka`.
 
+### Se cae el almacén S3
+
+El caos no lo ensaya (tumba el worker, el driver y el broker): esto es lo que se sigue del diseño, no una medida.
+
+**Qué pasa.** Sin almacén no hay commits de Delta ni checkpoints. Agotados los reintentos de S3A, el lote que no puede
+escribir falla, y con él la query y el driver, que sale con 1; compose lo reinicia. Al arrancar, el driver comprueba
+las tablas: mientras el almacén no responde registra `startup_retry` con `service="S3"` (seis intentos, con esperas de
+5 a 60 s) y después sale con `StartupError: S3 is not available after 6 attempts`, y compose vuelve a empezar. Kafka
+guarda mientras tanto lo que se produce.
+
+**Qué ves.** `objectstore` parado o `unhealthy`, `streaming` reiniciándose sin llegar a `healthy`, y `make smoke` y
+`make lakehouse-show` fallando contra el almacén.
+
+**Qué haces.** Arregla el almacén (`docker compose logs objectstore`; casi siempre es disco). En cuanto responde, el
+siguiente arranque del driver sigue cada query tras su último lote confirmado y repite el interrumpido sin duplicar.
+El productor también escribe en el almacén (su manifiesto y las tablas de referencia): mira
+`docker compose logs producer`. Si el corte duró más que la retención del topic más corto, es el caso siguiente.
+
 ### El driver estuvo parado más que la retención del topic
 
 Esto no se reproduce en minutos: hace falta que el driver pase parado más tiempo que la retención del topic más corto
-(7 días los de telemetría). Lo reproduce un driver apagado durante unas vacaciones, o un stack que se queda sin
-arrancar tras un fallo.
+(2 días `ev.telemetry.heartbeat`; 7 la telemetría y 30 las transacciones). Lo provoca un driver apagado durante unas
+vacaciones, o un stack que se queda sin arrancar tras un fallo.
 
 **Qué pasa.** La fuente de Kafka usa `failOnDataLoss=true` (`STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS`). El checkpoint
-de `bronze` apunta a offsets que Kafka ya borró. La query se para en vez de saltarse el hueco en silencio.
+de `bronze` apunta a offsets que Kafka ya borró, y la query se para en vez de saltarse el hueco en silencio.
 
-**Qué ves.** La query `bronze` termina nada más arrancar con un error de Kafka que habla de datos perdidos, el driver
-sale con 1 y compose lo reinicia en bucle. `streaming` no llega nunca a `healthy`.
+**Qué ves.** La query `bronze` termina nada más arrancar con un error de Kafka que habla de datos perdidos (offsets que
+ya no están disponibles), el driver sale con 1 y compose lo reinicia en bucle. `streaming` no llega nunca a `healthy`.
 
-**Qué haces.** Sigue el procedimiento de [streaming.md](streaming.md#runbook-el-driver-estuvo-parado-más-que-la-retención-del-topic):
+**Qué haces.**
 
-1. Arranca una sola vez con `STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS=false`. La query sigue en el offset más antiguo
-   que Kafka conserva.
-2. Vuelve a dejarlo en `true` recreando el servicio sin la variable. Con `false` para siempre, una caída larga futura
-   perdería datos sin que nadie se enterase.
+1. Arranca **una vez** saltándote el hueco:
+
+   ```bash
+   STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS=false COMPOSE_PROFILES=core,streaming docker compose up -d streaming
+   ```
+
+   La query sigue en el offset más antiguo que Kafka conserva. Espera a que el servicio esté `healthy` y a la primera
+   línea `query_progress` (`make streaming-logs`).
+2. Vuelve a dejarlo en `true` recreando el servicio sin la variable (y quítala de `.env` si la pusiste ahí):
+
+   ```bash
+   COMPOSE_PROFILES=core,streaming docker compose up -d streaming
+   ```
+
+   Con `false` para siempre, una caída larga futura perdería datos sin que nadie se enterase.
 3. Anota la ventana (cuándo se paró y cuándo volvió). Lo que la retención borró no está en Bronze ni se puede
-   recuperar de Kafka.
-4. Lanza `make backfill HOURS=<horas desde la parada>` para meter en Silver los tardíos que sí llegaron a Bronze.
+   recuperar de Kafka: hay un hueco de offsets por `(topic, partition)`.
+4. Lanza `make backfill HOURS=<horas desde la parada>` (720 como mucho) para meter en Silver los tardíos que sí
+   llegaron a Bronze.
 5. Si guardas el manifiesto del productor de esa ventana, `streamhouse lakehouse reconcile --run-id <id>` contará como
    perdidos los eventos borrados. Es correcto: la ventana anotada es lo que explica ese fallo.
 
-Si el checkpoint está dañado, o quieres empezar de cero tras el hueco, reinicia los checkpoints como explica
-[Checkpoints y reinicios](streaming.md#checkpoints-y-reinicios): un `STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX` nuevo con
-las tablas vacías, o solo el de Silver con otro `STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME`.
+Si el checkpoint está dañado, o quieres empezar de cero tras el hueco, reinicia los checkpoints
+([Reinicios](#reinicios)).
+
+## Tardíos y backfill
+
+Silver descarta lo que llega más tarde que su marca de agua (1 hora); queda en Bronze, que guarda 30 días. El backfill
+lo inserta en Silver de forma idempotente, solo por debajo de la marca de agua de Silver, así que una segunda
+ejecución inserta 0 ([El backfill](streaming.md#el-backfill)):
+
+```bash
+make backfill HOURS=2    # lo que Bronze ingirió en las últimas 2 horas; HOURS de 1 a 720
+```
+
+| En la respuesta | Qué significa | Qué haces |
+|---|---|---|
+| `inserted_by_type`, `quarantined` | Lo insertado por tabla y los rechazados añadidos a la cuarentena (no a `ev.dlq`) | Nada |
+| `note` | Silver aún no ha confirmado un lote, o sigue leyendo la instantánea inicial de Bronze | Repetirlo más tarde |
+| `skipped_by_txn` no vacío | Delta no añadió filas porque su `txnVersion` no superaba la última: un reloj atrasado entre dos arranques (también el error `backfill_skipped_by_txn`) | Revisar el reloj y repetirlo |
+| 500 `BackfillPositionError` | Silver va por detrás más que el log de Bronze o que el `VACUUM` de 7 días | Reiniciar Silver ([Reinicios](#reinicios)) |
+| 409 `busy` | Otra operación del plano de control en curso | Repetirlo cuando acabe |
+
+Lo que el backfill mete en Silver no llega a `cp_metrics_1m` ni a `site_power_15m` (su marca de agua ya pasó): Gold
+(PR 10) recalcula desde Silver. `charging_sessions` sí lo funde.
+
+## Reinicios
+
+Siempre con el driver parado y vaciando a la vez lo que el checkpoint alimentaba. **Nunca borres un checkpoint en su
+sitio**: con el mismo `txnAppId` y los lotes desde 0, Delta se saltaría en silencio cada escritura hasta superar el
+último lote confirmado.
+
+| Qué | Cuándo | Procedimiento |
+|---|---|---|
+| Un agregado | Una tabla de agregados mal calculada; `cp_metrics_1m` arrastra a `site_power_15m` | [Reiniciar los agregados](streaming.md#reiniciar-los-agregados) |
+| Solo Silver | Reprocesar Bronze con reglas nuevas, un cambio de esquema de Silver o un `BackfillPositionError` | [Reiniciar solo Silver](streaming.md#idempotencia-y-reinicio-del-checkpoint) |
+| Todo | Un checkpoint dañado o empezar de cero; Bronze solo recupera lo que conserva la retención de Kafka | [Reiniciar todo](streaming.md#idempotencia-y-reinicio-del-checkpoint) |
+
+En local, `make down-volumes` es lo más sencillo: lo borra todo, Kafka incluido.
+
+## Mantenimiento
+
+Hasta la PR 10 nada lo programa: se lanza a mano. La PR 10 lo pasará a DAGs de Airflow que llamarán al plano de
+control dentro de la red de compose (`http://streaming:8090`, con el token en una conexión o un secreto de Airflow) y
+usarán `GET /health` como sensor antes de lanzar nada ([Cadencia y Airflow](streaming.md#cadencia-y-airflow)).
+
+| Cada | Hoy, a mano | Desde la PR 10, en Airflow |
+|---|---|---|
+| hora | `make backfill HOURS=2` | `POST /backfill?hours=2` |
+| día | `make retention` y después `make optimize` | `POST /maintenance/retention` y después `POST /maintenance/optimize` |
+| semana | `make vacuum` | `POST /maintenance/vacuum` |
+
+- **Una operación a la vez.** Una segunda responde 409 `busy` al momento: es «reintenta más tarde». Un 5xx o un 503
+  son un fallo. Las operaciones son síncronas: la CLI espera hasta una hora.
+- **Primero la retención** y después el `OPTIMIZE`, para no compactar particiones que se van a borrar.
+- **El `OPTIMIZE`, una vez al día como mucho.** `charging_sessions` solo se compacta antes de hoy; si aun así se cruza
+  con su `MERGE`, los avisos `merge_conflict_retry` son normales ([OPTIMIZE](streaming.md#optimize)).
+- **El `VACUUM` acota el viaje en el tiempo a 7 días** y es la operación más lenta ([VACUUM](streaming.md#vacuum)).
+- Sin el `OPTIMIZE`, Bronze acumula unos 5 ficheros por lote en local
+  ([Ficheros pequeños y compactación](streaming.md#ficheros-pequeños-y-compactación)).
 
 ## Caos reproducible
 
-`make chaos` comprueba todo lo anterior de una vez y sin tocar tu stack local:
+`make chaos` comprueba la recuperación del worker, del driver y del broker de una vez y sin tocar tu stack local. La
+ejecución de referencia (semilla 42: 0 perdidos y 0 duplicados de 68 220 eventos) está en
+[streaming.md](streaming.md#caos), y por qué el guion está hecho así, en
+[Método de las pruebas](#método-de-las-pruebas).
 
 ```bash
 make chaos-plan                  # imprime los instantes de cada caída y los comandos, sin ejecutar nada
@@ -97,9 +219,9 @@ make chaos ENV_FILE=../../.env   # desde un worktree: el .env del clon principal
 Qué hace `scripts/chaos.py`:
 
 1. **Aísla.** Usa otro proyecto de compose (`-p streamhouse-chaos`), con volúmenes nuevos y solo `compose.yaml`, sin
-   `compose.override.yaml`: no publica puertos en el host. La red se llama como el proyecto (un fichero
-   de compose que el guion escribe en un directorio temporal y borra al acabar), porque `compose.yaml` la llama `streamhouse`. Lee los secretos de
-   `.env` solo a través de compose (`--env-file`). El guion nunca abre ese fichero ni imprime sus valores.
+   `compose.override.yaml`: no publica puertos en el host. La red se llama como el proyecto (un fichero de compose que
+   el guion escribe en un directorio temporal y borra al acabar), porque `compose.yaml` la llama `streamhouse`. Lee los
+   secretos de `.env` solo a través de compose (`--env-file`). El guion nunca abre ese fichero ni imprime sus valores.
 2. **Produce.** Arranca la infraestructura, después el productor como contenedor puntual (`--run-id chaos-<fecha>`,
    200 eventos/s, `--minutes`, con los mismos destinos que compose) y después el driver. El productor usa
    `config/faults-steady.yaml` (`--faults /app/config/faults-steady.yaml`, cambiable con `--faults`): los mismos
@@ -116,7 +238,8 @@ Qué hace `scripts/chaos.py`:
    guion lo avisa (no es un fallo por sí solo: esa caída ya no pilla al productor en marcha).
 4. **Comprueba.** El productor tiene que salir con 0 y sin registros fallidos. Después el guion espera a que Bronze y
    Silver se queden quietos: tres lecturas seguidas de `streaming control queries` (cada 15 s) con el mismo último
-   lote (una query que no ha hecho ningún lote desde que volvió el driver también cuenta como quieta). Luego lanza `streaming control backfill --hours 1` y una reconciliación estricta, sin margen de tardíos:
+   lote (una query que no ha hecho ningún lote desde que volvió el driver también cuenta como quieta). Luego lanza
+   `streaming control backfill --hours 1` y una reconciliación estricta, sin margen de tardíos:
    `lakehouse reconcile` sin `--late-cutoff`, así que todo evento esperado que no está en Silver cuenta como perdido.
    El `silver_watermark_ms` del backfill solo queda en el informe como dato: con él, en una ejecución de minutos,
    un evento perdido saldría como `pending_late` (un aviso), porque la marca de Silver va una hora por detrás. El
@@ -142,3 +265,43 @@ Sale con 0 si cada servicio volvió, el productor lo entregó todo y la reconcil
 Si la reconciliación falla, el informe lista los `event_id` perdidos o duplicados y, por tipo de
 evento, cuántos esperaba y cuántos encontró en Silver. Ese es el
 dato que hay que investigar: no lo arregles relanzando el guion hasta que salga verde.
+
+## Rendimiento
+
+`make perf` mide el pipeline, también en un proyecto de compose aislado (`streamhouse-perf`, uno nuevo por tasa, sin
+puertos en el host). Las cifras y su lectura están en [performance.md](performance.md).
+
+```bash
+make perf                         # 500, 1 000 y 2 000 ev/s, 6 minutos cada una (unos 12 minutos por tasa)
+make perf PERF_RATES=2450         # otra tasa (o varias, separadas por comas)
+make perf PERF_RATES= SOAK=45     # solo la prueba de resistencia: 45 minutos a 500 ev/s
+make perf ENV_FILE=../../.env     # desde un worktree: el .env del clon principal
+make bench                        # micro-benchmarks de Silver en Spark local (unos 2 minutos)
+```
+
+Cada tasa escribe `perf/perf-<tasa>.json` (fuera de git) e imprime una fila Markdown. El guion sale con 1 si el
+productor no lo entregó todo o el pipeline no se vació. Una ejecución es **sostenida** si la latencia p95 por minuto no
+crece ([Cómo se mide](performance.md#cómo-se-mide)); una que deja de serlo es la primera señal de que Silver no da
+abasto. Para comparar un antes y un después, mide los dos en la misma máquina y con la misma semilla.
+
+## Método de las pruebas
+
+Por qué el caos y el rendimiento se miden así (no hay un ADR para esto; las decisiones viven aquí):
+
+- **Un proyecto de compose aislado.** `streamhouse-chaos` y `streamhouse-perf` usan volúmenes nuevos, solo
+  `compose.yaml` y ningún puerto en el host: no tocan el stack local, y cada ejecución empieza vacía. Los secretos
+  llegan solo a través de compose (`--env-file`); los guiones nunca abren `.env`.
+- **Carga sostenida.** El productor usa `config/faults-steady.yaml`: los defectos de `config/faults.yaml` sin la
+  ráfaga, que va alineada con el reloj y deja 270 s sin emitir. Una caída o una medida en ese hueco encuentra Kafka
+  quieto y no dice nada.
+- **Reconciliación estricta.** «Cero pérdidas» quiere decir que, después del backfill, cada `event_id` entregado y
+  válido del manifiesto está exactamente una vez en su tabla de Silver y cada malformado, en la cuarentena. El caos
+  reconcilia sin `--late-cutoff`: lo que falta cuenta como perdido, nunca como `pending_late`. Un fallo se investiga;
+  no se relanza el guion hasta que salga verde.
+- **Semilla fija.** Con la misma semilla salen los mismos instantes de caída y los mismos eventos (42 en las
+  ejecuciones publicadas).
+- **Latencia en tiempo real.** `processed_at − kafka_timestamp` en Silver, descartando los 2 primeros minutos; en un
+  backfill la marca de Kafka es la de la reproducción y no sirve.
+- **La referencia de los micro-benchmarks nace en el runner.** El CI compara runner con runner y falla solo por encima
+  de 3 veces la media, por la variabilidad del runner compartido; sin referencia, o con una de otra CPU, solo avisa
+  ([CONTRIBUTING](../CONTRIBUTING.md#micro-benchmarks-y-su-referencia)).

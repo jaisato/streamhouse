@@ -1,7 +1,10 @@
 # Rendimiento
 
 Cuánto aguanta el pipeline de streaming en la máquina de desarrollo, medido con `make perf` (`scripts/perf.py`), y
-qué cambiaría con diez veces más carga. Los micro-benchmarks (`make bench`) y su umbral en el CI están al final.
+qué cambiaría con diez veces más carga. Los micro-benchmarks (`make bench`) y su umbral en el CI están al final. Cómo
+lanzarlo y por qué las pruebas de caos y de rendimiento se hacen así, en el
+[runbook](runbook.md#método-de-las-pruebas); qué garantiza el pipeline, en
+[Garantías y límites](streaming.md#garantías-y-límites).
 
 ## Cómo se mide
 
@@ -81,9 +84,9 @@ El lote de Silver baja a la sexta parte y la latencia de extremo a extremo, a me
 sesiones también van más rápido: `snapshotPartitions` abarata cada commit Delta, no solo los de Silver, y el worker
 trabaja menos (de 193 % a 154 % de CPU media; 200 % son sus dos ranuras de tarea, `SPARK_WORKER_CORES: 2`, y el
 contenedor no tiene límite de CPU). "Antes" tampoco era sostenido: su p95 por minuto subía 2,8 s cada minuto (78 →
-86 s en la ventana), por encima del criterio; "después", +0,06 s por minuto. El driver gasta más CPU (de 44 % a 109 %): cuatro
-commits a la vez y más lotes. Con 5 lotes en la ventana, las cifras de "antes" se apoyan en pocos lotes, pero la
-diferencia es de un orden de magnitud. Las tres optimizaciones se quedan.
+86 s en la ventana), por encima del criterio; "después", +0,06 s por minuto. El driver gasta más CPU (de 44 % a
+109 %): cuatro commits a la vez y más lotes. Con 5 lotes en la ventana, las cifras de "antes" se apoyan en pocos
+lotes, pero la diferencia es de un orden de magnitud. Las tres optimizaciones se quedan.
 
 ## La matriz: 500, 1 000 y 2 000 ev/s (y 2 450, el techo del simulador)
 
@@ -131,18 +134,19 @@ Lo que dicen:
 - **El worker está cerca de saturar sus dos ranuras de tarea a 2 450 ev/s.** El contenedor no tiene límite de CPU
   (solo de memoria); `SPARK_WORKER_CORES: 2` le da dos ranuras, que es lo que mide el 200 %. La CPU media fue de
   149 % entre 500 y 2 000 ev/s (el tiempo de un lote es sobre todo espera de los commits Delta contra el almacén, no
-  cálculo) y de 189 % a 2 450; los picos, de 229 % a 332 % (los procesos de Python del decodificador y la JVM pasan
-  de las dos ranuras a ratos). Con las ranuras casi siempre ocupadas, el margen es poco aunque la latencia aún no
-  crezca.
+  cálculo) y de 189 % a 2 450; los picos de la matriz, de 229 % a 282 % (332 % en la prueba de resistencia), porque
+  los procesos de Python del decodificador y la JVM pasan de las dos ranuras a ratos. Con las ranuras casi siempre
+  ocupadas, el margen es poco aunque la latencia aún no crezca.
 - **La memoria del worker también va justa**: 3,38 GiB de pico a 2 000 ev/s con un límite de 3,5 GB en compose (el
   heap del ejecutor de 1 500 MB, el del demonio, los procesos de Python del decodificador y RocksDB fuera del heap); la
   prueba de resistencia (abajo) llega a 3,45 GiB.
 
 **Tasa máxima sostenible observada: unos 2 400 ev/s** (2 450 pedidos, 2 390 entregados): la latencia y el retraso de
 Kafka siguen planos, pero el worker está cerca de saturar sus dos ranuras de tarea (189 % de media), así que el
-techo de este stack está cerca. No se pudo pasar de ahí: con la configuración por defecto el simulador no genera más de unos 2 500 ev/s
-(4 000 ev/s piden 15 712 puntos de carga en una región y el máximo es 9 999; el productor sale con error y lo dice).
-Encontrar el punto en que Silver empieza a acumular necesitaría un simulador con más flota o un worker más pequeño.
+techo de este stack está cerca. No se pudo pasar de ahí: con la configuración por defecto el simulador no genera más
+de unos 2 500 ev/s (4 000 ev/s piden 15 712 puntos de carga en una región y el máximo es 9 999; el productor sale
+con error y lo dice). Encontrar el punto en que Silver empieza a acumular necesitaría un simulador con más flota o
+un worker más pequeño.
 
 ## Prueba de resistencia: 45 minutos a 500 ev/s
 
@@ -169,12 +173,13 @@ vacío en vez de tomar la del minuto 41. Dos lecturas en mano con `docker stats`
   el 86 % del límite de 3 GB. La duda que dejó la PR 8 ("el driver crece despacio") queda respondida para esta
   duración: crece al arrancar y luego se queda.
 - **El worker sigue subiendo, cada vez más despacio**: +1 372 MiB en el primer cuarto de hora (de 1 637 MiB al
-  arrancar el productor a 3 010; el ejecutor ya había arrancado con el driver, antes de la ejecución medida, y los
-  procesos de Python del decodificador crecen con la carga), +381 entre los minutos 15 y 30, y oscila entre 3,2 y 3,45 GiB después. Su
-  pico es el 96 % del límite. Lo esperable: el estado de deduplicación de Silver (RocksDB, fuera del heap) guarda cada
-  `event_id` durante la marca de agua de 1 hora, así que en una prueba de 45 minutos todavía está creciendo (a 500 ev/s
-  llegaría a 1,8 millones de claves a la hora y a partir de ahí se vaciaría por la cola). Es una inferencia: el
-  progreso no expone el uso de memoria de RocksDB por query y no se midió por separado.
+  arrancar el productor a 3 010; la resta es de las cifras sin redondear, 1 637,4 y 3 009,5 MiB; el ejecutor ya había
+  arrancado con el driver, antes de la ejecución medida, y los procesos de Python del decodificador crecen con la
+  carga), +381 entre los minutos 15 y 30, y oscila entre 3,2 y 3,45 GiB después. Su pico es el 96 % del límite. Lo
+  esperable: el estado de deduplicación de Silver (RocksDB, fuera del heap) guarda cada `event_id` durante la marca
+  de agua de 1 hora, así que en una prueba de 45 minutos todavía está creciendo (a 500 ev/s llegaría a 1,8 millones
+  de claves a la hora y a partir de ahí se vaciaría por la cola). Es una inferencia: el progreso no expone el uso de
+  memoria de RocksDB por query y no se midió por separado.
 
 No se tocan los límites ni la configuración de RocksDB: los datos no separan cuánto del worker es RocksDB. Queda como
 pregunta abierta para la PR 10, con lo que hace falta para responderla: una prueba de más de una hora (que pase la
@@ -229,4 +234,5 @@ Una estimación razonada desde lo medido, no una medición.
 Los tiempos son de la máquina de la tabla de condiciones (medidos mientras corría la prueba de resistencia, así que
 con algo de ruido); el módulo entero tarda unos 40 s. En el CI, el job Calidad los ejecuta después de los tests
 unitarios y `scripts/bench_compare.py` falla si una media pasa de 3 veces la de `tests/perf/baseline.json`, una
-referencia medida en el propio runner. Cómo regenerarla: [CONTRIBUTING](../CONTRIBUTING.md#micro-benchmarks-y-su-referencia).
+referencia medida en el propio runner. Cómo regenerarla:
+[CONTRIBUTING](../CONTRIBUTING.md#micro-benchmarks-y-su-referencia).

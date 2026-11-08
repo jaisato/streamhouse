@@ -57,6 +57,8 @@ OK     postgres       6 ms  postgres localhost:5432/streamhouse: PostgreSQL 17.1
 | `make streaming-health` | Salud de cada query del driver de streaming y el último mantenimiento (`GET /health` del plano de control); sale con 1 si alguna no está sana. Necesita el perfil `streaming`. |
 | `make optimize`, `make vacuum`, `make retention` | Mantenimiento de las tablas en el driver de streaming: compactación, borrado de ficheros de más de 7 días y retención de Bronze y de la cuarentena ([streaming.md](streaming.md#plano-de-control)). Una operación a la vez. |
 | `make backfill HOURS=2` | Inserta en Silver los eventos tardíos de las últimas `HOURS` (24 por defecto) de Bronze que Silver descartó, de forma idempotente. |
+| `make chaos` | Caos reproducible ([runbook](runbook.md#caos-reproducible)): en un proyecto de compose aislado (`streamhouse-chaos`, volúmenes nuevos y sin puertos en el host) produce 6 minutos a 200 eventos/s, tumba con `SIGKILL` el worker, el driver y el broker, espera a que vuelvan, rellena y reconcilia en modo estricto. Unos 12 minutos; reconstruye antes las dos imágenes. `SEED=` y `MINUTES=` lo cambian; informe en `chaos-report.json`. Usa `.env` (`ENV_FILE=` para otro). |
+| `make chaos-plan` | Imprime los instantes de cada caída y los comandos de `make chaos`, sin ejecutar nada. |
 | `make perf` | Rendimiento del pipeline ([performance.md](performance.md)): en un proyecto de compose aislado (`streamhouse-perf`, volúmenes nuevos por tasa y sin puertos en el host) produce `MINUTES` (6) minutos a cada tasa de `PERF_RATES` (`500,1000,2000`), descarta los 2 primeros y mide con DuckDB filas por minuto, latencias p50/p95/p99 y retraso de Kafka, más memoria y CPU con `docker stats`. Unos 11 minutos por tasa; reconstruye antes las dos imágenes. `SOAK=45` añade una prueba de resistencia de 45 minutos a 500 ev/s. Informes JSON en `perf/` (fuera de git) y una tabla Markdown en la salida. Usa `.env` (`ENV_FILE=` para otro). |
 | `make bench` | Micro-benchmarks con pytest-benchmark (`tests/perf`): el decodificador, `typed_payload` y `write_silver_batch` sobre 20 000 filas en Spark local (unos 2 minutos). El CI los ejecuta y compara con `tests/perf/baseline.json` (falla por encima de 3 veces la media). |
 | `make bench-save` | Lo mismo, guardando el resultado en `tests/perf/baseline.json`. La referencia que vale es la del runner del CI: ver [CONTRIBUTING](../CONTRIBUTING.md#micro-benchmarks-y-su-referencia). |
@@ -238,7 +240,8 @@ El driver sirve su plano de control en `127.0.0.1:8090` (`compose.override.yaml`
 `STREAMHOUSE_STREAMING_CONTROL_TOKEN` de `.env`. `make optimize`, `make vacuum`, `make retention` y
 `make backfill HOURS=2` lanzan el mantenimiento y el backfill dentro del driver, el único escritor Delta, y esperan su
 resultado en JSON; una segunda operación mientras corre otra responde 409. Nada los programa hasta Airflow (PR 10):
-qué hace cada uno y con qué frecuencia lanzarlo, en [streaming.md](streaming.md#plano-de-control).
+qué hace cada uno y con qué frecuencia lanzarlo, en [streaming.md](streaming.md#plano-de-control). Qué hacer cuando cae
+una pieza, los tardíos, los reinicios y la cadencia del mantenimiento, en el [runbook](runbook.md).
 
 Los defectos que el productor inyecta (`config/faults.yaml`) llegan a la cuarentena y a la DLQ. Para ver los primeros
 registros de `ev.dlq` con sus cabeceras (la última es `x-dlq-reason`):
@@ -265,7 +268,10 @@ vuelva a dar 200 y compara `count(*)` con el recuento distinto de la clave de ca
   usan los tests). Dentro de la imagen `STREAMHOUSE_STREAMING_JARS_BAKED=true` lo evita.
 - **Memoria.** Límites de 768 MB (master), 3,5 GB (worker) y 3 GB (driver); en marcha con las cinco queries, a 50
   eventos por segundo, unos 250–280 MiB, 1,5–2,6 GiB (2,9–3,0 GiB durante el `OPTIMIZE` y el `VACUUM`) y 1,3–2,4 GiB:
-  el driver llegó a 2,36 GiB a los 24 minutos, un 79 % de su límite ([streaming.md](streaming.md#memoria)).
+  el driver llegó a 2,36 GiB a los 24 minutos, un 79 % de su límite ([streaming.md](streaming.md#memoria)). En la
+  prueba de resistencia de `make perf` (45 minutos a 500 eventos por segundo) el driver se queda en 2,1–2,65 GiB y el
+  worker llega a 3,45 GiB, cerca de su límite
+  ([performance.md](performance.md#prueba-de-resistencia-45-minutos-a-500-evs)).
 - **Las UIs.** Master en `127.0.0.1:8080`, worker en `127.0.0.1:8081` y driver en `127.0.0.1:4040`. La del driver va
   apagada; `STREAMHOUSE_STREAMING_UI=true COMPOSE_PROFILES=core,streaming docker compose up -d streaming` la enciende.
 - **Variables.** `STREAMHOUSE_STREAMING_CONTROL_TOKEN` es obligatoria (compose no arranca sin ella; `make env` la genera
@@ -437,7 +443,7 @@ docker compose exec postgres psql -U streamhouse -d streamhouse
 - **`streaming` no llega a `healthy`.** `make streaming-logs` dice por qué: sin topics o sin buckets el driver reintenta
   y sale con 1 (compose lo reinicia); sin la referencia del productor, lo mismo con `service="Reference data"`
   ([streaming.md](streaming.md#las-tablas-de-referencia)); `heartbeat_withheld` repetido es una query que no progresa.
-  `make streaming-health` dice cuál. En la UI del master
+  `make streaming-health` dice cuál, y el [runbook](runbook.md#recuperación) qué hacer. En la UI del master
   (`127.0.0.1:8080`) la aplicación `streamhouse-streaming` tiene que figurar como `RUNNING` con 2 núcleos; si se queda
   en `WAITING`, el worker no tiene núcleos o memoria libres (otra aplicación los ocupa).
 - **Empezar de cero.** `make down-volumes && make up` borra Kafka, el almacén y Postgres (los volúmenes
