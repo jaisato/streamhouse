@@ -23,6 +23,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     anterior al disparo.
   - Los comandos de un solo uso sustituyen solo la disposición por defecto de SIGTERM y paran también durante la
     importación de Great Expectations. El informe del Art. 10 no falla antes de la primera construcción de Gold.
+  - El informe distingue «Gold no existe» (`no_marts`, aviso por stderr) de un día sin sesiones, deja fuera las
+    regiones nulas y muestra tasas en %, brechas en `pp` y la columna `n`.
 - Fase 3, Gold con dbt 1.12.6 y DuckDB ([ADR-0009](docs/adr/0009-dbt-duckdb-y-marts-parquet.md),
   [docs/data-model.md](docs/data-model.md)):
   - Proyecto `dbt/` (dbt-duckdb 1.11.1, sin el plugin `delta`): fuentes `delta_scan` sobre `charging_sessions` y

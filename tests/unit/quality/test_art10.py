@@ -707,6 +707,7 @@ SNAPSHOT_REPORT = Art10Report(
             {
                 "regions_without_connectors": [],
                 "gaps_pp": {"MAD": 12.3456789, "BCN": -12.3456789},
+                "sessions": 800,
             },
         ),
         Metric(
@@ -740,7 +741,8 @@ EXPECTED_JSON = """\
           "BCN": -12.345679,
           "MAD": 12.345679
         },
-        "regions_without_connectors": []
+        "regions_without_connectors": [],
+        "sessions": 800
       },
       "name": "region_share_max_gap_pp",
       "status": "breach",
@@ -773,11 +775,11 @@ EXPECTED_MARKDOWN = """\
 - **Generado:** 2026-11-04T04:30:00+00:00
 - **Estado:** incumple
 
-| Métrica | Valor | Umbral | Estado | Motivo |
-| --- | ---: | ---: | --- | --- |
-| PSI de energy_kwh | 0,1235 | 0,2000 | cumple | — |
-| Brecha máxima de cuota por región (pp) | 12,3457 | 10,0000 | incumple | — |
-| Tasa de malformados | — | > 1 % y > 2 × referencia (—) | datos insuficientes | pocas filas en el día |
+| Métrica | Valor | Umbral | n | Estado | Motivo |
+| --- | ---: | ---: | ---: | --- | --- |
+| PSI de energy_kwh | 0,1235 | 0,2000 | 100 | cumple | — |
+| Brecha máxima de cuota por región (pp) | 12,35 pp | 10,00 pp | 800 | incumple | — |
+| Tasa de malformados | — | > 1 % y > 2 × referencia (—) | 99 | datos insuficientes | pocas filas en el día |
 
 > Informe técnico generado automáticamente, sin valor de asesoramiento legal.
 """  # noqa: E501, RUF001
@@ -803,14 +805,14 @@ def _row(report: Art10Report, label: str) -> str:
 def test_the_malformed_row_states_the_compound_condition_and_the_reference_rate() -> None:
     report = _report(malformed_current=(15, 1000), malformed_reference=(10, 1000))
     assert _row(report, "Tasa de malformados") == (
-        f"| Tasa de malformados | 0,0150 | {MALFORMED_CONDITION} (0,0100) | cumple | — |"
+        f"| Tasa de malformados | 1,50 % | {MALFORMED_CONDITION} (1,00 %) | 1000 | cumple | — |"
     )
 
 
 def test_the_malformed_row_of_a_breach_shows_why_it_is_one() -> None:
     report = _report(malformed_current=(15, 1000), malformed_reference=(5, 1000))
     assert _row(report, "Tasa de malformados") == (
-        f"| Tasa de malformados | 0,0150 | {MALFORMED_CONDITION} (0,0050) | incumple | — |"
+        f"| Tasa de malformados | 1,50 % | {MALFORMED_CONDITION} (0,50 %) | 1000 | incumple | — |"
     )
 
 
@@ -823,19 +825,67 @@ def test_the_malformed_row_of_a_breach_shows_why_it_is_one() -> None:
         ("no_connectors_in_reference", "referencia sin conectores"),
         ("region_without_connectors", "región sin conectores"),
         ("rate_not_a_number", "tasa no numérica"),
+        ("no_marts", "Gold aún no existe"),
     ],
 )
 def test_the_markdown_gives_the_reason_of_insufficient_data(reason: str, label: str) -> None:
     metric = Metric("m", None, 1.0, "insufficient_data", {"reason": reason})
     report = dataclasses.replace(_report_of(), metrics=(metric,))
-    assert _row(report, "m") == f"| m | — | 1,0000 | datos insuficientes | {label} |"
+    assert _row(report, "m") == f"| m | — | 1,0000 | — | datos insuficientes | {label} |"
 
 
 def test_the_reason_of_a_real_insufficient_metric_is_in_its_row() -> None:
     report = _report(reference_days={**FULL_WINDOW, "sessions": 6})
     assert _row(report, "PSI de energy_kwh").endswith(
-        "| datos insuficientes | ventana de referencia incompleta |"
+        "| 100 | datos insuficientes | ventana de referencia incompleta |"
     )
+
+
+def test_the_rates_are_percentages_the_gap_has_pp_and_the_psi_is_a_plain_number() -> None:
+    report = _report(
+        null_rates={
+            "energy_kwh": (0.0263, 1000),
+            "price_total": (0.0, 100),
+            "site_key": (0.0, 100),
+        },
+        sessions_by_region={"MAD": 600, "BCN": 400},
+    )
+    assert _row(report, "Ausencias en energy_kwh") == (
+        "| Ausencias en energy_kwh | 2,63 % | 1,00 % | 1000 | incumple | — |"
+    )
+    assert _row(report, "Brecha máxima de cuota por región (pp)") == (
+        "| Brecha máxima de cuota por región (pp) | 10,00 pp | 10,00 pp | 1000 | cumple | — |"
+    )
+    assert _row(report, "PSI de energy_kwh") == (
+        "| PSI de energy_kwh | 0,0000 | 0,2000 | 100 | cumple | — |"
+    )
+
+
+def test_n_is_the_rows_the_metric_used_and_a_dash_when_there_is_none() -> None:
+    assert _row(_report(current={}, reference={}), "PSI de energy_kwh").split(" | ")[3] == "0"
+    assert _row(_report(marts_present=False), "PSI de energy_kwh").split(" | ")[3] == "—"
+    report = _report()
+    assert _row(report, "Tasa de malformados").split(" | ")[3] == "1000"
+
+
+def test_without_marts_every_gold_metric_says_so_and_malformed_reads_bronze() -> None:
+    report = _report(
+        current={}, reference={}, sessions_by_region={}, null_rates={}, marts_present=False
+    )
+    gold = [m for m in report.metrics if m.name != "malformed_rate"]
+    assert len(gold) == 8
+    assert {m.status for m in gold} == {"insufficient_data"}
+    assert {m.value for m in gold} == {None}
+    assert {m.detail["reason"] for m in gold} == {"no_marts"}
+    assert _metric(report, "malformed_rate").status == "pass"
+    assert _row(report, "Ausencias en price_total").endswith(
+        "| — | datos insuficientes | Gold aún no existe |"
+    )
+
+
+def test_a_null_region_count_goes_to_the_detail_of_the_region_metric() -> None:
+    assert _metric(_report(null_regions=3), "region_share_max_gap_pp").detail["null_regions"] == 3
+    assert _metric(_report(), "region_share_max_gap_pp").detail["null_regions"] == 0
 
 
 def test_a_reason_without_a_label_is_shown_as_it_is() -> None:

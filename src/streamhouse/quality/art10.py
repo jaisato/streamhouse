@@ -5,11 +5,16 @@ clock, so the same inputs and ``generated_at`` give the same report. The default
 Every metric is ``pass``, ``breach`` or, when the data cannot support a verdict,
 ``insufficient_data`` with ``value=None`` and the ``reason`` in its ``detail``:
 
+Without the marts (``Art10Inputs.marts_present`` false: Gold has not been built, or was moved) every
+Gold metric (all but ``malformed_rate``) is ``insufficient_data`` with the reason ``no_marts``,
+which a day with no sessions does not share.
+
 - ``psi_<variable>`` (:data:`PSI_VARIABLES`): population stability index of the day against the
   reference window, over the values that are present; a breach above :data:`PSI_THRESHOLD`.
   Insufficient below :data:`MIN_CURRENT_ROWS` values on the day or :data:`MIN_REFERENCE_ROWS` in the
   reference, or if the source the variable comes from (sessions or meter readings) has days of the
-  window without data.
+  window without data. The ``current_rows`` and ``reference_rows`` are the sampled counts, capped
+  at ``ROW_SAMPLE_SIZE`` values each.
 - ``region_share_max_gap_pp``: the largest difference, in percentage points, between a region's
   share of the day's sessions and its share of the network's connectors, rounded to six decimals
   so that float noise cannot make an exact tolerance a breach; a breach above
@@ -17,7 +22,8 @@ Every metric is ``pass``, ``breach`` or, when the data cannot support a verdict,
   connectors at all. The connectors are a census of the network, not a sample, so
   :data:`MIN_REFERENCE_ROWS` does not apply to them. A region with sessions and no connectors
   counts against 0 %: above the tolerance it is a breach, and under it the metric is insufficient,
-  because the reference does not describe that region.
+  because the reference does not describe that region. Sessions without a region are left out of
+  the shares and counted in the detail's ``null_regions``.
 - ``missing_energy_kwh``, ``missing_price_total``, ``unknown_site_key``: share of the day's sessions
   without the value, or on the unknown site; a breach above :data:`MISSINGNESS_THRESHOLD`.
   Insufficient below :data:`MIN_CURRENT_ROWS` sessions.
@@ -97,6 +103,15 @@ _REASON_LABELS: Final[Mapping[str, str]] = {
     "no_connectors_in_reference": "referencia sin conectores",
     "region_without_connectors": "región sin conectores",
     "rate_not_a_number": "tasa no numérica",
+    "no_marts": "Gold aún no existe",
+}
+#: Metrics whose value and threshold are rates, shown as percentages.
+_RATE_METRICS: Final = frozenset({*(name for name, _ in _NULL_METRICS), _MALFORMED_METRIC})
+#: The detail key that holds the rows each metric used, for the ``n`` column.
+_ROWS_KEYS: Final[Mapping[str, str]] = {
+    _REGION_METRIC: "sessions",
+    **dict.fromkeys((name for name, _ in _NULL_METRICS), "rows"),
+    _MALFORMED_METRIC: "current_rows",
 }
 
 
@@ -120,7 +135,9 @@ class Art10Inputs:
     ``_NULL_METRICS`` to ``(rate, sessions of the day)``; the ``malformed_*`` pairs are
     ``(quarantined records, Bronze records)``. ``reference_days`` maps each
     :data:`ReferenceSource` to the days of the window with data in it; a source that is absent is
-    unknown, and then only the row minimums apply to its metrics.
+    unknown, and then only the row minimums apply to its metrics. ``marts_present`` is false when
+    Gold does not exist, and then every Gold metric is ``no_marts``. ``null_regions`` counts the
+    day's sessions without a region, which ``sessions_by_region`` leaves out.
     """
 
     report_date: date
@@ -134,6 +151,8 @@ class Art10Inputs:
     malformed_current: tuple[int, int]
     malformed_reference: tuple[int, int]
     reference_days: Mapping[ReferenceSource, int] = field(default_factory=dict)
+    marts_present: bool = True
+    null_regions: int = 0
 
 
 @dataclass(frozen=True)
@@ -172,11 +191,13 @@ class Art10Report:
         """The report in Spanish: the verdict, the reference window and the table of metrics.
 
         The table gives each metric's threshold (for the malformed rate, its whole condition and
-        the reference's rate) and the reason of a ``datos insuficientes``.
+        the reference's rate), the rows ``n`` it used (sampled for the PSI) and the reason of a
+        ``datos insuficientes``. Rates are percentages and the region gap is in ``pp``.
         """
         rows = [
-            f"| {_LABELS.get(metric.name, metric.name)} | {_decimal(metric.value)} "
-            f"| {_threshold(metric)} | {_STATUS_LABELS[metric.status]} | {_reason(metric)} |"
+            f"| {_LABELS.get(metric.name, metric.name)} | {_value(metric, metric.value)} "
+            f"| {_threshold(metric)} | {_rows(metric)} | {_STATUS_LABELS[metric.status]} "
+            f"| {_reason(metric)} |"
             for metric in self.metrics
         ]
         lines = [
@@ -188,8 +209,8 @@ class Art10Report:
             f"- **Generado:** {self.generated_at.isoformat()}",
             f"- **Estado:** {_STATUS_LABELS[self.status]}",
             "",
-            "| Métrica | Valor | Umbral | Estado | Motivo |",
-            "| --- | ---: | ---: | --- | --- |",
+            "| Métrica | Valor | Umbral | n | Estado | Motivo |",
+            "| --- | ---: | ---: | ---: | --- | --- |",
             *rows,
             "",
             "> Informe técnico generado automáticamente, sin valor de asesoramiento legal.",
@@ -254,7 +275,7 @@ def build_report(inputs: Art10Inputs, *, generated_at: datetime) -> Art10Report:
     """Evaluate every metric of the module docstring over ``inputs``."""
     psi_metrics = [_psi_metric(inputs, variable) for variable in PSI_VARIABLES]
     null_metrics = [
-        _null_rate_metric(name, *inputs.null_rates.get(key, (0.0, 0)))
+        _null_rate_metric(name, *inputs.null_rates.get(key, (0.0, 0)), inputs.marts_present)
         for name, key in _NULL_METRICS
     ]
     return Art10Report(
@@ -264,7 +285,7 @@ def build_report(inputs: Art10Inputs, *, generated_at: datetime) -> Art10Report:
         generated_at=generated_at,
         metrics=(
             *psi_metrics,
-            _region_metric(inputs.sessions_by_region, inputs.connectors_by_region),
+            _region_metric(inputs),
             *null_metrics,
             _malformed_metric(inputs),
         ),
@@ -321,6 +342,8 @@ def _size_problem(
 
 def _psi_metric(inputs: Art10Inputs, variable: str) -> Metric:
     name = f"psi_{variable}"
+    if not inputs.marts_present:
+        return _insufficient(name, PSI_THRESHOLD, reason="no_marts")
     current = _present(inputs.current.get(variable, ()))
     reference = _present(inputs.reference.get(variable, ()))
     detail: dict[str, Any] = {"current_rows": len(current), "reference_rows": len(reference)}
@@ -332,13 +355,16 @@ def _psi_metric(inputs: Art10Inputs, variable: str) -> Metric:
     return Metric(name, value, PSI_THRESHOLD, "breach" if value > PSI_THRESHOLD else "pass", detail)
 
 
-def _region_metric(
-    sessions_by_region: Mapping[str, int], connectors_by_region: Mapping[str, int]
-) -> Metric:
+def _region_metric(inputs: Art10Inputs) -> Metric:
     tolerance = REGION_SHARE_TOLERANCE_PP
+    if not inputs.marts_present:
+        return _insufficient(_REGION_METRIC, tolerance, reason="no_marts")
+    sessions_by_region = inputs.sessions_by_region
+    connectors_by_region = inputs.connectors_by_region
     detail: dict[str, Any] = {
         "sessions": sum(sessions_by_region.values()),
         "connectors": sum(connectors_by_region.values()),
+        "null_regions": inputs.null_regions,
     }
     if detail["sessions"] < MIN_CURRENT_ROWS:
         return _insufficient(
@@ -369,7 +395,9 @@ def _region_metric(
     return Metric(_REGION_METRIC, value, tolerance, "pass", detail)
 
 
-def _null_rate_metric(name: str, rate: float, rows: int) -> Metric:
+def _null_rate_metric(name: str, rate: float, rows: int, marts_present: bool) -> Metric:
+    if not marts_present:
+        return _insufficient(name, MISSINGNESS_THRESHOLD, reason="no_marts")
     if rows < MIN_CURRENT_ROWS:
         return _insufficient(
             name,
@@ -418,10 +446,29 @@ def _stable(value: Any) -> Any:
 def _threshold(metric: Metric) -> str:
     """The Markdown cell of a metric's threshold: the malformed rate's has two conditions."""
     if metric.name != _MALFORMED_METRIC:
-        return _decimal(metric.threshold)
-    reference = _decimal(metric.detail.get("reference_rate"))
+        return _value(metric, metric.threshold)
+    reference = _percentage(metric.detail.get("reference_rate"))
     factor = f"{MALFORMED_DRIFT_FACTOR:g}"
     return f"> {metric.threshold * 100:g} % y > {factor} × referencia ({reference})"  # noqa: RUF001
+
+
+def _value(metric: Metric, value: float | None) -> str:
+    """A value or threshold as the metric reads: a percentage, points (``pp``) or a plain number."""
+    if value is None:
+        return "—"
+    if metric.name in _RATE_METRICS:
+        return _percentage(value)
+    if metric.name == _REGION_METRIC:
+        return f"{_comma(value, 2)} pp"
+    return _decimal(value)
+
+
+def _rows(metric: Metric) -> str:
+    """The rows the metric used, for the ``n`` column; a dash if it has no such count."""
+    rows = metric.detail.get(_ROWS_KEYS.get(metric.name, ""))
+    if rows is None and metric.name.startswith("psi_"):
+        rows = metric.detail.get("current_rows")
+    return "—" if rows is None else str(rows)
 
 
 def _reason(metric: Metric) -> str:
@@ -430,6 +477,15 @@ def _reason(metric: Metric) -> str:
     return "—" if reason is None else _REASON_LABELS.get(reason, reason)
 
 
+def _comma(value: float, decimals: int) -> str:
+    return f"{value:.{decimals}f}".replace(".", ",")
+
+
+def _percentage(value: float | None) -> str:
+    """A rate as a Spanish percentage (``2,63 %``); a dash for ``None``."""
+    return "—" if value is None else f"{_comma(value * 100, 2)} %"
+
+
 def _decimal(value: float | None) -> str:
     """The value with four decimals and a decimal comma; a dash for ``None``."""
-    return "—" if value is None else f"{value:.4f}".replace(".", ",")
+    return "—" if value is None else _comma(value, 4)

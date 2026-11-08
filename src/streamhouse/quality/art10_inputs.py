@@ -13,8 +13,10 @@ reservoir as the row-by-row expectations.
 The days of the window with data are counted per source, and each metric looks at its own:
 sessions by ``start_date_key``, meter readings by ``date_key`` and Bronze by ``ingest_date``.
 
-Before the first Gold build there are no marts: the sessions and meter readings count as empty, so
-every metric that needs them is ``insufficient_data`` instead of an error.
+Before the first Gold build there are no marts: the sessions and meter readings count as empty and
+``marts_present`` is false, so every Gold metric is ``insufficient_data`` with the reason
+``no_marts`` instead of an error. Sessions without a region are left out of the region shares and
+counted apart.
 """
 
 # Every SQL below interpolates only this module's table and column names, an int() sample size and
@@ -82,6 +84,7 @@ def load_inputs(
             malformed_current=malformed_current,
             malformed_reference=malformed_reference,
             reference_days={"sessions": 0, "readings": 0, "bronze": bronze_days},
+            marts_present=False,
         )
 
     def series(start: date, end: date) -> dict[str, list[float]]:
@@ -103,6 +106,7 @@ def load_inputs(
         current=series(report_date, report_date),
         reference=series(reference_start, reference_end),
         sessions_by_region=_sessions_by_region(con, sessions, report_date),
+        null_regions=_null_regions(con, sessions, report_date),
         connectors_by_region=_connectors_by_region(con, reference_root),
         null_rates=_null_rates(con, sessions, report_date),
         malformed_current=malformed_current,
@@ -156,8 +160,19 @@ def _series(
 
 def _sessions_by_region(con: duckdb.DuckDBPyConnection, uri: str, day: date) -> dict[str, int]:
     condition, parameters = _sessions_between(day, day)
-    query = f"SELECT region, count(*) FROM read_parquet(?) WHERE {condition} GROUP BY region"
+    query = (
+        f"SELECT region, count(*) FROM read_parquet(?) WHERE {condition} "
+        "AND region IS NOT NULL GROUP BY region"
+    )
     return dict(con.execute(query, [uri, *parameters]).fetchall())
+
+
+def _null_regions(con: duckdb.DuckDBPyConnection, uri: str, day: date) -> int:
+    """The day's sessions without a region, which ``_sessions_by_region`` leaves out."""
+    condition, parameters = _sessions_between(day, day)
+    query = f"SELECT count(*) FROM read_parquet(?) WHERE {condition} AND region IS NULL"
+    row = con.execute(query, [uri, *parameters]).fetchone()
+    return int(row[0]) if row else 0
 
 
 def _connectors_by_region(con: duckdb.DuckDBPyConnection, reference_root: str) -> dict[str, int]:

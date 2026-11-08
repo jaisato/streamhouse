@@ -88,7 +88,14 @@ de ese día se mide con el día en el que se ingirió). Las demás métricas no 
 **Muestras pequeñas.** Con menos de 100 filas en D o de 500 en la referencia, una métrica es `insufficient_data` (nunca
 `pass`, nunca un PSI infinito o NaN). Motivos en `detail.reason` y en el `Motivo` del Markdown: `too_few_current_rows`,
 `too_few_reference_rows`, `incomplete_reference_window`, `no_connectors_in_reference`, `region_without_connectors`,
-`rate_not_a_number`.
+`rate_not_a_number` y `no_marts`. Este último distingue «Gold no existe» (se borró o se movió tras la primera
+construcción) de «un día con cero sesiones»: todas las métricas de Gold (todas menos la tasa de malformados) quedan en
+`insufficient_data` con `value=None` y el comando avisa por stderr de que no encontró Gold. Las filas de `detail`
+(`current_rows`, `reference_rows`) del PSI son **conteos de la muestra**, con tope de 200 000 valores por serie, no de la
+partición entera. Una sesión sin región se deja fuera de las cuotas por región y se cuenta en `detail.null_regions`.
+
+El Markdown da las tasas como porcentajes (`2,63 %`), la brecha por región en `pp`, el PSI como número y una columna
+`n` con las filas que usó la métrica (la muestra, en el PSI; `—` si no aplica).
 
 | Métrica | Umbral | Severidad para la tarea |
 |---|---|---|
@@ -119,7 +126,7 @@ en verde.
 
 Medido el 08-11-2026 en un proyecto de compose aislado, con historia generada con `streamhouse produce --backfill-from
 … --backfill-to …` y el tiempo de retención subido solo en ese proyecto ([local-dev.md](local-dev.md#backfill)): ocho
-días a 5 ev/s (2026-10-31 a 2026-11-07, 3 494 940 eventos, una flota de 68 puntos de carga y 136 conectores en las seis
+días a 5 ev/s (2026-10-31 a 2026-11-07, 3 494 940 eventos, 136 conectores en las seis
 regiones) y, aparte, un día a 50 ev/s (2026-10-25, 4 379 576 eventos). Es una cantidad pequeña de días de un
 simulador; las cifras muestran el comportamiento del informe, no el de una red real.
 

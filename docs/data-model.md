@@ -172,7 +172,9 @@ llaman a las macros.
 - **Los minutos que perdió `cp_metrics_1m` no vuelven.** `fact_meter_reading_1min` lee el agregado en streaming, no
   Silver: una lectura que llega más tarde que la marca de agua de su ventana (10 minutos) no entra en el minuto, ni
   aunque el backfill la meta después en Silver ([streaming.md](streaming.md#garantías-y-límites)). Recalcular los
-  minutos desde `silver/meter_values` en cada reconstrucción es posible, pero no está hecho.
+  minutos desde `silver/meter_values` en cada reconstrucción es posible, pero no está hecho. Se midió y se descartó:
+  rehacer el hecho de minutos desde Silver con un mes (98 M de filas sintéticas, 56 M de grupos, el peor caso) agota la
+  memoria de DuckDB con 1 GB y con 1,2 GB; un solo día tarda 1,2 s con 1 GB.
 - **Lo que sí recoge** cada reconstrucción es lo que funde `charging_sessions`: finales, recibos y tardíos que trae el
   backfill. La energía de una sesión (`meter_energy_kwh`) sale de sus contadores de inicio y fin, no de los minutos.
 

@@ -138,15 +138,20 @@ def _lakehouse(
     sessions: Sequence[date] = WINDOW,
     meter: Sequence[date] = WINDOW,
     bronze: Sequence[date] = WINDOW,
+    null_regions: int = 0,
 ) -> Art10Inputs:
-    """The inputs of a lakehouse with data on the given window days, and always on ``DAY``."""
+    """The inputs of a lakehouse with data on the given window days, and always on ``DAY``.
+
+    The first ``null_regions`` sessions of every day have no region.
+    """
     marts = root / "gold"
     marts.mkdir()
     con.execute(
         f"COPY (SELECT {_key_sql('d')} AS start_date_key, "
         "TIMESTAMPTZ '2026-11-03 23:00:00+00' AS updated_at, "
         "CAST(i % 50 AS DOUBLE) AS energy_kwh, CAST(i % 50 AS DOUBLE) AS duration_min, "
-        "CAST(i % 50 AS DOUBLE) AS price_total, 'MAD' AS region, 'site' AS site_key "
+        "CAST(i % 50 AS DOUBLE) AS price_total, "
+        f"CASE WHEN i < {null_regions} THEN NULL ELSE 'MAD' END AS region, 'site' AS site_key "
         f"FROM (SELECT unnest([{_dates_sql([*sessions, DAY])}]) AS d), "
         f"range({ROWS_PER_DAY}) AS t(i)) TO '{marts / 'fact_charging_session.parquet'}' "
         "(FORMAT parquet)"
@@ -383,6 +388,7 @@ def test_a_lakehouse_without_marts_has_no_sessions_but_keeps_the_rest(
     assert inputs.reference == {}
     assert inputs.sessions_by_region == {}
     assert inputs.null_rates == {}
+    assert inputs.marts_present is False
     assert inputs.reference_days == {"sessions": 0, "readings": 0, "bronze": 2}
     assert inputs.malformed_current == (0, 90)
     assert sum(inputs.connectors_by_region.values()) == 96
@@ -395,7 +401,28 @@ def test_a_lakehouse_without_marts_reports_insufficient_data(
     report = build_report(inputs, generated_at=datetime(2026, 11, 4, tzinfo=UTC))
     assert report.status == "insufficient_data"
     assert {metric.status for metric in report.metrics} == {"insufficient_data"}
-    assert {metric.detail["reason"] for metric in report.metrics} == {"too_few_current_rows"}
+    reasons = {metric.name: metric.detail["reason"] for metric in report.metrics}
+    # Every Gold metric says the marts are absent; the Bronze one reads its own source.
+    assert reasons.pop("malformed_rate") == "too_few_current_rows"
+    assert set(reasons.values()) == {"no_marts"}
+    assert len(reasons) == 8
+
+
+def test_a_lakehouse_with_marts_says_so(con: duckdb.DuckDBPyConnection, gold: Gold) -> None:
+    assert _load(con, gold).marts_present is True
+
+
+def test_a_null_region_is_left_out_of_the_shares_and_counted(
+    con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    inputs = _lakehouse(con, tmp_path, null_regions=7)
+    assert inputs.sessions_by_region == {"MAD": ROWS_PER_DAY - 7}
+    assert inputs.null_regions == 7
+    report = build_report(inputs, generated_at=datetime(2026, 11, 4, tzinfo=UTC))
+    region = next(m for m in report.metrics if m.name == "region_share_max_gap_pp")
+    assert region.detail["null_regions"] == 7
+    assert region.detail["sessions"] == ROWS_PER_DAY - 7
+    assert "null_regions" in report.to_json()
 
 
 def test_the_marts_are_listed_with_a_wildcard_because_s3_globs_a_plain_path_blindly() -> None:

@@ -365,6 +365,12 @@ def art10_report(
             )
         finally:
             con.close()
+        if not inputs.marts_present:
+            typer.echo(
+                f"{command}: Gold was not found ({where.gold_root}); its metrics are "
+                "insufficient_data",
+                err=True,
+            )
         report = art10.build_report(inputs, generated_at=datetime.now(UTC))
         prefix = f"art10/date={day_utc.isoformat()}"
         _write(output / prefix / "report.json", report.to_json() + "\n")

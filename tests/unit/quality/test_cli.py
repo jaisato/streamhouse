@@ -7,6 +7,7 @@ directory (here, a copy of the session's one real ``gold build``) and writes ``t
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
@@ -591,6 +592,53 @@ def test_the_report_needs_the_marts(workdir: Path) -> None:
 
     assert result.exit_code == 2
     assert "make dbt-test" in result.stderr
+
+
+def test_the_report_says_on_stderr_that_gold_was_not_found(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def load(_con: Any, **options: Any) -> Art10Inputs:
+        inputs = _breach_inputs(options["report_date"], options["reference_days"])
+        return dataclasses.replace(inputs, marts_present=False)
+
+    monkeypatch.setattr(art10_inputs, "load_inputs", load)
+
+    result = _quality(["art10-report", "--date", "2026-11-03", "--source", "ci"])
+
+    assert result.exit_code == 0, result.output
+    assert "art10-report: Gold was not found" in result.stderr
+    directory = workdir / "target" / "quality" / "art10" / "date=2026-11-03"
+    report = json.loads((directory / "report.json").read_text())
+    assert report["status"] == "insufficient_data"
+    assert "Gold aún no existe" in (directory / "report.md").read_text()
+
+
+def test_the_report_with_gold_does_not_complain_about_it(
+    workdir: Path, breach: list[dict[str, Any]]
+) -> None:
+    result = _quality(["art10-report", "--date", "2026-11-03", "--source", "ci"])
+
+    assert "Gold was not found" not in result.stderr
+
+
+def test_a_mart_with_a_null_region_still_writes_the_report(workdir: Path) -> None:
+    import duckdb
+
+    mart = workdir / "target" / "gold" / "fact_charging_session.parquet"
+    patched = mart.with_name("patched.parquet")
+    connection = duckdb.connect()
+    connection.execute(
+        "COPY (SELECT * REPLACE (CASE WHEN row_number() OVER () % 2 = 0 THEN NULL ELSE region END "  # noqa: S608
+        f"AS region) FROM read_parquet('{mart}')) TO '{patched}' (FORMAT parquet)"
+    )
+    connection.close()
+    patched.replace(mart)
+
+    result = _quality(["art10-report", "--date", "2026-11-03", "--source", "ci"])
+
+    assert result.exit_code == 0, result.output
+    directory = workdir / "target" / "quality" / "art10" / "date=2026-11-03"
+    assert sorted(path.name for path in directory.iterdir()) == ["report.json", "report.md"]
 
 
 def test_a_failure_to_set_up_duckdb_exits_2_for_the_report_too(

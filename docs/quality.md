@@ -150,6 +150,11 @@ inactiva que muestrea `docker stats` llegó a 1 273 MiB. DuckDB tiene `memory_li
 muestra acota las expectativas de fila, de modo que un día con más filas pesa sobre todo en el perfil. Si un día más
 grande acerca el límite, baja `ROW_SAMPLE_SIZE` o el `memory_limit` de `frames.py`.
 
+**Qué se rompe primero al crecer el volumen**: la lectura entera de Gold y que Great Expectations materialice las filas
+que no cumplen (`unexpected_rows`). El `memory_limit` de DuckDB no cubre el montón de Python, que es donde viven
+ambas cosas: el pico medido (1 461 de 1 536 MiB) lo muestra. Bajar el `memory_limit` no lo arregla; haría falta medir
+antes de acotar el tamaño de lo que se lee.
+
 ## Dónde quedan los resultados
 
 | Artefacto | Ruta en `s3://quality/` | Notas |
@@ -185,7 +190,8 @@ quality validate ok: 2026-11-08, layers bronze, silver, aggregates, gold, 8 suit
   invariantes de la partición entera (filas, duplicados, cuarentena); los demás, de la muestra.
 - El detalle está en `gx/results/date=<D>/<suite>.json` y, con los valores que no cumplen, en las Data Docs de la capa
   (`validations/…`).
-- **El primer día de un stack nuevo** la tarea queda en rojo: «ayer» no tiene Bronze ni Gold. Es esperado.
+- **El primer día de un stack nuevo** la tarea queda en rojo: «ayer» no tiene Bronze ni Gold. Es esperado, y cuesta
+  tres ejecuciones del contenedor y unos 20 minutos en `up_for_retry` (dos reintentos de diez minutos).
 - **Una partición vacía**: `rows ≥ 1` de Bronze y de Gold falla (una capa sin datos un día es un problema: lo normal es
   que falle también el Art. 10 y que el cuadro de mando no se actualice). **Las suites de Silver y de los agregados no
   fallan en un día vacío**: no tienen esa expectativa, porque un día sin datos en una tabla puede ser normal; como

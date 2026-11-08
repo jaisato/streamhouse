@@ -218,7 +218,10 @@ virtual; sube `retention.ms` del topic en ese proyecto antes de producir, con
 el driver debe consumir cada backfill hasta el final antes de que empiece el siguiente, porque las marcas de agua
 descartan como tardío lo que llegue con un tiempo de evento menor que el ya visto (produce primero la historia más
 antigua y comprueba con `make lakehouse-show` que Bronze y Silver dejaron de crecer). Si mezclas dos backfills en el
-topic, Spark los lee a la vez por particiones y la marca de agua tira gran parte del más antiguo.
+topic, Spark los lee a la vez por particiones y la marca de agua tira gran parte del más antiguo. Y el **tamaño de la
+ventana** del backfill horario: una ventana de 2 horas que contenga millones de registros (toda una historia ingerida de
+golpe, 7,87 M filas) mató al ejecutor de Spark por memoria (código de salida 52); a 50 ev/s una hora son unos 180 000
+registros y cabe sin problema.
 
 ### La imagen
 
