@@ -6,6 +6,11 @@ the specification verbatim and ``Enum(value)`` and ``Enum.<name>`` never disagre
 
 from enum import StrEnum
 
+#: The ``fault`` value the simulator writes in its manifest for a record it corrupted on purpose
+#: (``streamhouse.producer.faults.FaultKind.MALFORMED``). It lives here so that readers of the
+#: manifest, such as the reconciler, do not import the simulator and its ``producer`` extra.
+MALFORMED_FAULT = "MALFORMED"
+
 
 class EventType(StrEnum):
     """Kind of event: the ``event_type`` field, which selects the model that validates a message."""

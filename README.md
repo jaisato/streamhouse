@@ -40,6 +40,21 @@ make optimize                             # mantenimiento dentro del driver; tam
 ```
 
 Puertos, perfiles, credenciales y solución de problemas de la plataforma local: [docs/local-dev.md](docs/local-dev.md).
+Qué hacer cuando algo del streaming falla: [docs/runbook.md](docs/runbook.md).
+
+## 📏 Cifras medidas (provisionales, en local)
+
+En un portátil con WSL 2 (12 núcleos lógicos), un worker de Spark de 2 núcleos y SeaweedFS como almacén S3; la versión
+final de esta README las pondrá al día. Método y condiciones: [docs/performance.md](docs/performance.md).
+
+| Qué | Medido |
+|---|---|
+| Latencia de Kafka a Silver (`make perf`) | p50 ≈ 17 s y p95 ≈ 24 s, plana entre 500 y unos 2 400 ev/s (el techo del simulador) |
+| Lote de Silver a 1 000 ev/s | 7,2 s de mediana (42,7 s antes de las optimizaciones de la fase 2) |
+| Caos (`make chaos`, 200 ev/s) | Worker, driver y broker tumbados con `SIGKILL`: 68 220 eventos, 0 perdidos y 0 duplicados; de vuelta en 6,0, 41,9 y 24,0 s |
+| Resistencia (45 minutos a 500 ev/s) | Latencia plana; el driver se queda en 2,1–2,65 GiB y el worker llega a 3,45 de 3,5 GB (pendiente) |
+
+Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md#garantías-y-límites).
 
 ## 📚 Documentación
 
@@ -47,6 +62,9 @@ Puertos, perfiles, credenciales y solución de problemas de la plataforma local:
 - [Plataforma local](docs/local-dev.md): requisitos, comandos, puertos y solución de problemas.
 - [Contratos de eventos](docs/contracts.md): campos, versionado, topics, esquemas JSON y DDL de Spark.
 - [Streaming](docs/streaming.md): el driver de Spark, las tablas Bronze y Silver, la cuarentena y la DLQ, los agregados por conector, sitio y sesión, el plano de control (mantenimiento y backfill), el latido y cómo inspeccionar el lakehouse.
+- [Runbook](docs/runbook.md): arrancar y parar, salud, recuperación de cada pieza, backfill, reinicios, mantenimiento,
+  caos y rendimiento.
+- [Rendimiento](docs/performance.md): latencias, lotes, memoria y CPU medidos, y la proyección a ×10.
 - [Decisiones de arquitectura (ADR)](docs/adr/README.md).
 - [Cómo contribuir](CONTRIBUTING.md) y [política de seguridad](SECURITY.md).
 - [Changelog](CHANGELOG.md).
@@ -56,8 +74,8 @@ Puertos, perfiles, credenciales y solución de problemas de la plataforma local:
 | Fase | Estado |
 |---|---|
 | 0 Fundaciones: tooling y CI | hecha |
-| 1 Plataforma local, contratos de eventos y simulador | 🚧 en curso |
-| 2 Streaming: Bronze, Silver, agregaciones, resiliencia | pendiente |
+| 1 Plataforma local, contratos de eventos y simulador | hecha |
+| 2 Streaming: Bronze, Silver, agregaciones, resiliencia | hecha (abierto: memoria del worker en ejecuciones largas) |
 | 3 Orquestación, modelado y calidad | pendiente |
 | 4 API de portabilidad y cuadro de mando | pendiente |
 | 5 Producción: observabilidad, infraestructura, despliegue | pendiente |

@@ -26,6 +26,13 @@ def test_delta_uri_maps_s3a_to_s3_and_leaves_other_schemes() -> None:
     assert duck.delta_uri("/tmp/table") == "/tmp/table"  # noqa: S108
 
 
+def test_parquet_glob_matches_the_parquet_files_of_a_directory() -> None:
+    assert duck.parquet_glob("s3a://lakehouse/manifests/run-1/") == (
+        "s3://lakehouse/manifests/run-1/*.parquet"
+    )
+    assert duck.parquet_glob("/tmp/m/run") == "/tmp/m/run/*.parquet"  # noqa: S108
+
+
 def test_count_rows_follows_the_table_from_empty_to_three_rows(
     spark: SparkSession, tmp_path: Path
 ) -> None:

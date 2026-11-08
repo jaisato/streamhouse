@@ -36,8 +36,6 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-import yaml
-
 from streamhouse.contracts.events import Event, MeterValues, SessionEnded
 from streamhouse.contracts.headers import build_headers
 from streamhouse.contracts.serde import encode_event
@@ -189,8 +187,13 @@ class FaultConfig:
 
         Only the keys present change; an unknown key, here or in ``burst``, is a ``ValueError`` that
         names it. A ``burst`` section (``enabled``, ``every_s``, ``duration_s``, ``multiplier``)
-        overrides the default schedule, or removes it with ``enabled: false``.
+        overrides the default schedule, or removes it with ``enabled: false`` (or ``burst: null``).
         """
+        # Imported here, defensively: importing this module needs no PyYAML (the ``producer``
+        # extra), which the Spark image lacks. The reconciler no longer imports it (its fault
+        # name comes from ``contracts.enums``), but nothing else should break on that import.
+        import yaml
+
         with Path(path).open(encoding="utf-8") as handle:
             document = yaml.safe_load(handle)
         if document is None:
@@ -212,6 +215,8 @@ class FaultConfig:
 
 
 def _burst_from(section: object) -> BurstSchedule | None:
+    if section is None:  # ``burst: null``: no schedule, like ``enabled: false``
+        return None
     if not isinstance(section, Mapping):
         raise ValueError("burst must be a mapping of settings")
     unknown = sorted(str(key) for key in section if key not in _BURST_KEYS)

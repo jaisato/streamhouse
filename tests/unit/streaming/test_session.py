@@ -294,3 +294,15 @@ def test_idle_progress_events_keep_pace_with_the_trigger(
     conf = spark_conf(settings, s3_settings)
 
     assert conf["spark.sql.streaming.noDataProgressEventInterval"] == str(trigger_seconds * 1000)
+
+
+@pytest.mark.parametrize("partitions", [4, 8])
+def test_delta_rebuilds_its_snapshots_with_the_session_s_shuffle_size(
+    streaming_settings: StreamingSettings, s3_settings: S3Settings, partitions: int
+) -> None:
+    # Delta's default is 50 partitions per snapshot rebuild, on every commit and read.
+    settings = streaming_settings.model_copy(update={"shuffle_partitions": partitions})
+
+    conf = spark_conf(settings, s3_settings)
+
+    assert conf["spark.databricks.delta.snapshotPartitions"] == str(partitions)

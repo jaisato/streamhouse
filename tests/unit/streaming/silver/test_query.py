@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import inspect
 import json
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -31,13 +33,18 @@ from streamhouse.lakehouse.specs import (
 )
 from streamhouse.lakehouse.tables import ensure_table
 from streamhouse.streaming.context import StreamingContext, kafka_client_options
+from streamhouse.streaming.silver import query as silver_query
 from streamhouse.streaming.silver.decode import decode_arrow_batches, decoded_schema
 from streamhouse.streaming.silver.query import (
+    INHERITED_PROPERTIES,
+    MAX_PARALLEL_WRITES,
     QUERY_NAME,
+    SILVER_POOL,
     bronze_source,
     decoded_stream,
     dlq_rows,
     publish_dlq_kafka,
+    run_writes,
     start_silver,
     txn_app_id,
     write_silver_batch,
@@ -363,6 +370,259 @@ def test_the_batch_is_unpersisted_even_when_a_write_fails(
         write_silver_batch(batch, 0, as_context(ctx), publish_dlq=broken)
 
     assert not batch.is_cached
+
+
+# --- concurrent writes ----------------------------------------------------------------------
+
+
+def test_the_appends_of_a_batch_run_at_the_same_time(
+    spark: SparkSession, lake: FakeContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two tables: each append waits for the other at a barrier, so sequential writes would time out.
+    barrier = threading.Barrier(2, timeout=60)
+    seen: list[tuple[str, str]] = []
+    original = silver_query._append
+
+    def append(rows: DataFrame, ctx: StreamingContext, spec: TableSpec, batch_id: int) -> None:
+        barrier.wait()
+        seen.append((spec.name, threading.current_thread().name))
+        original(rows, ctx, spec, batch_id)
+
+    monkeypatch.setattr(silver_query, "_append", append)
+    records = [
+        Record(encode_event(event(EventType.Heartbeat)), "a", 0),
+        Record(REJECTED[ContractErrorReason.INVALID_JSON], "b", 1),
+    ]
+    dlq = CapturedDlq()
+
+    write_silver_batch(decode(spark, records), 0, as_context(lake), publish_dlq=dlq)
+
+    assert {name for name, _ in seen} == {
+        SILVER_BY_TYPE[EventType.Heartbeat].name,
+        SILVER_QUARANTINE.name,
+    }
+    assert len({thread for _, thread in seen}) == 2
+    assert threading.current_thread().name not in {thread for _, thread in seen}
+    assert counts(spark, lake)[SILVER_QUARANTINE.name] == 1
+    assert len(dlq.rows) == 1
+
+
+def test_a_failed_append_fails_the_batch_before_the_dlq(
+    spark: SparkSession, lake: FakeContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The replay of the batch is safe: the tables that committed skip it by txnVersion.
+    original = silver_query._append
+
+    def append(rows: DataFrame, ctx: StreamingContext, spec: TableSpec, batch_id: int) -> None:
+        if spec == SILVER_BY_TYPE[EventType.Heartbeat]:
+            raise RuntimeError("the store is down")
+        original(rows, ctx, spec, batch_id)
+
+    monkeypatch.setattr(silver_query, "_append", append)
+    records = [
+        Record(encode_event(event(EventType.Heartbeat)), "a", 0),
+        Record(REJECTED[ContractErrorReason.INVALID_JSON], "b", 1),
+    ]
+    batch = decode(spark, records)
+    dlq = CapturedDlq()
+
+    with pytest.raises(RuntimeError, match="the store is down"):
+        write_silver_batch(batch, 0, as_context(lake), publish_dlq=dlq)
+
+    assert dlq.calls == []
+    assert not batch.is_cached
+
+
+def test_a_replay_after_a_partial_failure_completes_the_batch_and_adds_nothing_twice(
+    spark: SparkSession, lake: FakeContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Batch 0 fails on Heartbeat after the quarantine may have committed; Structured Streaming
+    # replays batch 0: what committed is skipped by txnVersion, the rest is written once.
+    original = silver_query._append
+    failing = {SILVER_BY_TYPE[EventType.Heartbeat].name}
+    quarantine_committed = threading.Event()
+
+    def append(rows: DataFrame, ctx: StreamingContext, spec: TableSpec, batch_id: int) -> None:
+        if spec.name in failing:
+            assert quarantine_committed.wait(60)  # the quarantine commits first
+            raise RuntimeError("the store is down")
+        original(rows, ctx, spec, batch_id)
+        if spec == SILVER_QUARANTINE:
+            quarantine_committed.set()
+
+    monkeypatch.setattr(silver_query, "_append", append)
+    records = [
+        Record(encode_event(event(EventType.Heartbeat)), "a", 0),
+        Record(REJECTED[ContractErrorReason.INVALID_JSON], "b", 1),
+    ]
+    batch = decode(spark, records)
+    dlq = CapturedDlq()
+
+    with pytest.raises(RuntimeError, match="the store is down"):
+        write_silver_batch(batch, 0, as_context(lake), publish_dlq=dlq)
+    assert counts(spark, lake)[SILVER_QUARANTINE.name] == 1
+    assert counts(spark, lake)[SILVER_BY_TYPE[EventType.Heartbeat].name] == 0
+    assert dlq.calls == []
+
+    failing.clear()
+    write_silver_batch(batch, 0, as_context(lake), publish_dlq=dlq)  # the replay
+    after_replay = versions(spark, lake)
+    write_silver_batch(batch, 0, as_context(lake), publish_dlq=dlq)  # and once more
+
+    expected = {spec.name: 0 for spec in SILVER_SEVEN} | {
+        SILVER_QUARANTINE.name: 1,
+        SILVER_BY_TYPE[EventType.Heartbeat].name: 1,
+    }
+    assert counts(spark, lake) == expected
+    assert versions(spark, lake) == after_replay  # the second replay committed nothing
+    assert len(dlq.calls) == 2  # the DLQ is at least once: one per successful attempt
+
+
+def test_the_batch_is_counted_in_one_job_without_distinct_or_is_empty(
+    spark: SparkSession, lake: FakeContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def forbidden(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("the batch is counted with one groupBy")
+
+    monkeypatch.setattr(DataFrame, "distinct", forbidden)
+    monkeypatch.setattr(DataFrame, "isEmpty", forbidden)
+    records, expected = mixed_records()
+
+    write_silver_batch(decode(spark, records), 0, as_context(lake), publish_dlq=CapturedDlq())
+
+    assert counts(spark, lake)[SILVER_QUARANTINE.name] == len(REJECTED)
+    for event_type, n in expected.items():
+        assert counts(spark, lake)[SILVER_BY_TYPE[event_type].name] == n
+
+
+class FakeLocalProperties:
+    """Thread-local properties like a ``SparkContext``'s, recorded per thread."""
+
+    def __init__(self, caller: dict[str, str]) -> None:
+        self.caller = threading.current_thread().name
+        self.by_thread: dict[str, dict[str, str]] = {self.caller: dict(caller)}
+        self.lock = threading.Lock()
+
+    def getLocalProperty(self, key: str) -> str | None:
+        with self.lock:
+            return self.by_thread.get(threading.current_thread().name, {}).get(key)
+
+    def setLocalProperty(self, key: str, value: str) -> None:
+        with self.lock:
+            self.by_thread.setdefault(threading.current_thread().name, {})[key] = value
+
+
+def recording(seen: list[str], context: FakeLocalProperties, name: str) -> Callable[[], None]:
+    def write() -> None:
+        pool = context.getLocalProperty("spark.scheduler.pool")
+        seen.append(f"{name}@{pool}@{context.getLocalProperty('spark.jobGroup.id')}")
+
+    return write
+
+
+def test_each_writer_thread_runs_in_the_silver_pool_with_the_batch_s_job_group() -> None:
+    caller = {"spark.jobGroup.id": "run-7", "spark.job.description": "batch 3"}
+    context = FakeLocalProperties(caller)
+    seen: list[str] = []
+
+    run_writes(context, [recording(seen, context, n) for n in ("a", "b", "c")])
+
+    assert SILVER_POOL == QUERY_NAME == "silver"
+    assert sorted(seen) == ["a@silver@run-7", "b@silver@run-7", "c@silver@run-7"]
+    writers = {name: props for name, props in context.by_thread.items() if name != context.caller}
+    assert writers
+    for props in writers.values():
+        assert props == {**caller, "spark.scheduler.pool": "silver"}
+    assert context.by_thread[context.caller] == caller  # the caller's thread is left as it was
+
+
+def test_only_the_job_properties_the_caller_has_are_carried_over() -> None:
+    context = FakeLocalProperties({"spark.sql.execution.id": "12"})
+
+    run_writes(context, [lambda: None])
+
+    assert "spark.sql.execution.id" not in INHERITED_PROPERTIES
+    (writer,) = [props for name, props in context.by_thread.items() if name != context.caller]
+    assert writer == {"spark.scheduler.pool": "silver"}
+
+
+def test_the_writers_are_at_most_four_threads() -> None:
+    context = FakeLocalProperties({})
+    threads: set[str] = set()
+    lock = threading.Lock()
+
+    def write() -> None:
+        with lock:
+            threads.add(threading.current_thread().name)
+
+    run_writes(context, [write] * 7)
+
+    assert MAX_PARALLEL_WRITES == 4
+    assert 1 <= len(threads) <= 4
+
+
+def test_a_failed_write_raises_the_first_error_and_skips_the_writes_not_started() -> None:
+    context = FakeLocalProperties({})
+    ran: list[str] = []
+
+    def broken() -> None:
+        raise ValueError("first")
+
+    def later() -> None:
+        ran.append("later")
+
+    with pytest.raises(ValueError, match="first"):
+        run_writes(context, [broken, later, later], max_workers=1)
+
+    assert ran == []
+
+
+def test_no_writes_start_no_thread() -> None:
+    context = FakeLocalProperties({})
+
+    run_writes(context, [])
+
+    assert list(context.by_thread) == [context.caller]
+
+
+@pytest.mark.parametrize("value", ["false", "FALSE", "False"])
+def test_the_writes_refuse_to_run_without_pinned_threads(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    """Without PySpark's pinned-thread mode the writer threads would share JVM threads and the
+    pool and job group they set would leak between them."""
+    monkeypatch.setenv("PYSPARK_PIN_THREAD", value)
+    ran: list[str] = []
+
+    with pytest.raises(RuntimeError, match="PYSPARK_PIN_THREAD"):
+        run_writes(FakeLocalProperties({}), [lambda: ran.append("x")])
+
+    assert ran == []
+
+
+def test_the_writes_refuse_a_gateway_that_does_not_pin_threads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pyspark import SparkContext
+
+    monkeypatch.delenv("PYSPARK_PIN_THREAD", raising=False)
+    monkeypatch.setattr(SparkContext, "_gateway", object())
+
+    with pytest.raises(RuntimeError, match="pinned-thread"):
+        run_writes(FakeLocalProperties({}), [lambda: None])
+
+
+def test_the_writes_accept_pinned_threads_and_no_gateway_yet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from py4j.clientserver import ClientServer
+    from pyspark import SparkContext
+
+    monkeypatch.setenv("PYSPARK_PIN_THREAD", "true")
+    pinned = object.__new__(ClientServer)  # never started: only its type matters
+    for gateway in (None, pinned):
+        monkeypatch.setattr(SparkContext, "_gateway", gateway)
+        run_writes(FakeLocalProperties({}), [lambda: None])
 
 
 # --- dlq_rows and the Kafka publish ----------------------------------------------------------

@@ -5,7 +5,8 @@ se mantiene desde su plano de control, cómo se levanta en local y cómo se insp
 sus motivos están en el [ADR-0005](adr/0005-un-solo-escritor-delta-y-driver-unico.md) (un solo escritor y un driver
 único), el [ADR-0006](adr/0006-silver-valida-con-el-decodificador-del-contrato.md) (cómo valida Silver) y el
 [ADR-0007](adr/0007-ventanas-sesiones-y-backfill.md) (ventanas, sesiones, mantenimiento y backfill); la plataforma
-local, en [local-dev.md](local-dev.md).
+local, en [local-dev.md](local-dev.md). Qué garantiza y qué no, con las cifras medidas, en
+[Garantías y límites](#garantías-y-límites); qué hacer cuando algo falla, en el [runbook](runbook.md).
 
 ## Arquitectura
 
@@ -83,34 +84,181 @@ registra `stop_requested_during_startup` y sale con 0 sin hacer el intento sigui
 
 La fuente de Kafka usa `failOnDataLoss=true` (`STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS`): si la retención de Kafka
 borra offsets que la query aún no había leído, la query se para en vez de saltárselos. Kafka se lee una sola vez; las
-capas siguientes leen Bronze, que hace de búfer de reproceso.
+capas siguientes leen Bronze, que hace de búfer de reproceso. Qué hacer si el driver estuvo parado más tiempo que la
+retención del topic más corto (2 días el de latidos), en el
+[runbook](runbook.md#el-driver-estuvo-parado-más-que-la-retención-del-topic).
 
-### Runbook: el driver estuvo parado más que la retención del topic
+### Caos
 
-Síntoma: la query `bronze` termina nada más arrancar con un error de Kafka que habla de datos perdidos (offsets que ya
-no están disponibles), el driver sale con 1 y compose lo reinicia en bucle. Ocurre cuando el driver estuvo parado más
-tiempo que la retención del topic más corto (7 días los de telemetría): el checkpoint apunta a offsets que Kafka ya
-borró.
+`make chaos` ([Caos reproducible](runbook.md#caos-reproducible) en el runbook) lo comprueba con cifras. Levanta un
+proyecto de compose aislado, produce 6 minutos a 200 eventos/s con carga sostenida (`config/faults-steady.yaml`: los
+defectos de siempre, sin ráfagas) y mata con `SIGKILL` el worker, el driver y el broker en instantes fijados por la
+semilla. Después espera a que cada uno vuelva, drena, lanza el backfill y hace una reconciliación estricta, sin margen
+de tardíos: sin `--late-cutoff`, todo evento esperado que falte en Silver cuenta como perdido. Ejecución de referencia
+(semilla 42, 8 de noviembre de 2026, `chaos-20261108T030314Z`):
 
-1. Arranca **una vez** saltándote el hueco:
+| Servicio | Caída (s desde el inicio) | De `SIGKILL` a `healthy` | Entregados por el productor antes / después | Filas del último lote de Bronze / Silver antes de la caída |
+|---|---|---|---|---|
+| `spark-worker` | 96,0 | 6,0 s | 19 039 / 21 060 | 2 016 / 2 107 |
+| `streaming` | 163,9 | 41,9 s | 32 704 / 42 145 | 3 572 / 16 396 |
+| `kafka` | 265,3 | 24,0 s | 55 762 / 59 549 | 1 733 / 7 951 |
 
-   ```bash
-   STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS=false COMPOSE_PROFILES=core,streaming docker compose up -d streaming
-   ```
+El productor emitió unos 193 eventos/s sin pausa durante los 6 minutos y entregó los 69 232 registros (0 fallidos).
+Mientras Kafka estuvo caído, unos 1 300 registros se quedaron esperando confirmación y se entregaron al volver. El
+drenaje acabó 95 s después de que terminara el productor. El backfill leyó las 69 232 filas de Bronze en 5,6 s y no
+insertó ninguna. La reconciliación estricta salió `ok`: los 68 220 eventos esperados están en Silver exactamente una
+vez (0 perdidos, 0 duplicados, 0 `pending_late`) y los 311 malformados están en la cuarentena. Picos de memoria:
+worker 2,6 GiB, driver 1,9 GiB, Kafka 528 MiB, SeaweedFS 467 MiB y master 268 MiB.
 
-   La query sigue en el offset más antiguo que Kafka conserva. Espera a que el servicio esté `healthy` y a la primera
-   línea `query_progress` (`make streaming-logs`).
-2. Vuelve a dejarlo en `true` recreando el servicio sin la variable (y quítala de `.env` si la pusiste ahí):
+Por qué sin ráfagas: la de `config/faults.yaml` va alineada con el reloj y deja 270 s sin emitir antes de cada una.
+En una ejecución anterior con ese fichero, el productor entró en el hueco a los 113 s: el driver y el broker cayeron
+con Kafka quieto y solo salieron 21 379 registros. Qué hacer cuando cae cada pieza, y en el caso de la retención,
+está en el [runbook](runbook.md#recuperación).
 
-   ```bash
-   COMPOSE_PROFILES=core,streaming docker compose up -d streaming
-   ```
+## Garantías y límites
 
-   Con `false` permanente, una caída larga futura perdería datos sin que nadie se enterase.
-3. Anota la ventana (cuándo se paró y cuándo volvió). Los registros que la retención borró no están en Bronze ni se
-   pueden recuperar de Kafka: hay un hueco de offsets por `(topic, partition)`. El reconciliador (PR 9), que compara el
-   manifiesto del simulador con Silver y exige cero pérdidas, los contará como perdidos: es correcto, y la ventana
-   anotada es lo que explica ese fallo.
+Qué promete el pipeline, qué no promete y con qué se ha comprobado. Las cifras salen de [Caos](#caos), de
+[Rendimiento](#rendimiento) y de [performance.md](performance.md); qué hacer cuando algo falla, en el
+[runbook](runbook.md).
+
+### Exactamente una vez
+
+Aquí «exactamente una vez» quiere decir que cada registro de Kafka queda una sola vez en Bronze, cada evento válido una
+sola vez en su tabla de Silver y cada rechazado una sola vez en la cuarentena, aunque un micro-lote se repita tras una
+caída. Cada escritor lo consigue a su manera:
+
+| Escritor | Por qué un lote repetido no duplica |
+|---|---|
+| `bronze` | Sink nativo de Delta: el checkpoint guarda los offsets de Kafka de cada lote y el sink reconoce el número de lote que ya confirmó |
+| `silver` (seis tablas y cuarentena), `cp_metrics_1m` y `site_power_15m` | `append` dentro de `foreachBatch` con `txnAppId = <query>@<checkpoint>` y `txnVersion` = número de lote: Delta se salta el `append` que ya había confirmado ([Idempotencia](#idempotencia-y-reinicio-del-checkpoint)) |
+| `charging_sessions` | `MERGE` con las confs de sesión `spark.databricks.delta.write.txnAppId` y `...txnVersion` (las opciones del escritor no valen para un `MERGE`); además solo rellena, así que un evento repetido no cambia nada ([`charging_sessions`](#charging_sessions-una-fila-por-sesión-por-merge)) |
+| Backfill | Anti-join: inserta solo los `event_id` que la tabla no tiene (en la cuarentena, las coordenadas de Kafka que no tiene), con `txnAppId=backfill` y `txnVersion` en milisegundos; una segunda ejecución inserta 0 ([El backfill](#el-backfill)) |
+
+Con dos condiciones:
+
+- **Un solo driver.** Delta sobre SeaweedFS usa `S3SingleDriverLogStore`, que solo es seguro con un único escritor por
+  tabla ([Un único escritor por tabla](#un-único-escritor-por-tabla)). El `MERGE` de sesiones detecta a otro escritor
+  con su mismo `txnAppId` (`ConcurrentTransactionException`): lo registra como `merge_duplicate_writer` (error) y la
+  query falla sin reintentar, porque el reintento encontraría el lote ya confirmado, se lo saltaría en silencio y sus
+  filas se perderían. Los `append` no tienen una detección así: los protege que no haya réplicas del servicio
+  `streaming`.
+- **Nunca se borra un checkpoint en su sitio.** El `txnAppId` seguiría siendo el mismo, los lotes volverían a empezar
+  en 0 y Delta se saltaría en silencio cada escritura hasta superar el último lote confirmado. Un checkpoint se reinicia
+  con otra ubicación y con sus tablas vacías ([Reinicios](#reinicios)).
+
+### Al menos una vez
+
+**La DLQ.** `ev.dlq` se publica con una escritura por lotes de Kafka, que no tiene `txnAppId`: un lote repetido tras
+una caída vuelve a publicar sus rechazados, y reiniciar Silver vuelve a publicar todos los que Bronze conserva. Un
+consumidor que necesite exactamente una vez deduplica por `x-dlq-source` (`topic/partition/offset` del original) o lee
+`silver_quarantine`, que no se repite ([La DLQ](#la-dlq)).
+
+### Lo que se descarta y cómo se recupera
+
+- **Silver descarta lo que llega más tarde que su marca de agua.** Un evento cuyo `min(event_time, kafka_timestamp)` va
+  más de `STREAMHOUSE_STREAMING_WATERMARK` (1 hora) por detrás de la marca se descarta (Spark filtra con la marca del
+  micro-lote anterior). Sigue en Bronze, que guarda 30 días. El backfill (cada hora en la
+  [cadencia prevista](#cadencia-y-airflow), `POST /backfill?hours=2`) inserta los válidos con `event_time < W`, la
+  marca de agua del último lote confirmado de Silver, que la tabla aún no tiene, y los rechazados en la cuarentena,
+  pero no en `ev.dlq`. Lo que queda por encima de W espera a una ejecución posterior: una fila tardía tarda más o menos
+  una marca de agua (1 hora) en poder entrar.
+- **Los agregados en streaming no recalculan.** Lo que llega más tarde que la marca de agua de su ventana (10 minutos
+  en `cp_metrics_1m`, 1 minuto en `site_power_15m`) no entra, tampoco si el backfill lo mete después en Silver. Gold
+  (dbt, PR 10) recalcula desde Silver, que sí lo tiene. `charging_sessions` no tiene marca de agua y funde lo tardío,
+  también lo que trae el backfill (solo rellena).
+- **Lo que la retención de Kafka borra antes de leerlo** no llega a Bronze y no se recupera
+  ([`failOnDataLoss`](#failondataloss-y-una-parada-más-larga-que-la-retención)).
+
+### El hueco acotado de la energía de `cp_metrics_1m`
+
+La energía de los cubos de 1 minuto es exacta (doble asignación: cada lectura cuenta en su minuto y como lectura
+anterior del minuto siguiente) salvo en dos casos:
+
+- **Una lectura tardía en una banda concreta.** Con W = `STREAMHOUSE_STREAMING_WINDOW_WATERMARK` (10 minutos), pierde
+  energía la lectura que llega cuando la marca de agua está en [final de su minuto, final + 1 minuto) **y** es
+  posterior a todas las lecturas de su minuto que entraron en el cubo cerrado. Su copia propia ya no entra en su
+  minuto, que está escrito; la «anterior» sí entra en el minuto siguiente, que cuenta desde ella. Se pierde un
+  intervalo de muestreo: lo que subió el contador entre la última lectura del cubo escrito y la tardía, unos 10 s de
+  carga. Medido desde la propia lectura, ese retraso está en algún punto de [W, W + 2 minutos). Fuera de la banda, o si
+  una lectura posterior del mismo minuto entró en el cubo, no se pierde nada. Medido en compose: 6 de 489 series con
+  unos 50 Wh de menos, todas por este caso.
+- **Un minuto sin ninguna lectura dentro de una sesión** pierde el incremento a través de él.
+
+Silver tiene todas las lecturas, y Gold (PR 10) recalcula la energía exacta desde Silver
+([detalle](#una-lectura-tardía-y-la-energía-cuenta-el-final-de-su-minuto)).
+
+### `failOnDataLoss` y una parada más larga que la retención
+
+La fuente de Kafka de `bronze` usa `failOnDataLoss=true` (`STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS`). Si el driver pasa
+parado más tiempo que la retención del topic más corto (2 días `ev.telemetry.heartbeat`; 7 la telemetría y 30 las
+transacciones), su checkpoint apunta a offsets que Kafka ya borró: la query `bronze` se para al arrancar, el driver
+sale con 1 y compose lo reinicia en bucle, en vez de saltarse el hueco en silencio. La salida es arrancar una vez con
+`false`, volver a `true` y anotar la ventana: lo borrado no se recupera, y `lakehouse reconcile` sobre esa ventana lo
+contará como perdido ([procedimiento en el runbook](runbook.md#el-driver-estuvo-parado-más-que-la-retención-del-topic)).
+El caos no lo ensaya: hacen falta días de parada.
+
+### Reinicios
+
+Siempre con el driver parado (`docker compose stop streaming`) y vaciando a la vez lo que el checkpoint alimentaba:
+
+| Qué | Cómo | Detalle |
+|---|---|---|
+| Un agregado | Su checkpoint y su tabla, juntos; `cp_metrics_1m` arrastra a `site_power_15m` | [Reiniciar los agregados](#reiniciar-los-agregados) |
+| Solo Silver | Vaciar `silver/`, `aggregates/` y los checkpoints de los tres agregados, y otro `STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME`; Silver relee Bronze y la DLQ vuelve a publicar los rechazados | [Reiniciar solo Silver](#idempotencia-y-reinicio-del-checkpoint) |
+| Todo | Vaciar las once tablas y otro `STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX`; Bronze relee Kafka desde `earliest` y solo recupera lo que la retención de cada topic conserva | [Reiniciar todo](#idempotencia-y-reinicio-del-checkpoint) |
+
+### Lo medido
+
+En local: WSL 2 con 12 núcleos lógicos, un worker de Spark de 2 núcleos y SeaweedFS como almacén S3
+([condiciones](performance.md#condiciones)).
+
+- **Caos** (`make chaos`, semilla 42, 200 eventos/s durante 6 minutos con carga sostenida y `SIGKILL` de
+  `spark-worker`, `streaming` y `kafka`): el productor entregó los 69 232 registros, sin fallos. Tras el drenaje y el
+  backfill, la reconciliación estricta encontró los 68 220 eventos esperados exactamente una vez en Silver (0 perdidos,
+  0 duplicados, 0 `pending_late`) y los 311 malformados en la cuarentena (311 de 311); el resto de lo entregado son los
+  duplicados que inyecta el simulador. De `SIGKILL` a `healthy`: worker 6,0 s, driver 41,9 s y Kafka 24,0 s
+  ([Caos](#caos)).
+- **Rendimiento** (`make perf`, 6 minutos por tasa con la misma semilla y carga sostenida): latencia de Kafka a Silver
+  de 16,5 a 17,9 s de p50 y de 23,5 a 24,4 s de p95 entre 500 y 2 450 ev/s pedidos (2 390 entregados, el techo del
+  simulador), todas sostenidas. El lote de Silver, de 6,8 a 8,5 s de mediana (a 1 000 ev/s, 7,2 s frente a 42,7 s
+  antes de las optimizaciones de la PR 9). En la prueba de resistencia (45 minutos a 500 ev/s) la latencia se mantuvo
+  plana (p50 19,3 s, p95 25,8 s), sin reinicios ni OOM; el driver se quedó entre 2,1 y 2,65 GiB, y el worker llegó a
+  3,45 GiB de un límite de 3,5 GB, todavía subiendo ([performance.md](performance.md)).
+
+### Criterios de aceptación de la fase 2
+
+Los del diseño ([§14](design/2026-11-02-streamhouse-design.md#14-criterios-de-aceptación)) y los del plan de la fase
+que tocan al streaming, cada uno con su comando, su resultado medido y dónde está la evidencia:
+
+| Criterio | Comando | Resultado medido | Evidencia |
+|---|---|---|---|
+| `make chaos` termina con cero pérdidas y cero duplicados | `make chaos` | `ok`: 68 220 eventos esperados, 0 perdidos, 0 duplicados y 0 `pending_late`; 311 de 311 malformados en la cuarentena; worker, driver y Kafka de vuelta en 6,0, 41,9 y 24,0 s | [Caos](#caos), [runbook](runbook.md#caos-reproducible) |
+| `make perf` publica p50 y p95 a 500, 1 000 y 2 000 eventos/s | `make perf` | p50 16,5 / 16,8 / 17,9 s y p95 24,1 / 24,1 / 24,4 s, las tres sostenidas (y 17,2 / 23,5 s a 2 450 ev/s) | [performance.md](performance.md#la-matriz-500-1-000-y-2-000-evs-y-2-450-el-techo-del-simulador), [informes](perf/README.md) |
+| La memoria aguanta una ejecución larga | `make perf PERF_RATES= SOAK=45` | Driver estable (2,1–2,65 GiB en 45 minutos); worker a 3,45 de 3,5 GB y todavía subiendo: **abierto** | [performance.md](performance.md#prueba-de-resistencia-45-minutos-a-500-evs), [informe](perf/perf-soak.json) |
+| Silver cuadra con el manifiesto contra servicios reales | `make test-integration` | El test de Silver produce en Kafka, pasa por Bronze y Silver y exige a `reconcile` 0 perdidos, 0 duplicados y la cuarentena completa, y que `ev.dlq` tenga los mismos registros que la cuarentena; lo repite el workflow Integración | [`test_silver_stream.py`](../tests/integration/test_silver_stream.py) |
+| Las once tablas, con el protocolo (1, 2) y sin claves repetidas | `make lakehouse-show` y las consultas de recuento | 11 tablas en 1/2; tras reiniciar el driver con el productor en marcha, la clave de cada tabla seguía siendo única | [Inspeccionar el lakehouse](#inspeccionar-el-lakehouse) |
+| El CI en verde | `make ci` | Lint, tipos, tests con cobertura, auditoría y comprobaciones del repositorio; en el CI, además, los micro-benchmarks contra la referencia: falla si una media pasa de 3 veces la de la referencia medida en la misma arquitectura y el mismo sistema operativo (el modelo de CPU puede cambiar entre runners de GitHub y el umbral lo absorbe) | [CONTRIBUTING](../CONTRIBUTING.md#micro-benchmarks-y-su-referencia), [performance.md](performance.md#micro-benchmarks-make-bench) |
+
+Queda abierto:
+
+- **La memoria del worker en ejecuciones largas.** 3,45 GiB de pico de 3,5 GB en la prueba de 45 minutos, todavía
+  subiendo despacio, probablemente por el estado de deduplicación de RocksDB, que crece durante la primera hora. La
+  PR 10 lo mide con una prueba de más de una hora registrando `stateOperators[].memoryUsedBytes` y las métricas
+  `rocksdb*` del progreso de Silver ([Memoria](#memoria)).
+- **El retraso de Kafka en offsets.** `max_offsets_behind_latest` sale en `query_progress`, `/queries` y `/health`
+  solo en `bronze` y solo cuando Spark lo informa; si no, es `null`. Las cifras publicadas usan el retraso en tiempo
+  (`ingested_at − kafka_timestamp`), y en esos informes `kafka_lag_offsets` es `null`.
+- **Qué significa `pending_late` para un operador.** `lakehouse reconcile --late-cutoff <corte>` cuenta como
+  `pending_late` (aviso, no fallo) los eventos esperados que faltan con hora real (la del UUIDv7) igual o posterior al
+  corte; sin corte, cuentan como perdidos. El caos usa el modo estricto, sin corte. Falta fijar cómo lo usa un operador
+  contra el stack vivo, donde la marca de agua de Silver va una hora por detrás: qué corte darle y cuándo un
+  `pending_late` pasa a ser una pérdida.
+- **La cuarentena por ejecución.** Con `--producer-id`, `lakehouse reconcile` cuenta solo las filas de ese productor
+  cuyo `kafka_timestamp` (la hora de emisión que pone el productor, también en un backfill) cae entre la primera y la
+  última emisión del manifiesto, así que varias ejecuciones del simulador sobre el mismo stack se reconcilian cada una
+  con lo suyo. No separa dos ejecuciones del mismo productor cuyas emisiones se solapan en el tiempo: cada una cuenta
+  también los rechazos de la otra.
+- **La parada más larga que la retención** tiene procedimiento, pero no ensayo.
 
 ## La tabla Bronze
 
@@ -370,34 +518,31 @@ schema_version:9.0,event_type:MeterValues,content_type:application/json,producer
 
 ### Rendimiento
 
-Un lote de Silver hace hasta siete commits Delta seguidos (los tipos presentes y la cuarentena), además de la
-decodificación y de un par de acciones sobre el lote en caché, y cada commit contra SeaweedFS en local cuesta segundos.
-El tiempo del lote apenas depende de cuántas filas trae. Medido en local (compose, el productor a 50 eventos por
-segundo con sus ráfagas): el primer lote, que se llevó 115 021 filas atrasadas de Bronze, tardó 25 s; los 17 lotes
-con datos siguientes, de 11 a 42 s (mediana 29 s) con entre 65 y 17 547 filas, y uno de 13 347 filas tardó 31 s y uno
-de 1 273, 32 s. En una segunda medición, con los valores por defecto y la carga de entonces, los lotes de 1 071 a 1 866
-filas tardaron de 10 a 19 s: el rango depende de la carga del worker y del almacén, no es fijo.
-Silver sigue el ritmo porque cada lote recoge todo lo que Bronze escribió mientras tanto, a costa de una latencia de
-Bronze a Silver de medio minuto a un minuto, y le quita núcleos a Bronze: con las dos queries en los 2 núcleos del
-worker, los lotes de Bronze pasaron de unos 6 s a entre 8 y 16 s (de 3 a 22 s en los extremos). La decodificación no
-es el cuello de botella: unos 60 000 mensajes por segundo y núcleo (`make bench`). La PR 9 hace en paralelo los commits
-por tipo y mide la latencia de Kafka a Silver.
+Medido con `make perf` en local (compose, un worker de 2 núcleos; condiciones y método en
+[performance.md](performance.md)). Un lote de Silver cuenta el lote con un solo `groupBy` y hace los commits Delta de
+los tipos presentes y de la cuarentena a la vez (hasta 4 hilos, en el pool `silver` del planificador FAIR), y la sesión
+reconstruye los snapshots de Delta con `shuffle_partitions` particiones en vez de 50. Con eso, a 1 000 ev/s el lote de
+Silver pasó de 42,7 s de mediana a 7,2 s y la latencia de Kafka a Silver, de 59 a 17 s de mediana (de 86 a 24 s de
+p95).
 
-Con las cinco queries en los mismos 2 núcleos (verificación de la PR 8, 25 minutos desde un stack vacío, lotes con filas
-sin contar los dos primeros de cada query):
+| ev/s | Latencia Kafka → Silver p50 / p95 / p99 | Lote de Bronze (mediana) | Lote de Silver (mediana / p95) | Filas por lote de Silver |
+|---:|---:|---:|---:|---:|
+| 500 | 16,5 / 24,1 / 26,8 s | 7,0 s | 6,8 / 12,5 s | 3 609 |
+| 1 000 | 16,8 / 24,1 / 27,3 s | 6,8 s | 7,2 / 12,4 s | 7 055 |
+| 2 000 | 17,9 / 24,4 / 26,3 s | 5,5 s | 8,4 / 11,9 s | 16 448 |
+| 2 450 | 17,2 / 23,5 / 24,9 s | 5,5 s | 8,5 / 13,6 s | 23 796 |
 
-| Query | Lotes | Duración (mín. / mediana / p90 / máx.) | Filas por lote |
-|---|---|---|---|
-| `bronze` | 64 | 3,5 / 10,7 / 14,1 / 18,5 s | 19–13 637 |
-| `silver` | 19 | 22 / 40 / 65 / 100 s | 628–13 274 |
-| `cp_metrics_1m` | 19 | 0,5 / 0,7 / 0,8 / 7,4 s | 478–9 967 |
-| `site_power_15m` | 6 | 3,0 / 7,4 / 16,5 / 20,0 s | 400–1 621 |
-| `charging_sessions` | 56 | 3,9 / 5,0 / 9,5 / 23,9 s | 2–48 |
-
-Silver es la que más sufre: su mediana pasó de unos 29 s a 40 s, y los lotes más largos coincidieron con el `OPTIMIZE`
-y el `VACUUM`. Eso alarga el retraso de los cubos, que esperan a Silver. `cp_metrics_1m` es barata porque casi todos
-sus lotes no cierran ningún minuto y no escriben nada; `charging_sessions` hace un `MERGE` en casi cada lote (su tabla
-llevaba 63 versiones a los 27 minutos).
+La latencia la marca el ciclo de los lotes (Kafka → Bronze unos 8 s de p95; Bronze → Silver un lote de Silver más),
+no el volumen: duplicar la tasa apenas alarga los lotes. Todas son sostenidas (la latencia por minuto no crece).
+El contenedor del worker no tiene límite de CPU; sus dos ranuras de tarea (`SPARK_WORKER_CORES: 2`) son el 200 %.
+Hasta 2 000 ev/s usa 149 % de media y a 2 450 (unos 2 400 entregados, el máximo que genera el simulador por defecto)
+189 %: cerca de saturar sus dos ranuras. Su memoria llegó a 3,38 GiB de pico a 2 000 ev/s (3,11 a 2 450) y a 3,45 GiB
+en la prueba de resistencia, con un límite de 3,5 GB: el worker es lo primero que hay que ampliar con más carga.
+`spark.databricks.delta.snapshotPartitions` vale `shuffle_partitions` (4): basta para los logs de Delta de hoy (un
+checkpoint cada 10 commits, así que cada reconstrucción lee un checkpoint y pocos JSON); con mucha más carga, tablas
+mucho más grandes o más ejecutores, súbelo con `STREAMHOUSE_STREAMING_SHUFFLE_PARTITIONS` (16 a 32 para ×10).
+`cp_metrics_1m` sigue barata (0,8 a 1,4 s de mediana) y `charging_sessions` hace su `MERGE` en 2,4 a 2,7 s. La
+decodificación no es el cuello de botella: unos 50 000 mensajes por segundo y núcleo (`make bench`).
 
 ## Agregados y sesiones
 
@@ -654,7 +799,7 @@ una cabecera.
 | Petición | Qué hace | Respuestas |
 |---|---|---|
 | `GET /health` | Salud de cada query pedida en `--queries` y el mantenimiento en curso y el último | 200 si todas han arrancado y están sanas; 503 si no |
-| `GET /queries` | El último progreso de cada query arrancada | 200 |
+| `GET /queries` | El último progreso de cada query arrancada, con su `status` | 200 |
 | `POST /maintenance/optimize` | Compacta las once tablas (Z-order donde la tabla lo declara) | 200, 409, 500 |
 | `POST /maintenance/vacuum[?retain_hours=168]` | Borra los ficheros que ninguna versión de los últimos `retain_hours` necesita | 200, 400, 409, 500 |
 | `POST /maintenance/retention` | Borra las particiones caducadas de Bronze y de la cuarentena | 200, 409, 500 |
@@ -732,10 +877,26 @@ falla y lo que hace el mantenimiento:
 Cada query de `--queries` aparece desde el arranque. Una que aún no ha arrancado tiene `active: false` y
 `last_progress: null`, y la respuesta es 503 hasta que **todas** han arrancado y están sanas. También es 503 si una
 query arrancada se ha parado o lleva más que su ventana sin progresar. `batch_id`, `input_rows` y `batch_duration_ms`
-son `null` hasta el primer lote. `maintenance.last` guarda la última operación (`op`, `started_at`, `duration_ms` y
-`result` o `error`), y vuelve a `null` al reiniciar el driver, como en el ejemplo (tomado tras un reinicio y recortado a
-dos de las cinco queries). Durante una operación, `running` la nombra: en la verificación, `"vacuum"` mientras corría el
-`VACUUM`, y un `make optimize` lanzado entonces respondió `409 busy {"running": "vacuum"}`.
+son `null` hasta el primer lote. `last_progress` lleva también `max_offsets_behind_latest`: los offsets que la fuente de
+Kafka iba por detrás del final de los topics en ese lote (el máximo por partición, según Spark), solo en `bronze`; las
+queries que leen tablas Delta lo dejan en `null` (el ejemplo es anterior a ese campo). `maintenance.last` guarda la
+última operación (`op`, `started_at`, `duration_ms` y `result` o `error`), y vuelve a `null` al reiniciar el driver,
+como en el ejemplo (tomado tras un reinicio y recortado a dos de las cinco queries). Durante una operación, `running`
+la nombra: en la verificación, `"vacuum"` mientras corría el `VACUUM`, y un `make optimize` lanzado entonces respondió
+`409 busy {"running": "vacuum"}`.
+
+Cada query lleva también `status`, en `/health` junto a `active` y en `/queries` dentro de su progreso: el
+`StreamingQuery.status` de Spark leído en el momento de la petición (el ejemplo es anterior a este campo):
+
+```json
+"status": {"is_trigger_active": false, "is_data_available": false, "message": "Waiting for data to arrive"}
+```
+
+`last_progress` solo cambia cuando un lote termina, así que un `batch_id` quieto no distingue una query parada de una
+con un lote largo en curso; `status` sí: `is_trigger_active` es `true` mientras corre un disparador e
+`is_data_available`, mientras la fuente tiene datos sin procesar. Es `null` para una query que aún no ha arrancado o
+cuyo estado no se puede leer (el driver está parando). El drenaje de `make chaos` y `make perf` lo usa
+([Método de las pruebas](runbook.md#método-de-las-pruebas)).
 
 ### OPTIMIZE
 
@@ -832,6 +993,7 @@ conexión o un secreto de Airflow:
 
 Un 409 es «reintenta más tarde»; un 5xx o un 503, un fallo. Las operaciones son síncronas, así que la tarea necesita un
 plazo HTTP largo. `GET /health` (o `GET /queries`) sirve de sensor antes de lanzar nada.
+El operador lo tiene, con los objetivos de `make` de hoy, en el [runbook](runbook.md#mantenimiento).
 
 ## Levantarlo en local
 
@@ -862,7 +1024,7 @@ en el `ALTER TABLE` de [Ficheros pequeños y compactación](#ficheros-pequeños-
 El driver registra en JSON una línea `query_progress` por micro-lote con datos, sin contenidos de los mensajes:
 
 ```json
-{"query": "bronze", "batch_id": 2, "num_input_rows": 193, "input_rows_per_second": 16.813311264047393, "batch_duration_ms": 4782, "sink_rows": null, "event": "query_progress", "logger": "streamhouse.streaming.driver", "level": "info", "timestamp": "2026-11-06T11:15:42.365116Z"}
+{"query": "bronze", "batch_id": 2, "num_input_rows": 193, "input_rows_per_second": 16.813311264047393, "batch_duration_ms": 4782, "sink_rows": null, "max_offsets_behind_latest": null, "event": "query_progress", "logger": "streamhouse.streaming.driver", "level": "info", "timestamp": "2026-11-06T11:15:42.365116Z"}
 ```
 
 Variables del servicio `streaming` (compose las fija; las demás `STREAMHOUSE_STREAMING_*` de `.env.example` tienen
@@ -953,8 +1115,12 @@ cinco queries a 50 eventos por segundo (`docker stats --no-stream` cada 100 s du
 productor y las cuatro operaciones del plano de control). Con Bronze y Silver solas (PR 7) eran 270–380 MiB, 2,0–2,4 GiB
 y 1,5–1,6 GiB. **El driver crece despacio:** llegó a 2,36 GiB a los 24 minutos, casi todo memoria anónima y sin ningún
 OOM. Eso era el 94 % del límite de entonces, 2,5 GB, así que el límite pasó a 3 GB, donde es un 79 %. Tras el reinicio
-volvió a 1,6 GiB. Una ejecución de horas no se ha medido: vigílalo con `docker stats` hasta que la PR 9 dimensione la
-memoria con `make perf`.
+volvió a 1,6 GiB. La prueba de resistencia de la PR 9 (`make perf`, 45 minutos a 500 eventos por segundo;
+[performance.md](performance.md#prueba-de-resistencia-45-minutos-a-500-evs)) lo acota: el driver sube a unos 2,3 GiB
+en los primeros minutos y se queda entre 2,1 y 2,65 GiB sin tendencia (86 % del límite en el pico). El que se acerca a
+su límite es el worker: 3,45 GiB de pico de 3,5 GB, todavía subiendo despacio a los 40 minutos, probablemente por el
+estado de deduplicación de RocksDB, que crece durante la primera hora (la marca de agua). Una ejecución de más de
+una hora queda pendiente (PR 10); vigílalo con `docker stats`.
 
 El driver es de solo lectura salvo `/tmp`, que es un volumen con nombre (`streaming-tmp`) y no un `tmpfs`: ahí van el
 latido, los directorios locales del driver y, solo con un master `local[*]`, el estado de RocksDB, y un `tmpfs` contaría

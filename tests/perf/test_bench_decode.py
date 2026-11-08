@@ -18,7 +18,9 @@ from streamhouse.streaming.silver.decode import decode_arrow_batches
 pytestmark = pytest.mark.perf
 
 MESSAGES = 10_000
-TARGET_PER_SECOND = 10_000
+#: A floor that only catches a broken decoder: a GitHub runner is slower than a laptop (about
+#: 50 000 msg/s locally), and the CI's regression gate is the comparison with the reference.
+TARGET_PER_SECOND = 2_000
 START = datetime(2026, 11, 3, 8, 0, tzinfo=UTC)
 
 

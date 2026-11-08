@@ -103,12 +103,16 @@ OPTIMIZE_WHERE: Mapping[str, str] = MappingProxyType(
 _CONFLICT_WAIT_S = 1.0
 _POOL_PROPERTY = "spark.scheduler.pool"
 _COORDINATES = ["topic", "partition", "offset"]
+#: Commits of a table's history that ``_committed_since`` reads first.
+_HISTORY_WINDOW = 8
 #: The error conditions of a Bronze version the log no longer has.
-_VERSION_GONE_CONDITIONS = frozenset(
-    {"DELTA_VERSION_NOT_FOUND", "DELTA_NO_RECREATABLE_HISTORY_FOUND"}
-)
+_VERSION_GONE_CONDITIONS = {
+    "DELTA_VERSION_NOT_FOUND": "the version is outside Bronze's log",
+    "DELTA_NO_RECREATABLE_HISTORY_FOUND": "Bronze's log keeps no recreatable version",
+}
 #: The error condition of a scan whose files were deleted (VACUUM), inside a ``Py4JJavaError``.
 _FILE_GONE_CONDITION = "FAILED_READ_FILE.FILE_NOT_EXIST"
+_FILE_GONE_MESSAGE = "its data files were deleted (VACUUM)"
 #: Longest piece of an exception message that is recorded.
 _MAX_ERROR_CHARS = 500
 
@@ -136,7 +140,10 @@ class BackfillResult:
 
     ``skipped_by_txn`` counts, per event type (or ``quarantine``), rows Delta did not append
     because their ``txnVersion`` was not above the last one recorded; ``note`` says why nothing
-    was read, when that is the case.
+    was read, when that is the case. ``silver_watermark_ms`` is the watermark ``W`` (epoch
+    milliseconds, Silver's ``batchWatermarkMs``) the backfill used as its bound: only events with
+    ``event_time < W`` were re-inserted, so the reconciler takes it as ``--late-cutoff``; ``None``
+    when nothing was read.
     """
 
     scanned: int
@@ -145,6 +152,7 @@ class BackfillResult:
     duration_ms: int
     skipped_by_txn: dict[str, int] = field(default_factory=dict)
     note: str | None = None
+    silver_watermark_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -453,7 +461,14 @@ class MaintenanceOps:
             silver_batch=position.batch,
             watermark=position.watermark.isoformat(),
         )
-        return BackfillResult(scanned, inserted, quarantined, _ms_since(start), skipped)
+        return BackfillResult(
+            scanned,
+            inserted,
+            quarantined,
+            _ms_since(start),
+            skipped,
+            silver_watermark_ms=round(position.watermark.timestamp() * 1000),
+        )
 
     def _insert_valid(
         self, valid: DataFrame, version: int, skipped: dict[str, int]
@@ -542,13 +557,22 @@ class MaintenanceOps:
         return int(history["version"])  # type: ignore[index]
 
     def _committed_since(self, uri: str, before: int, tag: str) -> bool:
-        """Whether a commit after version ``before`` carries ``userMetadata`` ``tag``."""
+        """Whether a commit after version ``before`` carries ``userMetadata`` ``tag``.
+
+        One read of the history decides it, filtered by version: a commit landing meanwhile only
+        adds a newer row and cannot push the one looked for out of the window. A window full of
+        newer commits may not reach ``before``, so it doubles and reads again (still by version).
+        """
         table = DeltaTable.forPath(self.spark, uri)
-        latest = int(table.history(1).first()["version"])  # type: ignore[index]
-        if latest == before:
-            return False
-        commits = table.history(latest - before).select("userMetadata").collect()
-        return any(commit["userMetadata"] == tag for commit in commits)
+        window = _HISTORY_WINDOW
+        while True:
+            commits = table.history(window).select("version", "userMetadata").collect()
+            newer = [commit for commit in commits if commit["version"] > before]
+            if any(commit["userMetadata"] == tag for commit in newer):
+                return True
+            if len(newer) < window:  # the window reached ``before``: nothing newer is left
+                return False
+            window *= 2
 
 
 def _unreadable(error: Exception, position: SilverPosition) -> BackfillPositionError:
@@ -556,17 +580,18 @@ def _unreadable(error: Exception, position: SilverPosition) -> BackfillPositionE
 
     Any other error is raised as it is (from the ``except`` that calls this).
     """
-    if not _version_gone(error):
+    condition = _gone_condition(error)
+    if condition is None:
         raise error
     return BackfillPositionError(
         f"Bronze version {position.consumed}, the last one Silver consumed (batch "
-        f"{position.batch}), cannot be read: {short_error(error)}. Silver lags beyond "
+        f"{position.batch}), is no longer readable: {condition}. Silver lags beyond "
         "Bronze's log or VACUUM retention; there is nothing safe to backfill from"
     )
 
 
-def _version_gone(error: Exception) -> bool:
-    """Whether ``error`` says a Bronze version is no longer kept (its log entry or its files).
+def _gone_condition(error: Exception) -> str | None:
+    """What says a Bronze version is no longer kept (its log entry or its files), if anything.
 
     Delta raises ``DELTA_VERSION_NOT_FOUND`` for a version outside the log (or
     ``DELTA_NO_RECREATABLE_HISTORY_FOUND`` when none is left) as an ``AnalysisException``; a
@@ -574,8 +599,8 @@ def _version_gone(error: Exception) -> bool:
     which reaches Python as a ``Py4JJavaError`` (probed on Spark 4.1.4 and Delta 4.4.1).
     """
     if isinstance(error, AnalysisException):
-        return error.getCondition() in _VERSION_GONE_CONDITIONS
-    return _FILE_GONE_CONDITION in str(error)
+        return _VERSION_GONE_CONDITIONS.get(error.getCondition() or "")
+    return _FILE_GONE_MESSAGE if _FILE_GONE_CONDITION in str(error) else None
 
 
 def _ms_since(start: float) -> int:

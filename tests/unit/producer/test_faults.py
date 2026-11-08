@@ -137,6 +137,14 @@ def test_the_shipped_faults_yaml_is_the_default_configuration() -> None:
     assert FaultConfig.from_yaml(REPO_ROOT / "config" / "faults.yaml") == FaultConfig()
 
 
+def test_the_steady_faults_yaml_is_the_default_without_bursts() -> None:
+    """``config/faults-steady.yaml`` (``make chaos``): the same defects, under sustained load."""
+    steady = FaultConfig.from_yaml(REPO_ROOT / "config" / "faults-steady.yaml")
+
+    assert steady == replace(FaultConfig(), burst=None)
+    assert FaultConfig().burst is not None
+
+
 def write(tmp_path: Path, text: str) -> Path:
     path = tmp_path / "faults.yaml"
     path.write_text(text, encoding="utf-8")
@@ -160,6 +168,8 @@ def test_yaml_burst_section_overrides_and_can_be_disabled(tmp_path: Path) -> Non
     assert off.burst is None
     on = FaultConfig.from_yaml(write(tmp_path, "burst:\n  enabled: true\n"))
     assert on.burst == BurstSchedule()
+    null = FaultConfig.from_yaml(write(tmp_path, "burst: null\n"))
+    assert null.burst is None
 
 
 @pytest.mark.parametrize("value", ['"no"', "0", "1", "[]"])

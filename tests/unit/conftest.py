@@ -53,6 +53,9 @@ def spark(
         packages=SPARK_PACKAGES,
         warehouse=work / "warehouse",
     )
+    # Delta rebuilds a table's state with a shuffle of 50 partitions on every commit and read: on
+    # the tiny tables of the tests that is most of the time (five times faster with 2).
+    session.conf.set("spark.databricks.delta.snapshotPartitions", "2")
     yield session
     session.stop()
     if previous_ip is None:

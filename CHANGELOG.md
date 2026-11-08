@@ -12,6 +12,79 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   ([ADR-0005](docs/adr/0005-un-solo-escritor-delta-y-driver-unico.md),
   [ADR-0006](docs/adr/0006-silver-valida-con-el-decodificador-del-contrato.md),
   [ADR-0007](docs/adr/0007-ventanas-sesiones-y-backfill.md), [docs/streaming.md](docs/streaming.md)):
+  - Resiliencia y rendimiento: caos, reconciliación, medidas y cierre de la fase
+    ([Garantías y límites](docs/streaming.md#garantías-y-límites), [docs/runbook.md](docs/runbook.md),
+    [docs/performance.md](docs/performance.md)):
+    - Reconciliador manifiesto–Silver (`streamhouse.lakehouse.reconcile`) y `streamhouse lakehouse reconcile --run-id X
+      [--manifest URI] [--late-cutoff ISO] [--producer-id ID] [--json]`: con DuckDB, sin Spark, compara el manifiesto de
+      una ejecución del productor con las seis tablas de Silver y la cuarentena (ids esperados, perdidos, duplicados y
+      malformados en cuarentena) y sale con 1 si falta o sobra algo. Los eventos esperados con hora real posterior al
+      corte (`--late-cutoff`, en ISO o en milisegundos de época: el `silver_watermark_ms` del backfill, campo nuevo de
+      `BackfillResult`, tal cual) son `pending_late`: aviso, no fallo. Sin `producer_id` avisa por stderr y cuenta toda
+      la cuarentena; con él, cuenta solo las filas de ese productor cuyo `kafka_timestamp` (la hora de emisión que
+      pone el productor, también en un backfill) cae entre la primera y la última emisión de la ejecución, redondeadas
+      hacia fuera al milisegundo, así que varias ejecuciones del simulador sobre el mismo stack se reconcilian cada una
+      con lo suyo (solo se mezclan dos del mismo productor cuyas emisiones se solapan). El reconciliador ya no importa
+      el paquete del productor (el nombre del fallo `MALFORMED` vive en `streamhouse.contracts.enums`) y
+      `streamhouse.producer.faults` importa PyYAML solo al leer el YAML: fallaba en la imagen de Spark, que no trae
+      PyYAML. El test de integración de Silver lo usa.
+    - Caos reproducible (`scripts/chaos.py`, `make chaos`, `make chaos-plan`; `SEED`, `MINUTES` y `ENV_FILE`): en un
+      proyecto de compose aislado (`streamhouse-chaos`, volúmenes nuevos, sin puertos en el host), produce 6 minutos a
+      200 eventos/s, mata con `SIGKILL` `spark-worker`, `streaming` y `kafka` en instantes fijados por la semilla, mide
+      lo que tarda cada uno en volver a `healthy`, drena, lanza el backfill y hace una reconciliación estricta, sin
+      `--late-cutoff`. Escribe `chaos-report.json` con claves fijas y sale con 1 si un servicio no vuelve, si el
+      productor no lo entrega todo o si la reconciliación no es `ok` con `pending_late` 0. Vuelve a inspeccionar el
+      PID justo antes del `SIGKILL` y no mata nada si el contenedor cambió de PID o se reinició entretanto, y sigue
+      muestreando la memoria mientras espera al productor tras la última caída. Medido (semilla 42): de
+      vuelta en 6,0, 41,9 y 24,0 s; 0 perdidos, 0 duplicados y 0 `pending_late` de 68 220 eventos, y 311 de 311
+      malformados en la cuarentena.
+    - `config/faults-steady.yaml` (nuevo): los defectos de `config/faults.yaml` sin ráfagas (`burst: null`, que
+      `FaultConfig.from_yaml` ahora acepta), para el caos y el rendimiento: la ráfaga alineada con el reloj deja 270 s
+      sin emitir, y una caída o una medida en ese hueco encuentra Kafka quieto. Los guiones aceptan `--faults`.
+    - Silver más rápido: hace los commits Delta de los tipos presentes y de la cuarentena a la vez (hasta 4 hilos, en
+      el pool `silver` del planificador FAIR y con el grupo de trabajos del micro-lote) y cuenta el lote con un solo
+      `groupBy`; la sesión fija `spark.databricks.delta.snapshotPartitions` a `shuffle_partitions` (4; con mucha más
+      carga, se sube con `STREAMHOUSE_STREAMING_SHUFFLE_PARTITIONS`). A 1 000 ev/s el lote de Silver pasó de 42,7 a
+      7,2 s de mediana y la latencia de Kafka a Silver, de 59 a 17 s de mediana (de 86 a 24 s de p95). Las escrituras
+      concurrentes exigen el modo de hilos fijados de PySpark y fallan con un error claro si
+      `PYSPARK_PIN_THREAD=false`.
+    - Rendimiento (`scripts/perf.py`, `make perf`; `PERF_RATES`, `MINUTES`, `SOAK`): un proyecto de compose aislado
+      (`streamhouse-perf`) y nuevo por tasa, 6 minutos a cada tasa (500, 1 000 y 2 000 ev/s) descartando los 2
+      primeros, con filas por minuto de Silver, latencias p50/p95/p99 de Kafka a Silver (DuckDB sobre Silver), retraso
+      de Kafka a Bronze, duraciones de los lotes de las cinco queries (del log del driver) y memoria y CPU
+      (`docker stats` de los contenedores del proyecto); `SOAK=45` añade una prueba de resistencia. Informes JSON en
+      `perf/` (fuera de git); los de las cifras publicadas (antes y después a 1 000 ev/s, la matriz, el techo de
+      2 450 ev/s y la prueba de resistencia), versionados en `docs/perf/` con un README que dice cómo regenerarlos. Las
+      piezas que manejan el stack aislado viven en `scripts/_stack.py`, compartido con `scripts/chaos.py`. El driver
+      registra `max_offsets_behind_latest` (el retraso de Kafka en offsets de la fuente de Bronze) en cada línea
+      `query_progress` y en `last_progress` de `/queries` y `/health`, y `make perf` lo resume como `kafka_lag_offsets`.
+      Medido en local: latencia p50 de 16,5 a 17,9 s y p95 de unos 24 s a las tres tasas, todas sostenidas, y también a
+      2 450 ev/s (el techo del simulador; el worker, cerca de saturar sus dos ranuras de tarea con 189 % de CPU media:
+      el contenedor no tiene límite de CPU, y sus picos por encima de 200 %, de 229 a 282 % en la matriz y 332 % en la
+      prueba de resistencia, son de los procesos de Python y de la JVM). Driver estable en 45 minutos (2,1–2,65 GiB); el
+      worker llega a 3,45 de 3,5 GB, todavía subiendo: queda abierto para la PR 10.
+    - El drenaje de `make chaos` y `make perf` exige, en tres sondeos seguidos, Bronze y Silver inactivos (sin
+      disparador activo ni datos pendientes) en el mismo `batch_id` y Bronze con `max_offsets_behind_latest` 0, no solo
+      el `batch_id` quieto, que no distingue un lote largo en curso. `/queries` y `/health` dan por query `status`
+      (`is_trigger_active`, `is_data_available`, `message`; `null` si no ha arrancado). Las cifras publicadas usaron
+      el criterio antiguo, que pudo cortar el último lote de "antes" (lotes de Silver de 44 s); las optimizadas, no.
+    - Micro-benchmarks de Silver (`tests/perf/test_bench_silver.py`: `typed_payload` y `write_silver_batch` sobre
+      20 000 filas, junto al del decodificador de `make bench`) y `make bench-save`. El job Calidad del CI los ejecuta
+      y `scripts/bench_compare.py` falla si una media pasa de 3 veces la de `tests/perf/baseline.json` (sin
+      referencia, o medida en otra arquitectura u otro sistema operativo, solo avisa; otro modelo de CPU, como los
+      EPYC y Xeon que alternan los runners de GitHub, se compara igual y solo se anota); el `benchmark.json` queda como
+      artefacto 14 días. La referencia nace en el runner: cómo regenerarla, en `CONTRIBUTING.md`.
+    - La suite unitaria baja de 714 a 349 s con cobertura 100 %: la fixture `spark` fija `snapshotPartitions` a 2 (en
+      las tablas minúsculas de los tests, el shuffle de 50 particiones de Delta era casi todo el tiempo). El backfill
+      lee el historial una sola vez para contar `skipped_by_txn` (un commit concurrente ya no desplaza el commit
+      etiquetado fuera de la ventana) y su `BackfillPositionError` tras un `VACUUM` nombra la condición.
+    - Documentación de cierre de la fase: [Garantías y límites](docs/streaming.md#garantías-y-límites) (qué es
+      exactamente una vez y qué al menos una vez, lo que se descarta y cómo se recupera, el hueco acotado de la energía
+      de `cp_metrics_1m`, `failOnDataLoss`, los reinicios, lo medido y los criterios de aceptación de la fase con su
+      comando, su resultado y su evidencia); el [runbook](docs/runbook.md), punto de entrada del operador (arrancar y
+      parar, salud, la caída de cada pieza, también del almacén S3, tardíos y backfill, reinicios, la cadencia del
+      mantenimiento hoy y con Airflow, caos, rendimiento y el método de las pruebas); y las cifras medidas,
+      provisionales, en la README.
   - Agregados, sesiones y plano de control ([ADR-0007](docs/adr/0007-ventanas-sesiones-y-backfill.md)). Compose
     arranca las cinco queries (`--queries bronze,silver,cp_metrics_1m,site_power_15m,charging_sessions`) y
     `streamhouse lakehouse show` lista las once tablas (Bronze, las seis de Silver, la cuarentena y los tres agregados

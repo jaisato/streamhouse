@@ -289,3 +289,27 @@ def test_jobs_that_run_spark_select_java_21_before_the_tests(
     assert java < tests
     assert 'echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"' in steps[java]["run"]
     assert 'echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"' in steps[java]["run"]
+
+
+def test_ci_gates_the_micro_benchmarks_after_the_unit_tests_without_coverage() -> None:
+    steps = _spark_job("ci.yml", "quality")["steps"]
+    names = [step.get("id") for step in steps]
+    bench = steps[names.index("bench")]
+
+    assert names.index("tests") < names.index("bench")
+    assert "--cov" not in bench["run"]
+    assert "pytest tests/perf --benchmark-only --benchmark-json=benchmark.json" in bench["run"]
+    assert (
+        "scripts/bench_compare.py benchmark.json tests/perf/baseline.json --max-ratio 3.0"
+        in bench["run"]
+    )
+    upload = steps[names.index("bench") + 1]
+    assert upload["uses"].startswith("actions/upload-artifact@")
+    assert upload["with"] == {"name": "benchmark", "path": "benchmark.json", "retention-days": 14}
+    assert "!cancelled()" in upload["if"]
+
+
+def test_the_makefile_saves_the_benchmark_reference_where_ci_reads_it() -> None:
+    makefile = (ROOT / "Makefile").read_text()
+
+    assert "--benchmark-json=tests/perf/baseline.json" in makefile

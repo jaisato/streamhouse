@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import MagicMock
 
 import pyarrow as pa
 import pytest
@@ -441,6 +442,7 @@ def test_backfill_inserts_what_silver_lacks_once_and_quarantines_the_invalid_onc
     assert first.quarantined == 1
     assert first.skipped_by_txn == {}
     assert first.note is None
+    assert first.silver_watermark_ms == int((NOW - timedelta(minutes=30)).timestamp() * 1000)
     assert first.duration_ms >= 0
     assert str(backfilled.late.event_id) in backfilled.heartbeat_ids
     assert len(backfilled.quarantined_offsets) == 1
@@ -572,6 +574,7 @@ def test_backfill_does_nothing_until_silver_has_consumed_a_version(
     assert (result.scanned, result.inserted_by_type, result.quarantined) == (0, {}, 0)
     assert result.note is not None
     assert note in result.note
+    assert result.silver_watermark_ms is None  # no bound was used
     assert ops.last is not None
     assert ops.last["result"]["note"] == result.note
 
@@ -582,8 +585,10 @@ def test_a_bronze_version_no_longer_kept_fails_naming_it(
     ensure_table(spark, ctx.uri(BRONZE_EVENTS), BRONZE_EVENTS)
     write_position(ctx, 4, 51, watermark=NOW)  # Bronze has only version 0
 
-    with pytest.raises(BackfillPositionError, match=r"Bronze version 50.*batch 4.*retention"):
+    with pytest.raises(BackfillPositionError, match=r"Bronze version 50.*batch 4.*retention") as e:
         ops_for(spark, ctx).backfill(24)
+
+    assert "is no longer readable: the version is outside Bronze's log" in str(e.value)
 
 
 class PersistCounter:
@@ -618,9 +623,12 @@ def test_a_bronze_version_whose_files_were_vacuumed_fails_naming_it_and_releases
     write_position(ctx, 0, 2, watermark=NOW)  # version 1 consumed
     counter = PersistCounter(spark, monkeypatch)
 
-    with pytest.raises(BackfillPositionError, match=r"Bronze version 1.*batch 0.*retention"):
+    with pytest.raises(BackfillPositionError, match=r"Bronze version 1.*batch 0.*retention") as e:
         ops_for(spark, ctx).backfill(24)
 
+    # It names the condition found, not the JVM's "An error occurred while calling o192.count".
+    assert "is no longer readable: its data files were deleted (VACUUM)" in str(e.value)
+    assert "An error occurred" not in str(e.value)
     assert counter.persisted == counter.released == 1
 
 
@@ -644,6 +652,76 @@ def test_no_commit_since_the_version_read_before_is_a_skipped_append(
     ensure_table(spark, uri, SILVER_HEARTBEATS)
 
     assert not ops_for(spark, ctx)._committed_since(uri, version(spark, uri), "backfill:1")
+
+
+class CommitAfterFirstRead:
+    """A ``DeltaTable`` whose first ``history`` read is followed by another writer's commit."""
+
+    def __init__(self, table: DeltaTable, on_first_read: Callable[[], None]) -> None:
+        self.table = table
+        self.on_first_read = on_first_read
+        self.reads = 0
+
+    def history(self, limit: int | None = None) -> DataFrame:
+        rows = self.table.history(limit).localCheckpoint()  # what that read saw, fixed now
+        self.reads += 1
+        if self.reads == 1:
+            self.on_first_read()
+        return rows
+
+
+def commit(spark: SparkSession, uri: str, tag: str | None = None) -> None:
+    writer = typed_rows(spark, EventType.Heartbeat).write.format("delta").mode("append")
+    (writer.option("userMetadata", tag) if tag else writer).save(uri)
+
+
+def test_the_tagged_commit_is_found_though_it_is_not_the_latest(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    uri = ctx.uri(SILVER_HEARTBEATS)
+    ensure_table(spark, uri, SILVER_HEARTBEATS)
+    before = version(spark, uri)
+    commit(spark, uri, "backfill:1")
+    commit(spark, uri)  # another writer's, after the backfill's
+    commit(spark, uri)
+    ops = ops_for(spark, ctx)
+
+    assert ops._committed_since(uri, before, "backfill:1")
+    assert not ops._committed_since(uri, before, "backfill:2")
+    assert not ops._committed_since(uri, version(spark, uri), "backfill:1")
+
+
+def test_a_commit_landing_while_the_history_is_read_cannot_hide_the_tagged_one(
+    spark: SparkSession, ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The old two-read version took the latest version, then ``history(latest - before)``: a commit
+    # between the reads pushed the tagged one (the oldest of the window) out of it.
+    uri = ctx.uri(SILVER_HEARTBEATS)
+    ensure_table(spark, uri, SILVER_HEARTBEATS)
+    before = version(spark, uri)
+    commit(spark, uri, "backfill:1")
+    real = DeltaTable.forPath(spark, uri)
+    table = CommitAfterFirstRead(real, lambda: commit(spark, uri))
+    monkeypatch.setattr(maintenance, "DeltaTable", MagicMock(forPath=lambda *_: table))
+
+    assert ops_for(spark, ctx)._committed_since(uri, before, "backfill:1")
+    assert version(spark, uri) == before + 2  # the other commit did land
+
+
+def test_a_gap_longer_than_the_history_window_widens_it(
+    spark: SparkSession, ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uri = ctx.uri(SILVER_HEARTBEATS)
+    ensure_table(spark, uri, SILVER_HEARTBEATS)
+    before = version(spark, uri)
+    commit(spark, uri, "backfill:1")
+    commit(spark, uri)
+    commit(spark, uri)
+    monkeypatch.setattr(maintenance, "_HISTORY_WINDOW", 1)
+    ops = ops_for(spark, ctx)
+
+    assert ops._committed_since(uri, before, "backfill:1")
+    assert not ops._committed_since(uri, before, "backfill:2")
 
 
 def test_backfill_needs_a_positive_number_of_hours(spark: SparkSession, ctx: FakeContext) -> None:
@@ -938,7 +1016,8 @@ def test_a_finished_backfill_is_recorded_as_json(spark: SparkSession, ctx: FakeC
 
     result = ops.backfill(1)
 
-    assert result == BackfillResult(0, {}, 0, result.duration_ms)
+    watermark_ms = int(NOW.timestamp() * 1000)
+    assert result == BackfillResult(0, {}, 0, result.duration_ms, silver_watermark_ms=watermark_ms)
     assert ops.last is not None
     assert ops.last["result"] == {
         "scanned": 0,
@@ -947,6 +1026,7 @@ def test_a_finished_backfill_is_recorded_as_json(spark: SparkSession, ctx: FakeC
         "duration_ms": result.duration_ms,
         "skipped_by_txn": {},
         "note": None,
+        "silver_watermark_ms": watermark_ms,
     }
     json.dumps(ops.last)
 
