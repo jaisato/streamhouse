@@ -174,7 +174,7 @@ models:
         data_tests: [not_null, *to_site]
       - name: region
         description: >
-          Región de la propia sesión (grado degenerado), no la del emplazamiento de la referencia:
+          Región de la propia sesión (dimensión degenerada), no la del emplazamiento de la referencia:
           un punto de carga sin referencia la conserva aunque su site_key sea el desconocido.
         data_tests:
           - not_null
