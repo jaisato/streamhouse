@@ -83,7 +83,7 @@ repo-checks: hadolint ## Comprobaciones de ficheros: hadolint, actionlint, shell
 	$(UV) tool run --from 'shellcheck-py==0.11.0.1' shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh docker/spark/*.sh docker/airflow/*.sh
 	$(COMPOSE_DUMMY_ENV) $(COMPOSE) --profile '*' config -q
 
-ci: lint typecheck test test-dags audit repo-checks ## Lo que comprueba el CI (aquí la auditoría bloquea; en el CI solo avisa)
+ci: lint typecheck test test-dags dbt-test audit repo-checks ## Lo que comprueba el CI (aquí la auditoría bloquea; en el CI solo avisa)
 
 clean: ## Borra cachés y artefactos locales
 	rm -rf .pytest_cache .mypy_cache .ruff_cache .hypothesis htmlcov .coverage coverage.xml dist build

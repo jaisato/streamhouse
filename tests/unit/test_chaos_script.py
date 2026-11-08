@@ -128,8 +128,10 @@ def test_the_producer_keeps_compose_s_destinations(chaos: ModuleType) -> None:
     ours = chaos.producer_command(plan_of(chaos))
 
     for option in ("--manifest", "--reference"):
-        theirs = command[command.index(option) + 1].replace(
-            "${STREAMHOUSE_S3_LAKEHOUSE_BUCKET:-lakehouse}", "lakehouse"
+        theirs = (
+            command[command.index(option) + 1]
+            .replace("${STREAMHOUSE_S3_LAKEHOUSE_BUCKET:-lakehouse}", "lakehouse")
+            .replace("${STREAMHOUSE_STREAMING_REFERENCE_PREFIX:-reference}", "reference")
         )
         assert ours[ours.index(option) + 1] == theirs
 

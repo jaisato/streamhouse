@@ -22,9 +22,10 @@ dispatch:
 flags:
   send_anonymous_usage_stats: false
   use_colors: false
-  # Con --select, un test entra si sus modelos están seleccionados o son antepasados de uno que lo
-  # está: `--select staging` no ejecuta assert_every_session_in_fact (lee también el hecho, que no
-  # se construye), `--select marts` sí. Sin --select se ejecutan todos.
+  # Con --select, un test entra si cada uno de sus padres está seleccionado o es antepasado de un
+  # nodo seleccionado: `--select staging` no ejecuta assert_every_session_in_fact (también lee el
+  # hecho, que ni está seleccionado ni es antepasado de nada seleccionado), `--select marts` sí
+  # (stg_charging_sessions es antepasado del hecho). Sin --select se ejecutan todos.
   indirect_selection: buildable
 
 models:

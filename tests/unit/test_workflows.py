@@ -388,11 +388,19 @@ def test_make_install_installs_what_the_ci_installs() -> None:
     assert _recipe("install").strip() == install["run"].replace("uv ", "$(UV) ", 1)
 
 
-def test_make_ci_runs_the_dag_tests() -> None:
+def test_make_ci_runs_the_dag_tests_and_the_gold_build_like_the_workflow() -> None:
     ci = re.search(r"^ci: ([^#]*)##", (ROOT / "Makefile").read_text(), re.M)
 
     assert ci is not None
-    assert ci.group(1).split() == ["lint", "typecheck", "test", "test-dags", "audit", "repo-checks"]
+    assert ci.group(1).split() == [
+        "lint",
+        "typecheck",
+        "test",
+        "test-dags",
+        "dbt-test",
+        "audit",
+        "repo-checks",
+    ]
 
 
 def test_airflow_logs_follows_the_airflow_components_whatever_compose_profiles_says() -> None:

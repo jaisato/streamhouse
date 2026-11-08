@@ -70,9 +70,11 @@ OPERATION_HTTP_TIMEOUTS: Mapping[str, float] = MappingProxyType(
 )
 
 #: Variables copied from the scheduler's environment into each task container: the object store
-#: settings (``STREAMHOUSE_S3_*``, one per field of ``S3Settings``), the log level and the bucket of
+#: settings (``STREAMHOUSE_S3_*``, one per field of ``S3Settings``), the log level, the bucket of
 #: the streaming tables (``StreamingSettings.bucket``), from which ``lakehouse reconcile`` builds
-#: its table URIs.
+#: its table URIs, and the prefix of the reference tables (``ReferenceSettings.reference_prefix``),
+#: from which ``gold build`` reads charge points, sites and tariffs. ``gold build`` derives the rest
+#: of dbt's environment (``STREAMHOUSE_DBT_*``, ``DBT_ENV_SECRET_*``) from these in its own process.
 FORWARDED_ENV: tuple[str, ...] = (
     "STREAMHOUSE_S3_ENDPOINT",
     "STREAMHOUSE_S3_ACCESS_KEY",
@@ -83,4 +85,5 @@ FORWARDED_ENV: tuple[str, ...] = (
     "STREAMHOUSE_S3_QUALITY_BUCKET",
     "STREAMHOUSE_LOG_LEVEL",
     "STREAMHOUSE_STREAMING_BUCKET",
+    "STREAMHOUSE_STREAMING_REFERENCE_PREFIX",
 )
