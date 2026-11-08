@@ -979,3 +979,32 @@ def test_the_lakehouse_specs_and_show_help_import_neither_pyspark_delta_nor_duck
     )
 
     subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--help"],
+        ["quality", "--help"],
+        ["quality", "validate", "--help"],
+        ["quality", "art10-report", "--help"],
+    ],
+)
+def test_the_quality_help_imports_neither_great_expectations_nor_duckdb(
+    arguments: list[str],
+) -> None:
+    # The producer image runs `streamhouse --help`; GX, DuckDB and pandas load when a command runs.
+    code = (
+        "import re, sys\n"
+        "from typer.testing import CliRunner\n"
+        "from streamhouse.cli import app\n"
+        f"result = CliRunner().invoke(app, {arguments!r})\n"
+        "assert result.exit_code == 0, result.output\n"
+        # Typer forces colour on GitHub Actions and rich splits option names with ANSI codes.
+        f"plain = re.sub({_ANSI.pattern!r}, '', result.output)\n"
+        "assert 'quality' in plain or 'streamhouse' in plain, plain\n"
+        "loaded = {'great_expectations', 'duckdb', 'pandas', 'pyarrow'} & set(sys.modules)\n"
+        "assert not loaded, loaded\n"
+    )
+
+    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)

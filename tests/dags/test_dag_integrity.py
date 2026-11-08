@@ -50,6 +50,8 @@ DOCKER_TASKS = {
     ("orchestration_smoke", "app_image_version"),
     ("lakehouse_reconcile", "reconcile_run"),
     ("silver_to_gold_dbt", "dbt_build"),
+    ("quality_gx", "validate_layers"),
+    ("art10_bias_report", "art10_report"),
 }
 
 #: The layer each DAG is tagged with, besides ``streamhouse``.
@@ -61,6 +63,8 @@ LAYERS = {
     "orchestration_smoke": "orchestration",
     "lakehouse_reconcile": "lakehouse",
     "silver_to_gold_dbt": "gold",
+    "quality_gx": "quality",
+    "art10_bias_report": "quality",
 }
 
 #: Expected ``upstream → downstream`` edges of each DAG.
@@ -75,6 +79,8 @@ EDGES = {
     "orchestration_smoke": set(),
     "lakehouse_reconcile": set(),
     "silver_to_gold_dbt": set(),
+    "quality_gx": set(),
+    "art10_bias_report": set(),
 }
 
 
@@ -298,6 +304,91 @@ def test_the_gold_task_runs_the_prod_dbt_build_in_a_container_and_updates_gold(
     assert task.execution_timeout == timedelta(minutes=45)
     assert task.outlets == [assets.GOLD]
     assert task.do_xcom_push is False
+
+
+# --- quality_gx and art10_bias_report ------------------------------------------------------------
+
+
+def _render_yesterday(dag: Any, argument: str, ds: str) -> str:
+    """``argument`` as Airflow renders a templated command argument for the run of ``ds``."""
+    from airflow.sdk.execution_time import macros
+
+    rendered: str = dag.get_template_env().from_string(argument).render(ds=ds, macros=macros)
+    return rendered
+
+
+def test_the_validation_task_checks_every_layer_for_yesterday(
+    dagbag: Any, operators: ModuleType
+) -> None:
+    dag = _dag(dagbag, "quality_gx")
+    task = _all_tasks(dagbag)[("quality_gx", "validate_layers")]
+
+    assert isinstance(task, operators.StreamhouseDockerOperator)
+    assert task.command == [
+        "quality",
+        "validate",
+        "--layer",
+        "all",
+        "--date",
+        "{{ macros.ds_add(ds, -1) }}",
+    ]
+    assert [_render_yesterday(dag, part, "2026-11-08") for part in task.command] == [
+        "quality",
+        "validate",
+        "--layer",
+        "all",
+        "--date",
+        "2026-11-07",
+    ]
+    assert task.pool == DOCKER_TASKS_POOL
+    assert task.retries == 2
+    assert task.retry_delay == timedelta(minutes=10)
+    assert task.execution_timeout == timedelta(minutes=45)
+    assert task.outlets == []
+    assert task.do_xcom_push is False
+    assert "command" in task.template_fields
+
+
+def test_the_report_task_fails_on_a_breach_and_never_retries(
+    dagbag: Any, operators: ModuleType
+) -> None:
+    dag = _dag(dagbag, "art10_bias_report")
+    task = _all_tasks(dagbag)[("art10_bias_report", "art10_report")]
+
+    assert isinstance(task, operators.StreamhouseDockerOperator)
+    assert task.command == [
+        "quality",
+        "art10-report",
+        "--date",
+        "{{ macros.ds_add(ds, -1) }}",
+        "--fail-on-breach",
+    ]
+    assert [_render_yesterday(dag, part, "2026-11-08") for part in task.command] == [
+        "quality",
+        "art10-report",
+        "--date",
+        "2026-11-07",
+        "--fail-on-breach",
+    ]
+    assert task.pool == DOCKER_TASKS_POOL
+    assert task.retries == 0
+    assert task.execution_timeout == timedelta(minutes=30)
+    assert task.do_xcom_push is False
+
+
+def test_the_day_rolls_over_the_month_and_the_year(dagbag: Any) -> None:
+    dag = _dag(dagbag, "quality_gx")
+
+    assert _render_yesterday(dag, "{{ macros.ds_add(ds, -1) }}", "2026-12-01") == "2026-11-30"
+    assert _render_yesterday(dag, "{{ macros.ds_add(ds, -1) }}", "2027-01-01") == "2026-12-31"
+
+
+def test_the_quality_dags_are_documented_in_spanish_and_staggered(dagbag: Any) -> None:
+    gx, report = _dag(dagbag, "quality_gx"), _dag(dagbag, "art10_bias_report")
+
+    assert "Great Expectations" in gx.doc_md
+    assert "Art. 10" in report.doc_md
+    assert (gx.schedule, report.schedule) == ("0 4 * * *", "30 4 * * *")
 
 
 # --- lakehouse_reconcile -----------------------------------------------------------------------

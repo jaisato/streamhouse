@@ -391,3 +391,51 @@ def test_a_session_that_has_already_spilled_to_disk_can_load_another_layer(
     with pytest.raises(duckdb.NotImplementedException, match="temporary directory"):
         con.execute(f"SET temp_directory = '{frames.TEMP_DIRECTORY}'")
     assert len(_load(con, "aggregates")["aggregates_cp_metrics_1m"]) == 30
+
+
+# --- unreadable sources --------------------------------------------------------------------------
+
+
+def test_a_missing_delta_table_is_an_unreadable_source_that_names_the_table(
+    con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    lakehouse = tmp_path / "lakehouse"
+    shutil.copytree(FIXTURES, lakehouse)
+    shutil.rmtree(lakehouse / "silver" / "payment_receipts")
+
+    with pytest.raises(frames.SourceUnreadable) as caught:
+        load_layer(con, "silver", lakehouse_uri=str(lakehouse), gold_root="/absent", day=DAY)
+
+    assert caught.value.table == "silver_payment_receipts"
+    assert caught.value.uri == str(lakehouse / "silver" / "payment_receipts")
+    assert caught.value.cause == "IOException"
+    assert str(caught.value) == (
+        f"silver_payment_receipts could not be read at {lakehouse / 'silver' / 'payment_receipts'} "
+        "(IOException)"
+    )
+
+
+def test_missing_marts_are_an_unreadable_source(con: duckdb.DuckDBPyConnection) -> None:
+    with pytest.raises(frames.SourceUnreadable) as caught:
+        load_layer(con, "gold", lakehouse_uri="/absent", gold_root="/absent/gold", day=DAY)
+
+    assert caught.value.table == "gold_fact_charging_session"
+
+
+@pytest.mark.parametrize(
+    ("missing", "named"),
+    [("quarantine", "silver_quarantine"), ("events", "bronze_events")],
+)
+def test_the_table_that_fails_is_named_even_when_it_is_read_for_another(
+    con: duckdb.DuckDBPyConnection, tmp_path: Path, missing: str, named: str
+) -> None:
+    # The Bronze profile counts the quarantine, and the quarantine's the Bronze records.
+    lakehouse = tmp_path / "lakehouse"
+    shutil.copytree(FIXTURES, lakehouse)
+    shutil.rmtree(lakehouse / ("silver" if missing == "quarantine" else "bronze") / missing)
+    layer: frames.Layer = "bronze" if missing == "quarantine" else "silver"
+
+    with pytest.raises(frames.SourceUnreadable) as caught:
+        load_layer(con, layer, lakehouse_uri=str(lakehouse), gold_root="/absent", day=DAY)
+
+    assert caught.value.table == named

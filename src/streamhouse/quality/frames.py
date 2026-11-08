@@ -31,6 +31,8 @@ pandas as UTC instants.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
 from typing import Literal
@@ -64,6 +66,20 @@ MEMORY_LIMIT = "1GB"
 TEMP_DIRECTORY = "/tmp/duckdb"  # noqa: S108 - the container's writable scratch space
 #: Raw record payloads: bulky, personal-adjacent and never validated.
 _RAW_PAYLOAD = ("value", "headers")
+
+
+class SourceUnreadable(Exception):
+    """A table of a layer could not be read: ``table`` is its suite name, ``uri`` where it lives.
+
+    ``cause`` is the type name of DuckDB's error and nothing else: its text can carry the object
+    store's answer, which may quote a key. ``uri`` holds a bucket and a path, never credentials.
+    """
+
+    def __init__(self, table: str, uri: str, cause: str) -> None:
+        super().__init__(f"{table} could not be read at {uri} ({cause})")
+        self.table = table
+        self.uri = uri
+        self.cause = cause
 
 
 @dataclass(frozen=True)
@@ -155,23 +171,39 @@ def load_layer(
     day: date,
     sample_size: int = ROW_SAMPLE_SIZE,
 ) -> dict[str, pd.DataFrame]:
-    """Every suite's frame and profile of ``layer`` for ``day``: see the module docstring."""
+    """Every suite's frame and profile of ``layer`` for ``day``: see the module docstring.
+
+    Raises :class:`SourceUnreadable` if DuckDB cannot read a table (it is missing, or the store
+    refuses); a table that exists but holds nothing for ``day`` gives empty frames instead.
+    """
     configure_session(con)
     frames: dict[str, pd.DataFrame] = {}
     for table in _LAYERS[layer]:
         uri = table.uri(lakehouse_uri=lakehouse_uri, gold_root=gold_root)
-        frames[table.suite] = _rows(con, table, uri, day, sample_size)
-        profile = _profile(con, table, uri, day)
+        with _reading(table, uri):
+            frames[table.suite] = _rows(con, table, uri, day, sample_size)
+            profile = _profile(con, table, uri, day)
         if table is _BRONZE:
             quarantine_uri = _QUARANTINE.uri(lakehouse_uri=lakehouse_uri, gold_root=gold_root)
-            profile["quarantine_rows"] = _count(con, _QUARANTINE, quarantine_uri, day)
+            with _reading(_QUARANTINE, quarantine_uri):
+                profile["quarantine_rows"] = _count(con, _QUARANTINE, quarantine_uri, day)
         elif table is _QUARANTINE:
             bronze_uri = _BRONZE.uri(lakehouse_uri=lakehouse_uri, gold_root=gold_root)
             profile["quarantine_rows"] = profile["rows"]
-            profile["bronze_rows"] = _count(con, _BRONZE, bronze_uri, day)
+            with _reading(_BRONZE, bronze_uri):
+                profile["bronze_rows"] = _count(con, _BRONZE, bronze_uri, day)
             profile["quarantine_rate"] = _rate(profile["quarantine_rows"], profile["bronze_rows"])
         frames[f"{table.suite}{PROFILE_SUFFIX}"] = profile
     return frames
+
+
+@contextmanager
+def _reading(table: _Table, uri: str) -> Iterator[None]:
+    """Turn DuckDB's IO and catalog errors of a read into :class:`SourceUnreadable`."""
+    try:
+        yield
+    except (duckdb.IOException, duckdb.CatalogException) as error:
+        raise SourceUnreadable(table.suite, uri, type(error).__name__) from None
 
 
 def _rate(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
