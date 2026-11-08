@@ -8,7 +8,7 @@ FROM python:3.12-slim-bookworm AS builder
 
 COPY --from=ghcr.io/astral-sh/uv:0.13.7 /uv /uvx /bin/
 
-# Bytecode compilado al construir (el sistema de ficheros del contenedor es de solo lectura) y
+# Bytecode compilado al construir (los servicios de compose corren con el sistema de ficheros de solo lectura) y
 # copias en lugar de enlaces duros, porque la caché de uv no viaja a la segunda etapa.
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -52,7 +52,8 @@ COPY config ./config
 # lectura para el usuario 10001; target/ y logs/ van al tmpfs (DBT_TARGET_PATH y DBT_LOG_PATH).
 COPY dbt ./dbt
 
-# dbt escribe target/ y logs/ y el sistema de ficheros es de solo lectura: van al tmpfs de /tmp. GX no
+# dbt escribe target/ y logs/: van a /tmp, que en los servicios de compose es un tmpfs (los contenedores de tarea
+# aún tienen capa escribible; la PR 18 los endurece). GX no
 # envía analítica de uso.
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \

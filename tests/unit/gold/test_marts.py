@@ -34,6 +34,7 @@ from streamhouse.cli import app
 from streamhouse.contracts.enums import PaymentMethod, PaymentStatus, StopReason
 from streamhouse.lakehouse.specs import CP_METRICS_1M
 from streamhouse.lakehouse.tables import ensure_table
+from streamhouse.producer.network import Region
 
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURES = ROOT / "tests" / "fixtures" / "lakehouse"
@@ -417,9 +418,14 @@ def test_the_charge_point_absent_from_the_reference_is_a_data_only_member(
     unknown = _unknown(db)
 
     assert in_reference is False
-    assert (site_id, region, vendor) == (None, None, None)
+    assert (site_id, vendor) == (None, None)
+    # The region is the one of its sessions; only the reference attributes stay NULL.
+    assert region == "ZAZ"
     assert key not in {unknown, None}
     assert _session(db, UNKNOWN_CHARGE_POINT, "charge_point_key, site_key") == (key, unknown)
+    # The session keeps its own region although neither its site nor its charge point is known.
+    assert _session(db, UNKNOWN_CHARGE_POINT, "region") == "ZAZ"
+    assert _one(db, "SELECT count(*) FROM fact_charging_session WHERE region IS NULL") == 0
     readings = db.execute(
         "SELECT DISTINCT site_key FROM fact_meter_reading_1min WHERE charge_point_key = ?", [key]
     ).fetchall()
@@ -588,6 +594,7 @@ def _accepted_values() -> dict[str, list[str]]:
         ("stop_reason", StopReason),
         ("payment_method", PaymentMethod),
         ("payment_status", PaymentStatus),
+        ("region", Region),
     ],
 )
 def test_the_accepted_values_are_the_contract_enums(column: str, enum: type[StrEnum]) -> None:

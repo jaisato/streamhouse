@@ -5,8 +5,10 @@ version: 2
 # ejecución. Claves suplentes: md5 de la clave natural (streamhouse.surrogate_key); cada dimensión
 # tiene un miembro desconocido (md5('__unknown__'); -1 en dim_date y dim_time) y los hechos nunca
 # dejan una clave a NULL. Las listas de accepted_values son los valores de
-# streamhouse.contracts.enums; tests/unit/gold/test_marts.py comprueba que coinciden.
+# streamhouse.contracts.enums (y streamhouse.producer.network.Region); tests/unit/gold/test_marts.py comprueba
+# que coinciden.
 
+# Las claves de primer nivel x-* no son de dbt (1.12 las ignora sin avisar): solo son anclas YAML.
 x-relationship-tests:
   charge_point: &to_charge_point
     relationships:
@@ -44,7 +46,7 @@ models:
     description: >
       Puntos de carga: los de la referencia del productor (in_reference), los que solo aparecen en
       las sesiones o en las lecturas (in_reference false y atributos NULL, porque la referencia aún
-      no los tiene) y el miembro desconocido.
+      no los tiene, salvo la región, que toman de sus sesiones) y el miembro desconocido.
     columns:
       - name: charge_point_key
         description: Clave suplente, md5 de charge_point_id.
@@ -55,7 +57,9 @@ models:
       - name: site_id
         description: Emplazamiento según la referencia; NULL fuera de ella.
       - name: region
-        description: Región del emplazamiento según la referencia.
+        description: >
+          Región del emplazamiento según la referencia; en un punto que solo aparece en los datos, la
+          de su última sesión (max_by updated_at), y NULL si solo tiene lecturas.
       - name: in_reference
         description: Si el punto de carga está en la referencia del productor.
         data_tests: [not_null]
@@ -86,7 +90,7 @@ models:
       - name: pepper_version
         description: >
           Versión de la pimienta con que se calculó el seudónimo; NULL si el seudónimo solo aparece
-          en finales huérfanos, que no la traen.
+          en finales huérfanos o en recibos sin inicio, que no la traen.
       - name: id_tag_type
         description: Cómo se identificó el conductor en su última sesión que lo indica.
       - name: first_session_at
@@ -168,6 +172,15 @@ models:
           Emplazamiento de la sesión, del site_id que trae la propia sesión; el desconocido si falta
           o la referencia no lo tiene.
         data_tests: [not_null, *to_site]
+      - name: region
+        description: >
+          Región de la propia sesión (grado degenerado), no la del emplazamiento de la referencia:
+          un punto de carga sin referencia la conserva aunque su site_key sea el desconocido.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [MAD, BCN, VLC, SVQ, BIO, ZAZ]
       - name: driver_key
         description: Conductor seudónimo; el desconocido si la sesión no lo trae.
         data_tests: [not_null, *to_driver]

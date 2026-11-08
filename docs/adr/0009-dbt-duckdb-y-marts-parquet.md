@@ -16,8 +16,9 @@ restricciones condicionan cómo:
   ([ADR-0007](0007-ventanas-sesiones-y-backfill.md)).
 - **Dos dialectos.** El mismo modelo tiene que correr en local con DuckDB y en Databricks en la PR 20.
 - **CI sin S3** y sin presupuesto para un stack: el CI tiene que construir y probar Gold de verdad, en segundos.
-- **La imagen de las tareas** corre con un sistema de ficheros de solo lectura, el usuario 10001 sin `$HOME` y sin
-  red de salida garantizada.
+- **La imagen de las tareas** está pensada para un sistema de ficheros de solo lectura (los servicios de compose ya
+  lo tienen; los contenedores de tarea del operador Docker aún no, y la PR 18 los endurece), el usuario 10001 sin
+  `$HOME` y sin red de salida garantizada.
 
 ## Decisión
 

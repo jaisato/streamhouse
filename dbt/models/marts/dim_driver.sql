@@ -1,7 +1,8 @@
 -- Conductores seudónimos (ADR-0009): solo el HMAC driver_pseudo_id y su versión de pimienta, nunca
 -- un dato personal. Una fila por seudónimo visto en las sesiones, más el miembro desconocido.
 -- Una pimienta nueva da otro seudónimo, así que pepper_version es una por fila; id_tag_type es el
--- de la última sesión que lo trae (un final huérfano no lo trae).
+-- de la última sesión que lo trae (ni un final huérfano ni un recibo sin inicio lo traen, y
+-- entonces pepper_version es NULL).
 select *
 from (
     select

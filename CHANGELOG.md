@@ -16,7 +16,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     `fact_charging_session`, `fact_meter_reading_1min`, `dim_charge_point`, `dim_site`, `dim_driver` (solo el
     seudónimo), `dim_tariff`, `dim_date` y `dim_time`. Claves suplentes `md5`, miembro desconocido en cada dimensión,
     fechas `yyyymmdd` y horas `hhmm` en UTC, y las diferencias de dialecto en macros `duckdb__`/`databricks__`.
-  - 83 tests de datos (con el genérico propio `non_negative` y los enumerados del contrato), tres singulares y cuatro
+  - `fact_charging_session.region` (la de la sesión) llega a Gold y los puntos sin referencia la toman de sus sesiones.
+  - 85 tests de datos (con el genérico propio `non_negative` y los enumerados del contrato), tres singulares y cuatro
     unitarios, que corren sobre los modelos `external`.
   - `streamhouse gold build --target prod|ci [--select …]`: dbt en el mismo proceso, con el entorno derivado de los
     ajustes (las credenciales en `DBT_ENV_SECRET_*`, que dbt borra de sus registros) solo mientras corre. `ci` lee

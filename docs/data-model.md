@@ -33,7 +33,8 @@ solo renombran y tipan; nunca se escriben.
 | `dim_time` | minuto del día UTC (los 1 440) | `time_key` (`hhmm`) | hora y minuto |
 
 - **`fact_charging_session`** lleva las claves del punto de carga, el emplazamiento (el `site_id` de la propia
-  sesión), el conductor y la tarifa, la fecha y la hora de inicio y la fecha de fin, y las medidas: `duration_min`,
+  sesión), la región de la sesión (degenerada: la conserva aunque el punto no esté en la referencia), el conductor y
+  la tarifa, la fecha y la hora de inicio y la fecha de fin, y las medidas: `duration_min`,
   `energy_kwh` (la del recibo), `meter_energy_kwh` (la del contador, fin menos inicio), los importes, el IVA, el
   motivo de parada y el pago.
 - **`fact_meter_reading_1min`** lleva el punto de carga, el emplazamiento del punto según la referencia (la lectura
@@ -41,7 +42,8 @@ solo renombran y tipan; nunca se escriben.
   final, energía, potencia media y máxima y el último estado de carga.
 - **`dim_driver` está seudonimizada**: solo el HMAC `driver_pseudo_id`, su versión de pimienta, el tipo de
   identificador y unas cuentas (primera y última sesión, número de sesiones). Ningún otro dato del conductor llega a
-  Gold.
+  Gold. Reiniciar el productor con la misma `--seed` repite los mismos conductores, por lo que `dim_driver` puede dejar
+  de crecer (478 filas en la verificación) mientras `sessions` y `last_session_at` sí lo hacen.
 
 ```mermaid
 erDiagram
@@ -61,6 +63,7 @@ erDiagram
         varchar session_id
         varchar charge_point_key FK
         varchar site_key FK
+        varchar region
         varchar driver_key FK
         varchar tariff_key FK
         int start_date_key FK
@@ -129,8 +132,9 @@ erDiagram
 - **Fechas y horas enteras, en UTC**: `date_key` `yyyymmdd` y `time_key` `hhmm`, con `-1` para un instante que falta
   (la fecha de fin de una sesión abierta). Las macros pasan por UTC sea cual sea la zona de la sesión.
 - **Un punto de carga que no está en la referencia** (una sesión o una lectura de un punto que el productor no
-  exportó) entra en `dim_charge_point` con `in_reference = false` y los atributos a `NULL`: el hecho conserva su
-  punto en lugar de caer al desconocido.
+  exportó) entra en `dim_charge_point` con `in_reference = false` y los atributos a `NULL`, salvo la región, que toma
+  de su última sesión (sigue `NULL` si el punto solo tiene lecturas): el hecho conserva su punto en lugar de caer al
+  desconocido, y su propia `region`, por lo que el reparto por región cuenta esas sesiones.
 
 ## Multi-dialecto
 
@@ -175,7 +179,7 @@ llaman a las macros.
 `dbt build` ejecuta los modelos y sus tests en orden; con un test fallido, los modelos que dependen de ese nodo no se
 construyen y su Parquet anterior se queda.
 
-- **Tests de datos** (83, en `_staging.yml` y `_marts.yml`): `unique` y `not_null` de cada clave, `relationships` de
+- **Tests de datos** (85, en `_staging.yml` y `_marts.yml`): `unique` y `not_null` de cada clave, `relationships` de
   cada clave de hecho a su dimensión, `accepted_values` con los enumerados del contrato (motivo de parada, método y
   estado del pago) y `non_negative` (test genérico propio) en energías, importes, IVA, contadores y potencias.
 - **Tres tests singulares** (`dbt/tests/`): `assert_every_session_in_fact` (ninguna sesión de staging falta en el

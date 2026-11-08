@@ -243,7 +243,7 @@ En el stack local del 08-11-2026, como un proyecto de compose aparte y con la im
 | Pools | Al despausar a la vez, el backfill (5,3 s) terminó antes de que empezara la retención: `control_plane` no solapa operaciones. |
 | `silver_to_gold_dbt` (PR 11) | Al terminar `streaming_backfill`, el asset `silver` lanzó `silver_to_gold_dbt` 1 s después; `dbt_build` verde (`Done. PASS=100 WARN=0 ERROR=0`), ocho Parquet en `s3://lakehouse/gold/`, ninguna credencial en el log de la tarea. Recuentos, idempotencia y lector concurrente: [data-model.md](data-model.md#medido). |
 | Matar una tarea Docker (PR 11) | `dbt_build` marcada como fallida a media reconstrucción (con una imagen de prueba que alarga el build): el operador para el contenedor (`docker stop` 0,7 s, dbt sale con `KeyboardInterrupt`) y lo borra; `docker ps -a --filter label=org.streamhouse.task` vacío 4 s después. Con la imagen anterior a la PR, el contenedor ignoraba el SIGTERM, Docker lo mataba a los 10 s y se quedaba `Exited (137)` sin borrar. |
-| La UI desde el host | Con `core`, `orchestration` y `compose.override.yaml`: `GET http://127.0.0.1:8088/auth/login` 200, `POST /auth/token` de `admin` 201, `GET /api/v2/dags` 200 (seis DAG) con el token en la cabecera y también en la cookie `_token` que usa la UI, `GET /` y `GET /dags` 200; sin token 401 y con una contraseña errónea 401. |
+| La UI desde el host | Con `core`, `orchestration` y `compose.override.yaml`: `GET http://127.0.0.1:8088/auth/login` 200, `POST /auth/token` de `admin` 201, `GET /api/v2/dags` 200 (entonces seis DAG, los de la PR 10) con el token en la cabecera y también en la cookie `_token` que usa la UI, `GET /` y `GET /dags` 200; sin token 401 y con una contraseña errónea 401. |
 
 ## Runbook
 

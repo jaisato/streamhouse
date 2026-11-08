@@ -6,6 +6,7 @@ select
     s.session_id,
     coalesce(charge_point.charge_point_key, {{ streamhouse.unknown_key() }}) as charge_point_key,
     coalesce(site.site_key, {{ streamhouse.unknown_key() }}) as site_key,
+    s.region,
     coalesce(driver.driver_key, {{ streamhouse.unknown_key() }}) as driver_key,
     coalesce(tariff.tariff_key, {{ streamhouse.unknown_key() }}) as tariff_key,
     {{ streamhouse.date_key('s.started_at') }} as start_date_key,
