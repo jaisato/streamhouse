@@ -2,8 +2,11 @@
 
 The module builds once (``built``) and queries the Parquet marts under ``target/gold`` with
 DuckDB. The pinned cases of the fixtures (``tests/fixtures/lakehouse/README.md``) are asserted
-by their ``session_id``. dbt's own generic tests (``_marts.yml``) run in the same build; the last
-tests check that their ``accepted_values`` lists are the contract enums.
+by their ``session_id``. dbt's own tests run in the same build: the generic ones of ``_marts.yml``,
+the singular ones of ``dbt/tests`` and the unit tests of ``_unit_tests.yml``. Two more builds check
+that a rebuild gives the same marts and that a repeated minute in a copy of the fixtures fails the
+build on its singular test; the last tests check that the ``accepted_values`` lists are the
+contract enums.
 """
 
 # The SQL here interpolates only this module's mart and column names and fixture paths.
@@ -13,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import StrEnum
@@ -22,10 +26,14 @@ from typing import Any
 import duckdb
 import pytest
 import yaml
+from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
 from typer.testing import CliRunner
 
 from streamhouse.cli import app
 from streamhouse.contracts.enums import PaymentMethod, PaymentStatus, StopReason
+from streamhouse.lakehouse.specs import CP_METRICS_1M
+from streamhouse.lakehouse.tables import ensure_table
 
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURES = ROOT / "tests" / "fixtures" / "lakehouse"
@@ -82,6 +90,21 @@ RECEIPT_FIRST = "01a19cc6-3d80-7000-8000-5e5500000014"
 LATE_COMPLETION = "01a1a223-8800-7000-8000-5e5500000015"
 UNKNOWN_CHARGE_POINT = "01a1a25a-7680-7000-8000-5e5500000016"
 ABSENT_CHARGE_POINT_ID = "CP-ES-ZAZ-0999"
+#: The singular tests of ``dbt/tests``.
+SINGULAR_TESTS = (
+    "assert_session_energy_matches_meter",
+    "assert_every_session_in_fact",
+    "assert_meter_minutes_unique_per_connector",
+)
+#: The unit tests of ``dbt/models/marts/_unit_tests.yml``, by the model they test.
+UNIT_TESTS = {
+    "fact_charging_session": (
+        "a_session_without_an_end_has_no_duration_and_is_incomplete",
+        "a_session_crossing_midnight_ends_on_the_next_day",
+        "an_unknown_tariff_gets_the_unknown_key",
+    ),
+    "dim_date": ("the_calendar_keys_iso_weekdays_and_weekends",),
+}
 
 
 @dataclass(frozen=True)
@@ -96,10 +119,8 @@ class Build:
         return {r["unique_id"]: r["status"] for r in run["results"]}
 
 
-@pytest.fixture(scope="module")
-def built(tmp_path_factory: pytest.TempPathFactory) -> Build:
-    """One real ``gold build --target ci`` for the whole module, in its own directory."""
-    root = tmp_path_factory.mktemp("gold")
+def _gold_build(root: Path, *options: str) -> Build:
+    """A real ``gold build --target ci`` in ``root``: marts in ``root/target/gold``."""
     with pytest.MonkeyPatch.context() as patch:
         for name in list(os.environ):
             if name.startswith("STREAMHOUSE_"):
@@ -107,8 +128,14 @@ def built(tmp_path_factory: pytest.TempPathFactory) -> Build:
         patch.chdir(root)
         patch.setenv("DBT_TARGET_PATH", str(root / "dbt-target"))
         patch.setenv("DBT_LOG_PATH", str(root / "dbt-logs"))
-        result = CliRunner().invoke(app, ["gold", "build", "--target", "ci"])
+        result = CliRunner().invoke(app, ["gold", "build", "--target", "ci", *options])
     return Build(result.exit_code, result.output, root / "target" / "gold", root / "dbt-target")
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory: pytest.TempPathFactory) -> Build:
+    """One real ``gold build --target ci`` for the whole module, in its own directory."""
+    return _gold_build(tmp_path_factory.mktemp("gold"))
 
 
 @pytest.fixture(scope="module")
@@ -142,9 +169,17 @@ def test_the_build_writes_one_parquet_file_per_mart_and_every_test_passes(built:
     statuses = built.results()
     models = {uid: s for uid, s in statuses.items() if uid.startswith("model.")}
     tests = {uid: s for uid, s in statuses.items() if uid.startswith("test.")}
+    unit_tests = {uid: s for uid, s in statuses.items() if uid.startswith("unit_test.")}
     assert models == {f"model.streamhouse.{name}": "success" for name in (*STAGING, *MARTS)}
     assert tests
     assert set(tests.values()) == {"pass"}
+    for name in SINGULAR_TESTS:
+        assert tests.get(f"test.streamhouse.{name}") == "pass", name
+    assert unit_tests == {
+        f"unit_test.streamhouse.{model}.{name}": "pass"
+        for model, names in UNIT_TESTS.items()
+        for name in names
+    }
     assert sorted(p.name for p in built.gold.iterdir()) == sorted(f"{m}.parquet" for m in MARTS)
     manifest = json.loads((built.target / "manifest.json").read_text())
     for mart in MARTS:
@@ -175,9 +210,16 @@ def test_the_marts_have_generic_tests_on_every_key_and_relationship(built: Build
         for column in keys:
             assert has(fact, column, "not_null"), (fact, column)
             assert has(fact, column, "relationships"), (fact, column)
-    for column in ("energy_kwh", "meter_energy_kwh", "price_energy", "price_time", "price_total"):
+    for column in (
+        "energy_kwh",
+        "meter_energy_kwh",
+        "price_energy",
+        "price_time",
+        "price_total",
+        "vat_rate",
+    ):
         assert has("fact_charging_session", column, "non_negative"), column
-    for column in ("energy_wh", "samples"):
+    for column in ("energy_wh", "samples", "meter_start_wh", "meter_end_wh", "max_power_w"):
         assert has("fact_meter_reading_1min", column, "non_negative"), column
     for column in ("stop_reason", "payment_method", "payment_status"):
         assert has("fact_charging_session", column, "accepted_values"), column
@@ -341,6 +383,28 @@ def test_the_session_completed_by_a_later_merge_is_complete(
     assert _session(db, LATE_COMPLETION, "is_complete, end_date_key") == (True, 20261103)
 
 
+def test_the_session_completed_by_a_later_merge_has_one_row(
+    db: duckdb.DuckDBPyConnection,
+) -> None:
+    # The MERGE of version 2 rewrote the row of version 1: Gold reads the latest snapshot only.
+    sessions = FIXTURES / "aggregates" / "charging_sessions"
+    versions = sorted((sessions / "_delta_log").glob("*.json"))
+    assert len(versions) >= 3, versions  # create, first MERGE, second MERGE
+
+    assert (
+        _one(db, "SELECT count(*) FROM fact_charging_session WHERE session_id = ?", LATE_COMPLETION)
+        == 1
+    )
+    assert (
+        _one(
+            db,
+            "SELECT count(*) FROM fact_charging_session WHERE session_id = ? AND is_complete",
+            LATE_COMPLETION,
+        )
+        == 1
+    )
+
+
 def test_the_charge_point_absent_from_the_reference_is_a_data_only_member(
     db: duckdb.DuckDBPyConnection,
 ) -> None:
@@ -431,6 +495,83 @@ def test_the_time_dimension_has_every_minute_and_the_unknown_one(
         ).fetchall()
     )
     assert bounds == {"madrugada": 0, "mañana": 6, "tarde": 14, "noche": 21}
+
+
+# --- rebuilds: idempotence and a broken lakehouse ----------------------------------------------
+
+
+def _rows(path: Path) -> tuple[list[tuple[str, str]], list[tuple[Any, ...]]]:
+    """The schema and the rows of a Parquet file, in the file's order."""
+    with duckdb.connect() as connection:
+        connection.execute("SET TimeZone = 'UTC'")
+        relation = f"read_parquet('{path}')"
+        schema = [
+            (n, t)
+            for n, t, *_ in connection.execute(f"DESCRIBE SELECT * FROM {relation}").fetchall()
+        ]
+        return schema, connection.execute(f"SELECT * FROM {relation}").fetchall()
+
+
+def test_a_second_build_into_the_same_target_gives_the_same_marts(
+    built: Build, tmp_path: Path
+) -> None:
+    assert built.exit_code == 0, built.output
+    first = tmp_path / "first"
+    shutil.copytree(built.gold, first)
+
+    again = _gold_build(built.gold.parent.parent)
+
+    assert again.exit_code == 0, again.output
+    assert sorted(p.name for p in again.gold.iterdir()) == sorted(p.name for p in first.iterdir())
+    for mart in MARTS:
+        before, after = _rows(first / f"{mart}.parquet"), _rows(again.gold / f"{mart}.parquet")
+        assert before[1], mart
+        # Same columns, types and rows, in the same order (every mart ends in ORDER BY its key).
+        assert after == before, mart
+
+
+@pytest.fixture(scope="module")
+def repeated_minute(spark: SparkSession, tmp_path_factory: pytest.TempPathFactory) -> Build:
+    """A build over a copy of the fixtures whose ``cp_metrics_1m`` has one minute twice.
+
+    The copy gets a third Delta version: the row of MAD-0002 at 2026-11-03 18:02, appended again
+    with the project's Spark, as the fixtures script writes the table (``ensure_table``, a no-op on
+    the existing table, then an append).
+    """
+    root = tmp_path_factory.mktemp("repeated-minute")
+    lakehouse = root / "lakehouse"
+    shutil.copytree(FIXTURES, lakehouse)
+    uri = str(lakehouse / CP_METRICS_1M.path)
+    assert not ensure_table(spark, uri, CP_METRICS_1M)
+    minute = (
+        spark.read.format("delta")
+        .load(uri)
+        .where(
+            (F.col("charge_point_id") == "CP-ES-MAD-0002")
+            & (F.col("window_start") == F.lit("2026-11-03 18:02:00+00:00").cast("timestamp"))
+        )
+    )
+    assert minute.count() == 1
+    minute.write.format("delta").mode("append").save(uri)
+    return _gold_build(root, "--fixtures", str(lakehouse))
+
+
+def test_a_repeated_minute_fails_the_build_on_its_singular_test(repeated_minute: Build) -> None:
+    statuses = repeated_minute.results()
+    failed = {uid for uid, status in statuses.items() if status in {"fail", "error"}}
+
+    assert repeated_minute.exit_code == 1
+    assert "test.streamhouse.assert_meter_minutes_unique_per_connector" in failed
+    # The fact is still written; only the tests of its grain fail.
+    assert statuses["model.streamhouse.fact_meter_reading_1min"] == "success"
+    assert failed == {
+        "test.streamhouse.assert_meter_minutes_unique_per_connector",
+        next(
+            u for u in statuses if u.startswith("test.streamhouse.unique_fact_meter_reading_1min")
+        ),
+    }
+    # dbt's own summary names the singular test that failed.
+    assert "ERROR]: in test assert_meter_minutes_unique_per_connector" in repeated_minute.output
 
 
 # --- accepted values: the contract enums, written in _marts.yml ---------------------------------

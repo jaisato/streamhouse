@@ -157,6 +157,18 @@ RESERVED_CHECKPOINT_NAMES = frozenset(
 )
 #: What ``withWatermark`` takes and the settings accept: ``<count> <unit>``, e.g. ``1 hour``.
 _WATERMARK_PATTERN = re.compile(r"^\d+ (second|minute|hour|day)s?$")
+#: One path segment under a prefix of the bucket: a checkpoint name or the reference prefix.
+#: ``.`` and ``..`` match it too; :func:`_not_only_dots` refuses them.
+PATH_SEGMENT_PATTERN = r"^[A-Za-z0-9._-]+$"
+#: Where the producer exports the reference tables unless told otherwise (``<prefix>/<table>``).
+DEFAULT_REFERENCE_PREFIX = "reference"
+
+
+def _not_only_dots(value: str) -> str:
+    """``.`` and ``..`` match :data:`PATH_SEGMENT_PATTERN` but point at the prefix or above it."""
+    if set(value) == {"."}:
+        raise ValueError("must not be only dots")
+    return value
 
 
 class StreamingSettings(BaseSettings):
@@ -190,7 +202,7 @@ class StreamingSettings(BaseSettings):
     silver_max_files_per_trigger: int = Field(default=200, gt=0)
     # Last segment of the Silver checkpoint (``<checkpoint_prefix>/<name>``) and of its txnAppId:
     # renaming it resets Silver alone, without touching Bronze's checkpoint.
-    silver_checkpoint_name: str = Field(default="silver", pattern=r"^[A-Za-z0-9._-]+$")
+    silver_checkpoint_name: str = Field(default="silver", pattern=PATH_SEGMENT_PATTERN)
     # How late an event may be: Silver's dedup (``watermark``), the 1-minute buckets
     # (``window_watermark``, which also delays each bucket) and the 15-minute site windows, which
     # read the 1-minute rows in time order (``aggregation_watermark``).
@@ -198,7 +210,7 @@ class StreamingSettings(BaseSettings):
     window_watermark: str = "10 minutes"
     aggregation_watermark: str = "1 minute"
     # Where the producer exports the reference tables in the bucket (``<prefix>/<table>``).
-    reference_prefix: str = Field(default="reference", pattern=r"^[A-Za-z0-9._-]+$")
+    reference_prefix: str = Field(default=DEFAULT_REFERENCE_PREFIX, pattern=PATH_SEGMENT_PATTERN)
     bronze_retention_days: int = Field(default=30, gt=0)
     quarantine_retention_days: int = Field(default=90, gt=0)
     fail_on_data_loss: bool = True
@@ -222,10 +234,7 @@ class StreamingSettings(BaseSettings):
     @field_validator("silver_checkpoint_name", "reference_prefix")
     @classmethod
     def _segment_is_not_a_relative_path(cls, value: str) -> str:
-        """``.`` and ``..`` match the pattern but would point at the prefix or above it."""
-        if set(value) == {"."}:
-            raise ValueError("must not be only dots")
-        return value
+        return _not_only_dots(value)
 
     @field_validator("silver_checkpoint_name")
     @classmethod
@@ -275,18 +284,12 @@ class ReferenceSettings(BaseSettings):
 
     model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_STREAMING_")
 
-    reference_prefix: str = Field(
-        default=StreamingSettings.model_fields["reference_prefix"].default,
-        pattern=r"^[A-Za-z0-9._-]+$",
-    )
+    reference_prefix: str = Field(default=DEFAULT_REFERENCE_PREFIX, pattern=PATH_SEGMENT_PATTERN)
 
     @field_validator("reference_prefix")
     @classmethod
     def _segment_is_not_a_relative_path(cls, value: str) -> str:
-        """``.`` and ``..`` match the pattern but would point at the bucket's root or above it."""
-        if set(value) == {"."}:
-            raise ValueError("must not be only dots")
-        return value
+        return _not_only_dots(value)
 
 
 class DatabaseSettings(BaseSettings):

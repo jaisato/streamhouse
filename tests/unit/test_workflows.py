@@ -357,6 +357,20 @@ def test_ci_runs_the_dag_tests_after_the_unit_tests_and_before_the_benchmarks() 
     assert names.index("tests") < names.index("dags") < names.index("bench")
 
 
+def test_ci_builds_the_gold_project_on_the_fixtures_after_the_dag_tests() -> None:
+    # dbt build --target ci: the models and every dbt test (generic, singular, unit) over
+    # tests/fixtures/lakehouse, without S3. A few seconds; the job's timeout stays.
+    job = _spark_job("ci.yml", "quality")
+    steps = job["steps"]
+    names = [step.get("id") for step in steps]
+    dbt = steps[names.index("dbt")]
+
+    assert dbt["name"] == "dbt build --target ci"
+    assert dbt["run"] == "make dbt-test"
+    assert names.index("dags") < names.index("dbt") < names.index("bench")
+    assert job["timeout-minutes"] == 25
+
+
 def test_the_makefile_runs_the_dag_tests_by_path_with_the_airflow_group() -> None:
     # testpaths is tests/unit: without the explicit path pytest would not collect tests/dags. With
     # --group airflow, uv installs Airflow (or fails loudly) instead of letting the conftest skip

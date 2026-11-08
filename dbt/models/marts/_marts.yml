@@ -84,7 +84,9 @@ models:
         description: Seudónimo del conductor (HMAC con pimienta); NULL solo en el miembro desconocido.
         data_tests: [unique]
       - name: pepper_version
-        description: Versión de la pimienta con que se calculó el seudónimo.
+        description: >
+          Versión de la pimienta con que se calculó el seudónimo; NULL si el seudónimo solo aparece
+          en finales huérfanos, que no la traen.
       - name: id_tag_type
         description: Cómo se identificó el conductor en su última sesión que lo indica.
       - name: first_session_at
@@ -162,7 +164,9 @@ models:
         description: Punto de carga de la sesión.
         data_tests: [not_null, *to_charge_point]
       - name: site_key
-        description: Emplazamiento de la sesión; el desconocido si la referencia no lo tiene.
+        description: >
+          Emplazamiento de la sesión, del site_id que trae la propia sesión; el desconocido si falta
+          o la referencia no lo tiene.
         data_tests: [not_null, *to_site]
       - name: driver_key
         description: Conductor seudónimo; el desconocido si la sesión no lo trae.
@@ -195,6 +199,9 @@ models:
         data_tests: [non_negative]
       - name: price_total
         description: Importe total con IVA, en euros.
+        data_tests: [non_negative]
+      - name: vat_rate
+        description: Tipo de IVA aplicado (0,21 es el 21 %).
         data_tests: [non_negative]
       - name: stop_reason
         description: Motivo OCPP 1.6 del fin de la sesión (StopReason).
@@ -241,7 +248,9 @@ models:
         description: Punto de carga de la lectura.
         data_tests: [not_null, *to_charge_point]
       - name: site_key
-        description: Emplazamiento del punto de carga según la referencia.
+        description: >
+          Emplazamiento del punto de carga en la referencia (dim_charge_point.site_id), no de la
+          lectura; el desconocido si el punto no está en la referencia.
         data_tests: [not_null, *to_site]
       - name: date_key
         description: Fecha UTC del inicio del minuto.
@@ -251,6 +260,15 @@ models:
         data_tests: [not_null, *to_time]
       - name: samples
         description: Lecturas del contador en el minuto.
+        data_tests: [non_negative]
+      - name: meter_start_wh
+        description: Primera lectura del contador en el minuto, en Wh.
+        data_tests: [non_negative]
+      - name: meter_end_wh
+        description: Última lectura del contador en el minuto, en Wh.
+        data_tests: [non_negative]
+      - name: max_power_w
+        description: Potencia máxima leída en el minuto, en W.
         data_tests: [non_negative]
       - name: energy_wh
         description: Aumento del contador desde el final del minuto anterior, en Wh.

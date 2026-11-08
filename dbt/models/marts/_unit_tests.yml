@@ -1,0 +1,94 @@
+version: 2
+
+# Tests unitarios de dbt (unit_tests, dbt >= 1.8): la lógica de un modelo sobre filas escritas aquí,
+# sin las fixtures del lakehouse. dbt build los ejecuta antes de construir el modelo. Solo se
+# comparan las columnas que lista cada expect. md5('__unknown__') es la clave del miembro
+# desconocido (streamhouse.unknown_key).
+
+x-empty-dimensions:
+  charge_point: &no_charge_points
+    input: ref('dim_charge_point')
+    rows: []
+  site: &no_sites
+    input: ref('dim_site')
+    rows: []
+  driver: &no_drivers
+    input: ref('dim_driver')
+    rows: []
+  tariff: &no_tariffs
+    input: ref('dim_tariff')
+    rows: []
+
+unit_tests:
+  - name: a_session_without_an_end_has_no_duration_and_is_incomplete
+    description: Sin fin, duration_min es NULL, end_date_key es -1 y la sesión no está completa.
+    model: fact_charging_session
+    given:
+      - input: ref('stg_charging_sessions')
+        rows:
+          - {session_id: open, started_at: "2026-11-01 08:00:00+00", ended_at: null, receipt_id: null}
+          - {session_id: done, started_at: "2026-11-01 08:00:00+00", ended_at: "2026-11-01 08:30:00+00", receipt_id: r-1}
+      - *no_charge_points
+      - *no_sites
+      - *no_drivers
+      - *no_tariffs
+    expect:
+      rows:
+        - {session_id: open, start_date_key: 20261101, end_date_key: -1, duration_min: null, is_complete: false}
+        - {session_id: done, start_date_key: 20261101, end_date_key: 20261101, duration_min: 30.0, is_complete: true}
+
+  - name: a_session_crossing_midnight_ends_on_the_next_day
+    description: Una sesión de 23:58 a 00:01 (UTC) empieza un día y acaba el siguiente.
+    model: fact_charging_session
+    given:
+      - input: ref('stg_charging_sessions')
+        rows:
+          - {session_id: night, started_at: "2026-11-01 23:58:00+00", ended_at: "2026-11-02 00:01:00+00", receipt_id: r-1}
+      - *no_charge_points
+      - *no_sites
+      - *no_drivers
+      - *no_tariffs
+    expect:
+      rows:
+        - {session_id: night, start_date_key: 20261101, start_time_key: 2358, end_date_key: 20261102, duration_min: 3.0}
+
+  - name: an_unknown_tariff_gets_the_unknown_key
+    description: >
+      Una tarifa que no está en dim_tariff, o que la sesión no trae, apunta al miembro desconocido;
+      una que está, a su clave.
+    model: fact_charging_session
+    given:
+      - input: ref('stg_charging_sessions')
+        rows:
+          - {session_id: known, tariff_id: T-1}
+          - {session_id: absent, tariff_id: T-NOPE}
+          - {session_id: missing, tariff_id: null}
+      - *no_charge_points
+      - *no_sites
+      - *no_drivers
+      - input: ref('dim_tariff')
+        rows:
+          - {tariff_key: key-t-1, tariff_id: T-1}
+    expect:
+      rows:
+        - {session_id: known, tariff_key: key-t-1}
+        - {session_id: absent, tariff_key: 4fb8d4763fa5f060e796b4710c921eb8}
+        - {session_id: missing, tariff_key: 4fb8d4763fa5f060e796b4710c921eb8}
+
+  - name: the_calendar_keys_iso_weekdays_and_weekends
+    description: >
+      2026-11-01 es domingo (date_key 20261101, iso_day_of_week 7, fin de semana) y 2026-11-02
+      lunes; el calendario va del primer al último día de las dos fuentes, más el -1.
+    model: dim_date
+    given:
+      - input: ref('stg_charging_sessions')
+        rows:
+          - {session_id: s-1, started_at: "2026-11-01 23:58:00+00", ended_at: "2026-11-02 00:01:00+00"}
+      - input: ref('stg_cp_metrics_1m')
+        rows:
+          - {charge_point_id: CP-1, connector_id: 1, window_start: "2026-11-01 10:00:00+00"}
+    expect:
+      rows:
+        - {date_key: -1, iso_week: null, iso_day_of_week: null, is_weekend: null}
+        - {date_key: 20261101, iso_week: 44, iso_day_of_week: 7, is_weekend: true}
+        - {date_key: 20261102, iso_week: 45, iso_day_of_week: 1, is_weekend: false}
