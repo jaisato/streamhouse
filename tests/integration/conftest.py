@@ -34,9 +34,16 @@ def kafka_container() -> Iterator[ApacheKafkaContainer]:
         yield container
 
 
+#: Volume slots of the shared store: explicit, because by default SeaweedFS derives them from the
+#: free disk (one per GB) and each bucket takes one, so a bigger environment on a GitHub runner
+#: leaves too few and the next new bucket fails its first write with InternalError. Volumes are
+#: not preallocated: a slot costs nothing until something is written to it.
+SHARED_STORE_VOLUME_SLOTS = 32
+
+
 @pytest.fixture(scope="session")
 def seaweedfs_container() -> Iterator[SeaweedFSContainer]:
-    with SeaweedFSContainer() as container:
+    with SeaweedFSContainer(server_args=(f"-volume.max={SHARED_STORE_VOLUME_SLOTS}",)) as container:
         container.create_buckets(SeaweedFSContainer.BUCKETS)
         yield container
 
