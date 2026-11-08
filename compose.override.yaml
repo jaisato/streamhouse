@@ -28,3 +28,7 @@ services:
   kafka-ui:
     ports:
       - "127.0.0.1:8089:8080"
+  # UI y API de Airflow (perfil orchestration): http://localhost:8088, usuarios admin y demo.
+  airflow-apiserver:
+    ports:
+      - "127.0.0.1:8088:8080"

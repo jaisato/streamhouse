@@ -357,11 +357,38 @@ def test_ci_runs_the_dag_tests_after_the_unit_tests_and_before_the_benchmarks() 
     assert names.index("tests") < names.index("dags") < names.index("bench")
 
 
-def test_the_makefile_runs_the_dag_tests_by_path() -> None:
-    # testpaths is tests/unit: without the explicit path pytest would not collect tests/dags.
+def test_the_makefile_runs_the_dag_tests_by_path_with_the_airflow_group() -> None:
+    # testpaths is tests/unit: without the explicit path pytest would not collect tests/dags. With
+    # --group airflow, uv installs Airflow (or fails loudly) instead of letting the conftest skip
+    # every DAG test.
     makefile = (ROOT / "Makefile").read_text()
-    recipe = re.search(r"^test-dags:.*\n((?:\t.*\n)+)", makefile, re.M)
 
-    assert recipe is not None
-    assert recipe.group(1).strip() == "$(UV) run pytest tests/dags"
+    assert _recipe("test-dags").strip() == "$(UV) run --group airflow pytest tests/dags"
     assert re.search(r"^\.PHONY:.* test-dags( |$)", makefile, re.M)
+
+
+def test_make_install_installs_what_the_ci_installs() -> None:
+    steps = _spark_job("ci.yml", "quality")["steps"]
+    install = next(step for step in steps if step.get("name") == "Instalar dependencias (uv.lock)")
+
+    assert _recipe("install").strip() == install["run"].replace("uv ", "$(UV) ", 1)
+
+
+def test_make_ci_runs_the_dag_tests() -> None:
+    ci = re.search(r"^ci: ([^#]*)##", (ROOT / "Makefile").read_text(), re.M)
+
+    assert ci is not None
+    assert ci.group(1).split() == ["lint", "typecheck", "test", "test-dags", "audit", "repo-checks"]
+
+
+def test_airflow_logs_follows_the_airflow_components_whatever_compose_profiles_says() -> None:
+    recipe = _recipe("airflow-logs")
+
+    assert recipe.split("logs -f")[0] == _recipe("logs").split("logs -f")[0]
+    assert recipe.rstrip().split("--tail=100 ")[1].split() == [
+        "airflow-init",
+        "airflow-apiserver",
+        "airflow-scheduler",
+        "airflow-dag-processor",
+    ]
+    assert re.search(r"^\.PHONY:.* airflow-logs( |$)", (ROOT / "Makefile").read_text(), re.M)

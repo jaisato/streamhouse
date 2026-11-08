@@ -10,8 +10,9 @@ The DAGs and their integrity tests read these; nothing here imports Airflow. Eve
   ``silver_to_gold_dbt``).
 
 ``FORWARDED_ENV`` is a literal on purpose: the Airflow image has no pydantic, so it cannot be
-derived from :class:`streamhouse.config.S3Settings` at run time. ``tests/unit/orchestration/
-test_schedules.py`` derives it from the settings and fails when the two drift.
+derived from :class:`streamhouse.config.S3Settings` and ``StreamingSettings.bucket`` at run time.
+``tests/unit/orchestration/test_schedules.py`` derives it from the settings and fails when the two
+drift.
 """
 
 from __future__ import annotations
@@ -69,7 +70,9 @@ OPERATION_HTTP_TIMEOUTS: Mapping[str, float] = MappingProxyType(
 )
 
 #: Variables copied from the scheduler's environment into each task container: the object store
-#: settings (``STREAMHOUSE_S3_*``, one per field of ``S3Settings``) and the log level.
+#: settings (``STREAMHOUSE_S3_*``, one per field of ``S3Settings``), the log level and the bucket of
+#: the streaming tables (``StreamingSettings.bucket``), from which ``lakehouse reconcile`` builds
+#: its table URIs.
 FORWARDED_ENV: tuple[str, ...] = (
     "STREAMHOUSE_S3_ENDPOINT",
     "STREAMHOUSE_S3_ACCESS_KEY",
@@ -79,4 +82,5 @@ FORWARDED_ENV: tuple[str, ...] = (
     "STREAMHOUSE_S3_EXPORTS_BUCKET",
     "STREAMHOUSE_S3_QUALITY_BUCKET",
     "STREAMHOUSE_LOG_LEVEL",
+    "STREAMHOUSE_STREAMING_BUCKET",
 )

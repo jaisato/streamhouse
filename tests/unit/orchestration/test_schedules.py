@@ -6,7 +6,7 @@ from datetime import timedelta
 
 import pytest
 
-from streamhouse.config import S3Settings
+from streamhouse.config import S3Settings, StreamingSettings
 from streamhouse.orchestration import schedules
 
 
@@ -63,12 +63,16 @@ def test_the_http_timeout_is_five_minutes_under_the_task_timeout() -> None:
         )
 
 
-def test_forwarded_env_matches_the_s3_settings_and_the_log_level() -> None:
+def test_forwarded_env_matches_the_s3_settings_the_log_level_and_the_streaming_bucket() -> None:
     # A literal in schedules.py (the Airflow image has no pydantic): this test catches the drift.
+    # `lakehouse reconcile` reads its table URIs from StreamingSettings.bucket.
     prefix = S3Settings.model_config.get("env_prefix")
     assert prefix == "STREAMHOUSE_S3_"
     expected = {f"{prefix}{name}".upper() for name in S3Settings.model_fields}
     expected.add("STREAMHOUSE_LOG_LEVEL")
+    streaming_prefix = StreamingSettings.model_config.get("env_prefix")
+    assert "bucket" in StreamingSettings.model_fields
+    expected.add(f"{streaming_prefix}BUCKET")
 
     assert set(schedules.FORWARDED_ENV) == expected
     assert len(schedules.FORWARDED_ENV) == len(expected)

@@ -15,7 +15,8 @@ from streamhouse.orchestration.schedules import RECONCILE_DEFAULT_PRODUCER_ID
 from streamhouse_common.defaults import streamhouse_dag
 from streamhouse_common.operators import StreamhouseDockerOperator
 
-NAME = r"^[A-Za-z0-9._-]+$"
+#: One plain word that cannot start with a dash, so it is never taken for an option.
+NAME = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
 
 DOC = """
 ### Reconciliación de una ejecución

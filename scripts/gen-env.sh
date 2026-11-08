@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Crea .env a partir de .env.example y rellena cada variable vacía de la sección de secretos
-# con un valor aleatorio alfanumérico. No sobrescribe un .env existente salvo con --force.
+# con un valor aleatorio: hexadecimal, salvo las que acaban en _FERNET_KEY, que reciben 32 bytes en
+# base64 url-safe (una clave Fernet válida). No imprime ningún valor. No sobrescribe un .env
+# existente salvo con --force.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,8 +32,13 @@ while IFS= read -r line || [[ -n "$line" ]]; do
   elif [[ "$line" == "# ---"* ]]; then in_secrets=0
   fi
   if [[ $in_secrets -eq 1 && "$line" =~ ^([A-Z0-9_]+)=$ ]]; then
-    # En su propia sentencia: dentro de los argumentos de printf, set -e no vería que openssl falla.
-    secret="$(openssl rand -hex 24)" || { echo "openssl no pudo generar un secreto; no se crea .env" >&2; exit 1; }
+    # En su propia sentencia: dentro de los argumentos de printf, set -e no vería que openssl falla
+    # (y pipefail hace que el fallo de openssl cuente aunque tr termine bien).
+    if [[ "${BASH_REMATCH[1]}" == *_FERNET_KEY ]]; then
+      secret="$(openssl rand -base64 32 | tr '+/' '-_')" || { echo "openssl no pudo generar un secreto; no se crea .env" >&2; exit 1; }
+    else
+      secret="$(openssl rand -hex 24)" || { echo "openssl no pudo generar un secreto; no se crea .env" >&2; exit 1; }
+    fi
     printf '%s=%s\n' "${BASH_REMATCH[1]}" "$secret"
   else
     printf '%s\n' "$line"

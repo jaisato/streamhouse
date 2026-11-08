@@ -31,6 +31,9 @@ def airflow_home(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
     patch.setenv("AIRFLOW_HOME", str(home))
     patch.setenv("AIRFLOW__CORE__LOAD_EXAMPLES", "False")
     patch.setenv("AIRFLOW__CORE__UNIT_TEST_MODE", "True")
+    # unit_tests.cfg turns cron strings into CronDataIntervalTimetable; production (compose) keeps
+    # Airflow 3's CronTriggerTimetable, so the tests parse the DAGs as production does.
+    patch.setenv("AIRFLOW__SCHEDULER__CREATE_CRON_DATA_INTERVALS", "False")
     patch.syspath_prepend(str(DAGS))
     pytest.importorskip("airflow")
     yield home

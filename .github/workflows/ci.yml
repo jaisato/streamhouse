@@ -127,6 +127,11 @@ jobs:
           STREAMHOUSE_S3_SECRET_KEY: x
           STREAMHOUSE_PRODUCER_PEPPER: x
           STREAMHOUSE_STREAMING_CONTROL_TOKEN: x
+          AIRFLOW_FERNET_KEY: x
+          AIRFLOW_JWT_SECRET: x
+          AIRFLOW_API_SECRET_KEY: x
+          AIRFLOW_ADMIN_PASSWORD: x
+          AIRFLOW_DEMO_PASSWORD: x
         run: docker compose --profile '*' config -q
 
       # La misma imagen de hadolint, por digest, que `make hadolint`, sobre los tres Dockerfile. Las PR

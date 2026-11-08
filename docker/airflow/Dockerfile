@@ -69,6 +69,11 @@ RUN --mount=type=bind,from=wheel,source=/dist,target=/tmp/dist \
 COPY docker/airflow/init.sh /opt/airflow/init.sh
 COPY airflow/dags /opt/airflow/dags
 
+# Punto de montaje del volumen airflow-auth (compose): un volumen nuevo copia el propietario del
+# directorio sobre el que se monta, así que, creado aquí por `airflow`, airflow-init puede escribir
+# el fichero de contraseñas sin root.
+RUN mkdir -p /opt/airflow/auth
+
 # El usuario `airflow` (50000) existe en la imagen base; se nombra para que el contrato sea legible.
 # hadolint ignore=DL3066
 USER airflow

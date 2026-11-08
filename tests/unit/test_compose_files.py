@@ -18,6 +18,8 @@ import yaml
 
 from streamhouse.cli import app
 from streamhouse.config import S3Settings, StreamingSettings
+from streamhouse.orchestration import schedules
+from streamhouse.orchestration import versions as orchestration_versions
 from streamhouse.streaming import versions
 from streamhouse.streaming.driver import QUERIES
 from tests.integration import containers
@@ -31,6 +33,11 @@ SECRET_VARIABLES = (
     "STREAMHOUSE_S3_SECRET_KEY",
     "STREAMHOUSE_PRODUCER_PEPPER",
     "STREAMHOUSE_STREAMING_CONTROL_TOKEN",
+    "AIRFLOW_FERNET_KEY",
+    "AIRFLOW_JWT_SECRET",
+    "AIRFLOW_API_SECRET_KEY",
+    "AIRFLOW_ADMIN_PASSWORD",
+    "AIRFLOW_DEMO_PASSWORD",
 )
 
 
@@ -622,3 +629,358 @@ def test_local_override_publishes_the_control_plane_of_the_driver_on_localhost()
 )
 def test_env_example_documents_the_streaming_settings_commented_out(line: str) -> None:
     assert re.search(rf"^{re.escape(line)}$", (ROOT / ".env.example").read_text(), re.MULTILINE)
+
+
+# --- Airflow by components and the Docker API proxy (profile orchestration) ---------------------
+
+AIRFLOW_SERVICES = (
+    "airflow-init",
+    "airflow-apiserver",
+    "airflow-scheduler",
+    "airflow-dag-processor",
+)
+LONG_RUNNING_AIRFLOW = ("airflow-apiserver", "airflow-scheduler", "airflow-dag-processor")
+ORCHESTRATION_SERVICES = ("docker-socket-proxy", *AIRFLOW_SERVICES)
+AIRFLOW_IMAGE = "${STREAMHOUSE_AIRFLOW_IMAGE:-streamhouse-airflow}:${IMAGE_TAG:-local}"
+AIRFLOW_BUILD_ARGS = (
+    "AIRFLOW_IMAGE_TAG",
+    "AIRFLOW_VERSION",
+    "AIRFLOW_PROVIDERS_DOCKER_VERSION",
+    "AIRFLOW_PROVIDERS_POSTGRES_VERSION",
+)
+#: Exactly what the proxy allows; every other section of the Docker API keeps its default (denied).
+PROXY_FLAGS = {
+    "CONTAINERS": "1",
+    "IMAGES": "1",
+    "POST": "1",
+    "ALLOW_START": "1",
+    "ALLOW_STOP": "1",
+    "EVENTS": "0",
+}
+#: What only the scheduler's task runner needs: the control plane and the task containers.
+SCHEDULER_ONLY = (
+    "STREAMHOUSE_STREAMING_CONTROL_TOKEN",
+    "STREAMHOUSE_APP_IMAGE",
+    "STREAMHOUSE_DOCKER_URL",
+    "STREAMHOUSE_DOCKER_NETWORK",
+    "STREAMHOUSE_ORCHESTRATION_CONTROL_URL",
+    *schedules.FORWARDED_ENV,
+)
+UI_PASSWORDS = ("AIRFLOW_ADMIN_PASSWORD", "AIRFLOW_DEMO_PASSWORD")
+
+
+def _required(variable: str) -> str:
+    return f"${{{variable}:?define {variable} en .env (make env)}}"
+
+
+COMMON_AIRFLOW_ENV = {
+    "AIRFLOW__CORE__EXECUTOR": "LocalExecutor",
+    "AIRFLOW__DATABASE__SQL_ALCHEMY_CONN": (
+        f"postgresql+psycopg2://airflow:{_required('AIRFLOW_DB_PASSWORD')}@postgres:5432/airflow"
+    ),
+    "AIRFLOW__CORE__FERNET_KEY": _required("AIRFLOW_FERNET_KEY"),
+    "AIRFLOW__API_AUTH__JWT_SECRET": _required("AIRFLOW_JWT_SECRET"),
+    "AIRFLOW__API__SECRET_KEY": _required("AIRFLOW_API_SECRET_KEY"),
+    "AIRFLOW__CORE__EXECUTION_API_SERVER_URL": "http://airflow-apiserver:8080/execution/",
+    "AIRFLOW__CORE__LOAD_EXAMPLES": "False",
+    "AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION": "${AIRFLOW_DAGS_PAUSED:-true}",
+    "AIRFLOW__CORE__DEFAULT_TIMEZONE": "utc",
+    "AIRFLOW__CORE__PARALLELISM": "4",
+    "AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS": "admin:admin,demo:viewer",
+    "AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE": "/opt/airflow/auth/passwords.json",
+    "AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK": "true",
+    # Production's timetable for a cron string (CronTriggerTimetable), said explicitly.
+    "AIRFLOW__SCHEDULER__CREATE_CRON_DATA_INTERVALS": "False",
+}
+
+
+def _services() -> dict[str, Any]:
+    services: dict[str, Any] = _load("compose.yaml")["services"]
+    return services
+
+
+def _environment(name: str) -> dict[str, str]:
+    return {key: str(value) for key, value in _services()[name].get("environment", {}).items()}
+
+
+def test_the_orchestration_profile_holds_exactly_the_five_services() -> None:
+    in_profile = {
+        name for name, svc in _services().items() if "orchestration" in svc.get("profiles", [])
+    }
+
+    assert in_profile == set(ORCHESTRATION_SERVICES)
+    for name in ORCHESTRATION_SERVICES:
+        assert _services()[name]["profiles"] == ["orchestration"]
+
+
+def test_only_the_proxy_mounts_the_docker_socket_and_read_only() -> None:
+    compose = (ROOT / "compose.yaml").read_text()
+    mounting = [
+        name
+        for name, svc in _services().items()
+        if any("docker.sock" in str(volume) for volume in svc.get("volumes", []))
+    ]
+
+    assert mounting == ["docker-socket-proxy"]
+    assert _services()["docker-socket-proxy"]["volumes"] == [
+        "/var/run/docker.sock:/var/run/docker.sock:ro"
+    ]
+    # Not even through an anchor: the only non-comment line that names the socket is the proxy's.
+    mentions = [line for line in compose.splitlines() if "docker.sock" in line.split("#", 1)[0]]
+    assert mentions == ["      - /var/run/docker.sock:/var/run/docker.sock:ro"]
+    assert "docker.sock" not in (ROOT / "compose.override.yaml").read_text()
+
+
+def test_the_proxy_allows_exactly_the_api_sections_of_the_decisions() -> None:
+    environment = _environment("docker-socket-proxy")
+
+    assert environment == PROXY_FLAGS
+
+
+def test_the_proxy_lives_only_on_the_internal_docker_api_network_without_ports() -> None:
+    proxy = _services()["docker-socket-proxy"]
+    networks = _load("compose.yaml")["networks"]
+
+    assert proxy["networks"] == ["docker-api"]
+    assert networks["docker-api"]["internal"] is True
+    assert "ports" not in proxy
+    assert "docker-socket-proxy" not in _load("compose.override.yaml")["services"]
+
+
+def test_the_proxy_is_read_only_with_tmpfs_for_what_haproxy_writes() -> None:
+    # The entrypoint renders /tmp/haproxy.cfg, haproxy writes its pid to /run and its server
+    # state to /var/lib/haproxy: without the three tmpfs the read-only proxy exits at start.
+    proxy = _services()["docker-socket-proxy"]
+
+    assert proxy["read_only"] is True
+    assert proxy["tmpfs"] == ["/run", "/var/lib/haproxy", "/tmp"]  # noqa: S108
+    assert proxy["security_opt"] == ["no-new-privileges:true"]
+
+
+def test_the_proxy_image_is_the_tag_of_versions_env() -> None:
+    assert _services()["docker-socket-proxy"]["image"] == (
+        f"tecnativa/docker-socket-proxy:{orchestration_versions.DOCKER_SOCKET_PROXY_TAG}"
+    )
+
+
+def test_the_proxy_is_healthy_when_its_api_answers() -> None:
+    check = _services()["docker-socket-proxy"]["healthcheck"]
+
+    assert check["test"] == ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:2375/_ping"]
+
+
+def test_only_the_scheduler_joins_the_docker_api_network() -> None:
+    on_docker_api = {
+        name for name, svc in _services().items() if "docker-api" in svc.get("networks", [])
+    }
+
+    assert on_docker_api == {"docker-socket-proxy", "airflow-scheduler"}
+    # It still needs the default network: Postgres, the api-server and the driver live there.
+    assert sorted(_services()["airflow-scheduler"]["networks"]) == ["default", "docker-api"]
+
+
+@pytest.mark.parametrize("name", AIRFLOW_SERVICES)
+def test_the_airflow_services_share_one_locally_built_image(name: str) -> None:
+    service = _services()[name]
+
+    assert service["image"] == AIRFLOW_IMAGE
+    assert service["build"]["context"] == "."
+    assert service["build"]["dockerfile"] == "docker/airflow/Dockerfile"
+    assert service["security_opt"] == ["no-new-privileges:true"]
+
+
+def test_the_airflow_build_args_are_the_ones_of_versions_env() -> None:
+    expected = {key: orchestration_versions.versions_env()[key] for key in AIRFLOW_BUILD_ARGS}
+    expected["UV_VERSION"] = versions.UV_VERSION
+
+    for name in AIRFLOW_SERVICES:
+        assert _services()[name]["build"]["args"] == expected
+
+
+@pytest.mark.parametrize("name", AIRFLOW_SERVICES)
+def test_every_airflow_component_gets_the_common_environment(name: str) -> None:
+    environment = _environment(name)
+
+    assert {key: environment.get(key) for key in COMMON_AIRFLOW_ENV} == COMMON_AIRFLOW_ENV
+
+
+def test_the_common_environment_carries_no_streamhouse_variable() -> None:
+    # The x-airflow anchor is what every component shares: nothing of the application in it.
+    shared = set.intersection(*(set(_environment(name)) for name in AIRFLOW_SERVICES))
+
+    assert shared == set(COMMON_AIRFLOW_ENV)
+
+
+def test_only_the_scheduler_gets_the_token_the_object_store_and_the_docker_settings() -> None:
+    for name in ORCHESTRATION_SERVICES:
+        if name != "airflow-scheduler":
+            assert not [key for key in _environment(name) if key.startswith("STREAMHOUSE_")], name
+
+    environment = _environment("airflow-scheduler")
+    assert set(SCHEDULER_ONLY) <= set(environment)
+    assert set(environment) - set(COMMON_AIRFLOW_ENV) == {
+        *SCHEDULER_ONLY,
+        "STREAMHOUSE_STREAMING_BUCKET",
+    }
+
+
+def test_the_scheduler_reaches_the_driver_the_proxy_and_the_app_image() -> None:
+    environment = _environment("airflow-scheduler")
+
+    assert environment["STREAMHOUSE_ORCHESTRATION_CONTROL_URL"] == "http://streaming:8090"
+    assert environment["STREAMHOUSE_DOCKER_URL"] == "tcp://docker-socket-proxy:2375"
+    assert (
+        environment["STREAMHOUSE_DOCKER_NETWORK"]
+        == _load("compose.yaml")["networks"]["default"]["name"]
+    )
+    assert environment["STREAMHOUSE_APP_IMAGE"] == (
+        "${STREAMHOUSE_IMAGE:-streamhouse-app}:${IMAGE_TAG:-local}"
+    )
+    assert environment["STREAMHOUSE_APP_IMAGE"] == _services()["producer"]["image"]
+    assert environment["STREAMHOUSE_S3_ENDPOINT"] == "http://objectstore:8333"
+    assert environment["STREAMHOUSE_LOG_LEVEL"] == "${STREAMHOUSE_LOG_LEVEL:-INFO}"
+    for secret in (
+        "STREAMHOUSE_STREAMING_CONTROL_TOKEN",
+        "STREAMHOUSE_S3_ACCESS_KEY",
+        "STREAMHOUSE_S3_SECRET_KEY",
+    ):
+        assert environment[secret].startswith(f"${{{secret}:?"), f"{secret} debe ser obligatorio"
+
+
+def test_the_forwarded_defaults_of_the_scheduler_are_the_settings_defaults() -> None:
+    # A forwarded variable left unset in .env must give the task container what the settings
+    # would give it anyway; otherwise reconcile would read another bucket than the driver writes.
+    environment = _environment("airflow-scheduler")
+    s3 = S3Settings(access_key="a", secret_key="b", _env_file=None)
+    defaults = {
+        f"STREAMHOUSE_S3_{field.upper()}": str(getattr(s3, field))
+        for field in ("region", "lakehouse_bucket", "exports_bucket", "quality_bucket")
+    }
+    defaults["STREAMHOUSE_STREAMING_BUCKET"] = str(StreamingSettings.model_fields["bucket"].default)
+
+    for name, default in defaults.items():
+        assert environment[name] == f"${{{name}:-{default}}}", name
+
+
+def test_the_driver_and_the_scheduler_read_the_streaming_bucket_from_the_same_knob() -> None:
+    assert (
+        _environment("streaming")["STREAMHOUSE_STREAMING_BUCKET"]
+        == _environment("airflow-scheduler")["STREAMHOUSE_STREAMING_BUCKET"]
+    )
+
+
+def test_only_the_init_job_gets_the_passwords_of_the_ui() -> None:
+    for name in _services():
+        has = set(_environment(name)) & set(UI_PASSWORDS)
+        if name == "airflow-init":
+            assert has == set(UI_PASSWORDS)
+        else:
+            assert not has, name
+    compose = (ROOT / "compose.yaml").read_text()
+    for password in UI_PASSWORDS:
+        assert compose.count(f"${{{password}:?") == 1
+
+
+def test_the_init_job_runs_the_init_script_once_postgres_is_healthy() -> None:
+    service = _services()["airflow-init"]
+
+    # The official entrypoint runs a command that starts with bash; anything else is an
+    # `airflow` subcommand.
+    assert service["command"] == ["bash", "/opt/airflow/init.sh"]
+    assert service["restart"] == "no"
+    assert "healthcheck" not in service, (
+        "con healthcheck, wait-for-stack.sh no lo trata como trabajo"
+    )
+    assert service["depends_on"] == {"postgres": {"condition": "service_healthy"}}
+
+
+@pytest.mark.parametrize(
+    ("name", "command"),
+    [
+        ("airflow-apiserver", ["api-server"]),
+        ("airflow-scheduler", ["scheduler"]),
+        ("airflow-dag-processor", ["dag-processor"]),
+    ],
+)
+def test_the_long_running_components_start_after_the_init_job(
+    name: str, command: list[str]
+) -> None:
+    service = _services()[name]
+
+    assert service["command"] == command
+    assert service["restart"] == "unless-stopped"
+    depends = service["depends_on"]
+    assert depends["airflow-init"] == {"condition": "service_completed_successfully"}
+    assert depends["postgres"] == {"condition": "service_healthy"}
+
+
+def test_the_scheduler_waits_for_the_proxy_too() -> None:
+    depends = _services()["airflow-scheduler"]["depends_on"]
+
+    assert depends["docker-socket-proxy"] == {"condition": "service_healthy"}
+
+
+def test_the_api_server_is_healthy_when_its_monitor_answers() -> None:
+    check = _services()["airflow-apiserver"]["healthcheck"]
+
+    assert check["test"] == [
+        "CMD-SHELL",
+        "curl --fail --silent --output /dev/null http://localhost:8080/api/v2/monitor/health",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("name", "job_type"),
+    [("airflow-scheduler", "SchedulerJob"), ("airflow-dag-processor", "DagProcessorJob")],
+)
+def test_the_scheduler_and_the_dag_processor_check_their_own_job(name: str, job_type: str) -> None:
+    check = _services()[name]["healthcheck"]
+
+    # Compose turns $$ into $: the shell of the healthcheck expands the container's HOSTNAME,
+    # which is the hostname Airflow records for the job.
+    assert check["test"] == [
+        "CMD-SHELL",
+        f'airflow jobs check --job-type {job_type} --hostname "$${{HOSTNAME}}"',
+    ]
+
+
+@pytest.mark.parametrize(
+    ("name", "limit"),
+    [
+        ("airflow-apiserver", "1G"),
+        ("airflow-scheduler", "1G"),
+        ("airflow-dag-processor", "768M"),
+        ("docker-socket-proxy", "64M"),
+        ("airflow-init", "512M"),
+    ],
+)
+def test_the_orchestration_services_have_a_memory_limit(name: str, limit: str) -> None:
+    assert _services()[name]["deploy"]["resources"]["limits"]["memory"] == limit
+
+
+def test_the_airflow_volumes_logs_shared_and_auth_written_by_init() -> None:
+    services = _services()
+    logs = "airflow-logs:/opt/airflow/logs"
+    auth = "airflow-auth:/opt/airflow/auth"
+
+    for name in LONG_RUNNING_AIRFLOW:
+        assert logs in services[name]["volumes"], name
+    assert auth in services["airflow-init"]["volumes"]
+    # SimpleAuthManager opens the file in a+ mode even when it only reads it: not :ro.
+    assert auth in services["airflow-apiserver"]["volumes"]
+    for name in ("airflow-scheduler", "airflow-dag-processor"):
+        assert not [v for v in services[name]["volumes"] if v.startswith("airflow-auth:")], name
+    assert {"airflow-logs", "airflow-auth"} <= set(_load("compose.yaml")["volumes"])
+
+
+def test_local_override_publishes_the_airflow_ui_on_localhost() -> None:
+    services = _load("compose.override.yaml")["services"]
+
+    assert services["airflow-apiserver"]["ports"] == ["127.0.0.1:8088:8080"]
+    for name in ORCHESTRATION_SERVICES:
+        if name != "airflow-apiserver":
+            assert "ports" not in services.get(name, {}), name
+
+
+def test_env_example_documents_that_dags_start_paused_by_default() -> None:
+    assert re.search(r"^# AIRFLOW_DAGS_PAUSED=true$", (ROOT / ".env.example").read_text(), re.M)

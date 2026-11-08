@@ -1,5 +1,6 @@
 """Behaviour of scripts/gen-env.sh: fills secrets, keeps the rest, never overwrites by accident."""
 
+import base64
 import os
 import re
 import shutil
@@ -71,18 +72,72 @@ def _env_files(project: Path) -> list[str]:
     return sorted(path.name for path in project.glob(".env*"))
 
 
-def test_fills_every_empty_secret_with_random_hex(project: Path) -> None:
+def _secret_names(project: Path) -> list[str]:
+    """Names of the variables of the example's secrets section, in order."""
+    names: list[str] = []
+    in_secrets = False
+    for line in (project / ".env.example").read_text().splitlines():
+        if line.startswith("# ---"):
+            in_secrets = line.startswith("# --- Obligatorias")
+        elif in_secrets and (match := re.fullmatch(r"([A-Z0-9_]+)=", line)):
+            names.append(match.group(1))
+    return names
+
+
+def _generated(project: Path) -> dict[str, str]:
+    env = dict(re.findall(r"^([A-Z0-9_]+)=(.*)$", (project / ".env").read_text(), re.M))
+    return {name: env[name] for name in _secret_names(project)}
+
+
+def test_the_secrets_section_holds_the_secrets_of_the_stack(project: Path) -> None:
+    assert _secret_names(project) == [
+        "POSTGRES_PASSWORD",
+        "STREAMHOUSE_DB_PASSWORD",
+        "AIRFLOW_DB_PASSWORD",
+        "STREAMHOUSE_S3_ACCESS_KEY",
+        "STREAMHOUSE_S3_SECRET_KEY",
+        "STREAMHOUSE_PRODUCER_PEPPER",
+        "STREAMHOUSE_STREAMING_CONTROL_TOKEN",
+        "AIRFLOW_FERNET_KEY",
+        "AIRFLOW_JWT_SECRET",
+        "AIRFLOW_API_SECRET_KEY",
+        "AIRFLOW_ADMIN_PASSWORD",
+        "AIRFLOW_DEMO_PASSWORD",
+    ]
+
+
+def test_fills_every_empty_secret_with_random_hex_but_the_fernet_key(project: Path) -> None:
     _run(project)
 
-    env = (project / ".env").read_text()
-    secrets = re.findall(
-        r"^(POSTGRES_PASSWORD|STREAMHOUSE_\w+_(?:PASSWORD|KEY|PEPPER|TOKEN)|AIRFLOW_DB_PASSWORD)=(.*)$",
-        env,
-        re.M,
-    )
-    assert len(secrets) == 7
-    assert all(re.fullmatch(r"[0-9a-f]{48}", value) for _, value in secrets)
-    assert len({value for _, value in secrets}) == 7
+    secrets = _generated(project)
+    hex_secrets = {k: v for k, v in secrets.items() if not k.endswith("_FERNET_KEY")}
+    assert len(hex_secrets) == 11
+    assert all(re.fullmatch(r"[0-9a-f]{48}", value) for value in hex_secrets.values())
+    assert len(set(secrets.values())) == len(secrets)
+
+
+def test_the_fernet_key_is_a_valid_url_safe_key_of_32_bytes(project: Path) -> None:
+    _run(project)
+
+    key = _generated(project)["AIRFLOW_FERNET_KEY"]
+    assert len(key) == 44
+    assert re.fullmatch(r"[A-Za-z0-9_-]{43}=", key)
+    assert len(base64.urlsafe_b64decode(key)) == 32
+
+
+def test_two_runs_give_different_fernet_keys(project: Path) -> None:
+    _run(project)
+    first = _generated(project)["AIRFLOW_FERNET_KEY"]
+    _run(project, "--force")
+
+    assert _generated(project)["AIRFLOW_FERNET_KEY"] != first
+
+
+def test_the_generated_values_are_never_printed(project: Path) -> None:
+    result = _run(project)
+
+    for value in _generated(project).values():
+        assert value not in result.stdout + result.stderr
 
 
 def test_keeps_optional_values_and_comments(project: Path) -> None:

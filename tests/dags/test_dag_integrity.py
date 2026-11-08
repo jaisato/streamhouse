@@ -122,7 +122,8 @@ def assert_schedule(dag: Any, expected: str | None) -> None:
         assert _asset_names(dag.timetable.asset_condition) == {expected.removeprefix("asset:")}
     else:
         assert dag.schedule == expected
-        assert timetable in {"CronTriggerTimetable", "CronDataIntervalTimetable"}
+        # Production's timetable (AIRFLOW__SCHEDULER__CREATE_CRON_DATA_INTERVALS=False in compose).
+        assert timetable == "CronTriggerTimetable"
 
 
 @pytest.mark.parametrize("dag_id", sorted(DAG_SCHEDULES))
@@ -321,6 +322,9 @@ def test_the_reconcile_command_passes_the_manifest_and_producer_when_given(dagba
         {"run_id": ""},
         {"run_id": "run 1"},
         {"run_id": "run-1;rm"},
+        {"run_id": "--json"},
+        {"run_id": "-x"},
+        {"run_id": "run-1", "producer_id": "-x"},
         {"run_id": "run-1", "producer_id": "a b"},
         {"run_id": "run-1", "manifest": "--late-cutoff"},
         {"run_id": "run-1", "manifest": "relative/path"},

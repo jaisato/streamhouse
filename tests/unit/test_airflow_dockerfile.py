@@ -140,6 +140,16 @@ def test_the_dags_and_the_init_job_are_baked_in() -> None:
     assert any("docker/airflow/init.sh" in line for line in copies)
 
 
+def test_the_image_has_the_auth_directory_for_the_passwords_volume() -> None:
+    # A new named volume copies the ownership of the directory it is mounted on: created here, by
+    # the airflow user, airflow-init (uid 50000) can write the passwords file into airflow-auth.
+    runs = [line for line in RUNTIME if line.startswith("RUN mkdir")]
+    copy_dags = next(i for i, line in enumerate(RUNTIME) if line.endswith("/opt/airflow/dags"))
+
+    assert runs == ["RUN mkdir -p /opt/airflow/auth"]
+    assert RUNTIME.index(runs[0]) > copy_dags
+
+
 def test_the_image_ends_as_the_airflow_user() -> None:
     users = [line for line in RUNTIME if line.startswith("USER ")]
     last_layer = max(i for i, line in enumerate(RUNTIME) if line.startswith(("RUN ", "COPY ")))
