@@ -11,7 +11,9 @@ import logging
 import os
 import secrets
 import shutil
+import signal
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
@@ -235,6 +237,42 @@ def test_the_environment_is_restored_when_dbt_raises(
         )
 
     assert dict(os.environ) == outside
+
+
+class TerminatedRunner:
+    """Gets a SIGTERM in the middle of the build and, like dbtRunner, returns what it raised."""
+
+    def invoke(self, args: list[str]) -> FakeResult:
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+            for _ in range(100):  # the handler runs between bytecodes, well before this ends
+                time.sleep(0.01)
+        except BaseException as exc:  # dbtRunner.invoke catches BaseException too
+            return FakeResult(False, exc)
+        return FakeResult(True)
+
+
+def test_a_sigterm_stops_the_build_like_ctrl_c_and_the_handler_is_restored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The task container runs `streamhouse` as PID 1, which ignores a SIGTERM it does not handle:
+    # `docker stop` (Airflow killing the task) would wait for its grace period. During the build a
+    # SIGTERM interrupts dbt like Ctrl+C, so the container exits at once.
+    received: list[int] = []
+    previous = signal.signal(signal.SIGTERM, lambda signum, _frame: received.append(signum))
+    monkeypatch.setattr(dbt_runner, "dbtRunner", TerminatedRunner)
+    try:
+        with capture_logs() as logs:
+            code = dbt_runner.build_gold(target="prod", project_dir=tmp_path, environ={})
+        handler_after = signal.getsignal(signal.SIGTERM)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+    assert code == 1
+    assert received == []
+    assert [log["error"] for log in logs] == ["KeyboardInterrupt"]
+    assert handler_after is not signal.default_int_handler
+    assert callable(handler_after)
 
 
 def test_a_failed_build_returns_one_and_logs_only_the_error_type(

@@ -11,6 +11,7 @@ or logs them.
 from __future__ import annotations
 
 import os
+import signal
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -86,6 +87,21 @@ def _applied(environ: Mapping[str, str]) -> Iterator[None]:
                 os.environ[name] = value
 
 
+@contextmanager
+def _sigterm_interrupts() -> Iterator[None]:
+    """A SIGTERM raises ``KeyboardInterrupt`` for the block, as Ctrl+C does; then the old handler.
+
+    In a task container ``streamhouse`` is PID 1, and PID 1 ignores a signal it does not handle:
+    ``docker stop`` (Airflow killing the task) would wait out its grace period while dbt kept
+    writing. dbt treats the interrupt like Ctrl+C: it cancels its connections and stops.
+    """
+    previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def build_gold(
     *,
     target: Literal["prod", "ci"],
@@ -115,7 +131,7 @@ def build_gold(
     ]
     if select is not None:
         args += ["--select", select]
-    with _applied(environ):
+    with _applied(environ), _sigterm_interrupts():
         result = dbtRunner().invoke(args)
     if result.success:
         return 0
