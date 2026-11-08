@@ -1,0 +1,390 @@
+"""AI Act Art. 10 representativeness and bias: the metrics and the report over loaded inputs.
+
+Pure Python over :class:`Art10Inputs` (``art10_inputs`` loads them): no DuckDB, no I/O and no
+clock, so the same inputs and ``generated_at`` give the same report. The defaults are ADR-0010's.
+Every metric is ``pass``, ``breach`` or, when the data cannot support a verdict,
+``insufficient_data`` with ``value=None`` and the ``reason`` in its ``detail``:
+
+- ``psi_<variable>`` (:data:`PSI_VARIABLES`): population stability index of the day against the
+  reference window, over the values that are present; a breach above :data:`PSI_THRESHOLD`.
+  Insufficient below :data:`MIN_CURRENT_ROWS` values on the day or :data:`MIN_REFERENCE_ROWS` in the
+  reference, or if the reference window has days without data.
+- ``region_share_max_gap_pp``: the largest difference, in percentage points, between a region's
+  share of the day's sessions and its share of the network's connectors; a breach above
+  :data:`REGION_SHARE_TOLERANCE_PP`. Insufficient below :data:`MIN_CURRENT_ROWS` sessions or with no
+  connectors at all. The connectors are a census of the network, not a sample, so
+  :data:`MIN_REFERENCE_ROWS` does not apply to them. A region with sessions and no connectors
+  counts against 0 %: above the tolerance it is a breach, and under it the metric is insufficient,
+  because the reference does not describe that region.
+- ``missing_energy_kwh``, ``missing_price_total``, ``unknown_site_key``: share of the day's sessions
+  without the value, or on the unknown site; a breach above :data:`MISSINGNESS_THRESHOLD`.
+  Insufficient below :data:`MIN_CURRENT_ROWS` sessions.
+- ``malformed_rate``: quarantined records over Bronze records of the day; a breach only above
+  :data:`MALFORMED_RATE_MAX` **and** above :data:`MALFORMED_DRIFT_FACTOR` times the reference's
+  rate. Insufficient as the PSI.
+
+The PSI bins come from the reference only, as equal-frequency bins whose cuts are the nearest-rank
+quantiles (values of the reference, computed with integer arithmetic). Bins are closed on the right,
+and a cut at the reference's maximum is dropped, so every bin holds reference values and a current
+value outside the reference's range falls in the first or last bin.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from bisect import bisect_left
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass
+from datetime import date, datetime
+from typing import Any, Final, Literal
+
+PSI_THRESHOLD: Final = 0.2
+PSI_BINS: Final = 10
+PSI_EPSILON: Final = 1e-4
+REGION_SHARE_TOLERANCE_PP: Final = 10.0
+MISSINGNESS_THRESHOLD: Final = 0.01
+MALFORMED_RATE_MAX: Final = 0.01
+MALFORMED_DRIFT_FACTOR: Final = 2.0
+MIN_CURRENT_ROWS: Final = 100
+MIN_REFERENCE_ROWS: Final = 500
+REFERENCE_DAYS: Final = 7
+
+#: The variables compared with the PSI: three of ``fact_charging_session``, one of the meter fact.
+PSI_VARIABLES: Final = ("energy_kwh", "duration_min", "price_total", "avg_power_w")
+
+Status = Literal["pass", "breach", "insufficient_data"]
+
+_REGION_METRIC: Final = "region_share_max_gap_pp"
+_MALFORMED_METRIC: Final = "malformed_rate"
+#: Metric name and key of :attr:`Art10Inputs.null_rates`.
+_NULL_METRICS: Final = (
+    ("missing_energy_kwh", "energy_kwh"),
+    ("missing_price_total", "price_total"),
+    ("unknown_site_key", "site_key"),
+)
+#: Decimals of every float in the JSON: enough for a rate, and stable across platforms.
+_JSON_DECIMALS: Final = 6
+_LABELS: Final[Mapping[str, str]] = {
+    **{f"psi_{variable}": f"PSI de {variable}" for variable in PSI_VARIABLES},
+    _REGION_METRIC: "Brecha máxima de cuota por región (pp)",
+    "missing_energy_kwh": "Ausencias en energy_kwh",
+    "missing_price_total": "Ausencias en price_total",
+    "unknown_site_key": "site_key desconocido",
+    _MALFORMED_METRIC: "Tasa de malformados",
+}
+_STATUS_LABELS: Final[Mapping[Status, str]] = {
+    "pass": "cumple",
+    "breach": "incumple",
+    "insufficient_data": "datos insuficientes",
+}
+
+
+@dataclass(frozen=True)
+class Metric:
+    """A metric's value (``None`` if ``insufficient_data``), threshold, verdict and evidence."""
+
+    name: str
+    value: float | None
+    threshold: float
+    status: Status
+    detail: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Art10Inputs:
+    """Everything the report needs, already loaded.
+
+    ``current`` and ``reference`` map each of :data:`PSI_VARIABLES` to its values on the day and in
+    the window ``reference_start`` .. ``reference_end``. ``null_rates`` maps a key of
+    ``_NULL_METRICS`` to ``(rate, sessions of the day)``; the ``malformed_*`` pairs are
+    ``(quarantined records, Bronze records)``. ``reference_days_observed`` is how many days of the
+    window have data, or ``None`` if unknown (then only the row minimums apply).
+    """
+
+    report_date: date
+    reference_start: date
+    reference_end: date
+    current: Mapping[str, Sequence[float]]
+    reference: Mapping[str, Sequence[float]]
+    sessions_by_region: Mapping[str, int]
+    connectors_by_region: Mapping[str, int]
+    null_rates: Mapping[str, tuple[float, int]]
+    malformed_current: tuple[int, int]
+    malformed_reference: tuple[int, int]
+    reference_days_observed: int | None = None
+
+
+@dataclass(frozen=True)
+class Art10Report:
+    """The day's metrics, with their worst verdict in :attr:`status` and two serialisations."""
+
+    report_date: date
+    reference_start: date
+    reference_end: date
+    generated_at: datetime
+    metrics: tuple[Metric, ...]
+
+    @property
+    def status(self) -> Status:
+        """``breach`` if any metric is; ``pass`` only if all are; otherwise insufficient data."""
+        statuses = {metric.status for metric in self.metrics}
+        if "breach" in statuses:
+            return "breach"
+        return "pass" if statuses == {"pass"} else "insufficient_data"
+
+    def to_json(self) -> str:
+        """Stable JSON: sorted keys, floats rounded, and no NaN or Infinity (they become null)."""
+        payload = {
+            "report_date": self.report_date.isoformat(),
+            "reference_start": self.reference_start.isoformat(),
+            "reference_end": self.reference_end.isoformat(),
+            "generated_at": self.generated_at.isoformat(),
+            "status": self.status,
+            "metrics": [asdict(metric) for metric in self.metrics],
+        }
+        return json.dumps(
+            _stable(payload), sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False
+        )
+
+    def to_markdown(self) -> str:
+        """The report in Spanish: the verdict, the reference window and the table of metrics."""
+        rows = [
+            f"| {_LABELS.get(metric.name, metric.name)} | {_decimal(metric.value)} "
+            f"| {_decimal(metric.threshold)} | {_STATUS_LABELS[metric.status]} |"
+            for metric in self.metrics
+        ]
+        lines = [
+            "# Informe de representatividad y sesgo (Art. 10 del Reglamento de IA)",
+            "",
+            f"- **Día evaluado:** {self.report_date.isoformat()}",
+            f"- **Ventana de referencia:** {self.reference_start.isoformat()}"
+            f" a {self.reference_end.isoformat()}",
+            f"- **Generado:** {self.generated_at.isoformat()}",
+            f"- **Estado:** {_STATUS_LABELS[self.status]}",
+            "",
+            "| Métrica | Valor | Umbral | Estado |",
+            "| --- | ---: | ---: | --- |",
+            *rows,
+            "",
+            "> Informe técnico generado automáticamente, sin valor de asesoramiento legal.",
+        ]
+        return "\n".join(lines) + "\n"
+
+
+def quantile_edges(reference: Sequence[float], bins: int = PSI_BINS) -> list[float]:
+    """The sorted, unique interior cuts of ``bins`` equal-frequency bins of ``reference``.
+
+    Nearest-rank quantiles in integer arithmetic; values that are not finite numbers are dropped.
+    A cut equal to the maximum is dropped, so a constant sample has no cuts and one bin.
+    """
+    values = sorted(_present(reference))
+    if not values:
+        raise ValueError("quantile edges need at least one finite value")
+    count = len(values)
+    cuts = {values[(index * count + bins - 1) // bins - 1] for index in range(1, bins)}
+    return sorted(cut for cut in cuts if cut < values[-1])
+
+
+def psi(
+    reference: Sequence[float],
+    current: Sequence[float],
+    *,
+    bins: int = PSI_BINS,
+    epsilon: float = PSI_EPSILON,
+) -> float:
+    """Population stability index: ``Σ (a - e)·ln(a / e)``, with both proportions floored at ε.
+
+    Values that are not finite numbers are dropped from both samples first. The edges come from
+    the reference only. Finite and non-negative for any samples with a finite value each; a sample
+    without one is a ``ValueError``.
+    """
+    expected_values = _present(reference)
+    actual_values = _present(current)
+    if not expected_values or not actual_values:
+        raise ValueError("the PSI needs at least one finite value in each sample")
+    edges = quantile_edges(expected_values, bins)
+    expected = _proportions(expected_values, edges, epsilon)
+    actual = _proportions(actual_values, edges, epsilon)
+    return sum((a - e) * math.log(a / e) for a, e in zip(actual, expected, strict=True))
+
+
+def region_share_gaps(
+    observed: Mapping[str, int], reference: Mapping[str, int]
+) -> dict[str, float]:
+    """Observed minus reference share, in percentage points, for every region in either mapping.
+
+    A region missing from a mapping has a share of 0 %, and so has every region of an empty mapping.
+    """
+    observed_shares = _shares(observed)
+    reference_shares = _shares(reference)
+    regions = sorted(observed_shares.keys() | reference_shares.keys())
+    return {
+        region: observed_shares.get(region, 0.0) - reference_shares.get(region, 0.0)
+        for region in regions
+    }
+
+
+def build_report(inputs: Art10Inputs, *, generated_at: datetime) -> Art10Report:
+    """Evaluate every metric of the module docstring over ``inputs``."""
+    psi_metrics = [_psi_metric(inputs, variable) for variable in PSI_VARIABLES]
+    null_metrics = [
+        _null_rate_metric(name, *inputs.null_rates.get(key, (0.0, 0)))
+        for name, key in _NULL_METRICS
+    ]
+    return Art10Report(
+        report_date=inputs.report_date,
+        reference_start=inputs.reference_start,
+        reference_end=inputs.reference_end,
+        generated_at=generated_at,
+        metrics=(
+            *psi_metrics,
+            _region_metric(inputs.sessions_by_region, inputs.connectors_by_region),
+            *null_metrics,
+            _malformed_metric(inputs),
+        ),
+    )
+
+
+def _present(values: Iterable[float | None]) -> list[float]:
+    """The values that are finite numbers: ``None``, NaN and the infinities are dropped."""
+    return [value for value in values if value is not None and math.isfinite(value)]
+
+
+def _proportions(values: Sequence[float], edges: Sequence[float], epsilon: float) -> list[float]:
+    """The share of ``values`` in each bin (closed on the right), floored at ``epsilon``."""
+    counts = [0] * (len(edges) + 1)
+    for value in values:
+        counts[bisect_left(edges, value)] += 1
+    return [max(count / len(values), epsilon) for count in counts]
+
+
+def _shares(counts: Mapping[str, int]) -> dict[str, float]:
+    """Each key's percentage of the total; empty if the total is zero."""
+    total = sum(counts.values())
+    return {key: 100 * count / total for key, count in counts.items()} if total else {}
+
+
+def _insufficient(name: str, threshold: float, **detail: Any) -> Metric:
+    """A verdict of ``insufficient_data``: no value, and the reason in the detail."""
+    return Metric(name, None, threshold, "insufficient_data", detail)
+
+
+def _size_problem(
+    inputs: Art10Inputs, current_rows: int, reference_rows: int
+) -> dict[str, Any] | None:
+    """Why a metric that compares against the window cannot be computed; ``None`` if it can."""
+    if current_rows < MIN_CURRENT_ROWS:
+        return {"reason": "too_few_current_rows", "minimum": MIN_CURRENT_ROWS}
+    if reference_rows < MIN_REFERENCE_ROWS:
+        return {"reason": "too_few_reference_rows", "minimum": MIN_REFERENCE_ROWS}
+    observed = inputs.reference_days_observed
+    expected = (inputs.reference_end - inputs.reference_start).days + 1
+    if observed is not None and observed < expected:
+        return {
+            "reason": "incomplete_reference_window",
+            "reference_days_observed": observed,
+            "reference_days_expected": expected,
+        }
+    return None
+
+
+def _psi_metric(inputs: Art10Inputs, variable: str) -> Metric:
+    name = f"psi_{variable}"
+    current = _present(inputs.current.get(variable, ()))
+    reference = _present(inputs.reference.get(variable, ()))
+    detail: dict[str, Any] = {"current_rows": len(current), "reference_rows": len(reference)}
+    problem = _size_problem(inputs, len(current), len(reference))
+    if problem is not None:
+        return _insufficient(name, PSI_THRESHOLD, **detail, **problem)
+    value = psi(reference, current)
+    detail["bins"] = len(quantile_edges(reference)) + 1
+    return Metric(name, value, PSI_THRESHOLD, "breach" if value > PSI_THRESHOLD else "pass", detail)
+
+
+def _region_metric(
+    sessions_by_region: Mapping[str, int], connectors_by_region: Mapping[str, int]
+) -> Metric:
+    tolerance = REGION_SHARE_TOLERANCE_PP
+    detail: dict[str, Any] = {
+        "sessions": sum(sessions_by_region.values()),
+        "connectors": sum(connectors_by_region.values()),
+    }
+    if detail["sessions"] < MIN_CURRENT_ROWS:
+        return _insufficient(
+            _REGION_METRIC,
+            tolerance,
+            reason="too_few_current_rows",
+            minimum=MIN_CURRENT_ROWS,
+            **detail,
+        )
+    if detail["connectors"] <= 0:
+        return _insufficient(
+            _REGION_METRIC, tolerance, reason="no_connectors_in_reference", **detail
+        )
+    gaps = region_share_gaps(sessions_by_region, connectors_by_region)
+    uncovered = sorted(
+        region
+        for region, sessions in sessions_by_region.items()
+        if sessions > 0 and connectors_by_region.get(region, 0) <= 0
+    )
+    detail |= {"gaps_pp": gaps, "regions_without_connectors": uncovered}
+    value = max(abs(gap) for gap in gaps.values())
+    if value > tolerance:
+        return Metric(_REGION_METRIC, value, tolerance, "breach", detail)
+    if uncovered:
+        return _insufficient(
+            _REGION_METRIC, tolerance, reason="region_without_connectors", **detail
+        )
+    return Metric(_REGION_METRIC, value, tolerance, "pass", detail)
+
+
+def _null_rate_metric(name: str, rate: float, rows: int) -> Metric:
+    if rows < MIN_CURRENT_ROWS:
+        return _insufficient(
+            name,
+            MISSINGNESS_THRESHOLD,
+            reason="too_few_current_rows",
+            rows=rows,
+            minimum=MIN_CURRENT_ROWS,
+        )
+    if not math.isfinite(rate):
+        return _insufficient(name, MISSINGNESS_THRESHOLD, reason="rate_not_a_number", rows=rows)
+    status: Status = "breach" if rate > MISSINGNESS_THRESHOLD else "pass"
+    return Metric(name, rate, MISSINGNESS_THRESHOLD, status, {"rows": rows})
+
+
+def _malformed_metric(inputs: Art10Inputs) -> Metric:
+    malformed, rows = inputs.malformed_current
+    reference_malformed, reference_rows = inputs.malformed_reference
+    detail: dict[str, Any] = {
+        "current_rows": rows,
+        "reference_rows": reference_rows,
+        "malformed_rows": malformed,
+        "reference_malformed_rows": reference_malformed,
+    }
+    problem = _size_problem(inputs, rows, reference_rows)
+    if problem is not None:
+        return _insufficient(_MALFORMED_METRIC, MALFORMED_RATE_MAX, **detail, **problem)
+    rate = malformed / rows
+    reference_rate = reference_malformed / reference_rows
+    detail["reference_rate"] = reference_rate
+    drifted = rate > MALFORMED_DRIFT_FACTOR * reference_rate
+    status: Status = "breach" if rate > MALFORMED_RATE_MAX and drifted else "pass"
+    return Metric(_MALFORMED_METRIC, rate, MALFORMED_RATE_MAX, status, detail)
+
+
+def _stable(value: Any) -> Any:
+    """``value`` ready for JSON: floats rounded, NaN and the infinities ``None``, no minus zero."""
+    if isinstance(value, float):
+        return round(value, _JSON_DECIMALS) + 0.0 if math.isfinite(value) else None
+    if isinstance(value, Mapping):
+        return {str(key): _stable(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_stable(item) for item in value]
+    return value
+
+
+def _decimal(value: float | None) -> str:
+    """The value with four decimals and a decimal comma; a dash for ``None``."""
+    return "—" if value is None else f"{value:.4f}".replace(".", ",")

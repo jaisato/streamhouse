@@ -21,10 +21,9 @@ from streamhouse.contracts import (
     PaymentStatus,
 )
 from streamhouse.producer.network import Region
+from streamhouse.quality.suites import UNKNOWN_KEY
 
 PROFILE = "__profile"
-#: The key of the unknown member of a dimension: ``md5('__unknown__')``, as in the dbt project.
-UNKNOWN_KEY = hashlib.md5(b"__unknown__", usedforsecurity=False).hexdigest()
 
 NOT_NULL = "expect_column_values_to_not_be_null"
 BETWEEN = "expect_column_values_to_be_between"

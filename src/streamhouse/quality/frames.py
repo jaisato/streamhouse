@@ -151,7 +151,7 @@ def load_layer(
     sample_size: int = ROW_SAMPLE_SIZE,
 ) -> dict[str, pd.DataFrame]:
     """Every suite's frame and profile of ``layer`` for ``day``: see the module docstring."""
-    _configure_session(con)
+    configure_session(con)
     frames: dict[str, pd.DataFrame] = {}
     for table in _LAYERS[layer]:
         uri = table.uri(lakehouse_uri=lakehouse_uri, gold_root=gold_root)
@@ -174,7 +174,7 @@ def _rate(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
     return (numerator / denominator.where(denominator > 0)).fillna(0.0).astype("float64")
 
 
-def _configure_session(con: duckdb.DuckDBPyConnection) -> None:
+def configure_session(con: duckdb.DuckDBPyConnection) -> None:
     """Put the session on UTC with the validation's memory limit and spill directory.
 
     ``temp_directory`` is set only if it differs: DuckDB refuses to set it again once it has been

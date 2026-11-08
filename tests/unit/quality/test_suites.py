@@ -27,7 +27,8 @@ from streamhouse.quality.runner import (
     expectation_label,
     run_suites,
 )
-from streamhouse.quality.suites import SUITES
+from streamhouse.quality.suites import SUITES, UNKNOWN_KEY
+from tests.unit.quality import datasets
 from tests.unit.quality.conftest import Gold
 from tests.unit.quality.datasets import BAD, GOOD
 
@@ -185,3 +186,10 @@ def test_the_fixtures_pass_every_critical_expectation(
         assert result.critical_failures == 0, result
         assert result.evaluated == len(BY_NAME[result.suite].expectations)
     assert run.ok
+
+
+def test_the_unknown_key_is_the_md5_of_dbt_and_the_datasets_import_it() -> None:
+    row = duckdb.connect().execute("SELECT md5('__unknown__')").fetchone()
+    assert row is not None
+    assert row[0] == UNKNOWN_KEY
+    assert datasets.UNKNOWN_KEY is UNKNOWN_KEY
