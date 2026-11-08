@@ -174,7 +174,7 @@ make backfill HOURS=2    # lo que Bronze ingirió en las últimas 2 horas; HOURS
 | 409 `busy` | Otra operación del plano de control en curso | Repetirlo cuando acabe |
 
 Lo que el backfill mete en Silver no llega a `cp_metrics_1m` ni a `site_power_15m` (su marca de agua ya pasó): Gold
-(PR 10) recalcula desde Silver. `charging_sessions` sí lo funde.
+(PR 11) recalcula desde Silver. `charging_sessions` sí lo funde.
 
 ## Reinicios
 
@@ -192,15 +192,19 @@ En local, `make down-volumes` es lo más sencillo: lo borra todo, Kafka incluido
 
 ## Mantenimiento
 
-Hasta la PR 10 nada lo programa: se lanza a mano. La PR 10 lo pasará a DAGs de Airflow que llamarán al plano de
-control dentro de la red de compose (`http://streaming:8090`, con el token en una conexión o un secreto de Airflow) y
-usarán `GET /health` como sensor antes de lanzar nada ([Cadencia y Airflow](streaming.md#cadencia-y-airflow)).
+Con el perfil `orchestration` y los DAG despausados lo programa Airflow, que llama al plano de control dentro de la
+red de compose (`http://streaming:8090`, con el token en el entorno del scheduler) y usa `GET /health` como sensor
+antes de lanzar nada ([Cadencia y Airflow](streaming.md#cadencia-y-airflow), [orchestration.md](orchestration.md)).
+Sin el perfil, o con los DAG en pausa (como nacen en local), se lanza a mano:
 
-| Cada | Hoy, a mano | Desde la PR 10, en Airflow |
+| Cada | A mano | En Airflow |
 |---|---|---|
-| hora | `make backfill HOURS=2` | `POST /backfill?hours=2` |
-| día | `make retention` y después `make optimize` | `POST /maintenance/retention` y después `POST /maintenance/optimize` |
-| semana | `make vacuum` | `POST /maintenance/vacuum` |
+| hora | `make backfill HOURS=2` | `streaming_backfill` (`POST /backfill?hours=2`, a las :10) |
+| día | `make retention` y después `make optimize` | `lakehouse_maintenance_daily` (02:30 UTC) |
+| semana | `make vacuum` | `lakehouse_vacuum_weekly` (domingo, 03:30 UTC) |
+
+Un objetivo de `make` lanzado mientras corre una tarea de Airflow, o al revés, recibe 409: la tarea de Airflow lo
+reintenta a los 10 minutos; el objetivo de `make` sale con 1 y hay que repetirlo.
 
 - **Una operación a la vez.** Una segunda responde 409 `busy` al momento: es «reintenta más tarde». Un 5xx o un 503
   son un fallo. Las operaciones son síncronas: la CLI espera hasta una hora.

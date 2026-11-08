@@ -381,10 +381,15 @@ services:
 
   # Proxy de la API de Docker (perfil orchestration): el único que monta el socket, de solo lectura, en
   # la red interna docker-api, a la que solo llega el scheduler. Permite listar, crear, arrancar y parar
-  # contenedores y consultar imágenes (lo que necesita StreamhouseDockerOperator); exec, /info,
-  # volúmenes, redes, construcción y el resto de la API quedan en su valor por defecto: denegados (403).
+  # contenedores y consultar imágenes (lo que necesita StreamhouseDockerOperator); arrancar un exec
+  # (/exec/<id>/start; crearlo cae bajo CONTAINERS), /info, volúmenes, redes, construcción y el resto de la
+  # API quedan en su valor por defecto: denegados (403).
   # De solo lectura: el entrypoint escribe /tmp/haproxy.cfg y haproxy su pid en /run y su estado en
   # /var/lib/haproxy, los tres en tmpfs.
+  # El proxy filtra rutas, no el cuerpo de las peticiones: con POST=1 y CONTAINERS=1 deja crear un
+  # contenedor privilegiado o con el disco del host montado. El límite real es la lista blanca de
+  # StreamhouseDockerOperator, la red interna y un scheduler sin puertos publicados: quien controle el
+  # scheduler es root en el host (docs/adr/0008-airflow-por-componentes-y-proxy-del-socket.md).
   docker-socket-proxy:
     <<: *restart
     image: tecnativa/docker-socket-proxy:v0.5.0
