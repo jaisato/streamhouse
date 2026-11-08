@@ -1,7 +1,8 @@
 """Airflow DAGs ``quality_gx`` and ``art10_bias_report``: the daily data quality checks.
 
 Both run a one-off ``streamhouse quality`` command in the application image over yesterday's data
-(UTC): ``{{ macros.ds_add(ds, -1) }}`` is the logical date minus one day, whichever way the run was
+(UTC): the day before the logical date or, for a manual run without one (``airflow dags trigger``
+and the API create them by default, and then ``ds`` does not exist), before the moment it was
 triggered. A failing check fails the task, so it shows red in the UI.
 """
 
@@ -12,7 +13,7 @@ from datetime import timedelta
 from streamhouse_common.defaults import streamhouse_dag
 from streamhouse_common.operators import StreamhouseDockerOperator
 
-YESTERDAY = "{{ macros.ds_add(ds, -1) }}"
+YESTERDAY = "{{ macros.ds_add((dag_run.logical_date or dag_run.run_after) | ds, -1) }}"
 
 GX_DOC = """
 ### Validación de las capas con Great Expectations

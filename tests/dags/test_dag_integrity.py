@@ -11,9 +11,9 @@ import ast
 import copy
 import importlib
 import sys
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -309,12 +309,29 @@ def test_the_gold_task_runs_the_prod_dbt_build_in_a_container_and_updates_gold(
 # --- quality_gx and art10_bias_report ------------------------------------------------------------
 
 
-def _render_yesterday(dag: Any, argument: str, ds: str) -> str:
-    """``argument`` as Airflow renders a templated command argument for the run of ``ds``."""
+#: The ``--date`` of both quality DAGs. A manual run has no logical date unless asked for one
+#: (``airflow dags trigger`` and the API default to none), so ``ds`` does not exist in its context.
+YESTERDAY = "{{ macros.ds_add((dag_run.logical_date or dag_run.run_after) | ds, -1) }}"
+
+
+def _render_yesterday(
+    dag: Any,
+    argument: str,
+    logical_date: datetime | None,
+    run_after: datetime = datetime(2026, 11, 8, 12, 0, tzinfo=UTC),
+) -> str:
+    """``argument`` as Airflow renders it; there is no ``ds`` in the context on purpose."""
     from airflow.sdk.execution_time import macros
 
-    rendered: str = dag.get_template_env().from_string(argument).render(ds=ds, macros=macros)
+    dag_run = SimpleNamespace(logical_date=logical_date, run_after=run_after)
+    rendered: str = (
+        dag.get_template_env().from_string(argument).render(dag_run=dag_run, macros=macros)
+    )
     return rendered
+
+
+def _utc(iso_day: str) -> datetime:
+    return datetime.fromisoformat(f"{iso_day}T04:00:00+00:00")
 
 
 def test_the_validation_task_checks_every_layer_for_yesterday(
@@ -330,9 +347,9 @@ def test_the_validation_task_checks_every_layer_for_yesterday(
         "--layer",
         "all",
         "--date",
-        "{{ macros.ds_add(ds, -1) }}",
+        YESTERDAY,
     ]
-    assert [_render_yesterday(dag, part, "2026-11-08") for part in task.command] == [
+    assert [_render_yesterday(dag, part, _utc("2026-11-08")) for part in task.command] == [
         "quality",
         "validate",
         "--layer",
@@ -360,10 +377,10 @@ def test_the_report_task_fails_on_a_breach_and_never_retries(
         "quality",
         "art10-report",
         "--date",
-        "{{ macros.ds_add(ds, -1) }}",
+        YESTERDAY,
         "--fail-on-breach",
     ]
-    assert [_render_yesterday(dag, part, "2026-11-08") for part in task.command] == [
+    assert [_render_yesterday(dag, part, _utc("2026-11-08")) for part in task.command] == [
         "quality",
         "art10-report",
         "--date",
@@ -379,8 +396,29 @@ def test_the_report_task_fails_on_a_breach_and_never_retries(
 def test_the_day_rolls_over_the_month_and_the_year(dagbag: Any) -> None:
     dag = _dag(dagbag, "quality_gx")
 
-    assert _render_yesterday(dag, "{{ macros.ds_add(ds, -1) }}", "2026-12-01") == "2026-11-30"
-    assert _render_yesterday(dag, "{{ macros.ds_add(ds, -1) }}", "2027-01-01") == "2026-12-31"
+    argument = _all_tasks(dagbag)[("quality_gx", "validate_layers")].command[-1]
+
+    assert _render_yesterday(dag, argument, _utc("2026-12-01")) == "2026-11-30"
+    assert _render_yesterday(dag, argument, _utc("2027-01-01")) == "2026-12-31"
+
+
+@pytest.mark.parametrize(
+    ("dag_id", "task_id"),
+    [("quality_gx", "validate_layers"), ("art10_bias_report", "art10_report")],
+)
+def test_a_manual_run_without_a_logical_date_uses_the_day_before_it_was_triggered(
+    dagbag: Any, dag_id: str, task_id: str
+) -> None:
+    # What `airflow dags trigger <dag>` creates: no logical date, so no `ds` in the task context.
+    dag = _dag(dagbag, dag_id)
+    command = _all_tasks(dagbag)[(dag_id, task_id)].command
+    argument = command[command.index("--date") + 1]
+
+    assert _render_yesterday(dag, argument, None) == "2026-11-07"
+    assert (
+        _render_yesterday(dag, argument, None, run_after=datetime(2027, 1, 1, 0, 30, tzinfo=UTC))
+        == "2026-12-31"
+    )
 
 
 def test_the_quality_dags_are_documented_in_spanish_and_staggered(dagbag: Any) -> None:
