@@ -233,11 +233,11 @@ que tocan al streaming, cada uno con su comando, su resultado medido y dónde es
 | Criterio | Comando | Resultado medido | Evidencia |
 |---|---|---|---|
 | `make chaos` termina con cero pérdidas y cero duplicados | `make chaos` | `ok`: 68 220 eventos esperados, 0 perdidos, 0 duplicados y 0 `pending_late`; 311 de 311 malformados en la cuarentena; worker, driver y Kafka de vuelta en 6,0, 41,9 y 24,0 s | [Caos](#caos), [runbook](runbook.md#caos-reproducible) |
-| `make perf` publica p50 y p95 a 500, 1 000 y 2 000 eventos/s | `make perf` | p50 16,5 / 16,8 / 17,9 s y p95 24,1 / 24,1 / 24,4 s, las tres sostenidas (y 17,2 / 23,5 s a 2 450 ev/s) | [performance.md](performance.md#la-matriz-500-1-000-y-2-000-evs-y-2-450-el-techo-del-simulador) |
-| La memoria aguanta una ejecución larga | `make perf PERF_RATES= SOAK=45` | Driver estable (2,1–2,65 GiB en 45 minutos); worker a 3,45 de 3,5 GB y todavía subiendo: **abierto** | [performance.md](performance.md#prueba-de-resistencia-45-minutos-a-500-evs) |
+| `make perf` publica p50 y p95 a 500, 1 000 y 2 000 eventos/s | `make perf` | p50 16,5 / 16,8 / 17,9 s y p95 24,1 / 24,1 / 24,4 s, las tres sostenidas (y 17,2 / 23,5 s a 2 450 ev/s) | [performance.md](performance.md#la-matriz-500-1-000-y-2-000-evs-y-2-450-el-techo-del-simulador), [informes](perf/README.md) |
+| La memoria aguanta una ejecución larga | `make perf PERF_RATES= SOAK=45` | Driver estable (2,1–2,65 GiB en 45 minutos); worker a 3,45 de 3,5 GB y todavía subiendo: **abierto** | [performance.md](performance.md#prueba-de-resistencia-45-minutos-a-500-evs), [informe](perf/perf-soak.json) |
 | Silver cuadra con el manifiesto contra servicios reales | `make test-integration` | El test de Silver produce en Kafka, pasa por Bronze y Silver y exige a `reconcile` 0 perdidos, 0 duplicados y la cuarentena completa, y que `ev.dlq` tenga los mismos registros que la cuarentena; lo repite el workflow Integración | [`test_silver_stream.py`](../tests/integration/test_silver_stream.py) |
 | Las once tablas, con el protocolo (1, 2) y sin claves repetidas | `make lakehouse-show` y las consultas de recuento | 11 tablas en 1/2; tras reiniciar el driver con el productor en marcha, la clave de cada tabla seguía siendo única | [Inspeccionar el lakehouse](#inspeccionar-el-lakehouse) |
-| El CI en verde | `make ci` | Lint, tipos, tests con cobertura, auditoría y comprobaciones del repositorio; en el CI, además, los micro-benchmarks contra la referencia (falla por encima de 3 veces su media) | [CONTRIBUTING](../CONTRIBUTING.md#micro-benchmarks-y-su-referencia), [performance.md](performance.md#micro-benchmarks-make-bench) |
+| El CI en verde | `make ci` | Lint, tipos, tests con cobertura, auditoría y comprobaciones del repositorio; en el CI, además, los micro-benchmarks contra la referencia: falla si una media pasa de 3 veces la de la referencia medida en la misma arquitectura y el mismo sistema operativo (el modelo de CPU puede cambiar entre runners de GitHub y el umbral lo absorbe) | [CONTRIBUTING](../CONTRIBUTING.md#micro-benchmarks-y-su-referencia), [performance.md](performance.md#micro-benchmarks-make-bench) |
 
 Queda abierto:
 
@@ -253,6 +253,11 @@ Queda abierto:
   corte; sin corte, cuentan como perdidos. El caos usa el modo estricto, sin corte. Falta fijar cómo lo usa un operador
   contra el stack vivo, donde la marca de agua de Silver va una hora por detrás: qué corte darle y cuándo un
   `pending_late` pasa a ser una pérdida.
+- **La cuarentena por ejecución.** Con `--producer-id`, `lakehouse reconcile` cuenta solo las filas de ese productor
+  puestas en cuarentena entre la primera emisión del manifiesto y 2 horas después de la última, o enviadas a Kafka
+  durante la ejecución (las de un backfill del productor), así que varias ejecuciones del simulador sobre el mismo
+  stack se reconcilian cada una con lo suyo. No separa dos ejecuciones del mismo productor solapadas o separadas por
+  menos de 2 horas: cada una cuenta también los rechazos de la otra.
 - **El umbral de los micro-benchmarks** solo avisa hasta que `tests/perf/baseline.json`, medido en el runner del CI,
   esté en el repositorio ([CONTRIBUTING](../CONTRIBUTING.md#micro-benchmarks-y-su-referencia)).
 - **La parada más larga que la retención** tiene procedimiento, pero no ensayo.

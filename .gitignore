@@ -30,7 +30,7 @@ manifests/
 reference/
 # Informe y ficheros de `make chaos`
 chaos-report*
-# Informes de `make perf`
+# Informes de `make perf`; los de las cifras publicadas se copian a docs/perf/, que sí va a git
 /perf/
 spark-warehouse/
 metastore_db/

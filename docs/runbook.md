@@ -142,6 +142,15 @@ ya no están disponibles), el driver sale con 1 y compose lo reinicia en bucle. 
    llegaron a Bronze.
 5. Si guardas el manifiesto del productor de esa ventana, `streamhouse lakehouse reconcile --run-id <id>` contará como
    perdidos los eventos borrados. Es correcto: la ventana anotada es lo que explica ese fallo.
+   El reconciliador acota la cuarentena a la ejecución: con `--producer-id` (por defecto, el del simulador) cuenta
+   solo las filas de ese productor puestas en cuarentena entre la primera emisión del manifiesto y 2 horas después
+   de la última, o enviadas a Kafka durante la ejecución (así encuentra también las de un backfill del productor),
+   y sirve contra el stack vivo aunque haya habido otras ejecuciones. Su límite: dos ejecuciones del mismo productor
+   solapadas, o separadas por menos de 2 horas, se cuentan las filas una a otra.
+   El reconciliador corre donde haya DuckDB; en un contenedor puntual de la imagen de Spark necesita `-e HOME=/tmp`
+   (la raíz del contenedor es de solo lectura y DuckDB guarda sus extensiones en el directorio personal) y red: cada
+   ejecución descarga las extensiones `delta` y `httpfs` de DuckDB. Meterlas en la imagen queda para la PR de
+   endurecimiento de producción.
 
 Si el checkpoint está dañado, o quieres empezar de cero tras el hueco, reinicia los checkpoints
 ([Reinicios](#reinicios)).
@@ -232,8 +241,11 @@ Qué hace `scripts/chaos.py`:
 3. **Tumba.** En tres instantes fijados por la semilla (hacia el 25 %, el 50 % y el 75 % de la duración) mata
    `spark-worker`, `streaming` y `kafka`, por ese orden. Antes de cada caída espera a que todo esté `healthy`. Cada
    caída es un `SIGKILL` del proceso principal del contenedor desde otro contenedor en el espacio de PID del host.
-   `docker kill` no sirve aquí: marca el contenedor como parado a mano y `unless-stopped` no lo levantaría. Después
-   espera, con un límite de 5 minutos, a que Docker lo reinicie y vuelva a estar `healthy`.
+   `docker kill` no sirve aquí: marca el contenedor como parado a mano y `unless-stopped` no lo levantaría. Justo
+   antes de matar vuelve a inspeccionar el contenedor y, si cambió su PID o se reinició entretanto, no mata nada y la
+   caída cuenta como fallida. Matar PID del host es una herramienta para la máquina de desarrollo, no para un host
+   compartido ni de producción. Después espera, con un límite de 5 minutos, a que Docker lo reinicie y vuelva a estar
+   `healthy`.
    Si una caída o su recuperación cae después del final previsto del productor, el evento lleva `late_event` y el
    guion lo avisa (no es un fallo por sí solo: esa caída ya no pilla al productor en marcha).
 4. **Comprueba.** El productor tiene que salir con 0 y sin registros fallidos. Después el guion espera a que Bronze y
@@ -243,7 +255,9 @@ Qué hace `scripts/chaos.py`:
    `lakehouse reconcile` sin `--late-cutoff`, así que todo evento esperado que no está en Silver cuenta como perdido.
    El `silver_watermark_ms` del backfill solo queda en el informe como dato: con él, en una ejecución de minutos,
    un evento perdido saldría como `pending_late` (un aviso), porque la marca de Silver va una hora por detrás. El
-   reconciliador corre en un contenedor puntual de la imagen de Spark, que trae DuckDB.
+   reconciliador corre en un contenedor puntual de la imagen de Spark, que trae DuckDB, con `HOME=/tmp` y red para
+   descargar las extensiones de DuckDB (ver el paso 5 de
+   [`failOnDataLoss`](#el-driver-estuvo-parado-más-que-la-retención-del-topic)).
 5. **Limpia.** Borra el proyecto y sus volúmenes (`down -v`), salvo con `--keep`.
 
 Sale con 0 si cada servicio volvió, el productor lo entregó todo y la reconciliación estricta es `ok` con
@@ -279,8 +293,10 @@ make perf ENV_FILE=../../.env     # desde un worktree: el .env del clon principa
 make bench                        # micro-benchmarks de Silver en Spark local (unos 2 minutos)
 ```
 
-Cada tasa escribe `perf/perf-<tasa>.json` (fuera de git) e imprime una fila Markdown. El guion sale con 1 si el
-productor no lo entregó todo o el pipeline no se vació. Una ejecución es **sostenida** si la latencia p95 por minuto no
+Cada tasa escribe `perf/perf-<tasa>.json` (fuera de git) e imprime una fila Markdown; los informes de las cifras
+publicadas están versionados en [`docs/perf/`](perf/README.md). El análisis con DuckDB corre en un contenedor puntual
+de la imagen de Spark, con `HOME=/tmp` y red para las extensiones de DuckDB, como el reconciliador. El guion sale con
+1 si el productor no lo entregó todo o el pipeline no se vació. Una ejecución es **sostenida** si la latencia p95 por minuto no
 crece ([Cómo se mide](performance.md#cómo-se-mide)); una que deja de serlo es la primera señal de que Silver no da
 abasto. Para comparar un antes y un después, mide los dos en la misma máquina y con la misma semilla.
 
@@ -303,5 +319,7 @@ Por qué el caos y el rendimiento se miden así (no hay un ADR para esto; las de
 - **Latencia en tiempo real.** `processed_at − kafka_timestamp` en Silver, descartando los 2 primeros minutos; en un
   backfill la marca de Kafka es la de la reproducción y no sirve.
 - **La referencia de los micro-benchmarks nace en el runner.** El CI compara runner con runner y falla solo por encima
-  de 3 veces la media, por la variabilidad del runner compartido; sin referencia, o con una de otra CPU, solo avisa
+  de 3 veces la media, por la variabilidad del runner compartido. Compara si la arquitectura y el sistema operativo
+  coinciden, aunque cambie el modelo de CPU (los runners de GitHub alternan EPYC y Xeon: el umbral lo absorbe); sin
+  referencia, o con una de otra arquitectura u otro sistema, solo avisa
   ([CONTRIBUTING](../CONTRIBUTING.md#micro-benchmarks-y-su-referencia)).

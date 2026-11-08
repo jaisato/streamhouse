@@ -49,7 +49,7 @@ format: ## Aplica los arreglos automáticos de ruff y el formateo
 	$(UV) run ruff check --fix .
 	$(UV) run ruff format .
 
-typecheck: ## mypy estricto sobre src/
+typecheck: ## mypy estricto sobre src/ y los guiones de scripts/ que lista pyproject.toml
 	$(UV) run mypy
 
 schemas: ## Regenera schemas/*.v1.json desde los modelos de eventos (tras cambiar un modelo o actualizar pydantic)

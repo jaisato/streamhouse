@@ -189,8 +189,9 @@ class FaultConfig:
         names it. A ``burst`` section (``enabled``, ``every_s``, ``duration_s``, ``multiplier``)
         overrides the default schedule, or removes it with ``enabled: false`` (or ``burst: null``).
         """
-        # Imported here: the reconciler imports FaultKind from this module in the Spark image,
-        # which has no PyYAML (the ``producer`` extra).
+        # Imported here, defensively: importing this module needs no PyYAML (the ``producer``
+        # extra), which the Spark image lacks. The reconciler no longer imports it (its fault
+        # name comes from ``contracts.enums``), but nothing else should break on that import.
         import yaml
 
         with Path(path).open(encoding="utf-8") as handle:

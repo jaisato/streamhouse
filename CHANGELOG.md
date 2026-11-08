@@ -53,7 +53,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
       primeros, con filas por minuto de Silver, latencias p50/p95/p99 de Kafka a Silver (DuckDB sobre Silver), retraso
       de Kafka a Bronze, duraciones de los lotes de las cinco queries (del log del driver) y memoria y CPU
       (`docker stats` de los contenedores del proyecto); `SOAK=45` añade una prueba de resistencia. Informes JSON en
-      `perf/` (fuera de git). Las piezas que manejan el stack aislado viven en `scripts/_stack.py`, compartido con
+      `perf/` (fuera de git); los de las cifras publicadas (antes y después a 1 000 ev/s, la matriz, el techo de
+      2 450 ev/s y la prueba de resistencia), versionados en `docs/perf/` con un README que dice cómo regenerarlos. Las piezas que manejan el stack aislado viven en `scripts/_stack.py`, compartido con
       `scripts/chaos.py`. El driver registra `max_offsets_behind_latest` (el retraso de Kafka en offsets de la fuente
       de Bronze) en cada línea `query_progress` y en `last_progress` de `/queries` y `/health`, y `make perf` lo
       resume como `kafka_lag_offsets`. Medido en local: latencia p50 de 16,5 a 17,9 s y p95 de unos 24 s a las tres

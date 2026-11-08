@@ -57,9 +57,12 @@ make ci                      # lo mismo que el CI: lint, tipos, tests, auditorí
 
 El job **Calidad** ejecuta, después de los tests unitarios, `uv run pytest tests/perf --benchmark-only
 --benchmark-json=benchmark.json` (sin cobertura) y compara las medias con `tests/perf/baseline.json` mediante
-`scripts/bench_compare.py --max-ratio 3.0`: falla si una media pasa de 3 veces la de la referencia. Sin referencia, o
-con una referencia medida en otra CPU (modelo, arquitectura y sistema de `machine_info`; el nombre del host no cuenta,
-cambia en cada runner), solo avisa. El `benchmark.json` de cada ejecución queda como artefacto `benchmark` 14 días.
+`scripts/bench_compare.py --max-ratio 3.0`: falla si una media pasa de 3 veces la media de la referencia. Solo compara
+si la referencia se midió en la misma arquitectura y el mismo sistema operativo (`machine` y `system` de
+`machine_info`); si no, o si no hay referencia, solo avisa y sale con 0. El nombre del host no cuenta (cambia en cada
+runner) y el modelo de CPU tampoco: los runners `ubuntu-24.04` de GitHub alternan AMD EPYC e Intel Xeon de una
+ejecución a otra, y el umbral de 3 veces absorbe esa diferencia; cuando el modelo cambia, la salida lo anota con los
+dos modelos. El `benchmark.json` de cada ejecución queda como artefacto `benchmark` 14 días.
 
 La referencia se mide en el runner, nunca en un portátil: compara runner con runner. Cuando una PR cambia el
 rendimiento a propósito (o la referencia se queda vieja tras cambiar de tipo de runner):
@@ -74,7 +77,8 @@ rendimiento a propósito (o la referencia se queda vieja tras cambiar de tipo de
 
 ## Estilo
 
-- Python 3.12, ruff con `line-length = 100` y mypy estricto sobre `src/`.
+- Python 3.12, ruff con `line-length = 100` y mypy estricto sobre `src/` y los guiones `scripts/_stack.py`,
+  `scripts/chaos.py`, `scripts/perf.py` y `scripts/bench_compare.py` (`files` de `[tool.mypy]` en `pyproject.toml`).
 - Identificadores, docstrings y comentarios de código en inglés; documentación y mensajes de commit en castellano.
 - Cobertura mínima del 85 % de líneas y ramas sobre `tests/unit`.
 - Ningún secreto en el repositorio: `.env` está ignorado y gitleaks revisa cada commit cuando los ganchos de

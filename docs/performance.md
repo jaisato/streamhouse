@@ -35,7 +35,9 @@ vacíen (el mismo criterio que `make chaos`) y entonces:
   minuto no pasa del doble del primero. Un pipeline que no da abasto acumula cola y su latencia sube minuto a minuto.
 
 Cada tasa escribe `perf/perf-<tasa>.json` (claves fijas; `perf/` no va a git) e imprime una fila Markdown como las de
-abajo. El guion sale con 1 si el productor no lo entregó todo o el pipeline no se vació.
+abajo. El guion sale con 1 si el productor no lo entregó todo o el pipeline no se vació. Los informes de las cifras
+de esta página están en [`docs/perf/`](perf/README.md): antes y después a 1 000 ev/s, la matriz, el techo de 2 450 ev/s
+y la prueba de resistencia.
 
 ## Condiciones
 
@@ -233,6 +235,8 @@ Una estimación razonada desde lo medido, no una medición.
 
 Los tiempos son de la máquina de la tabla de condiciones (medidos mientras corría la prueba de resistencia, así que
 con algo de ruido); el módulo entero tarda unos 40 s. En el CI, el job Calidad los ejecuta después de los tests
-unitarios y `scripts/bench_compare.py` falla si una media pasa de 3 veces la de `tests/perf/baseline.json`, una
-referencia medida en el propio runner. Cómo regenerarla:
+unitarios y `scripts/bench_compare.py` falla si una media pasa de 3 veces la media de `tests/perf/baseline.json`, una
+referencia medida en el propio runner. Solo compara con la misma arquitectura y el mismo sistema operativo (si no,
+avisa y sale con 0); el modelo de CPU puede cambiar entre runners de GitHub (EPYC o Xeon) y el umbral de 3 veces lo
+absorbe, así que solo se anota. Cómo regenerarla:
 [CONTRIBUTING](../CONTRIBUTING.md#micro-benchmarks-y-su-referencia).
