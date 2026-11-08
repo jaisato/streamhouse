@@ -45,6 +45,8 @@ REFERENCE = [float(i % 50) for i in range(500)]
 #: The same distribution as ``REFERENCE``, with 2 rows of each value: every bin holds 10 %.
 CURRENT = [float(i % 50) for i in range(100)]
 SESSION_VARIABLES = ("energy_kwh", "duration_min", "price_total")
+#: Days of data per source when the seven days of the window are covered by all three.
+FULL_WINDOW = {"sessions": 7, "readings": 7, "bronze": 7}
 
 
 def _inputs(**changes: Any) -> Art10Inputs:
@@ -440,26 +442,55 @@ def test_a_variable_missing_from_the_inputs_is_insufficient() -> None:
 
 
 def test_a_reference_window_with_fewer_days_of_data_is_insufficient() -> None:
-    report = _report(reference_days_observed=6)
+    report = _report(reference_days={**FULL_WINDOW, "sessions": 6})
     metric = _metric(report, "psi_energy_kwh")
     assert metric.status == "insufficient_data"
     assert metric.value is None
     assert metric.detail["reason"] == "incomplete_reference_window"
     assert metric.detail["reference_days_observed"] == 6
     assert metric.detail["reference_days_expected"] == 7
+    assert metric.detail["reference_source"] == "sessions"
     assert report.status == "insufficient_data"
 
 
 def test_a_reference_window_with_every_day_of_data_passes() -> None:
-    assert _report(reference_days_observed=7).status == "pass"
+    assert _report(reference_days=FULL_WINDOW).status == "pass"
 
 
 def test_the_days_observed_can_be_unknown() -> None:
-    assert _report(reference_days_observed=None).status == "pass"
+    assert _report(reference_days={}).status == "pass"
+
+
+def test_a_source_absent_from_the_days_observed_is_unknown_for_its_own_metrics() -> None:
+    report = _report(reference_days={"sessions": 7})
+    assert report.status == "pass"
+
+
+@pytest.mark.parametrize(
+    ("source", "voided"),
+    [
+        ("sessions", {"psi_energy_kwh", "psi_duration_min", "psi_price_total"}),
+        ("readings", {"psi_avg_power_w"}),
+        ("bronze", {"malformed_rate"}),
+    ],
+)
+def test_a_short_source_voids_only_the_metrics_read_from_it(source: str, voided: set[str]) -> None:
+    # Bronze partitions by ingest_date: a backfill's whole history lands on one day, and that
+    # says nothing about the session PSIs; and meter readings on one day must not pass.
+    report = _report(reference_days={**FULL_WINDOW, source: 1})
+    for metric in report.metrics:
+        if metric.name in voided:
+            assert metric.status == "insufficient_data", metric.name
+            assert metric.value is None, metric.name
+            assert metric.detail["reason"] == "incomplete_reference_window", metric.name
+            assert metric.detail["reference_days_observed"] == 1, metric.name
+            assert metric.detail["reference_source"] == source, metric.name
+        else:
+            assert metric.status == "pass", metric.name
 
 
 def test_the_window_rule_does_not_apply_to_the_metrics_without_a_window() -> None:
-    report = _report(reference_days_observed=1)
+    report = _report(reference_days={"sessions": 1, "readings": 1, "bronze": 1})
     assert _metric(report, "region_share_max_gap_pp").status == "pass"
     assert _metric(report, "missing_energy_kwh").status == "pass"
 
@@ -566,7 +597,7 @@ def test_too_few_bronze_records_are_insufficient_for_the_malformed_rate(
 
 
 def test_an_incomplete_window_is_insufficient_for_the_malformed_rate() -> None:
-    report = _report(reference_days_observed=3)
+    report = _report(reference_days={**FULL_WINDOW, "bronze": 3})
     metric = _metric(report, "malformed_rate")
     assert metric.status == "insufficient_data"
     assert metric.detail["reason"] == "incomplete_reference_window"
@@ -801,7 +832,7 @@ def test_the_markdown_gives_the_reason_of_insufficient_data(reason: str, label: 
 
 
 def test_the_reason_of_a_real_insufficient_metric_is_in_its_row() -> None:
-    report = _report(reference_days_observed=6)
+    report = _report(reference_days={**FULL_WINDOW, "sessions": 6})
     assert _row(report, "PSI de energy_kwh").endswith(
         "| datos insuficientes | ventana de referencia incompleta |"
     )

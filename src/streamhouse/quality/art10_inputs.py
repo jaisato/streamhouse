@@ -10,9 +10,8 @@ start is unknown and whose ``updated_at`` falls on that day. The PSI series (the
 especially may be a large table) are capped at ``ROW_SAMPLE_SIZE`` values by the same deterministic
 reservoir as the row-by-row expectations.
 
-The window is complete only if every source of a window metric covers it, so the days observed are
-those of the source with the fewest: sessions by ``start_date_key``, meter readings by ``date_key``
-and Bronze by ``ingest_date``.
+The days of the window with data are counted per source, and each metric looks at its own:
+sessions by ``start_date_key``, meter readings by ``date_key`` and Bronze by ``ingest_date``.
 """
 
 # Every SQL below interpolates only this module's table and column names, an int() sample size and
@@ -84,13 +83,17 @@ def load_inputs(
         null_rates=_null_rates(con, sessions, report_date),
         malformed_current=_malformed(con, quarantine, bronze, report_date, report_date),
         malformed_reference=_malformed(con, quarantine, bronze, reference_start, reference_end),
-        reference_days_observed=min(
-            _distinct_days(con, "read_parquet", sessions, "start_date_key", first_key, last_key),
-            _distinct_days(con, "read_parquet", readings, "date_key", first_key, last_key),
-            _distinct_days(
+        reference_days={
+            "sessions": _distinct_days(
+                con, "read_parquet", sessions, "start_date_key", first_key, last_key
+            ),
+            "readings": _distinct_days(
+                con, "read_parquet", readings, "date_key", first_key, last_key
+            ),
+            "bronze": _distinct_days(
                 con, "delta_scan", bronze, "ingest_date", reference_start, reference_end
             ),
-        ),
+        },
     )
 
 

@@ -8,7 +8,8 @@ Every metric is ``pass``, ``breach`` or, when the data cannot support a verdict,
 - ``psi_<variable>`` (:data:`PSI_VARIABLES`): population stability index of the day against the
   reference window, over the values that are present; a breach above :data:`PSI_THRESHOLD`.
   Insufficient below :data:`MIN_CURRENT_ROWS` values on the day or :data:`MIN_REFERENCE_ROWS` in the
-  reference, or if the reference window has days without data.
+  reference, or if the source the variable comes from (sessions or meter readings) has days of the
+  window without data.
 - ``region_share_max_gap_pp``: the largest difference, in percentage points, between a region's
   share of the day's sessions and its share of the network's connectors, rounded to six decimals
   so that float noise cannot make an exact tolerance a breach; a breach above
@@ -22,7 +23,7 @@ Every metric is ``pass``, ``breach`` or, when the data cannot support a verdict,
   Insufficient below :data:`MIN_CURRENT_ROWS` sessions.
 - ``malformed_rate``: quarantined records over Bronze records of the day; a breach only above
   :data:`MALFORMED_RATE_MAX` **and** above :data:`MALFORMED_DRIFT_FACTOR` times the reference's
-  rate. Insufficient as the PSI.
+  rate. Insufficient as the PSI, with Bronze as its source.
 
 The PSI bins come from the reference only, as equal-frequency bins whose cuts are the nearest-rank
 quantiles (values of the reference, computed with integer arithmetic). Bins are closed on the right,
@@ -36,7 +37,7 @@ import json
 import math
 from bisect import bisect_left
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from typing import Any, Final, Literal
 
@@ -55,7 +56,16 @@ REFERENCE_DAYS: Final = 7
 PSI_VARIABLES: Final = ("energy_kwh", "duration_min", "price_total", "avg_power_w")
 
 Status = Literal["pass", "breach", "insufficient_data"]
+#: A source whose days are counted separately: a short one voids only the metrics read from it.
+ReferenceSource = Literal["sessions", "readings", "bronze"]
 
+#: The source each :data:`PSI_VARIABLES` comes from.
+_PSI_SOURCES: Final[Mapping[str, ReferenceSource]] = {
+    "energy_kwh": "sessions",
+    "duration_min": "sessions",
+    "price_total": "sessions",
+    "avg_power_w": "readings",
+}
 _REGION_METRIC: Final = "region_share_max_gap_pp"
 _MALFORMED_METRIC: Final = "malformed_rate"
 #: Metric name and key of :attr:`Art10Inputs.null_rates`.
@@ -108,9 +118,9 @@ class Art10Inputs:
     ``current`` and ``reference`` map each of :data:`PSI_VARIABLES` to its values on the day and in
     the window ``reference_start`` .. ``reference_end``. ``null_rates`` maps a key of
     ``_NULL_METRICS`` to ``(rate, sessions of the day)``; the ``malformed_*`` pairs are
-    ``(quarantined records, Bronze records)``. ``reference_days_observed`` is how many days of the
-    window have data in every source, that is, the count of the source with the fewest days, or
-    ``None`` if unknown (then only the row minimums apply).
+    ``(quarantined records, Bronze records)``. ``reference_days`` maps each
+    :data:`ReferenceSource` to the days of the window with data in it; a source that is absent is
+    unknown, and then only the row minimums apply to its metrics.
     """
 
     report_date: date
@@ -123,7 +133,7 @@ class Art10Inputs:
     null_rates: Mapping[str, tuple[float, int]]
     malformed_current: tuple[int, int]
     malformed_reference: tuple[int, int]
-    reference_days_observed: int | None = None
+    reference_days: Mapping[ReferenceSource, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -286,18 +296,23 @@ def _insufficient(name: str, threshold: float, **detail: Any) -> Metric:
 
 
 def _size_problem(
-    inputs: Art10Inputs, current_rows: int, reference_rows: int
+    inputs: Art10Inputs, current_rows: int, reference_rows: int, source: ReferenceSource
 ) -> dict[str, Any] | None:
-    """Why a metric that compares against the window cannot be computed; ``None`` if it can."""
+    """Why a metric that compares against the window cannot be computed; ``None`` if it can.
+
+    The window is complete when the metric's own ``source`` covers it: a backfill's whole history
+    lands in Bronze on one ``ingest_date``, and that says nothing about the sessions it contains.
+    """
     if current_rows < MIN_CURRENT_ROWS:
         return {"reason": "too_few_current_rows", "minimum": MIN_CURRENT_ROWS}
     if reference_rows < MIN_REFERENCE_ROWS:
         return {"reason": "too_few_reference_rows", "minimum": MIN_REFERENCE_ROWS}
-    observed = inputs.reference_days_observed
+    observed = inputs.reference_days.get(source)
     expected = (inputs.reference_end - inputs.reference_start).days + 1
     if observed is not None and observed < expected:
         return {
             "reason": "incomplete_reference_window",
+            "reference_source": source,
             "reference_days_observed": observed,
             "reference_days_expected": expected,
         }
@@ -309,7 +324,7 @@ def _psi_metric(inputs: Art10Inputs, variable: str) -> Metric:
     current = _present(inputs.current.get(variable, ()))
     reference = _present(inputs.reference.get(variable, ()))
     detail: dict[str, Any] = {"current_rows": len(current), "reference_rows": len(reference)}
-    problem = _size_problem(inputs, len(current), len(reference))
+    problem = _size_problem(inputs, len(current), len(reference), _PSI_SOURCES[variable])
     if problem is not None:
         return _insufficient(name, PSI_THRESHOLD, **detail, **problem)
     value = psi(reference, current)
@@ -378,7 +393,7 @@ def _malformed_metric(inputs: Art10Inputs) -> Metric:
         "malformed_rows": malformed,
         "reference_malformed_rows": reference_malformed,
     }
-    problem = _size_problem(inputs, rows, reference_rows)
+    problem = _size_problem(inputs, rows, reference_rows, "bronze")
     if problem is not None:
         return _insufficient(_MALFORMED_METRIC, MALFORMED_RATE_MAX, **detail, **problem)
     rate = malformed / rows

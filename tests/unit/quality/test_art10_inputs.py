@@ -68,13 +68,13 @@ def test_the_window_length_can_be_set(con: duckdb.DuckDBPyConnection, gold: Gold
     inputs = _load(con, gold, reference_days=2)
     assert inputs.reference_start == date(2026, 11, 1)
     assert inputs.reference_end == date(2026, 11, 2)
-    assert inputs.reference_days_observed == 2
+    assert inputs.reference_days == {"sessions": 2, "readings": 2, "bronze": 2}
 
 
 def test_the_days_observed_on_the_fixtures_are_the_two_days_of_the_window(
     con: duckdb.DuckDBPyConnection, gold: Gold
 ) -> None:
-    assert _load(con, gold).reference_days_observed == 2
+    assert _load(con, gold).reference_days == {"sessions": 2, "readings": 2, "bronze": 2}
 
 
 # --- coverage of the reference window across the three sources ------------------------------------
@@ -82,13 +82,8 @@ def test_the_days_observed_on_the_fixtures_are_the_two_days_of_the_window(
 WINDOW = [date(2026, 10, 27) + timedelta(days=n) for n in range(7)]
 #: Rows per day and source: above both minimums even on a single day.
 ROWS_PER_DAY = 600
-WINDOW_METRICS = (
-    "psi_energy_kwh",
-    "psi_duration_min",
-    "psi_price_total",
-    "psi_avg_power_w",
-    "malformed_rate",
-)
+SESSION_PSIS = ("psi_energy_kwh", "psi_duration_min", "psi_price_total")
+WINDOW_METRICS = (*SESSION_PSIS, "psi_avg_power_w", "malformed_rate")
 
 
 def _dates_sql(days: Sequence[date]) -> str:
@@ -178,35 +173,47 @@ def test_a_window_covered_by_the_three_sources_is_complete(
     con: duckdb.DuckDBPyConnection, tmp_path: Path
 ) -> None:
     inputs = _lakehouse(con, tmp_path)
-    assert inputs.reference_days_observed == 7
+    assert inputs.reference_days == {"sessions": 7, "readings": 7, "bronze": 7}
     report = build_report(inputs, generated_at=datetime(2026, 11, 4, tzinfo=UTC))
     statuses = {metric.name: metric.status for metric in report.metrics}
     assert {statuses[name] for name in WINDOW_METRICS} == {"pass"}
 
 
 @pytest.mark.parametrize(
-    ("source", "kept"),
-    [("sessions", 6), ("meter", 1), ("meter", 6), ("bronze", 1), ("bronze", 6)],
+    ("window", "source", "kept", "voided"),
+    [
+        ("sessions", "sessions", 6, SESSION_PSIS),
+        ("meter", "readings", 1, ("psi_avg_power_w",)),
+        ("meter", "readings", 6, ("psi_avg_power_w",)),
+        ("bronze", "bronze", 1, ("malformed_rate",)),
+        ("bronze", "bronze", 6, ("malformed_rate",)),
+    ],
 )
-def test_a_source_with_fewer_days_makes_every_window_metric_insufficient(
-    con: duckdb.DuckDBPyConnection, tmp_path: Path, source: str, kept: int
+def test_a_source_with_fewer_days_voids_only_the_metrics_read_from_it(
+    con: duckdb.DuckDBPyConnection,
+    tmp_path: Path,
+    window: str,
+    source: str,
+    kept: int,
+    voided: tuple[str, ...],
 ) -> None:
-    inputs = _lakehouse(con, tmp_path, **{source: WINDOW[:kept]})  # type: ignore[arg-type]
-    assert inputs.reference_days_observed == kept
+    inputs = _lakehouse(con, tmp_path, **{window: WINDOW[:kept]})  # type: ignore[arg-type]
+    assert inputs.reference_days == {"sessions": 7, "readings": 7, "bronze": 7, source: kept}
     report = build_report(inputs, generated_at=datetime(2026, 11, 4, tzinfo=UTC))
     metrics = {metric.name: metric for metric in report.metrics}
-    for name in WINDOW_METRICS:
+    for name in voided:
         assert metrics[name].status == "insufficient_data", name
         assert metrics[name].value is None, name
         assert metrics[name].detail["reason"] == "incomplete_reference_window", name
         assert metrics[name].detail["reference_days_observed"] == kept, name
+        assert metrics[name].detail["reference_source"] == source, name
+    for name in set(WINDOW_METRICS) - set(voided):
+        assert metrics[name].status == "pass", name
 
 
-def test_the_days_observed_are_the_fewest_of_the_three_sources(
-    con: duckdb.DuckDBPyConnection, tmp_path: Path
-) -> None:
+def test_each_source_counts_its_own_days(con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
     inputs = _lakehouse(con, tmp_path, sessions=WINDOW[:5], meter=WINDOW[:3], bronze=WINDOW[:4])
-    assert inputs.reference_days_observed == 3
+    assert inputs.reference_days == {"sessions": 5, "readings": 3, "bronze": 4}
 
 
 def test_the_loader_does_not_import_great_expectations() -> None:
@@ -296,7 +303,7 @@ def test_a_day_without_sessions_has_empty_inputs(
         "price_total": (0.0, 0),
         "site_key": (0.0, 0),
     }
-    assert inputs.reference_days_observed == 0
+    assert inputs.reference_days == {"sessions": 0, "readings": 0, "bronze": 0}
     assert all(len(values) == 0 for values in inputs.current.values())
 
 

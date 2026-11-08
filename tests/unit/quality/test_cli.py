@@ -457,7 +457,11 @@ def _breach_inputs(report_date: date, reference_days: int) -> Art10Inputs:
         null_rates={"energy_kwh": (0.0, 100), "price_total": (0.0, 100), "site_key": (0.0, 100)},
         malformed_current=(0, 1000),
         malformed_reference=(0, 7000),
-        reference_days_observed=reference_days,
+        reference_days={
+            "sessions": reference_days,
+            "readings": reference_days,
+            "bronze": reference_days,
+        },
     )
 
 
