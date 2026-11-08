@@ -1,0 +1,11 @@
+# Contexto de construcción de docker/airflow/Dockerfile (BuildKit usa este fichero en lugar del
+# .dockerignore de la raíz). Cerrado por defecto: solo entra lo que copia el Dockerfile.
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!src/
+!docker/airflow/init.sh
+!airflow/dags/
+**/__pycache__/
+**/*.py[cod]

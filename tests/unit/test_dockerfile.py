@@ -91,3 +91,22 @@ def test_hadolint_has_no_silenced_rules_without_a_reason() -> None:
 
     assert ignored
     assert ignored.group(1).strip() == "[]"
+
+
+def test_both_syncs_install_the_extras_the_image_runs() -> None:
+    """producer (simulator), serving (smoke) and lakehouse (DuckDB: the Airflow reconcile task)."""
+    syncs = [line for line in INSTRUCTIONS if "uv sync" in line]
+
+    assert [set(re.findall(r"--extra (\S+)", line)) for line in syncs] == [
+        {"producer", "serving", "lakehouse"}
+    ] * 2
+
+
+def test_the_lakehouse_extra_brings_duckdb_without_spark() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    extras = project["optional-dependencies"]
+    names = {re.split(r"[<>=\[ ]", requirement)[0] for requirement in extras["lakehouse"]}
+
+    assert names == {"duckdb", "pyarrow"}
+    duckdb = {r for r in extras["lakehouse"] if r.startswith("duckdb")}
+    assert duckdb == {r for r in extras["streaming"] if r.startswith("duckdb")}

@@ -36,6 +36,12 @@ streaming = [
   "pandas>=2.2,<3",
   "pyarrow>=26,<27",
 ]
+# DuckDB over the lakehouse without Spark (`lakehouse show` and `reconcile`): the app image installs
+# it for Airflow's lakehouse_reconcile task.
+lakehouse = [
+  "duckdb>=1.5.6,<2",
+  "pyarrow>=26,<27",
+]
 serving = [
   "boto3>=1.43,<2",
   "psycopg[binary]>=3.3,<4",
@@ -58,6 +64,12 @@ dev = [
   "types-boto3[s3]>=1.43",
   "types-jsonschema>=4.26.0.20261006",
   "types-pyyaml>=6.0.12",
+]
+# Airflow for the DAG tests (tests/dags); the Airflow image installs the same pins with pip.
+# src/streamhouse/orchestration/versions.py is their source and tests/unit/test_versions.py checks it.
+airflow = [
+  "apache-airflow==3.3.2",
+  "apache-airflow-providers-docker==4.6.1",
 ]
 
 [build-system]
@@ -85,7 +97,7 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "PT", "S"]
 "src/streamhouse/producer/*.py" = ["S311"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["streamhouse"]
+known-first-party = ["streamhouse", "streamhouse_common"]
 
 [tool.mypy]
 python_version = "3.12"

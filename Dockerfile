@@ -1,4 +1,5 @@
-# Imagen de la aplicación (CLI `streamhouse`): la usan `topics-init` y `producer` en compose.yaml.
+# Imagen de la aplicación (CLI `streamhouse`): la usan `topics-init` y `producer` en compose.yaml, y las
+# tareas Docker de Airflow (`lakehouse_reconcile` lee Silver con DuckDB: extra lakehouse).
 # Dos etapas: la primera instala las dependencias con uv desde uv.lock; la segunda copia solo el
 # entorno virtual, sin uv, sin compiladores y sin caché. Sin JVM: Spark corre en su propia imagen.
 
@@ -16,12 +17,12 @@ WORKDIR /app
 
 # Primero solo las dependencias: esta capa se reutiliza mientras no cambie uv.lock.
 COPY pyproject.toml uv.lock ./
-RUN uv sync --locked --no-dev --no-install-project --no-editable --extra producer --extra serving
+RUN uv sync --locked --no-dev --no-install-project --no-editable --extra producer --extra serving --extra lakehouse
 
 # Después el proyecto, instalado en el entorno virtual (no editable, para no depender de src/).
 COPY README.md LICENSE ./
 COPY src ./src
-RUN uv sync --locked --no-dev --no-editable --extra producer --extra serving
+RUN uv sync --locked --no-dev --no-editable --extra producer --extra serving --extra lakehouse
 
 
 FROM python:3.12-slim-bookworm

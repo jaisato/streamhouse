@@ -158,13 +158,13 @@ consumidor que necesite exactamente una vez deduplica por `x-dlq-source` (`topic
 - **Silver descarta lo que llega más tarde que su marca de agua.** Un evento cuyo `min(event_time, kafka_timestamp)` va
   más de `STREAMHOUSE_STREAMING_WATERMARK` (1 hora) por detrás de la marca se descarta (Spark filtra con la marca del
   micro-lote anterior). Sigue en Bronze, que guarda 30 días. El backfill (cada hora en la
-  [cadencia prevista](#cadencia-y-airflow), `POST /backfill?hours=2`) inserta los válidos con `event_time < W`, la
+  [cadencia de Airflow](#cadencia-y-airflow), `POST /backfill?hours=2`) inserta los válidos con `event_time < W`, la
   marca de agua del último lote confirmado de Silver, que la tabla aún no tiene, y los rechazados en la cuarentena,
   pero no en `ev.dlq`. Lo que queda por encima de W espera a una ejecución posterior: una fila tardía tarda más o menos
   una marca de agua (1 hora) en poder entrar.
 - **Los agregados en streaming no recalculan.** Lo que llega más tarde que la marca de agua de su ventana (10 minutos
   en `cp_metrics_1m`, 1 minuto en `site_power_15m`) no entra, tampoco si el backfill lo mete después en Silver. Gold
-  (dbt, PR 10) recalcula desde Silver, que sí lo tiene. `charging_sessions` no tiene marca de agua y funde lo tardío,
+  (dbt, PR 11) recalcula desde Silver, que sí lo tiene. `charging_sessions` no tiene marca de agua y funde lo tardío,
   también lo que trae el backfill (solo rellena).
 - **Lo que la retención de Kafka borra antes de leerlo** no llega a Bronze y no se recupera
   ([`failOnDataLoss`](#failondataloss-y-una-parada-más-larga-que-la-retención)).
@@ -184,7 +184,7 @@ anterior del minuto siguiente) salvo en dos casos:
   unos 50 Wh de menos, todas por este caso.
 - **Un minuto sin ninguna lectura dentro de una sesión** pierde el incremento a través de él.
 
-Silver tiene todas las lecturas, y Gold (PR 10) recalcula la energía exacta desde Silver
+Silver tiene todas las lecturas, y Gold (PR 11) recalcula la energía exacta desde Silver
 ([detalle](#una-lectura-tardía-y-la-energía-cuenta-el-final-de-su-minuto)).
 
 ### `failOnDataLoss` y una parada más larga que la retención
@@ -243,7 +243,7 @@ Queda abierto:
 
 - **La memoria del worker en ejecuciones largas.** 3,45 GiB de pico de 3,5 GB en la prueba de 45 minutos, todavía
   subiendo despacio, probablemente por el estado de deduplicación de RocksDB, que crece durante la primera hora. La
-  PR 10 lo mide con una prueba de más de una hora registrando `stateOperators[].memoryUsedBytes` y las métricas
+  PR 17/18 lo mide con una prueba de más de una hora registrando `stateOperators[].memoryUsedBytes` y las métricas
   `rocksdb*` del progreso de Silver ([Memoria](#memoria)).
 - **El retraso de Kafka en offsets.** `max_offsets_behind_latest` sale en `query_progress`, `/queries` y `/health`
   solo en `bronze` y solo cuando Spark lo informa; si no, es `null`. Las cifras publicadas usan el retraso en tiempo
@@ -303,10 +303,10 @@ Ninguna de las dos propiedades es una *table feature*: el protocolo sigue en (1,
 `OPTIMIZE`. Los ficheros que la compactación sustituye dejan de estar vivos, pero siguen en el almacén hasta un
 `VACUUM`.
 
-Hasta que Airflow lo programe (PR 10), en local nada compacta Bronze si no lanzas `make optimize`: cada lote añade unos
-5 ficheros (uno por topic), unos 3 600 por hora a un lote cada 5 s. No afecta a lo que se lee, pero un stack local que
-lleve días en marcha acumula ficheros y un log más pesado. `make optimize` los compacta (medido: los 272 ficheros de
-Bronze tras 19 minutos de stack quedaron en 5, uno por topic).
+Sin el perfil `orchestration` (o con sus DAG en pausa, como nacen en local), nada compacta Bronze si no lanzas
+`make optimize`: cada lote añade unos 5 ficheros (uno por topic), unos 3 600 por hora a un lote cada 5 s. No afecta a
+lo que se lee, pero un stack local que lleve días en marcha acumula ficheros y un log más pesado. `make optimize` los
+compacta (medido: los 272 ficheros de Bronze tras 19 minutos de stack quedaron en 5, uno por topic).
 
 Medido en local (compose, unos 50 eventos por segundo): antes de este cambio cada lote añadía unos 20 ficheros vivos
 (≈ 200 por minuto); ahora añade unos 5 y no hay ningún `OPTIMIZE` entre lotes. Los lotes con datos tardan unos 6 s
@@ -658,7 +658,7 @@ con 60 s de diferencia, así que sus umbrales también: es inherente a la doble 
 - **Fuera de esa banda no se pierde nada.** Antes, las dos copias entran; después (la marca de agua ya pasó el final del
   minuto siguiente), las dos se descartan y el cubo siguiente resta la última lectura vista.
 
-Gold (PR 10) recalcula la energía exacta desde Silver, que sí tiene la lectura.
+Gold (PR 11) recalcula la energía exacta desde Silver, que sí tiene la lectura.
 
 **Medido en compose.** De las 489 series de al menos 5 cubos seguidos por conector, en 483 la suma de `energy_wh` era
 exactamente la última lectura menos la primera, y coincidía con Silver. En las 6 restantes faltaban unos 50 Wh, siempre
@@ -716,7 +716,7 @@ son las tres ventanas abiertas de cada punto de carga, con el conjunto de sus co
 
 Las tres tienen la forma `<n> <second|minute|hour|day>[s]` y se validan al arrancar. **Lo que llega más tarde que la
 marca de agua de una ventana no entra en los agregados en streaming**, tampoco si lo trae el backfill a Silver: Gold
-(dbt, PR 10) recalcula desde Silver en batch. Silver sí lo tiene.
+(dbt, PR 11) recalcula desde Silver en batch. Silver sí lo tiene.
 
 ### `charging_sessions`: una fila por sesión, por `MERGE`
 
@@ -789,7 +789,9 @@ El mantenimiento de las tablas y el backfill corren **dentro del driver**, que e
 Un proceso aparte que compactara o rellenara tablas sería un segundo escritor. El driver sirve una API HTTP pequeña
 (biblioteca estándar, en un hilo propio) en el puerto `STREAMHOUSE_STREAMING_CONTROL_PORT` (8090) de todas sus
 interfaces. Compose solo la publica en el host, en `127.0.0.1:8090` (`compose.override.yaml`); dentro de la red de
-compose es `streaming:8090`. `STREAMHOUSE_STREAMING_CONTROL_PORT=0` la apaga.
+compose es `streaming:8090`. `STREAMHOUSE_STREAMING_CONTROL_PORT=0` la apaga. Quien la llama a su hora es Airflow
+(perfil `orchestration`, [Cadencia y Airflow](#cadencia-y-airflow), [orchestration.md](orchestration.md)); a mano,
+los objetivos de `make` de abajo.
 
 Toda petición lleva `Authorization: Bearer <STREAMHOUSE_STREAMING_CONTROL_TOKEN>`, que se compara en tiempo constante
 (el esquema `Bearer` no distingue mayúsculas). Sin él, o con otro, la respuesta es 401. Toda respuesta es JSON, también
@@ -981,19 +983,22 @@ Bronze en 14,5 s y no insertó ninguna (nada llevaba aún una hora de retraso); 
 
 ### Cadencia y Airflow
 
-Hasta la PR 10 nada lo programa: se lanza a mano con los objetivos de `make`. La PR 10 lo pasará a Airflow, contra
-`http://streaming:8090` dentro de la red de compose (el puerto no se publica fuera del host) y con el token en una
-conexión o un secreto de Airflow:
+Desde la PR 10 lo programa Airflow (perfil `orchestration`), contra `http://streaming:8090` dentro de la red de
+compose y con el token en el entorno del scheduler, nunca en una Variable ni en una Connection
+([orchestration.md](orchestration.md), [ADR-0008](adr/0008-airflow-por-componentes-y-proxy-del-socket.md)):
 
-| Cada | Petición |
-|---|---|
-| hora | `POST /backfill?hours=2` |
-| día | `POST /maintenance/retention` y después `POST /maintenance/optimize` |
-| semana | `POST /maintenance/vacuum` |
+| Cada (UTC) | DAG | Petición |
+|---|---|---|
+| 15 minutos | `streaming_health` | `GET /health` |
+| hora, a las :10 | `streaming_backfill` | `POST /backfill?hours=2` |
+| día, a las 02:30 | `lakehouse_maintenance_daily` | `POST /maintenance/retention` y después `POST /maintenance/optimize` |
+| domingo, a las 03:30 | `lakehouse_vacuum_weekly` | `POST /maintenance/vacuum?retain_hours=168` |
 
-Un 409 es «reintenta más tarde»; un 5xx o un 503, un fallo. Las operaciones son síncronas, así que la tarea necesita un
-plazo HTTP largo. `GET /health` (o `GET /queries`) sirve de sensor antes de lanzar nada.
-El operador lo tiene, con los objetivos de `make` de hoy, en el [runbook](runbook.md#mantenimiento).
+Antes de cada operación, el sensor `wait_for_driver` espera a que `GET /health` responda 200. Las operaciones pasan
+de una en una por el pool `control_plane`, así que un 409 solo llega de fuera (un `make optimize` a mano): la tarea
+falla ese intento y lo repite a los 10 minutos. Un 5xx o un 503 son un fallo. Las operaciones son síncronas, así que
+cada tarea tiene un plazo HTTP largo (5 minutos por debajo de su `execution_timeout`). Sin el perfil, o con los DAG en
+pausa (como nacen en local), los objetivos de `make` siguen igual: [runbook](runbook.md#mantenimiento).
 
 ## Levantarlo en local
 
@@ -1120,7 +1125,7 @@ volvió a 1,6 GiB. La prueba de resistencia de la PR 9 (`make perf`, 45 minutos 
 en los primeros minutos y se queda entre 2,1 y 2,65 GiB sin tendencia (86 % del límite en el pico). El que se acerca a
 su límite es el worker: 3,45 GiB de pico de 3,5 GB, todavía subiendo despacio a los 40 minutos, probablemente por el
 estado de deduplicación de RocksDB, que crece durante la primera hora (la marca de agua). Una ejecución de más de
-una hora queda pendiente (PR 10); vigílalo con `docker stats`.
+una hora queda pendiente (PR 17/18); vigílalo con `docker stats`.
 
 El driver es de solo lectura salvo `/tmp`, que es un volumen con nombre (`streaming-tmp`) y no un `tmpfs`: ahí van el
 latido, los directorios locales del driver y, solo con un master `local[*]`, el estado de RocksDB, y un `tmpfs` contaría

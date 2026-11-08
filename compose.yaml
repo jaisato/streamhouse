@@ -25,6 +25,56 @@ x-spark-image: &spark-image
       SPARK_IMAGE_TAG: 4.1.4-scala2.13-java21-ubuntu
       UV_VERSION: 0.13.7
 
+# Airflow por componentes (perfil orchestration, ADR-0008): api-server, scheduler (LocalExecutor) y
+# dag-processor, más el trabajo airflow-init (migra la base, escribe las contraseñas de la UI y crea
+# los pools). Una sola imagen (docker/airflow/Dockerfile, con los DAG horneados; `make
+# docker-build-airflow` la construye, y `compose up` también si no existe) con los argumentos de
+# docker/versions.env (lo comprueba tests/unit/test_compose_files.py). El entorno común no lleva
+# ninguna variable de la aplicación: el token del plano de control, los ajustes S3 y los del
+# operador Docker solo llegan al scheduler, y las contraseñas de la UI solo a airflow-init.
+x-airflow: &airflow
+  <<: *restart
+  image: ${STREAMHOUSE_AIRFLOW_IMAGE:-streamhouse-airflow}:${IMAGE_TAG:-local}
+  build:
+    context: .
+    dockerfile: docker/airflow/Dockerfile
+    args:
+      AIRFLOW_IMAGE_TAG: slim-3.3.2-python3.12
+      AIRFLOW_VERSION: 3.3.2
+      AIRFLOW_PROVIDERS_DOCKER_VERSION: 4.6.1
+      AIRFLOW_PROVIDERS_POSTGRES_VERSION: 7.0.2
+      UV_VERSION: 0.13.7
+  profiles: [orchestration]
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD:?define AIRFLOW_DB_PASSWORD en .env (make env)}@postgres:5432/airflow
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?define AIRFLOW_FERNET_KEY en .env (make env)}
+    # Los tres componentes firman y validan con los mismos secretos los JWT de la UI y de la API de
+    # ejecución (la que usan las tareas del LocalExecutor para hablar con el api-server).
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?define AIRFLOW_JWT_SECRET en .env (make env)}
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_API_SECRET_KEY:?define AIRFLOW_API_SECRET_KEY en .env (make env)}
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+    # En local los DAG nacen en pausa; producción lo pone a false.
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: ${AIRFLOW_DAGS_PAUSED:-true}
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: utc
+    AIRFLOW__CORE__PARALLELISM: "4"
+    # SimpleAuthManager: admin y demo (solo lectura); el fichero lo escribe airflow-init.
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: admin:admin,demo:viewer
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/auth/passwords.json
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    # Un cron de texto es un CronTriggerTimetable (el de Airflow 3); se dice explícitamente porque
+    # los tests de los DAG lo fijan igual (tests/dags/conftest.py).
+    AIRFLOW__SCHEDULER__CREATE_CRON_DATA_INTERVALS: "False"
+  volumes:
+    - airflow-logs:/opt/airflow/logs
+  security_opt: ["no-new-privileges:true"]
+  depends_on:
+    postgres:
+      condition: service_healthy
+    airflow-init:
+      condition: service_completed_successfully
+
 services:
   kafka:
     <<: *restart
@@ -262,6 +312,8 @@ services:
       STREAMHOUSE_S3_ACCESS_KEY: ${STREAMHOUSE_S3_ACCESS_KEY:?define STREAMHOUSE_S3_ACCESS_KEY en .env (make env)}
       STREAMHOUSE_S3_SECRET_KEY: ${STREAMHOUSE_S3_SECRET_KEY:?define STREAMHOUSE_S3_SECRET_KEY en .env (make env)}
       STREAMHOUSE_LOG_LEVEL: ${STREAMHOUSE_LOG_LEVEL:-INFO}
+      # El mismo mando que lee el scheduler de Airflow para los contenedores de tarea (reconcile).
+      STREAMHOUSE_STREAMING_BUCKET: ${STREAMHOUSE_STREAMING_BUCKET:-lakehouse}
       SPARK_LOCAL_DIRS: /tmp/spark
     volumes:
       - streaming-tmp:/tmp
@@ -327,9 +379,155 @@ services:
       kafka:
         condition: service_healthy
 
+  # Proxy de la API de Docker (perfil orchestration): el único que monta el socket, de solo lectura, en
+  # la red interna docker-api, a la que solo llega el scheduler. Permite listar, crear, arrancar y parar
+  # contenedores y consultar imágenes (lo que necesita StreamhouseDockerOperator); arrancar un exec
+  # (/exec/<id>/start; crearlo cae bajo CONTAINERS), /info, volúmenes, redes, construcción y el resto de la
+  # API quedan en su valor por defecto: denegados (403).
+  # De solo lectura: el entrypoint escribe /tmp/haproxy.cfg y haproxy su pid en /run y su estado en
+  # /var/lib/haproxy, los tres en tmpfs.
+  # El proxy filtra rutas, no el cuerpo de las peticiones: con POST=1 y CONTAINERS=1 deja crear un
+  # contenedor privilegiado o con el disco del host montado. El límite real es la lista blanca de
+  # StreamhouseDockerOperator, la red interna y un scheduler sin puertos publicados: quien controle el
+  # scheduler es root en el host (docs/adr/0008-airflow-por-componentes-y-proxy-del-socket.md).
+  docker-socket-proxy:
+    <<: *restart
+    image: tecnativa/docker-socket-proxy:v0.5.0
+    profiles: [orchestration]
+    environment:
+      CONTAINERS: "1"
+      IMAGES: "1"
+      POST: "1"
+      ALLOW_START: "1"
+      ALLOW_STOP: "1"
+      EVENTS: "0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [docker-api]
+    read_only: true
+    tmpfs: ["/run", "/var/lib/haproxy", "/tmp"]
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:2375/_ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+
+  # Trabajo de inicialización (como objectstore-init): `airflow db migrate`, el fichero de contraseñas
+  # de la UI en el volumen airflow-auth (permisos 600) y los pools control_plane y docker_tasks. El
+  # entrypoint oficial ejecuta tal cual un comando que empieza por bash; cualquier otro lo toma por un
+  # subcomando de `airflow`. Repetirlo es inocuo: migrar es idempotente y reescribe el fichero y los pools.
+  airflow-init:
+    <<: *airflow
+    command: ["bash", "/opt/airflow/init.sh"]
+    environment:
+      <<: *airflow-env
+      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?define AIRFLOW_ADMIN_PASSWORD en .env (make env)}
+      AIRFLOW_DEMO_PASSWORD: ${AIRFLOW_DEMO_PASSWORD:?define AIRFLOW_DEMO_PASSWORD en .env (make env)}
+    volumes:
+      - airflow-auth:/opt/airflow/auth
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  # UI, API REST y API de ejecución de las tareas (8080; en local, 127.0.0.1:8088). Lee las contraseñas
+  # de airflow-auth; no es de solo lectura porque SimpleAuthManager abre el fichero en modo a+ (y solo
+  # lo reescribe si falta un usuario, cosa que airflow-init evita).
+  airflow-apiserver:
+    <<: *airflow
+    command: ["api-server"]
+    volumes:
+      - airflow-logs:/opt/airflow/logs
+      - airflow-auth:/opt/airflow/auth
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent --output /dev/null http://localhost:8080/api/v2/monitor/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 8
+      start_period: 60s
+
+  # Scheduler con LocalExecutor: ejecuta las tareas, así que es el único que recibe el token del plano
+  # de control, los ajustes S3 (que copia en privado a cada contenedor de tarea, schedules.FORWARDED_ENV)
+  # y los del operador Docker, y el único que entra en la red docker-api para hablar con el proxy.
+  # Los valores por defecto son los de S3Settings y StreamingSettings (lo comprueba
+  # tests/unit/test_compose_files.py).
+  airflow-scheduler:
+    <<: *airflow
+    command: ["scheduler"]
+    environment:
+      <<: *airflow-env
+      STREAMHOUSE_STREAMING_CONTROL_TOKEN: ${STREAMHOUSE_STREAMING_CONTROL_TOKEN:?define STREAMHOUSE_STREAMING_CONTROL_TOKEN en .env (make env)}
+      STREAMHOUSE_ORCHESTRATION_CONTROL_URL: http://streaming:8090
+      STREAMHOUSE_APP_IMAGE: ${STREAMHOUSE_IMAGE:-streamhouse-app}:${IMAGE_TAG:-local}
+      STREAMHOUSE_DOCKER_URL: tcp://docker-socket-proxy:2375
+      STREAMHOUSE_DOCKER_NETWORK: streamhouse
+      STREAMHOUSE_S3_ENDPOINT: http://objectstore:8333
+      STREAMHOUSE_S3_ACCESS_KEY: ${STREAMHOUSE_S3_ACCESS_KEY:?define STREAMHOUSE_S3_ACCESS_KEY en .env (make env)}
+      STREAMHOUSE_S3_SECRET_KEY: ${STREAMHOUSE_S3_SECRET_KEY:?define STREAMHOUSE_S3_SECRET_KEY en .env (make env)}
+      STREAMHOUSE_S3_REGION: ${STREAMHOUSE_S3_REGION:-us-east-1}
+      STREAMHOUSE_S3_LAKEHOUSE_BUCKET: ${STREAMHOUSE_S3_LAKEHOUSE_BUCKET:-lakehouse}
+      STREAMHOUSE_S3_EXPORTS_BUCKET: ${STREAMHOUSE_S3_EXPORTS_BUCKET:-exports}
+      STREAMHOUSE_S3_QUALITY_BUCKET: ${STREAMHOUSE_S3_QUALITY_BUCKET:-quality}
+      STREAMHOUSE_STREAMING_BUCKET: ${STREAMHOUSE_STREAMING_BUCKET:-lakehouse}
+      STREAMHOUSE_LOG_LEVEL: ${STREAMHOUSE_LOG_LEVEL:-INFO}
+    networks: [default, docker-api]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+      docker-socket-proxy:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    healthcheck:
+      # El servidor de salud del propio scheduler (AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK, puerto 8974,
+      # sin publicar): 200 si su latido es reciente. Casi gratis frente a `airflow jobs check`, que
+      # arranca un proceso de Python y consulta la base cada 30 s.
+      test: ["CMD-SHELL", "curl --fail --silent --output /dev/null http://localhost:8974/health"]
+      interval: 30s
+      timeout: 30s
+      retries: 5
+      start_period: 60s
+
+  # Procesa los DAG horneados en la imagen (/opt/airflow/dags); no necesita entorno de la aplicación:
+  # los DAG no leen nada del entorno al parsearse (lo comprueba tests/dags).
+  airflow-dag-processor:
+    <<: *airflow
+    command: ["dag-processor"]
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 30s
+      retries: 5
+      start_period: 60s
+
 networks:
   default:
     name: streamhouse
+  # Solo el proxy del socket de Docker y el scheduler; internal: sin salida a ninguna otra red.
+  docker-api:
+    internal: true
 
 volumes:
   kafka-data:
@@ -337,3 +535,5 @@ volumes:
   postgres-data:
   spark-work:
   streaming-tmp:
+  airflow-logs:
+  airflow-auth:

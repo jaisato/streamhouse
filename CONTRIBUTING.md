@@ -9,9 +9,9 @@
 ## Puesta en marcha
 
 ```bash
-make install                 # uv sync con todas las extras y el grupo dev
+make install                 # uv sync con todas las extras y los grupos dev y airflow
 uv run pre-commit install    # ganchos: ruff, gitleaks, uv lock e higiene de ficheros
-make ci                      # lo mismo que el CI: lint, tipos, tests, auditoría y comprobaciones del repo
+make ci                      # lo mismo que el CI: lint, tipos, tests (también los de los DAG), auditoría y repo
 ```
 
 ## Flujo de trabajo
@@ -24,7 +24,10 @@ make ci                      # lo mismo que el CI: lint, tipos, tests, auditorí
    Si el cambio toca `src/`, `deploy/` o `compose*.yaml`, ejecuta también `make test-integration` (necesita
    Docker): las PR no lanzan los tests de integración. Si cambias un modelo de `streamhouse.contracts` o actualizas
    Pydantic, ejecuta `make schemas` y haz commit de `schemas/`: el test de deriva de `make ci` compara esos ficheros con
-   los modelos (una PR de Dependabot que suba Pydantic se pone en rojo por eso hasta que se regeneren).
+   los modelos (una PR de Dependabot que suba Pydantic se pone en rojo por eso hasta que se regeneren). Si tocas
+   `airflow/dags/`, `make test-dags` (parte de `make ci`) comprueba que los DAG se cargan y sus horarios, pools y
+   plazos; para verlos en marcha, `make docker-build-airflow` y el perfil `orchestration`
+   ([docs/orchestration.md](docs/orchestration.md)).
 5. PR contra `main` con la plantilla completa. Se fusiona con squash cuando el CI está en verde y la revisión está
    aprobada; el título de la PR pasa a ser el mensaje del commit en `main`.
 6. Cada decisión con alternativas reales queda en un ADR en `docs/adr/`, y cada cambio visible en `CHANGELOG.md`
@@ -33,7 +36,8 @@ make ci                      # lo mismo que el CI: lint, tipos, tests, auditorí
 ## CI y protección de `main`
 
 - `.github/workflows/ci.yml` corre en cada PR y en cada push a `main` con dos jobs, que son los checks obligatorios de
-  `main`: **Calidad** (uv, ruff, mypy, tests con cobertura ≥ 85 % y pip-audit, que avisa sin bloquear) y
+  `main`: **Calidad** (uv, ruff, mypy, tests con cobertura ≥ 85 %, tests de los DAG de Airflow y pip-audit, que avisa
+  sin bloquear) y
   **Repositorio** (actionlint, shellcheck sobre los scripts, validación de los ficheros compose y gitleaks sobre todo
   el historial). Motivos del diseño en el [ADR-0002](docs/adr/0002-ci-en-un-solo-job-con-uv.md).
 - `make ci` reproduce en local las mismas comprobaciones, con una diferencia: en local la auditoría de dependencias

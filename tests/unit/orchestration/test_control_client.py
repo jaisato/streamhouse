@@ -1,0 +1,265 @@
+"""``ControlClient``: the stdlib HTTP client of the driver's control plane."""
+
+from __future__ import annotations
+
+import pytest
+
+from streamhouse.orchestration.control_client import (
+    CONTROL_TOKEN_ENV,
+    CONTROL_URL_ENV,
+    DEFAULT_CONTROL_URL,
+    ControlClient,
+    ControlPlaneBusy,
+    ControlPlaneError,
+    ControlResponse,
+)
+from tests.unit.orchestration.stub_server import TOKEN, Stub
+
+
+def client_for(stub: Stub, **kwargs: float) -> ControlClient:
+    return ControlClient(stub.url, TOKEN, **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("call", "method", "path"),
+    [
+        (lambda c: c.health(), "GET", "/health"),
+        (lambda c: c.queries(), "GET", "/queries"),
+        (lambda c: c.optimize(), "POST", "/maintenance/optimize"),
+        (lambda c: c.vacuum(), "POST", "/maintenance/vacuum?retain_hours=168"),
+        (lambda c: c.vacuum(retain_hours=240), "POST", "/maintenance/vacuum?retain_hours=240"),
+        (lambda c: c.retention(), "POST", "/maintenance/retention"),
+        (lambda c: c.backfill(2), "POST", "/backfill?hours=2"),
+    ],
+)
+def test_each_call_sends_the_bearer_token_to_its_endpoint(
+    stub: Stub, call: object, method: str, path: str
+) -> None:
+    response = call(client_for(stub))  # type: ignore[operator]
+
+    assert stub.requests == [{"method": method, "path": path, "authorization": f"Bearer {TOKEN}"}]
+    assert response == ControlResponse(status=200, body=stub.body)
+
+
+def test_the_response_is_frozen(stub: Stub) -> None:
+    response = client_for(stub).optimize()
+
+    with pytest.raises(AttributeError):
+        response.status = 500  # type: ignore[misc]
+
+
+def test_optional_fields_of_the_body_pass_through_untouched(stub: Stub) -> None:
+    stub.body = {
+        "op": "backfill",
+        "result": {"rows": 3},
+        "duration_ms": 9,
+        "silver_watermark_ms": None,
+        "queries": {"bronze": {"max_offsets_behind_latest": None, "status": None}},
+    }
+
+    assert client_for(stub).backfill(1).body == stub.body
+
+
+def test_a_trailing_slash_in_the_base_url_is_ignored(stub: Stub) -> None:
+    ControlClient(stub.url + "/", TOKEN).health()
+
+    assert stub.requests[0]["path"] == "/health"
+
+
+def test_a_busy_answer_raises_busy_with_the_running_operation(stub: Stub) -> None:
+    stub.status, stub.body = 409, {"error": "busy", "running": "optimize"}
+
+    with pytest.raises(ControlPlaneBusy) as caught:
+        client_for(stub).backfill(2)
+
+    assert caught.value.status == 409
+    assert caught.value.running == "optimize"
+    assert caught.value.body == stub.body
+    assert isinstance(caught.value, ControlPlaneError)
+    assert "optimize" in str(caught.value)
+
+
+def test_a_busy_answer_without_running_still_raises_busy(stub: Stub) -> None:
+    stub.status, stub.body = 409, {"error": "busy"}
+
+    with pytest.raises(ControlPlaneBusy) as caught:
+        client_for(stub).optimize()
+
+    assert caught.value.running is None
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [(401, {"error": "unauthorized"}), (500, {"error": "RuntimeError: boom"}), (400, {"x": 1})],
+)
+def test_other_error_answers_raise_with_the_status_and_the_body(
+    stub: Stub, status: int, body: dict[str, object]
+) -> None:
+    stub.status, stub.body = status, body
+
+    with pytest.raises(ControlPlaneError) as caught:
+        client_for(stub).optimize()
+
+    assert not isinstance(caught.value, ControlPlaneBusy)
+    assert caught.value.status == status
+    assert caught.value.body == body
+    assert str(status) in str(caught.value)
+    assert TOKEN not in str(caught.value)
+
+
+def test_an_error_body_that_is_not_json_raises_without_a_body(stub: Stub) -> None:
+    stub.status, stub.body = 500, b"<html>"
+
+    with pytest.raises(ControlPlaneError) as caught:
+        client_for(stub).optimize()
+
+    assert caught.value.status == 500
+    assert caught.value.body is None
+    assert "500" in str(caught.value)
+
+
+@pytest.mark.parametrize("raw", [b"<html>", b"[1, 2]"])
+def test_a_success_that_is_not_a_json_object_raises(stub: Stub, raw: bytes) -> None:
+    stub.body = raw
+
+    with pytest.raises(ControlPlaneError) as caught:
+        client_for(stub).queries()
+
+    assert caught.value.status == 200
+    assert caught.value.body is None
+
+
+def test_an_unhealthy_driver_is_an_answer_not_an_error(stub: Stub) -> None:
+    stub.status, stub.body = 503, {"status": "unhealthy", "queries": {}, "maintenance": {}}
+
+    assert client_for(stub).health() == ControlResponse(status=503, body=stub.body)
+
+
+def test_a_503_outside_health_is_an_error(stub: Stub) -> None:
+    stub.status, stub.body = 503, {"status": "unhealthy"}
+
+    with pytest.raises(ControlPlaneError) as caught:
+        client_for(stub).queries()
+
+    assert caught.value.status == 503
+
+
+def test_a_redirect_is_not_followed_so_the_token_goes_nowhere_else(stub: Stub) -> None:
+    stub.status, stub.body = 302, {"error": "moved"}
+    stub.headers = {"Location": f"{stub.url}/elsewhere"}
+
+    with pytest.raises(ControlPlaneError) as caught:
+        client_for(stub).health()
+
+    assert caught.value.status == 302
+    assert [r["path"] for r in stub.requests] == ["/health"]
+
+
+def test_a_read_timeout_raises_without_a_status(stub: Stub) -> None:
+    stub.delay_s = 1.0
+
+    with pytest.raises(ControlPlaneError) as caught:
+        client_for(stub, read_timeout_s=0.1).health()
+
+    assert caught.value.status is None
+    assert caught.value.body is None
+    assert TOKEN not in str(caught.value)
+
+
+def test_operations_use_the_operation_timeout(stub: Stub) -> None:
+    stub.delay_s = 1.0
+
+    with pytest.raises(ControlPlaneError) as caught:
+        client_for(stub, read_timeout_s=30.0, operation_timeout_s=0.1).optimize()
+
+    assert caught.value.status is None
+
+
+def test_a_per_call_timeout_overrides_the_default(stub: Stub) -> None:
+    stub.delay_s = 1.0
+
+    with pytest.raises(ControlPlaneError):
+        client_for(stub).backfill(2, timeout_s=0.1)
+
+
+#: A driver restarting mid-answer: a garbled status line, or a body cut short of its length.
+BROKEN_REPLIES = {
+    "bad status line": b"garbage\r\n\r\n",
+    "incomplete read": b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{}",
+}
+
+
+@pytest.mark.parametrize("reply", BROKEN_REPLIES.values(), ids=BROKEN_REPLIES.keys())
+def test_a_broken_reply_raises_without_a_status(stub: Stub, reply: bytes) -> None:
+    stub.raw_reply = reply
+
+    with pytest.raises(ControlPlaneError) as caught:
+        client_for(stub).health()
+
+    assert caught.value.status is None
+    assert stub.url in str(caught.value)
+    assert TOKEN not in str(caught.value)
+
+
+def test_an_unreachable_driver_raises_naming_the_url_but_not_the_token(closed_url: str) -> None:
+    with pytest.raises(ControlPlaneError) as caught:
+        ControlClient(closed_url, TOKEN).health()
+
+    assert caught.value.status is None
+    assert closed_url in str(caught.value)
+    assert TOKEN not in str(caught.value)
+
+
+@pytest.mark.parametrize("url", ["file:///etc/passwd", "ftp://127.0.0.1/", "127.0.0.1:8090", ""])
+def test_only_http_urls_are_accepted(url: str) -> None:
+    with pytest.raises(ValueError, match="http"):
+        ControlClient(url, TOKEN)
+
+
+@pytest.mark.parametrize("token", ["", "   "])
+def test_a_blank_token_is_refused(token: str) -> None:
+    with pytest.raises(ValueError, match="token"):
+        ControlClient("http://127.0.0.1:8090", token)
+
+
+def test_the_token_is_not_in_the_repr() -> None:
+    client = ControlClient("http://127.0.0.1:8090", TOKEN)
+
+    assert TOKEN not in repr(client)
+    assert TOKEN not in str(client)
+    assert "http://127.0.0.1:8090" in repr(client)
+
+
+def test_from_env_reads_the_url_and_the_token(stub: Stub) -> None:
+    client = ControlClient.from_env({CONTROL_URL_ENV: stub.url, CONTROL_TOKEN_ENV: TOKEN})
+
+    client.health()
+
+    assert stub.requests[0]["authorization"] == f"Bearer {TOKEN}"
+
+
+def test_from_env_defaults_to_the_streaming_service() -> None:
+    client = ControlClient.from_env({CONTROL_TOKEN_ENV: TOKEN})
+
+    assert DEFAULT_CONTROL_URL == "http://streaming:8090"
+    assert client.base_url == DEFAULT_CONTROL_URL
+
+
+@pytest.mark.parametrize("environ", [{}, {CONTROL_TOKEN_ENV: ""}])
+def test_from_env_without_a_token_names_the_variable(environ: dict[str, str]) -> None:
+    with pytest.raises(ValueError, match=CONTROL_TOKEN_ENV):
+        ControlClient.from_env(environ)
+
+
+def test_from_env_reads_the_process_environment_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(CONTROL_TOKEN_ENV, TOKEN)
+    monkeypatch.setenv(CONTROL_URL_ENV, "http://127.0.0.1:9")
+
+    assert ControlClient.from_env().base_url == "http://127.0.0.1:9"
+
+
+def test_the_variable_names() -> None:
+    assert CONTROL_URL_ENV == "STREAMHOUSE_ORCHESTRATION_CONTROL_URL"
+    assert CONTROL_TOKEN_ENV == "STREAMHOUSE_STREAMING_CONTROL_TOKEN"

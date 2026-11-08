@@ -8,6 +8,34 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
+- Fase 3, orquestación con Airflow 3.3.2 (perfil `orchestration`;
+  [ADR-0008](docs/adr/0008-airflow-por-componentes-y-proxy-del-socket.md),
+  [docs/orchestration.md](docs/orchestration.md)):
+  - Componentes en compose: `airflow-init` (migración, contraseñas de la UI y pools), `airflow-apiserver`
+    (`127.0.0.1:8088`), `airflow-scheduler` (`LocalExecutor`) y `airflow-dag-processor`, con metadatos en el Postgres
+    existente, y `docker-socket-proxy`, el único que monta el socket de Docker, en una red interna a la que solo llega
+    el scheduler. Imagen `streamhouse-airflow:local` (`docker/airflow/Dockerfile`, `make docker-build-airflow`) con los
+    DAG horneados. Cinco secretos nuevos en `.env` (`make env` genera la clave Fernet en base64 url-safe); los DAG nacen
+    en pausa (`AIRFLOW_DAGS_PAUSED`). `make airflow-logs`.
+  - `SimpleAuthManager` con `admin` y `demo` (solo lectura: la API le responde 403 al lanzar o despausar).
+  - Seis DAG: `streaming_health` (cada 15 min), `streaming_backfill` (cada hora, `hours=2`, emite el asset `silver`),
+    `lakehouse_maintenance_daily` (retención y OPTIMIZE), `lakehouse_vacuum_weekly`, y los manuales
+    `orchestration_smoke` y `lakehouse_reconcile` (`run_id`, `producer_id` y `manifest` validados al lanzar; el XCom
+    es el informe JSON). Las tareas del plano de control son `@task` con `ControlClient` (biblioteca estándar, token
+    en el entorno del scheduler), pasan de una en una por el pool `control_plane` y reintentan un 409 a los 10 min.
+  - `StreamhouseDockerOperator`: `DockerOperator` con lista blanca de argumentos, imagen, red, usuario, memoria y
+    proxy fijos, sin montajes ni descargas, y los ajustes S3 en `private_environment`.
+  - `streamhouse.orchestration` (cliente del plano de control, horarios, pools y plazos como valores; solo biblioteca
+    estándar). `streamhouse streaming control` usa el mismo cliente.
+  - `make install` y el CI instalan el grupo `airflow`; `make test-dags` (en `make ci` y en el CI) comprueba la
+    integridad de los DAG, horarios, pools, plazos, reintentos y la lista blanca del operador.
+  - Verificado en el stack local: los tres perfiles sanos en 56 s, el 409 que acaba en verde al reintentar, la
+    matriz del proxy y la memoria de cada servicio ([Lo verificado](docs/orchestration.md#lo-verificado)).
+  - `lakehouse show` y `lakehouse reconcile` ya no piden `STREAMHOUSE_STREAMING_CONTROL_TOKEN`: solo leen dónde están
+    las tablas, y el contenedor de Airflow no recibe ese token.
+  - Extra `lakehouse` (DuckDB y PyArrow, sin Spark), instalado en la imagen de la aplicación (unos 84 MB más) para que
+    `lakehouse_reconcile` corra en ella.
+
 - Fase 2 (streaming), de Kafka a Bronze, Silver y los agregados
   ([ADR-0005](docs/adr/0005-un-solo-escritor-delta-y-driver-unico.md),
   [ADR-0006](docs/adr/0006-silver-valida-con-el-decodificador-del-contrato.md),

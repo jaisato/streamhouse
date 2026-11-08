@@ -254,3 +254,12 @@ def test_a_redirect_is_not_followed_so_the_token_goes_nowhere_else(
     assert result.exit_code == 1
     assert [r["path"] for r in stub.requests] == ["/health"]
     assert "302" in result.stderr
+
+
+def test_an_error_body_without_an_error_field_is_printed_whole(token_env: None, stub: Stub) -> None:
+    stub.status, stub.body = 500, {"detail": "unexpected"}
+
+    result = control("optimize", "--url", stub.url)
+
+    assert result.exit_code == 1
+    assert json.loads(result.stdout) == stub.body

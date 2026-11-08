@@ -1,0 +1,79 @@
+"""The orchestration decisions are values in one module; these tests pin them."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+
+import pytest
+
+from streamhouse.config import S3Settings, StreamingSettings
+from streamhouse.orchestration import schedules
+
+
+def test_the_dag_schedules_of_this_pr() -> None:
+    assert dict(schedules.DAG_SCHEDULES) == {
+        "streaming_health": "*/15 * * * *",
+        "streaming_backfill": "10 * * * *",
+        "lakehouse_maintenance_daily": "30 2 * * *",
+        "lakehouse_vacuum_weekly": "30 3 * * 0",
+        "orchestration_smoke": None,
+        "lakehouse_reconcile": None,
+    }
+
+
+def test_the_mappings_are_read_only() -> None:
+    with pytest.raises(TypeError):
+        schedules.DAG_SCHEDULES["x"] = None  # type: ignore[index]
+    with pytest.raises(TypeError):
+        schedules.OPERATION_TIMEOUTS["x"] = timedelta()  # type: ignore[index]
+    with pytest.raises(TypeError):
+        schedules.OPERATION_HTTP_TIMEOUTS["x"] = 0.0  # type: ignore[index]
+
+
+def test_the_scalar_decisions() -> None:
+    assert schedules.BACKFILL_HOURS == 2
+    assert schedules.VACUUM_RETAIN_HOURS == 168
+    assert schedules.CONTROL_PLANE_POOL == "control_plane"
+    assert schedules.DOCKER_TASKS_POOL == "docker_tasks"
+    assert schedules.TASK_USER == "10001"
+    assert schedules.TASK_MEMORY_LIMIT == "1536m"
+    assert schedules.DOCKER_CLIENT_TIMEOUT_S == 900
+    assert schedules.RECONCILE_DEFAULT_PRODUCER_ID == "streamhouse-simulator"
+
+
+def test_the_operation_timeouts() -> None:
+    assert dict(schedules.OPERATION_TIMEOUTS) == {
+        "optimize": timedelta(minutes=60),
+        "vacuum": timedelta(minutes=60),
+        "retention": timedelta(minutes=30),
+        "backfill": timedelta(minutes=30),
+    }
+
+
+def test_the_http_timeout_is_five_minutes_under_the_task_timeout() -> None:
+    assert dict(schedules.OPERATION_HTTP_TIMEOUTS) == {
+        "optimize": 55 * 60.0,
+        "vacuum": 55 * 60.0,
+        "retention": 25 * 60.0,
+        "backfill": 25 * 60.0,
+    }
+    for op, limit in schedules.OPERATION_TIMEOUTS.items():
+        assert (
+            schedules.OPERATION_HTTP_TIMEOUTS[op] == (limit - timedelta(minutes=5)).total_seconds()
+        )
+
+
+def test_forwarded_env_matches_the_s3_settings_the_log_level_and_the_streaming_bucket() -> None:
+    # A literal in schedules.py (the Airflow image has no pydantic): this test catches the drift.
+    # `lakehouse reconcile` reads its table URIs from StreamingSettings.bucket.
+    prefix = S3Settings.model_config.get("env_prefix")
+    assert prefix == "STREAMHOUSE_S3_"
+    expected = {f"{prefix}{name}".upper() for name in S3Settings.model_fields}
+    expected.add("STREAMHOUSE_LOG_LEVEL")
+    streaming_prefix = StreamingSettings.model_config.get("env_prefix")
+    assert "bucket" in StreamingSettings.model_fields
+    expected.add(f"{streaming_prefix}BUCKET")
+
+    assert set(schedules.FORWARDED_ENV) == expected
+    assert len(schedules.FORWARDED_ENV) == len(expected)
+    assert isinstance(schedules.FORWARDED_ENV, tuple)

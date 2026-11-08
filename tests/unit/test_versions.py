@@ -1,9 +1,15 @@
-"""The versions of the streaming stack have one source; the files that repeat them must agree."""
+"""The versions of the stack have one source per area; the files that repeat them must agree.
 
+``streaming/versions.py`` (Spark, Delta, uv) and ``orchestration/versions.py`` (Airflow) both feed
+``docker/versions.env``; the streaming module stays apart because its hash keys the CI's Ivy cache.
+"""
+
+import tomllib
 from pathlib import Path
 
 import pyspark
 
+from streamhouse.orchestration import versions as orchestration_versions
 from streamhouse.streaming import versions
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -16,6 +22,13 @@ KEYS = {
     "KAFKA_CLIENTS_VERSION",
     "UV_VERSION",
     "SPARK_PACKAGES",
+}
+ORCHESTRATION_KEYS = {
+    "AIRFLOW_VERSION",
+    "AIRFLOW_IMAGE_TAG",
+    "AIRFLOW_PROVIDERS_DOCKER_VERSION",
+    "AIRFLOW_PROVIDERS_POSTGRES_VERSION",
+    "DOCKER_SOCKET_PROXY_TAG",
 }
 
 
@@ -32,8 +45,38 @@ def test_versions_env_has_the_eight_keys() -> None:
     assert set(versions.versions_env()) == KEYS
 
 
+def test_orchestration_versions_env_has_the_five_airflow_keys() -> None:
+    assert set(orchestration_versions.versions_env()) == ORCHESTRATION_KEYS
+
+
+def test_the_two_modules_share_no_key() -> None:
+    assert not KEYS & ORCHESTRATION_KEYS
+
+
 def test_docker_versions_env_matches_the_python_constants() -> None:
-    assert _parse(ROOT / "docker" / "versions.env") == versions.versions_env()
+    expected = {**versions.versions_env(), **orchestration_versions.versions_env()}
+
+    assert _parse(ROOT / "docker" / "versions.env") == expected
+
+
+def test_the_airflow_values() -> None:
+    assert orchestration_versions.versions_env() == {
+        "AIRFLOW_VERSION": "3.3.2",
+        "AIRFLOW_IMAGE_TAG": "slim-3.3.2-python3.12",
+        "AIRFLOW_PROVIDERS_DOCKER_VERSION": "4.6.1",
+        # The one in Airflow's constraints-3.3.2/constraints-3.12.txt.
+        "AIRFLOW_PROVIDERS_POSTGRES_VERSION": "7.0.2",
+        "DOCKER_SOCKET_PROXY_TAG": "v0.5.0",
+    }
+
+
+def test_the_airflow_group_pins_the_orchestration_versions() -> None:
+    groups = tomllib.loads((ROOT / "pyproject.toml").read_text())["dependency-groups"]
+
+    assert groups["airflow"] == [
+        f"apache-airflow=={orchestration_versions.AIRFLOW_VERSION}",
+        f"apache-airflow-providers-docker=={orchestration_versions.AIRFLOW_PROVIDERS_DOCKER_VERSION}",
+    ]
 
 
 def test_the_installed_pyspark_is_the_pinned_one() -> None:

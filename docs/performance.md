@@ -191,7 +191,7 @@ vacío en vez de tomar la del minuto 41. Dos lecturas en mano con `docker stats`
   memoria de RocksDB por query y no se midió por separado.
 
 No se tocan los límites ni la configuración de RocksDB: los datos no separan cuánto del worker es RocksDB. Queda como
-pregunta abierta para la PR 10, con lo que hace falta para responderla: una prueba de más de una hora (que pase la
+pregunta abierta para la PR 17/18, con lo que hace falta para responderla: una prueba de más de una hora (que pase la
 marca de agua), a 2 000 ev/s, registrando `stateOperators[].memoryUsedBytes` y las métricas `rocksdb*` del progreso de
 Silver; si RocksDB explica el crecimiento, activar `spark.sql.streaming.stateStore.rocksdb.boundedMemoryUsage` con un
 `maxMemoryUsageMB` medido, o dar más memoria al worker (hoy 3,5 GB con un ejecutor de 1 500 MB).

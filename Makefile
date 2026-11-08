@@ -8,7 +8,8 @@ COMPOSE ?= docker compose
 # Valores ficticios solo para validar la sintaxis de compose sin un .env real.
 COMPOSE_DUMMY_ENV := POSTGRES_PASSWORD=x STREAMHOUSE_DB_PASSWORD=x AIRFLOW_DB_PASSWORD=x \
 	STREAMHOUSE_S3_ACCESS_KEY=x STREAMHOUSE_S3_SECRET_KEY=x STREAMHOUSE_PRODUCER_PEPPER=x \
-	STREAMHOUSE_STREAMING_CONTROL_TOKEN=x
+	STREAMHOUSE_STREAMING_CONTROL_TOKEN=x AIRFLOW_FERNET_KEY=x AIRFLOW_JWT_SECRET=x \
+	AIRFLOW_API_SECRET_KEY=x AIRFLOW_ADMIN_PASSWORD=x AIRFLOW_DEMO_PASSWORD=x
 
 # Imagen de hadolint fijada por digest; la usan este Makefile y el job «Repositorio» del CI.
 HADOLINT_IMAGE := hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
@@ -28,14 +29,14 @@ PERF_RATES ?= 500,1000,2000
 SOAK ?= 0
 PERF_ARGS = --rates=$(PERF_RATES) --minutes $(MINUTES) --soak $(SOAK) --env-file $(ENV_FILE)
 
-.PHONY: help install lock lint format typecheck test test-integration bench bench-save perf audit repo-checks ci clean env up down down-volumes ps logs streaming-logs smoke s3-compat schemas docker-build docker-build-spark hadolint topics produce lakehouse-show optimize vacuum retention backfill streaming-health chaos chaos-plan
+.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf audit repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show optimize vacuum retention backfill streaming-health chaos chaos-plan
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
 
-install: ## Instala dependencias exactas de uv.lock (todas las extras y el grupo dev)
-	$(UV) sync --locked --all-extras
+install: ## Instala dependencias exactas de uv.lock (todas las extras y los grupos dev y airflow), como el CI
+	$(UV) sync --locked --all-extras --group airflow
 
 lock: ## Regenera uv.lock
 	$(UV) lock
@@ -58,6 +59,11 @@ schemas: ## Regenera schemas/*.v1.json desde los modelos de eventos (tras cambia
 test: ## Tests unitarios con cobertura (mínimo 85 %)
 	$(UV) run pytest --cov --cov-report=term-missing
 
+# testpaths es tests/unit: la ruta explícita es necesaria. Con --group airflow uv instala Airflow (o falla)
+# en lugar de dejar que tests/dags/conftest.py omita todos los tests.
+test-dags: ## Tests de los DAG de Airflow: integridad, horarios, pools y tareas (con el grupo airflow)
+	$(UV) run --group airflow pytest tests/dags
+
 test-integration: ## Tests de integración con Kafka, SeaweedFS y Postgres reales en contenedores (requiere Docker)
 	$(UV) run pytest -m integration tests/integration
 
@@ -74,10 +80,10 @@ audit: ## Auditoría de vulnerabilidades de las dependencias fijadas (pip-audit)
 
 repo-checks: hadolint ## Comprobaciones de ficheros: hadolint, actionlint, shellcheck y compose (gitleaks corre en pre-commit)
 	$(UV) tool run --from 'actionlint-py==1.7.12.25' --with 'shellcheck-py==0.11.0.1' actionlint -no-color
-	$(UV) tool run --from 'shellcheck-py==0.11.0.1' shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh docker/spark/*.sh
+	$(UV) tool run --from 'shellcheck-py==0.11.0.1' shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh docker/spark/*.sh docker/airflow/*.sh
 	$(COMPOSE_DUMMY_ENV) $(COMPOSE) --profile '*' config -q
 
-ci: lint typecheck test audit repo-checks ## Lo que comprueba el CI (aquí la auditoría bloquea; en el CI solo avisa)
+ci: lint typecheck test test-dags audit repo-checks ## Lo que comprueba el CI (aquí la auditoría bloquea; en el CI solo avisa)
 
 clean: ## Borra cachés y artefactos locales
 	rm -rf .pytest_cache .mypy_cache .ruff_cache .hypothesis htmlcov .coverage coverage.xml dist build
@@ -104,6 +110,9 @@ logs: ## Sigue los logs; SERVICE=<nombre> para uno solo
 streaming-logs: ## Sigue los logs del driver de streaming (perfil streaming), sea cual sea COMPOSE_PROFILES
 	$(COMPOSE) --profile '*' logs -f --tail=100 streaming
 
+airflow-logs: ## Sigue los logs de los componentes de Airflow (perfil orchestration), sea cual sea COMPOSE_PROFILES
+	$(COMPOSE) --profile '*' logs -f --tail=100 airflow-init airflow-apiserver airflow-scheduler airflow-dag-processor
+
 docker-build: ## Construye la imagen de la aplicación (streamhouse-app:local)
 	docker build -t streamhouse-app:local .
 
@@ -113,9 +122,20 @@ docker-build-spark: ## Construye la imagen de Spark (streamhouse-spark:local): m
 		--build-arg "SPARK_IMAGE_TAG=$$SPARK_IMAGE_TAG" --build-arg "UV_VERSION=$$UV_VERSION" \
 		-t streamhouse-spark:local .
 
-hadolint: ## Comprueba los dos Dockerfile (aplicación y Spark) con hadolint (requiere Docker)
+# Los argumentos salen de docker/versions.env (fuentes: src/streamhouse/orchestration/versions.py y,
+# para uv, src/streamhouse/streaming/versions.py).
+docker-build-airflow: ## Construye la imagen de Airflow con los DAG horneados (streamhouse-airflow:local)
+	. docker/versions.env && docker build -f docker/airflow/Dockerfile \
+		--build-arg "AIRFLOW_IMAGE_TAG=$$AIRFLOW_IMAGE_TAG" --build-arg "AIRFLOW_VERSION=$$AIRFLOW_VERSION" \
+		--build-arg "AIRFLOW_PROVIDERS_DOCKER_VERSION=$$AIRFLOW_PROVIDERS_DOCKER_VERSION" \
+		--build-arg "AIRFLOW_PROVIDERS_POSTGRES_VERSION=$$AIRFLOW_PROVIDERS_POSTGRES_VERSION" \
+		--build-arg "UV_VERSION=$$UV_VERSION" \
+		-t streamhouse-airflow:local .
+
+hadolint: ## Comprueba los tres Dockerfile (aplicación, Spark y Airflow) con hadolint (requiere Docker)
 	docker run --rm -i $(HADOLINT_IMAGE) < Dockerfile
 	docker run --rm -i $(HADOLINT_IMAGE) < docker/spark/Dockerfile
+	docker run --rm -i $(HADOLINT_IMAGE) < docker/airflow/Dockerfile
 
 topics: ## Crea los topics de Kafka desde el host (lee .env; requiere make up)
 	$(UV) run streamhouse topics init

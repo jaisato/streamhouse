@@ -20,7 +20,7 @@ ocupa unos 620 MiB de RAM (Kafka 456, SeaweedFS 136 y Postgres 24 MiB).
 ## Primer arranque
 
 ```bash
-make install    # dependencias de uv.lock, con las extras que usa make smoke
+make install    # dependencias de uv.lock: todas las extras y los grupos dev y airflow, como el CI
 make env        # crea .env con secretos aleatorios
 make up         # levanta la plataforma y espera a que esté lista
 make smoke      # Kafka, el almacén S3 y Postgres responden
@@ -51,8 +51,11 @@ OK     postgres       6 ms  postgres localhost:5432/streamhouse: PostgreSQL 17.1
 | `make produce` | Ejecuta el simulador desde el host (`streamhouse produce`) hasta Ctrl+C: `RATE=100 make produce` cambia los eventos por segundo (50 por defecto) y el manifiesto queda en `./manifests/` y las tablas de referencia en `./reference/`. Necesita `make up`. |
 | `make docker-build` | Construye la imagen de la aplicación, `streamhouse-app:local`. |
 | `make docker-build-spark` | Construye la imagen de Spark, `streamhouse-spark:local` (master, worker y driver), con las versiones de `docker/versions.env`. Ver [Streaming](#streaming-perfil-streaming). |
-| `make hadolint` | Comprueba los dos Dockerfile (`Dockerfile` y `docker/spark/Dockerfile`) con hadolint (imagen fijada por digest). Forma parte de `make repo-checks`. |
+| `make docker-build-airflow` | Construye la imagen de Airflow, `streamhouse-airflow:local`, con los DAG horneados y las versiones de `docker/versions.env`. Ver [Orquestación](#orquestación-perfil-orchestration). |
+| `make hadolint` | Comprueba los tres Dockerfile (`Dockerfile`, `docker/spark/Dockerfile` y `docker/airflow/Dockerfile`) con hadolint (imagen fijada por digest). Forma parte de `make repo-checks`. |
 | `make streaming-logs` | Sigue los logs del driver de streaming (`docker compose logs -f streaming`). |
+| `make airflow-logs` | Sigue los logs de `airflow-init`, `airflow-apiserver`, `airflow-scheduler` y `airflow-dag-processor`, sea cual sea `COMPOSE_PROFILES`. |
+| `make test-dags` | Tests de los DAG (`tests/dags`, con el grupo `airflow`): integridad, horarios, pools, plazos y la lista blanca del operador Docker. Unos segundos; forma parte de `make ci`. |
 | `make lakehouse-show` | Lista las once tablas del lakehouse con sus filas, versión y protocolo (`streamhouse lakehouse show`, con DuckDB y el `.env`). Necesita `make up`. |
 | `make streaming-health` | Salud de cada query del driver de streaming y el último mantenimiento (`GET /health` del plano de control); sale con 1 si alguna no está sana. Necesita el perfil `streaming`. |
 | `make optimize`, `make vacuum`, `make retention` | Mantenimiento de las tablas en el driver de streaming: compactación, borrado de ficheros de más de 7 días y retención de Bronze y de la cuarentena ([streaming.md](streaming.md#plano-de-control)). Una operación a la vez. |
@@ -85,7 +88,8 @@ COMPOSE_PROFILES=core,ui make up    # core y Kafka UI
 | `core` | `kafka`, `objectstore` (SeaweedFS), `objectstore-init` y `topics-init` (trabajos de un solo uso que crean los buckets y los topics) y `postgres` | disponible |
 | `ui` | `kafka-ui` | disponible |
 | `streaming` | `producer` (simulador de la red de carga), `spark-master`, `spark-worker` y `streaming` (el driver de Spark que escribe Bronze, Silver y los agregados) | disponible; ver [Simulador](#simulador-perfil-streaming) y [Streaming](#streaming-perfil-streaming) |
-| `orchestration`, `serving` | Airflow, API y cuadro de mando | llegan en fases posteriores |
+| `orchestration` | `docker-socket-proxy`, `airflow-init` (trabajo de un solo uso), `airflow-apiserver`, `airflow-scheduler` y `airflow-dag-processor` | disponible; ver [Orquestación](#orquestación-perfil-orchestration) |
+| `serving` | API y cuadro de mando | llega en una fase posterior |
 
 ## Simulador (perfil `streaming`)
 
@@ -204,7 +208,9 @@ entregó.
 ### La imagen
 
 `make docker-build` construye `streamhouse-app:local` (`Dockerfile` en dos etapas: uv resuelve `uv.lock` con `--locked`
-y la imagen final solo lleva el entorno virtual, sin uv, sin compiladores y sin JVM). El contexto de construcción lo
+y la imagen final solo lleva el entorno virtual, sin uv, sin compiladores y sin JVM). Lleva los extras `producer` (el
+simulador), `serving` (`ops smoke`) y `lakehouse` (DuckDB y PyArrow, sin Spark: `lakehouse show` y `reconcile`, que
+la tarea `lakehouse_reconcile` de Airflow ejecuta en esta imagen); ocupa unos 650 MB. El contexto de construcción lo
 cierra `.dockerignore`: ni `.env` ni `.git` entran en una capa. `make hadolint` comprueba el `Dockerfile`, y el CI lo
 hace en cada PR; la imagen solo se construye en `integration.yml`, al fusionar en `main`.
 
@@ -239,9 +245,10 @@ las primeras ventanas de sitio, a los 18; las primeras sesiones, en el primer mi
 El driver sirve su plano de control en `127.0.0.1:8090` (`compose.override.yaml`), con el token
 `STREAMHOUSE_STREAMING_CONTROL_TOKEN` de `.env`. `make optimize`, `make vacuum`, `make retention` y
 `make backfill HOURS=2` lanzan el mantenimiento y el backfill dentro del driver, el único escritor Delta, y esperan su
-resultado en JSON; una segunda operación mientras corre otra responde 409. Nada los programa hasta Airflow (PR 10):
-qué hace cada uno y con qué frecuencia lanzarlo, en [streaming.md](streaming.md#plano-de-control). Qué hacer cuando cae
-una pieza, los tardíos, los reinicios y la cadencia del mantenimiento, en el [runbook](runbook.md).
+resultado en JSON; una segunda operación mientras corre otra responde 409. Con el perfil `orchestration`, los DAG de
+Airflow los programan ([orchestration.md](orchestration.md)); qué hace cada uno y con qué frecuencia lanzarlo, en
+[streaming.md](streaming.md#plano-de-control). Qué hacer cuando cae una pieza, los tardíos, los reinicios y la cadencia
+del mantenimiento, en el [runbook](runbook.md).
 
 Los defectos que el productor inyecta (`config/faults.yaml`) llegan a la cuarentena y a la DLQ. Para ver los primeros
 registros de `ev.dlq` con sus cabeceras (la última es `x-dlq-reason`):
@@ -283,6 +290,35 @@ vuelva a dar 200 y compara `count(*)` con el recuento distinto de la clave de ca
   puede repetir los rechazados de un lote interrumpido). El driver es de solo lectura
   salvo `/tmp` (volumen `streaming-tmp`); el worker escribe en el volumen `spark-work`.
 
+## Orquestación (perfil `orchestration`)
+
+Airflow 3.3.2 por componentes, que programa el backfill y el mantenimiento contra el plano de control del driver y
+lanza tareas de un solo uso con la imagen de la aplicación. Todo el detalle (DAG, pools, seguridad del socket, memoria
+y runbook) está en [orchestration.md](orchestration.md).
+
+```bash
+make docker-build docker-build-spark docker-build-airflow
+COMPOSE_PROFILES=core,streaming,orchestration WAIT_TIMEOUT=600 make up
+make airflow-logs
+```
+
+- **La UI**, en <http://localhost:8088> (`127.0.0.1:8088`, `compose.override.yaml`): `admin` con
+  `AIRFLOW_ADMIN_PASSWORD` y `demo` (solo lectura) con `AIRFLOW_DEMO_PASSWORD`, las dos de `.env`.
+- **Los DAG nacen en pausa** (`AIRFLOW_DAGS_PAUSED=true`): despáusalos en la UI o con
+  `docker compose exec airflow-scheduler airflow dags unpause <dag_id>`. Una ejecución lanzada a mano de un DAG en
+  pausa se queda en `queued`, y despausar un DAG programado lanza al momento su último intervalo vencido.
+- **Variables.** Cinco secretos nuevos en `.env`: `AIRFLOW_FERNET_KEY`, `AIRFLOW_JWT_SECRET`, `AIRFLOW_API_SECRET_KEY`,
+  `AIRFLOW_ADMIN_PASSWORD` y `AIRFLOW_DEMO_PASSWORD`. `make env` los genera en un `.env` nuevo; a uno anterior hay que
+  añadirlos (`openssl rand -hex 24`, y la clave Fernet con `openssl rand -base64 32 | tr '+/' '-_'`), o compose no
+  arranca ningún perfil, porque lee `compose.yaml` entero.
+- **`make install` instala el grupo `airflow`** (Airflow y el provider de Docker en el entorno de uv), que necesitan
+  `make test-dags` y `make ci`.
+- **El arranque.** Con las imágenes ya construidas, los tres perfiles quedan sanos en menos de un minuto (56 s
+  medidos, con un Postgres nuevo); `WAIT_TIMEOUT=600` deja margen para un portátil más lento o una migración de la
+  base. Construir la imagen de Airflow lleva unos segundos con la imagen base ya descargada (13,6 s medidos); la base,
+  `apache/airflow:slim-3.3.2-python3.12`, son unos 270 MB comprimidos (1,1 GB en disco).
+- **Sin puertos más que la UI.** El scheduler, el dag-processor y el proxy del socket de Docker no publican nada.
+
 ## Puertos
 
 | Servicio | En el host | Perfil | Para qué |
@@ -295,6 +331,7 @@ vuelva a dar 200 y compara `count(*)` con el recuento distinto de la clave de ca
 | Spark worker | `127.0.0.1:8081` | `streaming` | UI del worker: el ejecutor y sus logs. |
 | Driver de streaming | `127.0.0.1:4040` | `streaming` | UI de Spark del driver, solo con `STREAMHOUSE_STREAMING_UI=true`. |
 | Plano de control del driver | `127.0.0.1:8090` | `streaming` | API JSON con token: salud, mantenimiento y backfill (`make streaming-health`, `make optimize`…). Entre contenedores, `streaming:8090`. |
+| Airflow (UI y API) | `127.0.0.1:8088` | `orchestration` | UI web y API REST de Airflow, usuarios `admin` y `demo`. El proxy del socket de Docker y el scheduler no publican nada. |
 
 Todos se publican solo en `127.0.0.1` (`compose.override.yaml`): no se alcanzan desde otras máquinas. Los demás
 puertos de los contenedores (el master, el servidor de volúmenes y el filer de SeaweedFS, y los listeners internos de
@@ -343,9 +380,10 @@ contenedores existan:
   otra sesión, no cuenta como error. Los servicios de larga duración tienen que estar `healthy` (o `running` si no
   tienen healthcheck) y los trabajos de un solo uso, con política de reinicio `no`, tienen que haber terminado con
   código 0. Si uno termina con otro código, muestra sus últimos logs y sale con 1. A los 180 s sale con 1 y nombra lo
-  que falta; `WAIT_TIMEOUT=300 make up` amplía el plazo. Como distingue unos de otros por la política de reinicio, todo
-  servicio de `compose.yaml` la declara (un test lo exige): uno que la olvidara pasaría por un trabajo de
-  inicialización y `make up` agotaría el plazo sin explicar por qué.
+  que falta; `WAIT_TIMEOUT=600 make up` amplía el plazo (con los tres perfiles y las imágenes ya construidas, un
+  arranque en frío tardó 56 s; la construcción de una imagen que falta va antes y no cuenta en el plazo). Como
+  distingue unos de otros por la política de reinicio, todo servicio de `compose.yaml` la declara (un test lo exige):
+  uno que la olvidara pasaría por un trabajo de inicialización y `make up` agotaría el plazo sin explicar por qué.
 
 `docker compose up --wait` no sirve para esto: da por fallido cualquier contenedor que termina, incluso los trabajos
 de inicialización que terminan bien.
@@ -381,8 +419,9 @@ OK     limpieza           93 ms  borrados 53 objeto(s) en lakehouse y 1 en expor
 3/3 OK
 ```
 
-- PySpark, delta-spark y DuckDB son el extra `streaming` del proyecto; `make s3-compat` los fija además con `uv run
-  --with` a las versiones con las que se midió esta prueba (DuckDB 1.5.5; el extra pide 1.5.6 o posterior).
+- PySpark, delta-spark y DuckDB son el extra `streaming` del proyecto (DuckDB sin Spark es el extra `lakehouse`);
+  `make s3-compat` los fija además con `uv run --with` a las versiones con las que se midió esta prueba (DuckDB 1.5.5;
+  el extra pide 1.5.6 o posterior).
 - La primera ejecución necesita red y tarda algo más de 3 minutos: uv construye antes PySpark a partir de su sdist
   (1 min 30 s, una sola vez y fuera del tiempo del script) y el script tarda unos 110 s más, porque Spark resuelve y
   descarga 37 jars de Maven (70 s; unos 700 MB de descarga que ocupan 1,4 GB en disco, en `~/.ivy2.5.2`) y DuckDB baja

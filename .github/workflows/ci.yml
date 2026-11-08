@@ -35,8 +35,9 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
 
+      # El grupo airflow solo lo usan los tests de los DAG (tests/dags); el resto no lo importa.
       - name: Instalar dependencias (uv.lock)
-        run: uv sync --locked --all-extras
+        run: uv sync --locked --all-extras --group airflow
 
       # Los tests de Spark resuelven los jars (Kafka, S3A, Delta) con Ivy; la caché evita bajarlos en cada run.
       - name: Caché de Ivy (jars de Spark)
@@ -64,6 +65,12 @@ jobs:
       - name: Tests unitarios con cobertura (mínimo 85 %)
         id: tests
         run: uv run pytest --cov --cov-report=term-missing
+
+      # Integridad de airflow/dags (DagBag sin entorno), horarios, pools, timeouts y las tareas
+      # contra un plano de control falso. Fuera de la cobertura: tests/dags no es código de src/.
+      - name: Tests de los DAG (Airflow)
+        id: dags
+        run: make test-dags
 
       # Micro-benchmarks sin cobertura. La comparación falla si una media pasa de 3 veces la de
       # tests/perf/baseline.json; sin referencia, o medida en otra arquitectura u otro sistema, solo
@@ -109,7 +116,7 @@ jobs:
         run: pipx run --spec 'actionlint-py==1.7.12.25' actionlint -no-color
 
       - name: Scripts (shellcheck)
-        run: shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh docker/spark/*.sh
+        run: shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh docker/spark/*.sh docker/airflow/*.sh
 
       - name: Ficheros compose (local, todos los perfiles)
         env:
@@ -120,15 +127,21 @@ jobs:
           STREAMHOUSE_S3_SECRET_KEY: x
           STREAMHOUSE_PRODUCER_PEPPER: x
           STREAMHOUSE_STREAMING_CONTROL_TOKEN: x
+          AIRFLOW_FERNET_KEY: x
+          AIRFLOW_JWT_SECRET: x
+          AIRFLOW_API_SECRET_KEY: x
+          AIRFLOW_ADMIN_PASSWORD: x
+          AIRFLOW_DEMO_PASSWORD: x
         run: docker compose --profile '*' config -q
 
-      # La misma imagen de hadolint, por digest, que `make hadolint`, sobre los dos Dockerfile. Las PR
+      # La misma imagen de hadolint, por digest, que `make hadolint`, sobre los tres Dockerfile. Las PR
       # no construyen imágenes (coste de Actions): la construcción corre en integration.yml, en main.
       - name: Dockerfiles (hadolint)
         run: |
           image=hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
           docker run --rm -i "$image" < Dockerfile
           docker run --rm -i "$image" < docker/spark/Dockerfile
+          docker run --rm -i "$image" < docker/airflow/Dockerfile
 
       # --log-opts=HEAD: historial completo de la rama analizada (main o la PR), no de otras ramas.
       - name: Secretos en el historial (gitleaks)

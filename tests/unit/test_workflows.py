@@ -149,6 +149,7 @@ def test_integration_pulls_the_images_of_compose_before_running_the_tests() -> N
 
 
 HADOLINT_IMAGE = re.compile(r"hadolint/hadolint:v\d+\.\d+\.\d+@sha256:[0-9a-f]{64}")
+DOCKERFILES = ("Dockerfile", "docker/spark/Dockerfile", "docker/airflow/Dockerfile")
 
 
 def test_ci_lints_the_dockerfile_with_the_same_hadolint_as_the_makefile() -> None:
@@ -160,19 +161,19 @@ def test_ci_lints_the_dockerfile_with_the_same_hadolint_as_the_makefile() -> Non
     assert in_ci
     assert in_makefile
     assert in_ci.group() == in_makefile.group()
-    assert "< Dockerfile" in step["run"]
-    assert "< docker/spark/Dockerfile" in step["run"]
+    for dockerfile in DOCKERFILES:
+        assert f"< {dockerfile}" in step["run"]
 
 
-def test_the_makefile_lints_both_dockerfiles() -> None:
+def test_the_makefile_lints_the_three_dockerfiles() -> None:
     target = re.search(r"^hadolint:.*\n((?:\t.*\n)+)", (ROOT / "Makefile").read_text(), re.M)
 
     assert target
-    assert "< Dockerfile" in target.group(1)
-    assert "< docker/spark/Dockerfile" in target.group(1)
+    for dockerfile in DOCKERFILES:
+        assert f"< {dockerfile}" in target.group(1)
 
 
-def test_shellcheck_covers_the_scripts_of_the_spark_image_in_ci_and_in_the_makefile() -> None:
+def test_shellcheck_covers_the_scripts_of_the_images_in_ci_and_in_the_makefile() -> None:
     steps = _load("ci.yml")["jobs"]["repo-checks"]["steps"]
     step = next(step for step in steps if step.get("name", "").startswith("Scripts"))
     makefile = (ROOT / "Makefile").read_text()
@@ -180,6 +181,7 @@ def test_shellcheck_covers_the_scripts_of_the_spark_image_in_ci_and_in_the_makef
 
     for globs in (step["run"], in_makefile):
         assert "docker/spark/*.sh" in globs
+        assert "docker/airflow/*.sh" in globs
         assert "scripts/*.sh" in globs
 
 
@@ -195,6 +197,29 @@ def test_the_makefile_builds_the_spark_image_with_the_versions_of_versions_env()
     assert '--build-arg "SPARK_IMAGE_TAG=$$SPARK_IMAGE_TAG"' in recipe
     assert '--build-arg "UV_VERSION=$$UV_VERSION"' in recipe
     assert "-t streamhouse-spark:local" in recipe
+
+
+AIRFLOW_BUILD_ARGS = (
+    "AIRFLOW_IMAGE_TAG",
+    "AIRFLOW_VERSION",
+    "AIRFLOW_PROVIDERS_DOCKER_VERSION",
+    "AIRFLOW_PROVIDERS_POSTGRES_VERSION",
+    "UV_VERSION",
+)
+
+
+def test_the_makefile_builds_the_airflow_image_with_the_versions_of_versions_env() -> None:
+    target = re.search(
+        r"^docker-build-airflow:.*\n((?:\t.*\n)+)", (ROOT / "Makefile").read_text(), re.M
+    )
+
+    assert target
+    recipe = target.group(1)
+    assert ". docker/versions.env" in recipe
+    assert "-f docker/airflow/Dockerfile" in recipe
+    for name in AIRFLOW_BUILD_ARGS:
+        assert f'--build-arg "{name}=$${name}"' in recipe
+    assert "-t streamhouse-airflow:local" in recipe
 
 
 @all_workflows
@@ -313,3 +338,57 @@ def test_the_makefile_saves_the_benchmark_reference_where_ci_reads_it() -> None:
     makefile = (ROOT / "Makefile").read_text()
 
     assert "--benchmark-json=tests/perf/baseline.json" in makefile
+
+
+def test_ci_installs_the_airflow_group_for_the_dag_tests() -> None:
+    steps = _spark_job("ci.yml", "quality")["steps"]
+    install = next(step for step in steps if step.get("name") == "Instalar dependencias (uv.lock)")
+
+    assert install["run"] == "uv sync --locked --all-extras --group airflow"
+
+
+def test_ci_runs_the_dag_tests_after_the_unit_tests_and_before_the_benchmarks() -> None:
+    steps = _spark_job("ci.yml", "quality")["steps"]
+    names = [step.get("id") for step in steps]
+    dags = steps[names.index("dags")]
+
+    assert dags["name"] == "Tests de los DAG (Airflow)"
+    assert dags["run"] == "make test-dags"
+    assert names.index("tests") < names.index("dags") < names.index("bench")
+
+
+def test_the_makefile_runs_the_dag_tests_by_path_with_the_airflow_group() -> None:
+    # testpaths is tests/unit: without the explicit path pytest would not collect tests/dags. With
+    # --group airflow, uv installs Airflow (or fails loudly) instead of letting the conftest skip
+    # every DAG test.
+    makefile = (ROOT / "Makefile").read_text()
+
+    assert _recipe("test-dags").strip() == "$(UV) run --group airflow pytest tests/dags"
+    assert re.search(r"^\.PHONY:.* test-dags( |$)", makefile, re.M)
+
+
+def test_make_install_installs_what_the_ci_installs() -> None:
+    steps = _spark_job("ci.yml", "quality")["steps"]
+    install = next(step for step in steps if step.get("name") == "Instalar dependencias (uv.lock)")
+
+    assert _recipe("install").strip() == install["run"].replace("uv ", "$(UV) ", 1)
+
+
+def test_make_ci_runs_the_dag_tests() -> None:
+    ci = re.search(r"^ci: ([^#]*)##", (ROOT / "Makefile").read_text(), re.M)
+
+    assert ci is not None
+    assert ci.group(1).split() == ["lint", "typecheck", "test", "test-dags", "audit", "repo-checks"]
+
+
+def test_airflow_logs_follows_the_airflow_components_whatever_compose_profiles_says() -> None:
+    recipe = _recipe("airflow-logs")
+
+    assert recipe.split("logs -f")[0] == _recipe("logs").split("logs -f")[0]
+    assert recipe.rstrip().split("--tail=100 ")[1].split() == [
+        "airflow-init",
+        "airflow-apiserver",
+        "airflow-scheduler",
+        "airflow-dag-processor",
+    ]
+    assert re.search(r"^\.PHONY:.* airflow-logs( |$)", (ROOT / "Makefile").read_text(), re.M)
