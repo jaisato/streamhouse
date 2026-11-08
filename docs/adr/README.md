@@ -11,6 +11,7 @@ decisión cambia, se escribe uno nuevo que lo sustituye y el antiguo pasa a «su
 | [0004](0004-defectos-por-defecto-del-simulador.md) | Defectos por defecto del simulador | Aceptado |
 | [0005](0005-un-solo-escritor-delta-y-driver-unico.md) | Un solo escritor Delta y un driver único de streaming | Aceptado |
 | [0006](0006-silver-valida-con-el-decodificador-del-contrato.md) | Silver valida con el decodificador del contrato | Aceptado |
+| [0007](0007-ventanas-sesiones-y-backfill.md) | Ventanas, sesiones y backfill dentro del driver único | Aceptado |
 
 ## Plantilla
 

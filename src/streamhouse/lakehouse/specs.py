@@ -174,8 +174,67 @@ SILVER_BY_TYPE: Mapping[EventType, TableSpec] = MappingProxyType(
     dict(zip(EventType, SILVER_TABLES, strict=True))
 )
 
+CP_METRICS_1M = TableSpec(
+    "cp_metrics_1m",
+    "aggregates/cp_metrics_1m",
+    "charge_point_id STRING, connector_id INT, window_start TIMESTAMP, window_end TIMESTAMP, "
+    "samples INT, meter_start_wh BIGINT, meter_end_wh BIGINT, energy_wh BIGINT, "
+    "avg_power_w DOUBLE, max_power_w DOUBLE, "
+    "last_soc_pct DOUBLE, event_date DATE",
+    ("event_date",),
+    COMPAT_PROPERTIES,
+)
+"""One row per connector and closed minute of ``silver_meter_values``.
+
+``meter_start_wh``/``meter_end_wh`` are the first and last meter readings of the minute;
+``energy_wh`` is the meter's increase since the end of the previous minute (within the minute for
+the first one of a session), never a sum of powers; ``event_date`` is the UTC date of
+``window_start``.
+"""
+
+SITE_POWER_15M = TableSpec(
+    "site_power_15m",
+    "aggregates/site_power_15m",
+    "site_id STRING, region STRING, window_start TIMESTAMP, window_end TIMESTAMP, "
+    "active_connectors INT, avg_power_w DOUBLE, energy_wh BIGINT, event_date DATE",
+    ("event_date",),
+    COMPAT_PROPERTIES,
+)
+"""One row per site and closed 15-minute window, sliding every 5 minutes, of ``cp_metrics_1m``."""
+
+CHARGING_SESSIONS = TableSpec(
+    "charging_sessions",
+    "aggregates/charging_sessions",
+    "session_id STRING, charge_point_id STRING, connector_id INT, region STRING, site_id STRING, "
+    "driver_pseudo_id STRING, pepper_version BIGINT, id_tag_type STRING, tariff_id STRING, "
+    "started_at TIMESTAMP, ended_at TIMESTAMP, stop_reason STRING, meter_start_wh BIGINT, "
+    "meter_stop_wh BIGINT, energy_kwh DECIMAL(12,3), price_energy DECIMAL(12,2), "
+    "price_time DECIMAL(12,2), price_total DECIMAL(12,2), vat_rate DECIMAL(5,4), "
+    "payment_method STRING, payment_status STRING, receipt_id STRING, updated_at TIMESTAMP, "
+    "start_date DATE",
+    ("start_date",),
+    COMPAT_PROPERTIES,
+    z_order=("driver_pseudo_id",),
+)
+"""One row per charging session, merged from its start, its end and its payment receipt.
+
+A row appears with the first of the three events and is completed by the others; a column, once
+known, keeps its value. ``site_id`` comes from the ``charge_points`` reference (NULL for a charge
+point it lacks); ``payment_status`` is the receipt's ``status``; ``updated_at`` is when the row was
+last merged; ``start_date`` is the UTC date of ``started_at``, NULL until that is known (a
+receipt that arrives first) and never changed after.
+"""
+
+#: The aggregations: the windowed ones in the order they feed each other, then the sessions.
+AGGREGATE_TABLES: tuple[TableSpec, ...] = (CP_METRICS_1M, SITE_POWER_15M, CHARGING_SESSIONS)
+
 #: The tables ``streamhouse lakehouse show`` lists; the next layers add theirs here.
-KNOWN_TABLES: tuple[TableSpec, ...] = (BRONZE_EVENTS, *SILVER_TABLES, SILVER_QUARANTINE)
+KNOWN_TABLES: tuple[TableSpec, ...] = (
+    BRONZE_EVENTS,
+    *SILVER_TABLES,
+    SILVER_QUARANTINE,
+    *AGGREGATE_TABLES,
+)
 
 
 def table_uri(settings: StreamingSettings, spec: TableSpec) -> str:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import re
 import shutil
@@ -557,6 +558,113 @@ def test_produce_with_an_s3_manifest_uses_the_s3_filesystem_and_bucket_path(
     assert ManifestSpy.instances[0].base_uri == "quality"
 
 
+def _s3_env(monkeypatch: pytest.MonkeyPatch) -> list[S3Settings]:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "clave-de-acceso")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "clave-secreta")
+    built: list[S3Settings] = []
+    sentinel = object()
+
+    def fake_s3_filesystem(settings: S3Settings) -> object:
+        built.append(settings)
+        return sentinel
+
+    monkeypatch.setattr(manifest_module, "s3_filesystem", fake_s3_filesystem)
+    return built
+
+
+def test_produce_exports_the_reference_next_to_the_local_manifest_by_default(
+    produce_env: RunSpy, tmp_path: Path
+) -> None:
+    assert runner.invoke(app, ["produce"]).exit_code == 0
+
+    [(config, *_)] = produce_env.calls
+    assert config.reference_uri == str(tmp_path / "reference")
+    assert config.reference_filesystem is None
+
+
+def test_produce_exports_the_reference_to_the_bucket_of_an_s3_manifest_by_default(
+    produce_env: RunSpy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _s3_env(monkeypatch)
+
+    result = runner.invoke(app, ["produce", "--manifest", "s3://quality/manifests/prod"])
+
+    assert result.exit_code == 0, result.output
+    [(config, *_)] = produce_env.calls
+    assert config.reference_uri == "quality/reference"
+    assert config.reference_filesystem is ManifestSpy.instances[0].filesystem
+    assert config.reference_filesystem is not None
+
+
+def test_produce_takes_the_reference_location_from_the_option(
+    produce_env: RunSpy, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    result = runner.invoke(app, ["produce", "--reference", "tablas"])
+    assert result.exit_code == 0, result.output
+    assert produce_env.calls[0][0].reference_uri == str(tmp_path / "tablas")
+
+    # An S3 reference with a local manifest builds the S3 filesystem for the reference only.
+    built = _s3_env(monkeypatch)
+    result = runner.invoke(app, ["produce", "--reference", "s3://quality/ref/"])
+    assert result.exit_code == 0, result.output
+    config = produce_env.calls[1][0]
+    assert config.reference_uri == "quality/ref"
+    assert config.reference_filesystem is not None
+    assert ManifestSpy.instances[1].filesystem is None
+    assert len(built) == 1
+
+
+def test_produce_without_s3_settings_refuses_an_s3_reference(produce_env: RunSpy) -> None:
+    result = runner.invoke(app, ["produce", "--reference", "s3://quality/ref"])
+
+    assert result.exit_code == 1
+    assert "STREAMHOUSE_S3_ACCESS_KEY" in result.output
+    assert produce_env.calls == []
+
+
+def test_produce_reports_a_failed_reference_export_without_a_traceback(
+    produce_env: RunSpy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*_args: object, **_kwargs: object) -> RunStats:
+        raise runner_module.ReferenceExportError(
+            "no se pudo exportar la referencia a /x: sin permiso"
+        )
+
+    monkeypatch.setattr(runner_module, "run", broken)
+
+    result = runner.invoke(app, ["produce"])
+
+    assert result.exit_code == 1
+    assert "no se pudo exportar la referencia a /x" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_produce_with_no_reference_does_not_export(produce_env: RunSpy) -> None:
+    result = runner.invoke(app, ["produce", "--no-reference"])
+
+    assert result.exit_code == 0, result.output
+    [(config, *_)] = produce_env.calls
+    assert config.reference_uri is None
+    assert config.reference_filesystem is None
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--reference", "x", "--no-reference"], "excluyentes"),
+        (["--reference", ""], "--no-reference"),
+    ],
+)
+def test_produce_rejects_a_contradictory_or_empty_reference(
+    produce_env: RunSpy, args: list[str], message: str
+) -> None:
+    result = runner.invoke(app, ["produce", *args])
+
+    assert result.exit_code == 1
+    assert message in result.output
+    assert produce_env.calls == []
+
+
 def test_produce_with_an_s3_manifest_and_no_s3_settings_names_the_variables(
     produce_env: RunSpy,
 ) -> None:
@@ -713,13 +821,52 @@ def test_streaming_run_turns_startup_and_name_errors_into_exit_one_without_a_tra
     assert "Traceback" not in result.output
 
 
+def test_streaming_run_with_the_control_port_taken_names_the_port_without_a_traceback(
+    streaming_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from streamhouse.streaming import driver
+
+    def fake_run(_ctx: Any, _names: Sequence[str], _stop: threading.Event, **_kw: Any) -> int:
+        raise OSError(errno.EADDRINUSE, "Address already in use")
+
+    monkeypatch.setattr(driver, "run_streaming", fake_run)
+
+    result = runner.invoke(app, ["streaming", "run"])
+
+    assert result.exit_code == 1
+    assert "control port 8090" in result.output
+    assert "STREAMHOUSE_STREAMING_CONTROL_PORT" in result.output
+    assert "Address already in use" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_streaming_run_lets_any_other_os_error_through(
+    streaming_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from streamhouse.streaming import driver
+
+    def fake_run(_ctx: Any, _names: Sequence[str], _stop: threading.Event, **_kw: Any) -> int:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(driver, "run_streaming", fake_run)
+
+    result = runner.invoke(app, ["streaming", "run"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, OSError)
+    assert result.exception.errno == errno.ENOSPC
+
+
 def test_streaming_run_with_an_unknown_query_lists_the_known_ones(
     streaming_env: None,
 ) -> None:
     result = runner.invoke(app, ["streaming", "run", "--queries", "nope"])
 
     assert result.exit_code == 1
-    assert "unknown query nope; known queries: bronze, silver" in result.output
+    assert (
+        "unknown query nope; known queries: "
+        "bronze, charging_sessions, cp_metrics_1m, silver, site_power_15m"
+    ) in result.output
 
 
 def test_streaming_run_signals_set_the_stop_event_and_the_handlers_are_restored(

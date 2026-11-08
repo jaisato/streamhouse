@@ -1,0 +1,956 @@
+"""Maintenance and backfill of the lakehouse, on local Delta tables in ``tmp_path``.
+
+``retention``, ``backfill``, ``optimize`` and ``vacuum`` run on the shared Spark session against
+real tables; the conflict retries and the lock use a fake ``DeltaTable`` or a blocking operation.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any, cast
+
+import pyarrow as pa
+import pytest
+from delta.exceptions import ConcurrentAppendException, ConcurrentDeleteReadException
+from delta.tables import DeltaTable
+from pyspark.sql import DataFrame, DataFrameWriter, SparkSession
+from pyspark.sql.types import StructType
+
+from streamhouse.config import StreamingSettings
+from streamhouse.contracts.enums import EventType
+from streamhouse.contracts.events import Event
+from streamhouse.contracts.serde import encode_event
+from streamhouse.lakehouse.specs import (
+    AGGREGATE_TABLES,
+    BRONZE_DDL,
+    BRONZE_EVENTS,
+    CHARGING_SESSIONS,
+    KNOWN_TABLES,
+    SILVER_BY_TYPE,
+    SILVER_HEARTBEATS,
+    SILVER_METER_VALUES,
+    SILVER_QUARANTINE,
+    SILVER_SESSION_STARTED,
+    SILVER_TABLES,
+    TableSpec,
+)
+from streamhouse.lakehouse.tables import assert_compatible, ensure_table
+from streamhouse.streaming import maintenance
+from streamhouse.streaming.aggregations.sessions import CONFLICTS
+from streamhouse.streaming.context import StreamingContext
+from streamhouse.streaming.maintenance import (
+    BACKFILL_APP_ID,
+    MAINTENANCE_POOL,
+    BackfillPositionError,
+    BackfillResult,
+    HadoopFiles,
+    MaintenanceBusyError,
+    MaintenanceOps,
+    SilverPosition,
+    read_silver_position,
+)
+from streamhouse.streaming.silver.decode import decode_arrow_batches, decoded_schema
+from streamhouse.streaming.silver.tables import typed_payload
+from tests.unit.contracts.factories import ALL_EVENTS, EVENT_TIME
+
+#: Where the ops' FakeClock stands: "today" for the retention and the OPTIMIZE restriction is its
+#: date, not Spark's current_date(), so a run that crosses midnight changes nothing.
+NOW = datetime.now(UTC).replace(microsecond=0)
+TODAY = NOW.date()
+BY_TYPE: dict[EventType, Event] = {event.event_type: event for event in ALL_EVENTS}
+
+
+@dataclass(frozen=True)
+class FakeContext:
+    """What the maintenance operations use of a context, on local paths."""
+
+    root: Path
+    settings: StreamingSettings
+
+    def uri(self, spec: TableSpec) -> str:
+        return str(self.root / spec.name)
+
+    def checkpoint(self, name: str) -> str:
+        return str(self.root / "_checkpoints" / name)
+
+
+class FakeClock:
+    """A clock that stands still at ``now`` and records what it was asked to sleep."""
+
+    def __init__(self, now: datetime = NOW) -> None:
+        self.current = now
+        self.slept: list[float] = []
+
+    def now(self) -> datetime:
+        return self.current
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+
+
+def as_context(ctx: FakeContext) -> StreamingContext:
+    return cast(StreamingContext, ctx)
+
+
+@pytest.fixture
+def ctx(tmp_path: Path, streaming_settings: StreamingSettings) -> FakeContext:
+    return FakeContext(tmp_path, streaming_settings)
+
+
+def ops_for(
+    spark: SparkSession, ctx: FakeContext, clock: FakeClock | None = None, **kwargs: Any
+) -> MaintenanceOps:
+    return MaintenanceOps(spark, as_context(ctx), clock=clock or FakeClock(), **kwargs)
+
+
+def version(spark: SparkSession, uri: str) -> int:
+    return cast(int, DeltaTable.forPath(spark, uri).history(1).first()["version"])
+
+
+def last_commit(spark: SparkSession, uri: str) -> dict[str, Any]:
+    return cast(dict[str, Any], DeltaTable.forPath(spark, uri).history(1).first().asDict())
+
+
+def txn_of_last_commit(uri: str) -> dict[str, Any] | None:
+    """The ``txn`` action (``appId``, ``version``) of the newest commit file, if it has one."""
+    log = sorted((Path(uri) / "_delta_log").glob("*.json"))[-1]
+    for line in log.read_text().splitlines():
+        action = json.loads(line)
+        if "txn" in action:
+            return cast(dict[str, Any], action["txn"])
+    return None
+
+
+def txn(action: dict[str, Any] | None) -> tuple[str, int] | None:
+    return None if action is None else (action["appId"], action["version"])
+
+
+def data_files(uri: str) -> set[str]:
+    return {str(p.relative_to(uri)) for p in Path(uri).rglob("*.parquet")}
+
+
+def active_files(spark: SparkSession, uri: str) -> int:
+    return cast(int, spark.sql(f"DESCRIBE DETAIL delta.`{uri}`").first()["numFiles"])
+
+
+# --- Bronze rows -----------------------------------------------------------------------------
+
+_offsets = iter(range(1_000_000))
+
+
+def bronze_row(
+    value: bytes, ingested_at: datetime, *, topic: str = "ev.telemetry"
+) -> tuple[Any, ...]:
+    return (
+        topic,
+        0,
+        next(_offsets),
+        ingested_at,
+        0,
+        "key",
+        value,
+        [("producer_id", "test")],
+        ingested_at,
+        ingested_at.date(),
+    )
+
+
+def bronze_frame(spark: SparkSession, rows: list[tuple[Any, ...]]) -> DataFrame:
+    return spark.createDataFrame(rows, cast(StructType, StructType.fromDDL(BRONZE_DDL)))
+
+
+def append(spark: SparkSession, ctx: FakeContext, spec: TableSpec, rows: DataFrame) -> None:
+    rows.write.format("delta").mode("append").save(ctx.uri(spec))
+
+
+def event(event_type: EventType) -> Event:
+    return BY_TYPE[event_type].model_copy(update={"event_id": uuid.uuid4()})
+
+
+# --- retention -------------------------------------------------------------------------------
+
+
+def quarantine_frame(spark: SparkSession, days_ago: list[int]) -> DataFrame:
+    rows = []
+    for days in days_ago:
+        when = NOW - timedelta(days=days)
+        coordinates = ("ev.telemetry", 0, next(_offsets), when)
+        rows.append((*coordinates, "k", b"x", None, "invalid_json", "d", when, when, when.date()))
+    schema = cast(StructType, StructType.fromDDL(SILVER_QUARANTINE.schema_ddl))
+    return spark.createDataFrame(rows, schema)
+
+
+def test_retention_deletes_only_the_old_partitions_as_metadata_deletes(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    bronze, quarantine = ctx.uri(BRONZE_EVENTS), ctx.uri(SILVER_QUARANTINE)
+    ensure_table(spark, bronze, BRONZE_EVENTS)
+    ensure_table(spark, quarantine, SILVER_QUARANTINE)
+    # 30 days for Bronze, 90 for the quarantine (the defaults): day 30 and 90 stay.
+    rows = [bronze_row(b"x", NOW - timedelta(days=d)) for d in (0, 30, 31, 31, 45)]
+    append(spark, ctx, BRONZE_EVENTS, bronze_frame(spark, rows))
+    append(spark, ctx, SILVER_QUARANTINE, quarantine_frame(spark, [0, 90, 91, 120]))
+    ops = ops_for(spark, ctx, specs=(BRONZE_EVENTS, SILVER_QUARANTINE))
+
+    result = ops.retention()
+
+    assert result == {
+        "bronze_events": {"rows_deleted": 3},
+        "silver_quarantine": {"rows_deleted": 2},
+    }
+    kept = spark.read.format("delta").load(bronze).select("ingest_date").collect()
+    assert sorted(r.ingest_date for r in kept) == [TODAY - timedelta(days=30), TODAY]
+    left = spark.read.format("delta").load(quarantine).select("ingest_date").collect()
+    assert sorted(r.ingest_date for r in left) == [TODAY - timedelta(days=90), TODAY]
+    for uri in (bronze, quarantine):
+        commit = last_commit(spark, uri)
+        assert commit["operation"] == "DELETE"
+        # whole files removed: nothing rewritten, no deletion vector, the protocol stays (1, 2)
+        assert commit["operationMetrics"]["numCopiedRows"] == "0"
+        assert commit["operationMetrics"]["numAddedFiles"] == "0"
+        assert commit["operationMetrics"]["numDeletionVectorsAdded"] == "0"
+        protocol = assert_compatible(spark, uri)
+        assert (protocol.min_reader, protocol.min_writer) == (1, 2)
+    assert ops.last is not None
+    assert ops.last["op"] == "retention"
+    assert ops.last["result"] == result
+
+    versions = {uri: version(spark, uri) for uri in (bronze, quarantine)}
+    assert ops.retention() == {
+        "bronze_events": {"rows_deleted": 0},
+        "silver_quarantine": {"rows_deleted": 0},
+    }
+    assert {uri: version(spark, uri) for uri in (bronze, quarantine)} == versions
+
+
+def test_retention_follows_the_configured_days_and_skips_a_missing_table(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    settings = ctx.settings.model_copy(update={"bronze_retention_days": 2})
+    ctx = FakeContext(ctx.root, settings)
+    ensure_table(spark, ctx.uri(BRONZE_EVENTS), BRONZE_EVENTS)
+    # "Today" is the clock's date, not Spark's current_date(): a run that crosses midnight (or this
+    # clock, ten days back) still deletes exactly what is older than the days configured.
+    clock = FakeClock(NOW - timedelta(days=10))
+    rows = [bronze_row(b"x", clock.current - timedelta(days=d)) for d in (2, 3)]
+    append(spark, ctx, BRONZE_EVENTS, bronze_frame(spark, rows))
+
+    result = ops_for(spark, ctx, clock).retention()
+
+    assert result == {
+        "bronze_events": {"rows_deleted": 1},
+        "silver_quarantine": {"skipped": "missing"},
+    }
+
+
+# --- backfill --------------------------------------------------------------------------------
+
+
+def write_position(
+    ctx: FakeContext,
+    batch: int,
+    reservoir_version: int,
+    *,
+    watermark: datetime,
+    index: int = -1,
+    starting: bool = False,
+    committed: bool = True,
+) -> Path:
+    """Write Silver's ``offsets/<batch>`` (and ``commits/<batch>``) as Spark 4.1.4 does.
+
+    Copied from a real checkpoint of a Delta source with a watermark (see the 8.4 report): a
+    ``v1`` line, the metadata JSON, then the Delta source's end offset.
+    """
+    root = Path(ctx.checkpoint(ctx.settings.silver_checkpoint_name))
+    (root / "offsets").mkdir(parents=True, exist_ok=True)
+    (root / "commits").mkdir(parents=True, exist_ok=True)
+    watermark_ms = int(watermark.timestamp() * 1000)
+    metadata = {
+        "batchWatermarkMs": watermark_ms,
+        "batchTimestampMs": watermark_ms + 3_600_000,
+        "conf": {"spark.sql.streaming.multipleWatermarkPolicy": "min"},
+    }
+    offset = {
+        "sourceVersion": 1,
+        "reservoirId": "6a7d1f8f-e876-4e72-835d-68e929f866c7",
+        "reservoirVersion": reservoir_version,
+        "index": index,
+        "isStartingVersion": starting,
+    }
+    lines = ["v1", json.dumps(metadata, separators=(",", ":")), json.dumps(offset)]
+    (root / "offsets" / str(batch)).write_text("\n".join(lines))
+    (root / "offsets" / f".{batch}.crc").write_bytes(b"crc")  # Hadoop's checksum files
+    if committed:
+        commit = json.dumps({"nextBatchWatermarkMs": watermark_ms})
+        (root / "commits" / str(batch)).write_text(f"v1\n{commit}")
+        (root / "commits" / f".{batch}.crc").write_bytes(b"crc")
+    return root
+
+
+@dataclass
+class Backfilled:
+    ctx: FakeContext
+    first: BackfillResult
+    second: BackfillResult
+    third: BackfillResult
+    rolled_back: BackfillResult
+    heartbeat_txn: dict[str, Any] | None
+    quarantine_txn: dict[str, Any] | None
+    third_txn: dict[str, Any] | None
+    heartbeat_metadata: str | None
+    versions_before: dict[str, int]
+    versions_after: dict[str, int]
+    silver_versions_after_first: dict[str, int]
+    silver_versions_after_second: dict[str, int]
+    heartbeat_ids: list[str]
+    quarantined_offsets: list[int]
+    late: Event
+    ahead: Event
+    waiting: Event
+    rolled: Event
+    clock: FakeClock
+    checkpoint_files: dict[str, bytes]
+    checkpoint_files_after: dict[str, bytes]
+
+
+def snapshot_files(root: Path) -> dict[str, bytes]:
+    return {str(f.relative_to(root)): f.read_bytes() for f in root.rglob("*") if f.is_file()}
+
+
+@pytest.fixture(scope="module")
+def backfilled(
+    spark: SparkSession,
+    tmp_path_factory: pytest.TempPathFactory,
+    streaming_settings: StreamingSettings,
+) -> Backfilled:
+    ctx = FakeContext(tmp_path_factory.mktemp("backfill"), streaming_settings)
+    for spec in KNOWN_TABLES:
+        ensure_table(spark, ctx.uri(spec), spec)  # Bronze is at version 0
+    watermark = NOW - timedelta(minutes=30)
+    late, present = event(EventType.Heartbeat), event(EventType.MeterValues)
+    too_old, waiting, rolled = (event(EventType.Heartbeat) for _ in range(3))
+    # Silver's watermark has not passed it yet: a later copy could still enter Silver.
+    ahead_time = NOW - timedelta(minutes=10)
+    ahead = event(EventType.Heartbeat).model_copy(
+        update={"event_time": ahead_time, "produced_at": ahead_time + timedelta(seconds=1)}
+    )
+    hour_ago = NOW - timedelta(hours=1)
+    invalid = bronze_row(b'{"event_id": "truncated', hour_ago)
+    rows = [
+        bronze_row(encode_event(late), hour_ago),
+        bronze_row(encode_event(late), hour_ago + timedelta(seconds=1)),  # a producer retry
+        bronze_row(encode_event(present), hour_ago),
+        invalid,
+        bronze_row(encode_event(too_old), NOW - timedelta(hours=26)),  # outside the 24 hours
+        bronze_row(encode_event(ahead), hour_ago),
+    ]
+    append(spark, ctx, BRONZE_EVENTS, bronze_frame(spark, rows))  # version 1
+    # Version 2: ingested, but Silver has not consumed it yet.
+    append(
+        spark,
+        ctx,
+        BRONZE_EVENTS,
+        bronze_frame(spark, [bronze_row(encode_event(waiting), hour_ago)]),
+    )
+    # Silver already has ``present``: the stream wrote it in time.
+    decoded = decoded_frame(spark, [bronze_row(encode_event(present), hour_ago)])
+    append(spark, ctx, SILVER_METER_VALUES, typed_payload(decoded, EventType.MeterValues))
+    # Silver's batch 0 ended at version 2, index -1: versions 0 and 1 are consumed.
+    checkpoint = write_position(ctx, 0, 2, watermark=watermark)
+    write_position(ctx, 1, 3, watermark=watermark, committed=False)  # planned, not committed
+    watched = [*SILVER_TABLES, SILVER_QUARANTINE, *AGGREGATE_TABLES]
+    before = {s.name: version(spark, ctx.uri(s)) for s in AGGREGATE_TABLES}
+    clock = FakeClock()
+    ops = ops_for(spark, ctx, clock)
+    files_before = snapshot_files(checkpoint)
+
+    first = ops.backfill(24)
+    files_after = snapshot_files(checkpoint)
+    heartbeat_txn = txn_of_last_commit(ctx.uri(SILVER_HEARTBEATS))
+    heartbeat_metadata = last_commit(spark, ctx.uri(SILVER_HEARTBEATS))["userMetadata"]
+    quarantine_txn = txn_of_last_commit(ctx.uri(SILVER_QUARANTINE))
+    after_first = {s.name: version(spark, ctx.uri(s)) for s in watched}
+    second = ops.backfill(24)
+    after_second = {s.name: version(spark, ctx.uri(s)) for s in watched}
+    # Silver commits batch 1 (version 2 consumed); the clock stands still: the version must grow.
+    write_position(ctx, 1, 3, watermark=watermark)
+    third = ops.backfill(24)
+    third_txn = txn_of_last_commit(ctx.uri(SILVER_HEARTBEATS))
+    # A driver restarted with its clock an hour back: Delta skips the backfill's appends.
+    append(
+        spark, ctx, BRONZE_EVENTS, bronze_frame(spark, [bronze_row(encode_event(rolled), hour_ago)])
+    )
+    write_position(ctx, 2, 4, watermark=watermark)
+    # And Silver's stream commits to silver_heartbeats right after the skipped append: the table
+    # version moves anyway, which must not pass for the backfill's commit.
+    concurrent = typed_rows(spark, EventType.Heartbeat)
+    heartbeats_uri = ctx.uri(SILVER_HEARTBEATS)
+    original_save = DataFrameWriter.save
+
+    def save_then_commit_concurrently(writer: DataFrameWriter, path: str, **kwargs: Any) -> None:
+        original_save(writer, path, **kwargs)
+        if path == heartbeats_uri:
+            original_save(concurrent.write.format("delta").mode("append"), heartbeats_uri)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(DataFrameWriter, "save", save_then_commit_concurrently)
+        rolled_back = ops_for(spark, ctx, FakeClock(NOW - timedelta(hours=1))).backfill(24)
+    after = {s.name: version(spark, ctx.uri(s)) for s in AGGREGATE_TABLES}
+    heartbeats = spark.read.format("delta").load(ctx.uri(SILVER_HEARTBEATS)).collect()
+    quarantined = spark.read.format("delta").load(ctx.uri(SILVER_QUARANTINE)).collect()
+    return Backfilled(
+        ctx,
+        first,
+        second,
+        third,
+        rolled_back,
+        heartbeat_txn,
+        quarantine_txn,
+        third_txn,
+        heartbeat_metadata,
+        before,
+        after,
+        after_first,
+        after_second,
+        sorted(r.event_id for r in heartbeats),
+        [r.offset for r in quarantined],
+        late,
+        ahead,
+        waiting,
+        rolled,
+        clock,
+        files_before,
+        files_after,
+    )
+
+
+def test_backfill_inserts_what_silver_lacks_once_and_quarantines_the_invalid_once(
+    backfilled: Backfilled,
+) -> None:
+    first = backfilled.first
+    # Version 1 within the 24 hours: two copies of ``late``, ``present``, the invalid record and
+    # ``ahead``; not ``too_old`` nor ``waiting`` (version 2, which Silver has not consumed).
+    assert first.scanned == 5
+    assert first.inserted_by_type == {"Heartbeat": 1, "MeterValues": 0}
+    assert first.quarantined == 1
+    assert first.skipped_by_txn == {}
+    assert first.note is None
+    assert first.duration_ms >= 0
+    assert str(backfilled.late.event_id) in backfilled.heartbeat_ids
+    assert len(backfilled.quarantined_offsets) == 1
+
+
+def test_an_event_above_silvers_watermark_is_left_for_a_later_run(backfilled: Backfilled) -> None:
+    # A later copy of it could still pass Silver's late filter: inserting it now could duplicate it.
+    assert str(backfilled.ahead.event_id) not in backfilled.heartbeat_ids
+
+
+def test_a_second_backfill_inserts_nothing_and_commits_nothing(backfilled: Backfilled) -> None:
+    second = backfilled.second
+    assert second.scanned == 5
+    assert second.inserted_by_type == {"Heartbeat": 0, "MeterValues": 0}
+    assert second.quarantined == 0
+    assert backfilled.silver_versions_after_second == backfilled.silver_versions_after_first
+
+
+def test_backfill_follows_what_silver_has_committed(backfilled: Backfilled) -> None:
+    third = backfilled.third
+    assert third.scanned == 6  # version 2 is consumed now
+    assert third.inserted_by_type == {"Heartbeat": 1, "MeterValues": 0}
+    assert str(backfilled.waiting.event_id) in backfilled.heartbeat_ids
+
+
+def test_backfill_tags_its_appends_with_its_own_app_id_and_a_growing_version(
+    backfilled: Backfilled,
+) -> None:
+    epoch_ms = int(backfilled.clock.current.timestamp() * 1000)
+    assert txn(backfilled.heartbeat_txn) == (BACKFILL_APP_ID, epoch_ms)
+    assert txn(backfilled.quarantine_txn) == (BACKFILL_APP_ID, epoch_ms)
+    # The clock did not move, but the version must: Delta would skip a repeated one. Each call
+    # takes the next one, the second (which wrote nothing) too.
+    assert txn(backfilled.third_txn) == (BACKFILL_APP_ID, epoch_ms + 2)
+    # The commit says it is the backfill's, which is how a skipped append is told apart.
+    assert backfilled.heartbeat_metadata == f"backfill:{epoch_ms}"
+
+
+def test_an_append_delta_skips_for_its_txn_version_is_reported_not_counted(
+    backfilled: Backfilled,
+) -> None:
+    rolled = backfilled.rolled_back
+    assert rolled.inserted_by_type == {"Heartbeat": 0, "MeterValues": 0}
+    # reported although a concurrent commit moved the table version (see the fixture)
+    assert rolled.skipped_by_txn == {"Heartbeat": 1}
+    assert str(backfilled.rolled.event_id) not in backfilled.heartbeat_ids
+    assert len(backfilled.heartbeat_ids) == 3  # late, waiting and the concurrent commit's event
+
+
+def test_backfill_writes_no_aggregate_and_no_checkpoint(backfilled: Backfilled) -> None:
+    assert backfilled.versions_after == backfilled.versions_before
+    checkpoints = backfilled.ctx.root / "_checkpoints"
+    assert [p.name for p in checkpoints.iterdir()] == [
+        backfilled.ctx.settings.silver_checkpoint_name
+    ]
+    assert backfilled.checkpoint_files_after == backfilled.checkpoint_files
+
+
+# --- Silver's position -----------------------------------------------------------------------
+
+
+def position(spark: SparkSession, ctx: FakeContext) -> SilverPosition | None:
+    checkpoint = ctx.checkpoint(ctx.settings.silver_checkpoint_name)
+    return read_silver_position(HadoopFiles(spark), checkpoint)
+
+
+def test_the_position_is_read_from_the_last_committed_batch(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    assert position(spark, ctx) is None  # no checkpoint
+    write_position(ctx, 0, 5, watermark=NOW, committed=False)
+    assert position(spark, ctx) is None  # planned only
+    write_position(ctx, 0, 5, watermark=NOW - timedelta(hours=1))
+    write_position(ctx, 1, 7, watermark=NOW)
+    write_position(ctx, 2, 9, watermark=NOW, committed=False)
+
+    assert position(spark, ctx) == SilverPosition(batch=1, consumed=6, watermark=NOW)
+
+
+@pytest.mark.parametrize(
+    ("index", "starting", "consumed"),
+    [(-1, False, 6), (3, False, 6), (-1, True, 6), (3, True, None)],
+)
+def test_the_initial_snapshot_counts_as_consumed_only_once_read_whole(
+    spark: SparkSession, ctx: FakeContext, index: int, starting: bool, consumed: int | None
+) -> None:
+    write_position(ctx, 0, 7, watermark=NOW, index=index, starting=starting)
+
+    found = position(spark, ctx)
+
+    assert found is not None
+    assert found.consumed == consumed
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["v2\n{}\n{}", "v1\n{}\n{}", 'v1\n{"batchWatermarkMs": 0}', "v1\nnot json\n{}", ""],
+)
+def test_an_offset_file_that_is_not_a_delta_offset_is_a_clear_error(
+    spark: SparkSession, ctx: FakeContext, content: str
+) -> None:
+    root = write_position(ctx, 0, 7, watermark=NOW)
+    (root / "offsets" / "0").write_text(content)
+
+    with pytest.raises(BackfillPositionError, match="offsets/0 is not a Delta source offset"):
+        position(spark, ctx)
+
+
+@pytest.mark.parametrize(
+    ("setup", "note"),
+    [
+        (lambda ctx: None, "has not committed a batch yet"),
+        (
+            lambda ctx: write_position(ctx, 0, 0, watermark=NOW, index=2, starting=True),
+            "initial snapshot",
+        ),
+        (lambda ctx: write_position(ctx, 0, 0, watermark=NOW), "no Bronze version"),
+    ],
+)
+def test_backfill_does_nothing_until_silver_has_consumed_a_version(
+    spark: SparkSession, ctx: FakeContext, setup: Callable[[FakeContext], object], note: str
+) -> None:
+    ensure_table(spark, ctx.uri(BRONZE_EVENTS), BRONZE_EVENTS)
+    setup(ctx)
+    ops = ops_for(spark, ctx)
+
+    result = ops.backfill(24)
+
+    assert (result.scanned, result.inserted_by_type, result.quarantined) == (0, {}, 0)
+    assert result.note is not None
+    assert note in result.note
+    assert ops.last is not None
+    assert ops.last["result"]["note"] == result.note
+
+
+def test_a_bronze_version_no_longer_kept_fails_naming_it(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    ensure_table(spark, ctx.uri(BRONZE_EVENTS), BRONZE_EVENTS)
+    write_position(ctx, 4, 51, watermark=NOW)  # Bronze has only version 0
+
+    with pytest.raises(BackfillPositionError, match=r"Bronze version 50.*batch 4.*retention"):
+        ops_for(spark, ctx).backfill(24)
+
+
+class PersistCounter:
+    """Counts ``DataFrame.persist`` and ``unpersist`` calls: the backfill must release its cache."""
+
+    def __init__(self, spark: SparkSession, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.persisted = 0
+        self.released = 0
+        frames = type(spark.range(1))  # the classic DataFrame, which defines both
+        persist, unpersist = frames.persist, frames.unpersist
+
+        def counted_persist(frame: DataFrame, *args: Any) -> DataFrame:
+            self.persisted += 1
+            return persist(frame, *args)
+
+        def counted_unpersist(frame: DataFrame, *args: Any) -> DataFrame:
+            self.released += 1
+            return unpersist(frame, *args)
+
+        monkeypatch.setattr(frames, "persist", counted_persist)
+        monkeypatch.setattr(frames, "unpersist", counted_unpersist)
+
+
+def test_a_bronze_version_whose_files_were_vacuumed_fails_naming_it_and_releases_the_cache(
+    spark: SparkSession, ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bronze = ctx.uri(BRONZE_EVENTS)
+    ensure_table(spark, bronze, BRONZE_EVENTS)
+    append(spark, ctx, BRONZE_EVENTS, bronze_frame(spark, [bronze_row(b"x", NOW)]))  # version 1
+    for part in Path(bronze).rglob("*.parquet"):
+        part.unlink()  # as a VACUUM past Silver's position would leave it
+    write_position(ctx, 0, 2, watermark=NOW)  # version 1 consumed
+    counter = PersistCounter(spark, monkeypatch)
+
+    with pytest.raises(BackfillPositionError, match=r"Bronze version 1.*batch 0.*retention"):
+        ops_for(spark, ctx).backfill(24)
+
+    assert counter.persisted == counter.released == 1
+
+
+def test_any_other_error_reading_bronze_is_raised_as_it_is(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    # No Bronze table at all is not "Silver lags beyond the retention": its own error, not ours.
+    write_position(ctx, 0, 2, watermark=NOW)
+
+    with pytest.raises(Exception, match="bronze_events") as raised:
+        ops_for(spark, ctx).backfill(24)
+
+    assert not isinstance(raised.value, BackfillPositionError)
+
+
+def test_no_commit_since_the_version_read_before_is_a_skipped_append(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    # What Delta leaves when it skips an append for its txnVersion and nothing else commits.
+    uri = ctx.uri(SILVER_HEARTBEATS)
+    ensure_table(spark, uri, SILVER_HEARTBEATS)
+
+    assert not ops_for(spark, ctx)._committed_since(uri, version(spark, uri), "backfill:1")
+
+
+def test_backfill_needs_a_positive_number_of_hours(spark: SparkSession, ctx: FakeContext) -> None:
+    with pytest.raises(ValueError, match="hours"):
+        ops_for(spark, ctx).backfill(0)
+
+
+# --- optimize and vacuum ---------------------------------------------------------------------
+
+
+def decoded_frame(spark: SparkSession, rows: list[tuple[Any, ...]]) -> DataFrame:
+    """Bronze ``rows`` decoded as ``mapInArrow`` would, but in this process: no Python worker."""
+    bronze = bronze_frame(spark, rows).toArrow()
+    decoded = pa.Table.from_batches(list(decode_arrow_batches(bronze.to_batches())))
+    return spark.createDataFrame(decoded, decoded_schema())
+
+
+def typed_rows(spark: SparkSession, event_type: EventType) -> DataFrame:
+    """One event of ``event_type`` as its Silver table stores it (``EVENT_TIME``'s date).
+
+    Decoded in this process and then held as local rows, so that each small append needs no
+    Python worker.
+    """
+    rows = [bronze_row(encode_event(event(event_type)), NOW - timedelta(hours=1))]
+    typed = typed_payload(decoded_frame(spark, rows), event_type)
+    return spark.createDataFrame(typed.collect(), typed.schema)
+
+
+def small_appends(
+    spark: SparkSession, ctx: FakeContext, spec: TableSpec, frame: Callable[[], DataFrame], n: int
+) -> None:
+    ensure_table(spark, ctx.uri(spec), spec)
+    for _ in range(n):
+        append(spark, ctx, spec, frame().coalesce(1))
+
+
+def session_rows(spark: SparkSession, start_date: date) -> DataFrame:
+    schema = cast(StructType, StructType.fromDDL(CHARGING_SESSIONS.schema_ddl))
+    values = {"session_id": str(uuid.uuid4()), "driver_pseudo_id": "d", "start_date": start_date}
+    return spark.createDataFrame([tuple(values.get(n) for n in schema.fieldNames())], schema)
+
+
+def files_in_partition(uri: str, partition: str) -> int:
+    return len(list((Path(uri) / partition).glob("*.parquet")))
+
+
+def test_optimize_compacts_small_files_zorders_where_set_and_spares_the_live_sessions(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    heartbeat = typed_rows(spark, EventType.Heartbeat)
+    started = typed_rows(spark, EventType.SessionStarted)
+    small_appends(spark, ctx, SILVER_HEARTBEATS, lambda: heartbeat, 2)
+    small_appends(spark, ctx, SILVER_SESSION_STARTED, lambda: started, 2)
+    yesterday = TODAY - timedelta(days=1)  # TODAY is the date of the ops' clock (FakeClock)
+    old, live = session_rows(spark, yesterday), session_rows(spark, TODAY)
+    small_appends(spark, ctx, CHARGING_SESSIONS, lambda: old, 2)
+    small_appends(spark, ctx, CHARGING_SESSIONS, lambda: live, 2)
+    sessions = ctx.uri(CHARGING_SESSIONS)
+    today_files = files_in_partition(sessions, f"start_date={TODAY}")
+    specs = (SILVER_HEARTBEATS, SILVER_SESSION_STARTED, CHARGING_SESSIONS, SILVER_QUARANTINE)
+    ops = ops_for(spark, ctx)
+
+    result = ops.optimize(specs)
+
+    assert result == {
+        "silver_heartbeats": {"files_added": 1, "files_removed": 2},
+        "silver_session_started": {"files_added": 1, "files_removed": 2},
+        # only yesterday's partition: today's is the one the MERGE keeps rewriting
+        "charging_sessions": {"files_added": 1, "files_removed": 2},
+        "silver_quarantine": {"skipped": "missing"},
+    }
+    assert active_files(spark, ctx.uri(SILVER_HEARTBEATS)) == 1
+    zordered = last_commit(spark, ctx.uri(SILVER_SESSION_STARTED))
+    assert zordered["operation"] == "OPTIMIZE"
+    assert zordered["operationParameters"]["zOrderBy"] == '["driver_pseudo_id"]'
+    heartbeats = last_commit(spark, ctx.uri(SILVER_HEARTBEATS))
+    assert heartbeats["operationParameters"]["zOrderBy"] == "[]"
+    merged = last_commit(spark, sessions)
+    assert merged["operationParameters"]["zOrderBy"] == '["driver_pseudo_id"]'
+    assert "start_date" in merged["operationParameters"]["predicate"]
+    assert active_files(spark, sessions) == 1 + today_files
+    for spec in specs[:3]:
+        assert_compatible(spark, ctx.uri(spec))
+
+    # The files OPTIMIZE replaced are still on disk until VACUUM; Delta's check forbids 0 hours,
+    # so this test (and only this test) turns it off on its own session.
+    uri = ctx.uri(SILVER_HEARTBEATS)
+    orphan = Path(uri) / f"event_date={EVENT_TIME.date()}" / "part-orphan.snappy.parquet"
+    orphan.write_bytes(b"not referenced by the log")
+    assert len(data_files(uri)) == 2 + 1 + 1
+    spark.conf.set("spark.databricks.delta.retentionDurationCheck.enabled", "false")
+    try:
+        vacuumed = ops.vacuum((SILVER_HEARTBEATS, SILVER_QUARANTINE), retain_hours=0)
+    finally:
+        spark.conf.unset("spark.databricks.delta.retentionDurationCheck.enabled")
+
+    assert vacuumed == {
+        "silver_heartbeats": {"vacuumed": True},
+        "silver_quarantine": {"skipped": "missing"},
+    }
+    assert len(data_files(uri)) == 1
+    assert spark.read.format("delta").load(uri).count() == 2
+    assert_compatible(spark, uri)
+
+
+def test_vacuum_keeps_seven_days_by_default_and_never_disables_the_check(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    calls: list[float] = []
+
+    class Table:
+        def vacuum(self, hours: float) -> None:
+            calls.append(hours)
+
+    ops = ops_for(spark, ctx, delta_table=FakeDeltaTable(Table()))
+
+    assert ops.vacuum((SILVER_HEARTBEATS,)) == {"silver_heartbeats": {"vacuumed": True}}
+    assert calls == [168]
+    # Only a test may switch Delta's retention check off, on its own session.
+    assert "retentionDurationCheck" not in Path(maintenance.__file__).read_text()
+
+
+# --- conflicts, pool and lock ----------------------------------------------------------------
+
+
+class FakeDeltaTable:
+    """Stands in for ``delta.tables.DeltaTable``: every path is a table, ``table`` serves it."""
+
+    def __init__(self, table: Any, *, exists: bool = True) -> None:
+        self.table = table
+        self.exists = exists
+        self.paths: list[str] = []
+
+    def isDeltaTable(self, _spark: Any, _uri: str) -> bool:
+        return self.exists
+
+    def forPath(self, _spark: Any, uri: str) -> Any:
+        self.paths.append(uri)
+        return self.table
+
+
+class Metrics:
+    """The DataFrame OPTIMIZE returns, reduced to ``first()``."""
+
+    def first(self) -> dict[str, Any]:
+        return {"metrics": {"numFilesAdded": 1, "numFilesRemoved": 2}}
+
+
+class ConflictingOptimize:
+    """An OPTIMIZE builder that raises the next of ``errors`` and then succeeds."""
+
+    def __init__(self, errors: list[Exception], spark: SparkSession | None = None) -> None:
+        self.errors = errors
+        self.spark = spark
+        self.attempts = 0
+        self.pools: list[str | None] = []
+
+    def optimize(self) -> ConflictingOptimize:
+        return self
+
+    def where(self, _condition: str) -> ConflictingOptimize:
+        return self
+
+    def executeCompaction(self) -> Metrics:
+        self.attempts += 1
+        if self.spark is not None:
+            self.pools.append(self.spark.sparkContext.getLocalProperty("spark.scheduler.pool"))
+        if self.errors:
+            raise self.errors.pop(0)
+        return Metrics()
+
+    def executeZOrderBy(self, *_columns: str) -> Metrics:
+        return self.executeCompaction()
+
+
+def conflict(kind: type[Exception] = ConcurrentAppendException) -> Exception:
+    return kind(message="a concurrent MERGE rewrote a file this OPTIMIZE read")
+
+
+def test_a_conflict_is_retried_once_and_a_second_one_skips_only_that_table(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    table = ConflictingOptimize([conflict(), conflict(ConcurrentDeleteReadException), conflict()])
+    clock = FakeClock()
+    ops = ops_for(spark, ctx, clock, delta_table=FakeDeltaTable(table))
+
+    result = ops.optimize((CHARGING_SESSIONS, SILVER_HEARTBEATS))
+
+    # charging_sessions: two conflicts, skipped; silver_heartbeats: one conflict, then done
+    assert result == {
+        "charging_sessions": {"skipped": "ConcurrentDeleteReadException"},
+        "silver_heartbeats": {"files_added": 1, "files_removed": 2},
+    }
+    assert table.attempts == 4
+    assert clock.slept == [1.0, 1.0]
+
+
+def test_an_error_that_is_not_a_conflict_fails_the_operation_and_is_recorded(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    table = ConflictingOptimize([RuntimeError("the object store is gone\n\tat org.apache")])
+    ops = ops_for(spark, ctx, delta_table=FakeDeltaTable(table))
+
+    with pytest.raises(RuntimeError, match="object store"):
+        ops.optimize((SILVER_HEARTBEATS,))
+
+    assert table.attempts == 1
+    assert ops.last is not None
+    assert ops.last["op"] == "optimize"
+    assert ops.last["error"] == "RuntimeError: the object store is gone"
+    assert "result" not in ops.last
+    assert ops.running is None
+
+
+def test_every_operation_runs_in_the_maintenance_pool_of_its_own_thread(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    table = ConflictingOptimize([], spark)
+    ops = ops_for(spark, ctx, delta_table=FakeDeltaTable(table))
+    context = spark.sparkContext
+    after: list[str | None] = []
+
+    def request_thread() -> None:
+        ops.optimize((SILVER_HEARTBEATS,))
+        after.append(context.getLocalProperty("spark.scheduler.pool"))
+
+    context.setLocalProperty("spark.scheduler.pool", "silver")  # as a query's thread has it
+    try:
+        worker = threading.Thread(target=request_thread)
+        worker.start()
+        worker.join(30)
+        mine = context.getLocalProperty("spark.scheduler.pool")
+    finally:
+        context.setLocalProperty("spark.scheduler.pool", None)  # type: ignore[arg-type]
+
+    assert table.pools == [MAINTENANCE_POOL]
+    assert after == [None]  # reset in the request thread
+    assert mine == "silver"  # never leaked into, or reset in, another thread
+
+
+def test_the_optimize_targets_default_to_every_known_table(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    fake = FakeDeltaTable(ConflictingOptimize([]))
+
+    result = ops_for(spark, ctx, delta_table=fake).optimize()
+
+    assert list(result) == [spec.name for spec in KNOWN_TABLES]
+    assert fake.paths == [ctx.uri(spec) for spec in KNOWN_TABLES]
+
+
+def test_the_conflicts_retried_are_the_merge_ones() -> None:
+    assert maintenance.CONFLICTS is CONFLICTS
+
+
+def test_only_one_operation_runs_at_a_time(spark: SparkSession, ctx: FakeContext) -> None:
+    entered, release = threading.Event(), threading.Event()
+
+    class Blocking(ConflictingOptimize):
+        def executeCompaction(self) -> Metrics:
+            entered.set()
+            release.wait(10)
+            return Metrics()
+
+    ops = ops_for(spark, ctx, delta_table=FakeDeltaTable(Blocking([])))
+    worker = threading.Thread(target=ops.optimize, args=((SILVER_HEARTBEATS,),))
+    worker.start()
+    try:
+        assert entered.wait(10)
+        assert ops.running == "optimize"
+        for attempt in (ops.retention, lambda: ops.backfill(1), lambda: ops.optimize()):
+            with pytest.raises(MaintenanceBusyError) as excinfo:
+                attempt()
+            assert excinfo.value.running == "optimize"
+    finally:
+        release.set()
+        worker.join(10)
+
+    assert ops.running is None
+    assert ops.last is not None
+    assert ops.last["op"] == "optimize"
+    assert ops.last["result"] == {"silver_heartbeats": {"files_added": 1, "files_removed": 2}}
+    assert ops.last["started_at"] == NOW.isoformat()
+    assert isinstance(ops.last["duration_ms"], int)
+    json.dumps(ops.last)  # what /health shows
+
+
+def test_a_finished_backfill_is_recorded_as_json(spark: SparkSession, ctx: FakeContext) -> None:
+    ensure_table(spark, ctx.uri(BRONZE_EVENTS), BRONZE_EVENTS)
+    write_position(ctx, 0, 1, watermark=NOW)  # version 0, the empty table, is consumed
+    ops = ops_for(spark, ctx)
+
+    result = ops.backfill(1)
+
+    assert result == BackfillResult(0, {}, 0, result.duration_ms)
+    assert ops.last is not None
+    assert ops.last["result"] == {
+        "scanned": 0,
+        "inserted_by_type": {},
+        "quarantined": 0,
+        "duration_ms": result.duration_ms,
+        "skipped_by_txn": {},
+        "note": None,
+    }
+    json.dumps(ops.last)
+
+
+def test_silver_by_type_covers_every_event_type() -> None:
+    # The backfill writes each decoded type to its table: a new type needs a table first.
+    assert set(SILVER_BY_TYPE) == set(EventType)

@@ -30,6 +30,16 @@ def test_checkpoint_lives_under_the_checkpoint_prefix(ctx: StreamingContext) -> 
     assert ctx.checkpoint("bronze") == "s3a://lake/cp/bronze"
 
 
+def test_reference_uri_is_the_table_directory_under_the_reference_prefix(
+    ctx: StreamingContext,
+) -> None:
+    assert ctx.reference_uri("charge_points") == "s3a://lake/reference/charge_points"
+    other = dataclasses.replace(
+        ctx, settings=ctx.settings.model_copy(update={"reference_prefix": "ref-2"})
+    )
+    assert other.reference_uri("sites") == "s3a://lake/ref-2/sites"
+
+
 def test_the_context_is_frozen(ctx: StreamingContext) -> None:
     with pytest.raises(dataclasses.FrozenInstanceError):
         ctx.kafka = KafkaSettings(_env_file=None)  # type: ignore[misc]

@@ -7,6 +7,7 @@ listener receives real events and that a failing batch ends the run; those wait 
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 import uuid
@@ -22,9 +23,26 @@ from pyspark.sql import DataFrame, SparkSession
 from structlog.testing import capture_logs
 
 from streamhouse.config import KafkaSettings, S3Settings, StreamingSettings
-from streamhouse.lakehouse.specs import SILVER_QUARANTINE, SILVER_TABLES
+from streamhouse.lakehouse.specs import (
+    CHARGING_SESSIONS,
+    CP_METRICS_1M,
+    SILVER_METER_VALUES,
+    SILVER_PAYMENT_RECEIPTS,
+    SILVER_QUARANTINE,
+    SILVER_SESSION_ENDED,
+    SILVER_SESSION_STARTED,
+    SILVER_TABLES,
+    SITE_POWER_15M,
+)
 from streamhouse.lakehouse.tables import BRONZE_EVENTS, ProtocolError
 from streamhouse.streaming import driver
+from streamhouse.streaming.aggregations.cp_metrics_1m import start_cp_metrics
+from streamhouse.streaming.aggregations.sessions import start_sessions
+from streamhouse.streaming.aggregations.site_power_15m import (
+    MissingReferenceError,
+    check_reference,
+    start_site_power,
+)
 from streamhouse.streaming.bronze import start_bronze
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.driver import ProgressListener, QueryStarter, StartupError, run_streaming
@@ -102,7 +120,10 @@ def ctx(
     streaming_settings: StreamingSettings, s3_settings: S3Settings, tmp_path: Path
 ) -> StreamingContext:
     return StreamingContext(
-        settings=streaming_settings.model_copy(update={"heartbeat_path": tmp_path / "heartbeat"}),
+        # No control plane unless a test asks for one: it would bind the port.
+        settings=streaming_settings.model_copy(
+            update={"heartbeat_path": tmp_path / "heartbeat", "control_port": 0}
+        ),
         kafka=KafkaSettings(bootstrap_servers="broker:9092", _env_file=None),
         s3=s3_settings,
     )
@@ -140,19 +161,46 @@ def run_with(
 
 
 def test_the_known_queries_and_their_tables() -> None:
-    assert dict(driver.QUERIES) == {"bronze": start_bronze, "silver": start_silver}
+    assert dict(driver.QUERIES) == {
+        "bronze": start_bronze,
+        "silver": start_silver,
+        "cp_metrics_1m": start_cp_metrics,
+        "site_power_15m": start_site_power,
+        "charging_sessions": start_sessions,
+    }
     assert dict(driver.TABLES_BY_QUERY) == {
         "bronze": (BRONZE_EVENTS,),
         "silver": (BRONZE_EVENTS, *SILVER_TABLES, SILVER_QUARANTINE),
+        # the reference the site query joins is plain Parquet, not a Delta table
+        "cp_metrics_1m": (SILVER_METER_VALUES, CP_METRICS_1M),
+        "site_power_15m": (CP_METRICS_1M, SITE_POWER_15M),
+        "charging_sessions": (
+            SILVER_SESSION_STARTED,
+            SILVER_SESSION_ENDED,
+            SILVER_PAYMENT_RECEIPTS,
+            CHARGING_SESSIONS,
+        ),
+    }
+    assert dict(driver.STARTUP_CHECKS) == {
+        "site_power_15m": (check_reference,),
+        "charging_sessions": (check_reference,),
     }
     with pytest.raises(TypeError):
         cast(Any, driver.QUERIES)["gold"] = start_bronze
+    with pytest.raises(TypeError):
+        cast(Any, driver.STARTUP_CHECKS)["gold"] = ()
 
 
 def test_an_unknown_query_name_fails_before_any_spark_work(ctx: StreamingContext) -> None:
     factory = MagicMock()
 
-    with pytest.raises(ValueError, match=r"unknown query nope.*known queries: bronze, silver"):
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"unknown query nope.*known queries: "
+            r"bronze, charging_sessions, cp_metrics_1m, silver, site_power_15m"
+        ),
+    ):
         run_streaming(ctx, ["bronze", "nope"], threading.Event(), session_factory=factory)
 
     factory.assert_not_called()
@@ -393,6 +441,65 @@ def test_tables_are_ensured_and_checked_before_any_query_starts(
     assert code == 0
     assert attempts_at == [0, 5]  # the second attempt after the 5 s wait
     assert events == [f"ensure bronze_events {uri}", f"assert {uri}", "start"]  # one table, once
+
+
+def test_a_missing_reference_is_retried_like_an_outage_and_the_query_starts_once_it_appears(
+    ctx: StreamingContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The producer exports the reference when it starts: the driver may come up first.
+    clock = FakeClock()
+    checked_at: list[float] = []
+    uri = ctx.reference_uri("charge_points")
+
+    def check(_spark: Any, _ctx: Any) -> None:
+        checked_at.append(clock.elapsed)
+        if len(checked_at) < 3:
+            raise MissingReferenceError(f"the reference table {uri} does not exist")
+
+    query = FakeQuery("fake")
+    started: list[float] = []
+
+    def starter(_spark: Any, _ctx: Any) -> Any:
+        started.append(clock.elapsed)
+        query.stop()
+        return query
+
+    monkeypatch.setattr(driver, "ensure_table", MagicMock(return_value=False))
+    monkeypatch.setattr(driver, "assert_compatible", MagicMock())
+    monkeypatch.setattr(driver, "TABLES_BY_QUERY", {"fake": (BRONZE_EVENTS,)})
+    monkeypatch.setattr(driver, "STARTUP_CHECKS", {"fake": (check, check)})
+
+    with capture_logs() as logs:
+        code = run_with(ctx, ["fake"], {"fake": starter}, clock, threading.Event())
+
+    assert code == 0
+    assert checked_at == [0, 5, 15]  # once per attempt: the same check twice runs once
+    assert started == [15]
+    retries = [log for log in logs if log["event"] == "startup_retry"]
+    assert [(log["service"], log["attempt"]) for log in retries] == [
+        ("Reference data", 1),
+        ("Reference data", 2),
+    ]
+    assert all(uri in log["error"] for log in retries)
+
+
+def test_a_reference_that_never_appears_ends_the_start_up_naming_it(
+    ctx: StreamingContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = FakeClock()
+    uri = ctx.reference_uri("charge_points")
+    check = MagicMock(side_effect=MissingReferenceError(f"the reference table {uri} is missing"))
+    monkeypatch.setattr(driver, "ensure_table", MagicMock(return_value=False))
+    monkeypatch.setattr(driver, "assert_compatible", MagicMock())
+    monkeypatch.setattr(driver, "STARTUP_CHECKS", {"site_power_15m": (check,)})
+
+    with capture_logs(), pytest.raises(StartupError) as raised:
+        run_with(ctx, ["site_power_15m"], dict(driver.QUERIES), clock, threading.Event())
+
+    assert check.call_count == 6
+    assert clock.elapsed == 135
+    assert str(raised.value).startswith("Reference data is not available after 6 attempts: ")
+    assert uri in str(raised.value)
 
 
 # --- supervision ---------------------------------------------------------------------------------
@@ -802,6 +909,225 @@ def test_the_learned_window_is_capped_at_ten_minutes() -> None:
     assert not listener.healthy(["silver"], within)
     # The cap never shrinks a plain window that is already longer.
     assert listener.healthy(["silver"], timedelta(minutes=11))
+
+
+def test_last_progress_is_json_ready_and_follows_the_events() -> None:
+    clock = FakeClock()
+    listener = ProgressListener(clock, within=timedelta(seconds=15))
+    query = FakeQuery("silver")
+
+    assert listener.last_progress("silver") is None  # not registered
+    listener.register("silver", str(query.id))
+    assert listener.last_progress("silver") == {
+        "at": T0.isoformat(),
+        "batch_id": None,
+        "input_rows": None,
+        "batch_duration_ms": None,
+        "healthy": True,
+    }
+    clock.current = T0 + timedelta(seconds=5)
+    listener.onQueryProgress(progress_event(query, batch_ms=120, rows=7))
+    clock.current = T0 + timedelta(seconds=9)
+    listener.onQueryIdle(cast(Any, SimpleNamespace(id=query.id)))  # newer time, same batch
+    expected = {
+        "at": (T0 + timedelta(seconds=9)).isoformat(),
+        "batch_id": 3,
+        "input_rows": 7,
+        "batch_duration_ms": 120,
+        "healthy": True,
+    }
+    assert listener.last_progress("silver") == expected
+    json.dumps(expected)
+    clock.current = T0 + timedelta(seconds=25)
+    assert listener.last_progress("silver")["healthy"] is False  # type: ignore[index]
+    # an explicit window wins over the listener's own
+    assert listener.last_progress("silver", timedelta(seconds=30))["healthy"] is True  # type: ignore[index]
+    listener.forget("silver")
+    assert listener.last_progress("silver") is None
+
+
+def test_an_empty_batch_updates_the_batch_id_and_rows_but_keeps_the_duration() -> None:
+    clock = FakeClock()
+    listener = ProgressListener(clock)
+    query = FakeQuery("bronze")
+    listener.register("bronze", str(query.id))
+    listener.onQueryProgress(progress_event(query, batch_ms=900, rows=4))
+    listener.onQueryProgress(progress_event(query, batch_ms=10, rows=0))
+
+    last = listener.last_progress("bronze")
+
+    assert last is not None
+    assert (last["batch_id"], last["input_rows"], last["batch_duration_ms"]) == (3, 0, 10)
+
+
+class FakeControl:
+    """A control plane that records how it was built, started and stopped."""
+
+    def __init__(self, *args: Any) -> None:
+        self.args = args
+        self.events: list[str] = []
+
+    def start(self) -> None:
+        self.events.append("start")
+
+    def stop(self) -> None:
+        self.events.append("stop")
+
+
+def test_the_control_plane_starts_after_the_queries_and_stops_before_they_do(
+    ctx: StreamingContext,
+) -> None:
+    ctx = StreamingContext(
+        ctx.settings.model_copy(update={"control_port": 8090}), ctx.kafka, ctx.s3
+    )
+    spark = fake_session()
+    built: list[FakeControl] = []
+    query = FakeQuery("a")
+    stop = threading.Event()
+    clock = FakeClock(lambda c: stop.set() if c.elapsed >= 3 else None)
+    order: list[str] = []
+    original_stop = query.stop
+
+    def stopping() -> None:
+        order.append("query stopped")
+        original_stop()
+
+    query.stop = stopping  # type: ignore[method-assign]
+
+    def factory(*args: Any) -> FakeControl:
+        control = FakeControl(*args)
+        original = control.stop
+        control.stop = lambda: (order.append("control stopped"), original())  # type: ignore[method-assign]
+        built.append(control)
+        return control
+
+    code = run_with(
+        ctx, ["a"], {"a": fake_starter(query)}, clock, stop, spark, control_factory=factory
+    )
+
+    assert code == 0
+    [control] = built
+    got_ctx, got_spark, listener, handles, within, names = control.args
+    assert names == ["a"]
+    assert (got_ctx, got_spark) == (ctx, spark)
+    assert listener is listener_of(spark)
+    assert dict(handles) == {"a": query}
+    assert within == timedelta(seconds=3 * ctx.settings.trigger_seconds)
+    assert control.events == ["start", "stop"]
+    assert order == ["control stopped", "query stopped"]
+
+
+def test_a_control_port_of_zero_starts_no_control_plane(ctx: StreamingContext) -> None:
+    assert ctx.settings.control_port == 0
+    factory = MagicMock()
+    query = FakeQuery("a")
+    stop = threading.Event()
+    clock = FakeClock(lambda c: stop.set() if c.elapsed >= 2 else None)
+
+    code = run_with(ctx, ["a"], {"a": fake_starter(query)}, clock, stop, control_factory=factory)
+
+    assert code == 0
+    factory.assert_not_called()
+
+
+def test_a_control_plane_that_cannot_start_stops_the_queries_and_raises(
+    ctx: StreamingContext,
+) -> None:
+    ctx = StreamingContext(
+        ctx.settings.model_copy(update={"control_port": 8090}), ctx.kafka, ctx.s3
+    )
+    query = FakeQuery("a")
+    control = MagicMock()
+    control.start.side_effect = OSError("address already in use")
+
+    with pytest.raises(OSError, match="address already in use"):
+        run_with(
+            ctx,
+            ["a"],
+            {"a": fake_starter(query)},
+            FakeClock(),
+            threading.Event(),
+            control_factory=lambda *_args: control,
+        )
+
+    assert query.stopped
+    control.stop.assert_called_once_with()
+
+
+def test_a_control_factory_that_raises_still_stops_and_joins_the_queries(
+    ctx: StreamingContext,
+) -> None:
+    ctx = StreamingContext(
+        ctx.settings.model_copy(update={"control_port": 8090}), ctx.kafka, ctx.s3
+    )
+    query = FakeQuery("a")
+
+    def broken(*_args: Any) -> Any:
+        raise RuntimeError("no control plane today")
+
+    with pytest.raises(RuntimeError, match="no control plane today"):
+        run_with(
+            ctx,
+            ["a"],
+            {"a": fake_starter(query)},
+            FakeClock(),
+            threading.Event(),
+            control_factory=broken,
+        )
+
+    assert query.stopped
+
+
+def test_a_control_plane_that_fails_to_stop_still_lets_the_queries_stop(
+    ctx: StreamingContext,
+) -> None:
+    ctx = StreamingContext(
+        ctx.settings.model_copy(update={"control_port": 8090}), ctx.kafka, ctx.s3
+    )
+    query = FakeQuery("a")
+    control = MagicMock()
+    control.stop.side_effect = OSError("socket already closed")
+    stop = threading.Event()
+    clock = FakeClock(lambda c: stop.set() if c.elapsed >= 2 else None)
+
+    with pytest.raises(OSError, match="socket already closed"):
+        run_with(
+            ctx,
+            ["a"],
+            {"a": fake_starter(query)},
+            clock,
+            stop,
+            control_factory=lambda *_args: control,
+        )
+
+    assert query.stopped
+
+
+def test_the_default_control_plane_is_the_real_one() -> None:
+    import inspect
+
+    from streamhouse.streaming.control import control_plane
+
+    default = inspect.signature(run_streaming).parameters["control_factory"].default
+    assert default is control_plane
+
+
+def test_the_listener_window_is_the_heartbeat_window(ctx: StreamingContext) -> None:
+    spark = fake_session()
+    stop = threading.Event()
+    stop.set()
+
+    run_with(
+        ctx,
+        ["a"],
+        {"a": fake_starter(FakeQuery("a"))},
+        FakeClock(),
+        stop,
+        spark,
+        control_factory=FakeControl,
+    )
+
+    assert listener_of(spark).within == timedelta(seconds=3 * ctx.settings.trigger_seconds)
 
 
 # --- real Spark ----------------------------------------------------------------------------------

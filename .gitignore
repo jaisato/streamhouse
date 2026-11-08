@@ -27,6 +27,7 @@ htmlcov/
 data/
 checkpoints/
 manifests/
+reference/
 spark-warehouse/
 metastore_db/
 derby.log

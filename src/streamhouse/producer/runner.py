@@ -39,6 +39,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pyarrow.fs as pafs
+
 from streamhouse.clock import Clock as Clock  # re-exported: they used to live here
 from streamhouse.clock import SystemClock as SystemClock
 from streamhouse.logging import get_logger
@@ -56,8 +58,10 @@ from streamhouse.producer.network import (
     build_network,
     charge_points_per_region,
 )
+from streamhouse.producer.reference import export_reference
 from streamhouse.producer.simulator import FleetSimulator, SimulationConfig, size_network_for_rate
 from streamhouse.producer.sinks import DeliveryCallback, EventSink
+from streamhouse.producer.tariffs import TARIFFS
 
 #: Longest pause of the real-time loop: how long a ``stop`` can go unnoticed.
 _TICK_S = 0.25
@@ -75,6 +79,10 @@ SinkFactory = Callable[[DeliveryCallback], EventSink]
 _log = get_logger(__name__)
 
 
+class ReferenceExportError(OSError):
+    """The reference tables could not be written; the run was aborted before producing."""
+
+
 @dataclass(frozen=True)
 class RunConfig:
     """What to simulate and how.
@@ -88,6 +96,9 @@ class RunConfig:
     the previous beat, a delivery succeeded or nothing was sent; the container healthcheck reads
     it, so a producer that sends and never gets a delivery confirmed goes unhealthy.
     ``producer_id`` is the origin the events carry. ``sim`` is the pace of the simulation.
+    ``reference_uri`` (``None``: no export) is where the run writes the reference tables of its
+    network once, before producing (see :mod:`streamhouse.producer.reference`); with
+    ``reference_filesystem`` it is the path inside that filesystem, as for the manifest.
     """
 
     target_eps: float
@@ -103,6 +114,8 @@ class RunConfig:
     sim: SimulationConfig = field(default_factory=SimulationConfig)
     heartbeat_path: Path | None = Path("/tmp/heartbeat")  # noqa: S108 - the container's tmpfs
     heartbeat_every_s: float = 10
+    reference_uri: str | None = None
+    reference_filesystem: pafs.FileSystem | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if self.target_eps <= 0:
@@ -231,6 +244,7 @@ class RunSource:
     def __init__(self, config: RunConfig, start: datetime) -> None:
         sites, cps = _fleet_shape(config)
         network = build_network(config.seed, sites, _CPS_PER_SITE, max(500, 10 * cps))
+        self.network = network
         self.charge_points = len(network.charge_points)
         # Two generators: changing the fault settings never changes the fleet.
         self._fleet = FleetSimulator(
@@ -291,6 +305,24 @@ def _emit(
         sink.send(record)
 
 
+def _export_reference(config: RunConfig, source: RunSource) -> None:
+    """Write the reference tables of the network once, if asked; a failure aborts the run."""
+    if config.reference_uri is None:
+        return
+    try:
+        paths = export_reference(
+            source.network,
+            tuple(TARIFFS.values()),
+            config.reference_uri,
+            config.reference_filesystem,
+        )
+    except OSError as error:
+        raise ReferenceExportError(
+            f"no se pudo exportar la referencia a {config.reference_uri}: {error}"
+        ) from error
+    _log.info("reference_exported", paths=paths)
+
+
 def _started(config: RunConfig, source: RunSource, mode: str) -> None:
     _log.info(
         "producer_started",
@@ -307,6 +339,7 @@ def _run_real_time(
 ) -> None:
     start = clock.now()
     source = build_source(config, start)
+    _export_reference(config, source)
     _started(config, source, "real_time")
     deadline = None if config.duration_s is None else start + timedelta(seconds=config.duration_s)
     beat = _Beat(config, ledger, start)
@@ -356,6 +389,7 @@ def _run_backfill(
     assert config.backfill_from is not None  # noqa: S101
     assert config.backfill_to is not None  # noqa: S101
     source = build_source(config, config.backfill_from)
+    _export_reference(config, source)
     _started(config, source, "backfill")
     logged = 0
     t = config.backfill_from

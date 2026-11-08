@@ -15,8 +15,10 @@ HADOLINT_IMAGE := hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e13
 
 # Eventos por segundo de `make produce`.
 RATE ?= 50
+# Horas de Bronze que revisa `make backfill`.
+HOURS ?= 24
 
-.PHONY: help install lock lint format typecheck test test-integration bench audit repo-checks ci clean env up down down-volumes ps logs streaming-logs smoke s3-compat schemas docker-build docker-build-spark hadolint topics produce lakehouse-show
+.PHONY: help install lock lint format typecheck test test-integration bench audit repo-checks ci clean env up down down-volumes ps logs streaming-logs smoke s3-compat schemas docker-build docker-build-spark hadolint topics produce lakehouse-show optimize vacuum retention backfill streaming-health
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -104,11 +106,27 @@ hadolint: ## Comprueba los dos Dockerfile (aplicación y Spark) con hadolint (re
 topics: ## Crea los topics de Kafka desde el host (lee .env; requiere make up)
 	$(UV) run streamhouse topics init
 
-produce: ## Simula la red en tiempo real desde el host hasta Ctrl+C; RATE=<eventos/s>, manifiesto en ./manifests
+produce: ## Simula la red en tiempo real desde el host hasta Ctrl+C; RATE=<eventos/s>, manifiesto en ./manifests y tablas de referencia en ./reference
 	$(UV) run streamhouse produce --rate $(RATE) --faults config/faults.yaml --manifest manifests
 
 lakehouse-show: ## Tablas del lakehouse con filas y versión (DuckDB; lee .env; requiere make up)
 	$(UV) run streamhouse lakehouse show
+
+# Plano de control del driver (perfil streaming): una operación a la vez; responde 409 si ya hay otra en curso.
+optimize: ## OPTIMIZE de las tablas (Z-order donde toca; charging_sessions solo antes de hoy) en el driver de streaming
+	$(UV) run streamhouse streaming control optimize
+
+vacuum: ## VACUUM de las tablas conservando 7 días de historia, en el driver de streaming
+	$(UV) run streamhouse streaming control vacuum
+
+retention: ## Borra las particiones de Bronze y de cuarentena más antiguas que su retención, en el driver de streaming
+	$(UV) run streamhouse streaming control retention
+
+backfill: ## Rellena Silver con los eventos tardíos de las últimas HOURS=<horas> (24) de Bronze, en el driver de streaming
+	$(UV) run streamhouse streaming control backfill --hours $(HOURS)
+
+streaming-health: ## Salud de cada query del driver de streaming y último mantenimiento (sale con 1 si alguna no está sana)
+	$(UV) run streamhouse streaming control health
 
 smoke: ## Comprueba que Kafka, el almacén S3 y Postgres responden (lee .env; requiere make up)
 	$(UV) run streamhouse ops smoke

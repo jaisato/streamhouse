@@ -29,12 +29,14 @@ make up         # Kafka, SeaweedFS (almacén S3) y Postgres en local, y espera a
 make smoke      # comprueba que los tres responden
 make down       # los para y conserva los datos
 
-COMPOSE_PROFILES=core,streaming make up   # además, el simulador publicando en Kafka y Spark escribiendo Bronze y Silver en Delta
+COMPOSE_PROFILES=core,streaming make up   # además, el simulador en Kafka y Spark escribiendo Bronze, Silver y los agregados en Delta
 make docker-build                         # construye la imagen de la aplicación (streamhouse-app:local)
 make docker-build-spark                   # construye la imagen de Spark (streamhouse-spark:local)
 make produce                              # el simulador desde el host (RATE=<eventos/s>), manifiesto en ./manifests
 make streaming-logs                       # sigue el driver de streaming (progreso de cada micro-lote)
-make lakehouse-show                       # tablas del lakehouse con sus filas y su versión (DuckDB)
+make lakehouse-show                       # las once tablas del lakehouse con sus filas y su versión (DuckDB)
+make streaming-health                     # salud de las cinco queries del driver (plano de control, 127.0.0.1:8090)
+make optimize                             # mantenimiento dentro del driver; también make vacuum, retention y backfill HOURS=2
 ```
 
 Puertos, perfiles, credenciales y solución de problemas de la plataforma local: [docs/local-dev.md](docs/local-dev.md).
@@ -44,7 +46,7 @@ Puertos, perfiles, credenciales y solución de problemas de la plataforma local:
 - [Especificación de diseño](docs/design/2026-11-02-streamhouse-design.md): arquitectura, decisiones, fases y riesgos.
 - [Plataforma local](docs/local-dev.md): requisitos, comandos, puertos y solución de problemas.
 - [Contratos de eventos](docs/contracts.md): campos, versionado, topics, esquemas JSON y DDL de Spark.
-- [Streaming](docs/streaming.md): el driver de Spark, las tablas Bronze y Silver, la cuarentena y la DLQ, el latido y cómo inspeccionar el lakehouse.
+- [Streaming](docs/streaming.md): el driver de Spark, las tablas Bronze y Silver, la cuarentena y la DLQ, los agregados por conector, sitio y sesión, el plano de control (mantenimiento y backfill), el latido y cómo inspeccionar el lakehouse.
 - [Decisiones de arquitectura (ADR)](docs/adr/README.md).
 - [Cómo contribuir](CONTRIBUTING.md) y [política de seguridad](SECURITY.md).
 - [Changelog](CHANGELOG.md).

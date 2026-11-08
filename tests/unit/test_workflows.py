@@ -218,6 +218,26 @@ def test_streaming_logs_finds_the_driver_whatever_compose_profiles_says() -> Non
     assert _recipe("streaming-logs").rstrip().endswith("streaming")
 
 
+@pytest.mark.parametrize(
+    ("target", "command"),
+    [
+        ("optimize", "streamhouse streaming control optimize"),
+        ("vacuum", "streamhouse streaming control vacuum"),
+        ("retention", "streamhouse streaming control retention"),
+        ("backfill", "streamhouse streaming control backfill --hours $(HOURS)"),
+        ("streaming-health", "streamhouse streaming control health"),
+    ],
+)
+def test_the_maintenance_targets_call_the_control_plane_through_the_cli(
+    target: str, command: str
+) -> None:
+    makefile = (ROOT / "Makefile").read_text()
+
+    assert _recipe(target).strip() == f"$(UV) run {command}"
+    assert re.search(rf"^\.PHONY:.* {re.escape(target)}( |$)", makefile, re.M)
+    assert re.search(r"^HOURS \?= 24$", makefile, re.M)
+
+
 def test_ci_does_not_build_images() -> None:
     # In a private repository every minute is paid: pull requests only lint the Dockerfile.
     text = (ROOT / ".github" / "workflows" / "ci.yml").read_text()

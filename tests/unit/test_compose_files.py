@@ -19,6 +19,7 @@ import yaml
 from streamhouse.cli import app
 from streamhouse.config import S3Settings, StreamingSettings
 from streamhouse.streaming import versions
+from streamhouse.streaming.driver import QUERIES
 from tests.integration import containers
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -316,13 +317,17 @@ def test_producer_command_uses_options_the_cli_has() -> None:
 
     options = [token for token in command if token.startswith("--")]
     assert command[0] == "produce"
-    assert {"--rate", "--faults", "--manifest"} <= set(options)
+    assert {"--rate", "--faults", "--manifest", "--reference"} <= set(options)
     for option in options:
         assert option in cli_options, f"streamhouse produce no tiene {option}"
     # The manifest goes to the object store, so that it outlives the container, and to the
     # lakehouse bucket the clients are configured with.
     assert command[command.index("--manifest") + 1] == (
         "s3://${STREAMHOUSE_S3_LAKEHOUSE_BUCKET:-lakehouse}/manifests"
+    )
+    # The reference tables of the network go to the same bucket, for the aggregations to read.
+    assert command[command.index("--reference") + 1] == (
+        "s3://${STREAMHOUSE_S3_LAKEHOUSE_BUCKET:-lakehouse}/reference"
     )
 
 
@@ -430,7 +435,7 @@ def test_the_spark_build_args_are_the_ones_of_versions_env() -> None:
 
 
 @pytest.mark.parametrize(
-    ("name", "limit"), [("spark-master", "768M"), ("spark-worker", "3.5G"), ("streaming", "2.5G")]
+    ("name", "limit"), [("spark-master", "768M"), ("spark-worker", "3.5G"), ("streaming", "3G")]
 )
 def test_the_spark_services_have_a_memory_limit(name: str, limit: str) -> None:
     service = _load("compose.yaml")["services"][name]
@@ -475,11 +480,17 @@ def test_the_worker_offers_two_cores_and_two_gigabytes_once_the_master_is_health
     assert service["volumes"] == ["spark-work:/opt/spark/work"]
 
 
-def test_the_streaming_driver_runs_bronze_and_silver_against_the_cluster() -> None:
+def test_the_streaming_driver_runs_the_five_queries_against_the_cluster() -> None:
     service = _load("compose.yaml")["services"]["streaming"]
     environment = service["environment"]
 
-    assert service["command"] == ["driver", "streaming", "run", "--queries", "bronze,silver"]
+    assert service["command"] == [
+        "driver",
+        "streaming",
+        "run",
+        "--queries",
+        "bronze,silver,cp_metrics_1m,site_power_15m,charging_sessions",
+    ]
     assert environment["STREAMHOUSE_STREAMING_MASTER"] == "spark://spark-master:7077"
     # The executors reach the driver by its service name.
     assert environment["STREAMHOUSE_STREAMING_DRIVER_HOST"] == "streaming"
@@ -515,6 +526,9 @@ def test_the_streaming_command_uses_options_the_cli_has() -> None:
     assert command[:3] == ["driver", "streaming", "run"]
     assert [token for token in command if token.startswith("--")] == ["--queries"]
     assert "--queries" in cli_options
+    # Every requested query is one the driver knows, so the service does not exit at start-up.
+    requested = command[command.index("--queries") + 1].split(",")
+    assert set(requested) <= set(QUERIES)
 
 
 def test_the_streaming_driver_starts_after_the_topics_the_buckets_and_the_cluster() -> None:
@@ -583,7 +597,15 @@ def test_local_override_publishes_the_three_spark_uis_on_localhost() -> None:
 
     assert services["spark-master"]["ports"] == ["127.0.0.1:8080:8080"]
     assert services["spark-worker"]["ports"] == ["127.0.0.1:8081:8081"]
-    assert services["streaming"]["ports"] == ["127.0.0.1:4040:4040"]
+    assert services["streaming"]["ports"][0] == "127.0.0.1:4040:4040"
+
+
+def test_local_override_publishes_the_control_plane_of_the_driver_on_localhost() -> None:
+    services = _load("compose.override.yaml")["services"]
+
+    # The driver listens on every interface inside the container; the host sees it on loopback only.
+    assert services["streaming"]["ports"] == ["127.0.0.1:4040:4040", "127.0.0.1:8090:8090"]
+    assert "ports" not in _load("compose.yaml")["services"]["streaming"]
 
 
 @pytest.mark.parametrize(
@@ -594,6 +616,7 @@ def test_local_override_publishes_the_three_spark_uis_on_localhost() -> None:
         "# STREAMHOUSE_STREAMING_EXECUTOR_CORES=2",
         "# STREAMHOUSE_STREAMING_CORES_MAX=2",
         "# STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS=true",
+        "# STREAMHOUSE_STREAMING_CONTROL_PORT=8090",
         "# STREAMHOUSE_STREAMING_SILVER_CHECKPOINT_NAME=silver",
     ],
 )
