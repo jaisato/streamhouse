@@ -17,8 +17,12 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     (500, 1 000 y 2 000 ev/s), descartando los 2 primeros, con filas por minuto de Silver, latencias p50/p95/p99 de
     Kafka a Silver (DuckDB sobre Silver), retraso de Kafka a Bronze, duraciones de los lotes de las cinco queries (del
     log del driver) y memoria y CPU (`docker stats`); `SOAK=45` añade una prueba de resistencia. Informes JSON en
-    `perf/` (fuera de git). Medido en local: latencia p50 de 16,5 a 17,9 s y p95 de 24 s a las tres tasas, todas
-    sostenidas, y también a 2 450 ev/s (el techo del simulador; el worker ya al 95 % de CPU); driver estable en 45 minutos (2,1–2,65 GiB) y worker cerca de su límite (3,45 de 3,5 GB). Las piezas
+    `perf/` (fuera de git). El driver registra además `max_offsets_behind_latest` (el retraso de Kafka en offsets de
+    la fuente de Bronze) en cada línea `query_progress` y en `last_progress` de `/queries` y `/health`, y
+    `make perf` lo resume como `kafka_lag_offsets`. Medido en local: latencia p50 de 16,5 a 17,9 s y p95 de 24 s a las tres tasas, todas
+    sostenidas, y también a 2 450 ev/s (el techo del simulador; el worker, cerca de saturar sus dos ranuras de tarea
+    con 189 % de CPU media: el contenedor no tiene límite de CPU). La CPU por encima de 200 % (picos de 229 a 332 %) es
+    de los procesos de Python y de la JVM; driver estable en 45 minutos (2,1–2,65 GiB) y worker cerca de su límite (3,45 de 3,5 GB). Las piezas
     de los guiones que manejan el stack aislado viven en `scripts/_stack.py`, compartido con `scripts/chaos.py`.
   - Silver hace los commits Delta de los tipos presentes y de la cuarentena a la vez (hasta 4 hilos, en el pool
     `silver` del planificador FAIR y con el grupo de trabajos del micro-lote), cuenta el lote con un solo `groupBy`

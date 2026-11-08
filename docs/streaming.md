@@ -413,9 +413,13 @@ p95).
 
 La latencia la marca el ciclo de los lotes (Kafka → Bronze unos 8 s de p95; Bronze → Silver un lote de Silver más),
 no el volumen: duplicar la tasa apenas alarga los lotes. Todas son sostenidas (la latencia por minuto no crece).
-Hasta 2 000 ev/s el worker usa 149 % de CPU de media sobre 200 %; a 2 450 (unos 2 400 entregados, el máximo que
-genera el simulador por defecto) llega a 189 %, y su memoria pasa de 3,1 a 3,45 GiB con un límite de 3,5 GB: el
-worker es lo primero que hay que ampliar con más carga. `cp_metrics_1m` sigue barata (1 a 1,3 s de mediana) y
+El contenedor del worker no tiene límite de CPU; sus dos ranuras de tarea (`SPARK_WORKER_CORES: 2`) son el 200 %.
+Hasta 2 000 ev/s usa 149 % de media y a 2 450 (unos 2 400 entregados, el máximo que genera el simulador por defecto)
+189 %: cerca de saturar sus dos ranuras. Su memoria llegó a 3,38 GiB de pico a 2 000 ev/s (3,11 a 2 450) y a 3,45 GiB
+en la prueba de resistencia, con un límite de 3,5 GB: el worker es lo primero que hay que ampliar con más carga.
+`spark.databricks.delta.snapshotPartitions` vale `shuffle_partitions` (4): basta para los logs de Delta de hoy (un
+checkpoint cada 10 commits, así que cada reconstrucción lee un checkpoint y pocos JSON); con mucha más carga, tablas
+mucho más grandes o más ejecutores, súbelo con `STREAMHOUSE_STREAMING_SHUFFLE_PARTITIONS` (16 a 32 para ×10). `cp_metrics_1m` sigue barata (1 a 1,3 s de mediana) y
 `charging_sessions` hace su `MERGE` en 2,4 a 2,7 s. La decodificación no es el cuello de botella: unos 50 000
 mensajes por segundo y núcleo (`make bench`).
 
@@ -752,7 +756,9 @@ falla y lo que hace el mantenimiento:
 Cada query de `--queries` aparece desde el arranque. Una que aún no ha arrancado tiene `active: false` y
 `last_progress: null`, y la respuesta es 503 hasta que **todas** han arrancado y están sanas. También es 503 si una
 query arrancada se ha parado o lleva más que su ventana sin progresar. `batch_id`, `input_rows` y `batch_duration_ms`
-son `null` hasta el primer lote. `maintenance.last` guarda la última operación (`op`, `started_at`, `duration_ms` y
+son `null` hasta el primer lote. `last_progress` lleva también `max_offsets_behind_latest`: los offsets que la fuente de
+Kafka iba por detrás del final de los topics en ese lote (el máximo por partición, según Spark), solo en `bronze`; las
+queries que leen tablas Delta lo dejan en `null` (el ejemplo es anterior a ese campo). `maintenance.last` guarda la última operación (`op`, `started_at`, `duration_ms` y
 `result` o `error`), y vuelve a `null` al reiniciar el driver, como en el ejemplo (tomado tras un reinicio y recortado a
 dos de las cinco queries). Durante una operación, `running` la nombra: en la verificación, `"vacuum"` mientras corría el
 `VACUUM`, y un `make optimize` lanzado entonces respondió `409 busy {"running": "vacuum"}`.
@@ -882,7 +888,7 @@ en el `ALTER TABLE` de [Ficheros pequeños y compactación](#ficheros-pequeños-
 El driver registra en JSON una línea `query_progress` por micro-lote con datos, sin contenidos de los mensajes:
 
 ```json
-{"query": "bronze", "batch_id": 2, "num_input_rows": 193, "input_rows_per_second": 16.813311264047393, "batch_duration_ms": 4782, "sink_rows": null, "event": "query_progress", "logger": "streamhouse.streaming.driver", "level": "info", "timestamp": "2026-11-06T11:15:42.365116Z"}
+{"query": "bronze", "batch_id": 2, "num_input_rows": 193, "input_rows_per_second": 16.813311264047393, "batch_duration_ms": 4782, "sink_rows": null, "max_offsets_behind_latest": null, "event": "query_progress", "logger": "streamhouse.streaming.driver", "level": "info", "timestamp": "2026-11-06T11:15:42.365116Z"}
 ```
 
 Variables del servicio `streaming` (compose las fija; las demás `STREAMHOUSE_STREAMING_*` de `.env.example` tienen

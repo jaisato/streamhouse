@@ -100,7 +100,12 @@ def fake_starter(query: FakeQuery) -> QueryStarter:
 
 
 def progress_event(
-    query: FakeQuery, *, sink_rows: int = 7, batch_ms: int = 120, rows: int = 7
+    query: FakeQuery,
+    *,
+    sink_rows: int = 7,
+    batch_ms: int = 120,
+    rows: int = 7,
+    sources: list[Any] | None = None,
 ) -> Any:
     return SimpleNamespace(
         progress=SimpleNamespace(
@@ -111,7 +116,15 @@ def progress_event(
             inputRowsPerSecond=1.5,
             batchDuration=batch_ms,
             sink=SimpleNamespace(numOutputRows=sink_rows),
+            sources=[] if sources is None else sources,
         )
+    )
+
+
+def kafka_source(behind: Any) -> Any:
+    """A Kafka ``SourceProgress``: its metrics are strings, as Spark reports them."""
+    return SimpleNamespace(
+        metrics={"maxOffsetsBehindLatest": behind, "minOffsetsBehindLatest": "0"}
     )
 
 
@@ -773,6 +786,7 @@ def test_the_listener_logs_one_info_line_per_progress_event() -> None:
         "input_rows_per_second": 1.5,
         "batch_duration_ms": 120,
         "sink_rows": 7,
+        "max_offsets_behind_latest": None,
     }
     assert logs[1]["sink_rows"] is None  # Spark reports -1 when the sink does not count
 
@@ -923,6 +937,7 @@ def test_last_progress_is_json_ready_and_follows_the_events() -> None:
         "batch_id": None,
         "input_rows": None,
         "batch_duration_ms": None,
+        "max_offsets_behind_latest": None,
         "healthy": True,
     }
     clock.current = T0 + timedelta(seconds=5)
@@ -934,6 +949,7 @@ def test_last_progress_is_json_ready_and_follows_the_events() -> None:
         "batch_id": 3,
         "input_rows": 7,
         "batch_duration_ms": 120,
+        "max_offsets_behind_latest": None,
         "healthy": True,
     }
     assert listener.last_progress("silver") == expected
@@ -944,6 +960,46 @@ def test_last_progress_is_json_ready_and_follows_the_events() -> None:
     assert listener.last_progress("silver", timedelta(seconds=30))["healthy"] is True  # type: ignore[index]
     listener.forget("silver")
     assert listener.last_progress("silver") is None
+
+
+@pytest.mark.parametrize(
+    ("sources", "behind"),
+    [
+        ([kafka_source("1234")], 1234),  # Spark reports the metrics as strings
+        ([kafka_source(56)], 56),
+        ([SimpleNamespace(metrics={}), kafka_source("7")], 7),  # the first source that has it
+        ([SimpleNamespace(metrics={"numFilesOutstanding": "3"})], None),  # a Delta source
+        ([SimpleNamespace(metrics=None)], None),
+        ([kafka_source("not a number")], None),
+        ([], None),
+    ],
+)
+def test_the_kafka_lag_in_offsets_is_logged_and_kept_when_the_source_reports_it(
+    sources: list[Any], behind: int | None
+) -> None:
+    listener = ProgressListener(FakeClock())
+    query = FakeQuery("bronze")
+    listener.register("bronze", str(query.id))
+
+    with capture_logs() as logs:
+        listener.onQueryProgress(progress_event(query, sources=sources))
+
+    assert logs[0]["max_offsets_behind_latest"] == behind
+    last = listener.last_progress("bronze")
+    assert last is not None
+    assert last["max_offsets_behind_latest"] == behind
+
+
+def test_a_progress_without_sources_has_no_kafka_lag() -> None:
+    listener = ProgressListener(FakeClock())
+    query = FakeQuery("bronze")
+    listener.register("bronze", str(query.id))
+    event = progress_event(query)
+    del event.progress.sources
+
+    listener.onQueryProgress(event)
+
+    assert listener.last_progress("bronze")["max_offsets_behind_latest"] is None  # type: ignore[index]
 
 
 def test_an_empty_batch_updates_the_batch_id_and_rows_but_keeps_the_duration() -> None:
@@ -1196,6 +1252,7 @@ def test_a_real_query_logs_progress_refreshes_the_heartbeat_and_stops_on_request
         "input_rows_per_second",
         "batch_duration_ms",
         "sink_rows",
+        "max_offsets_behind_latest",
     }
     assert not [q for q in spark.streams.active if q.name == "rate"]  # stopped
 

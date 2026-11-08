@@ -170,6 +170,24 @@ def _short(error: object) -> str:
     return (lines[0] if lines else type(error).__name__)[:_MAX_ERROR_CHARS]
 
 
+def offsets_behind_latest(progress: Any) -> int | None:
+    """``maxOffsetsBehindLatest`` of the first source of ``progress`` that reports it, or ``None``.
+
+    The Kafka source reports it in its ``metrics`` (as a string) over all its partitions; a Delta
+    source does not, so Silver and the aggregates have none.
+    """
+    for source in getattr(progress, "sources", None) or ():
+        metrics = getattr(source, "metrics", None) or {}
+        value = metrics.get("maxOffsetsBehindLatest")
+        if value is None:
+            continue
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 class ProgressListener(StreamingQueryListener):
     """Logs one INFO line per progress event and remembers when each query last made progress.
 
@@ -188,8 +206,9 @@ class ProgressListener(StreamingQueryListener):
         self._lock = threading.Lock()
         self._last: dict[str, datetime] = {}
         self._batch: dict[str, timedelta] = {}
-        # Of the last progress event: batch id, input rows and duration (ms), for the control plane.
-        self._report: dict[str, tuple[int, int, int]] = {}
+        # Of the last progress event: batch id, input rows, duration (ms) and the Kafka offsets
+        # behind the latest (None for a source that does not report it), for the control plane.
+        self._report: dict[str, tuple[int, int, int, int | None]] = {}
         self._names: dict[str, str] = {}
         self._warned: set[str] = set()
 
@@ -212,7 +231,8 @@ class ProgressListener(StreamingQueryListener):
         """What the control plane shows of ``name``, as JSON-ready values; ``None`` if untracked.
 
         ``at`` is the ISO time of its last progress (its start, an idle event or a batch);
-        ``batch_id``, ``input_rows`` and ``batch_duration_ms`` are those of its last progress
+        ``batch_id``, ``input_rows``, ``batch_duration_ms`` and ``max_offsets_behind_latest``
+        (:func:`offsets_behind_latest`: only a Kafka source has it) are those of its last progress
         event (``None`` before the first); ``healthy`` is :meth:`healthy` for this query alone,
         within ``within`` or, without one, the listener's own window.
         """
@@ -222,13 +242,16 @@ class ProgressListener(StreamingQueryListener):
             if name not in self._last:
                 return None
             last = self._last[name]
-            batch_id, input_rows, duration_ms = self._report.get(name, (None, None, None))
+            batch_id, input_rows, duration_ms, behind = self._report.get(
+                name, (None, None, None, None)
+            )
             healthy = now - last <= self._window(name, window)
         return {
             "at": last.isoformat(),
             "batch_id": batch_id,
             "input_rows": input_rows,
             "batch_duration_ms": duration_ms,
+            "max_offsets_behind_latest": behind,
             "healthy": healthy,
         }
 
@@ -255,7 +278,7 @@ class ProgressListener(StreamingQueryListener):
         query_id: str,
         name: str | None = None,
         batch_ms: int | None = None,
-        report: tuple[int, int, int] | None = None,
+        report: tuple[int, int, int, int | None] | None = None,
     ) -> None:
         """Record progress of the query with id ``query_id``.
 
@@ -291,7 +314,8 @@ class ProgressListener(StreamingQueryListener):
         # A batch without input (Spark runs one to move the watermark) is quick and says nothing of
         # how long the next batch with data takes.
         batch_ms = progress.batchDuration if progress.numInputRows > 0 else None
-        report = (progress.batchId, progress.numInputRows, progress.batchDuration)
+        behind = offsets_behind_latest(progress)
+        report = (progress.batchId, progress.numInputRows, progress.batchDuration, behind)
         self._touch(str(progress.id), progress.name, batch_ms, report)
         _log.info(
             "query_progress",
@@ -301,6 +325,7 @@ class ProgressListener(StreamingQueryListener):
             input_rows_per_second=progress.inputRowsPerSecond,
             batch_duration_ms=progress.batchDuration,
             sink_rows=output_rows if output_rows >= 0 else None,
+            max_offsets_behind_latest=behind,
         )
 
     def onQueryIdle(self, event: QueryIdleEvent) -> None:

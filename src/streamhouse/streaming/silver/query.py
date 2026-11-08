@@ -231,7 +231,10 @@ def run_writes(
 
     PySpark pins each Python thread to a JVM thread, and Spark's thread-local properties belong to
     the JVM thread: a writer thread starts without the micro-batch's. Each one sets the scheduler
-    ``pool`` and the :data:`INHERITED_PROPERTIES` the calling thread has before it writes. When a
+    ``pool`` and the :data:`INHERITED_PROPERTIES` the calling thread has before it writes. Only
+    those thread-local properties change: each write goes through its DataFrame's ``write``, so
+    it runs on the session the DataFrame belongs to (in ``foreachBatch``, the micro-batch's
+    cloned session, with its SQL conf), whatever thread calls it. When a
     write fails, the writes not started yet are skipped, the running ones finish (an append is all
     or nothing, and the replay skips what committed) and the first failure, in the order of
     ``writes``, is raised.

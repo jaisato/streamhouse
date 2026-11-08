@@ -17,9 +17,10 @@
    ``ingested_at`` (Bronze) and ``processed_at`` (Silver). Over the window from minute
    ``--discard`` to minute ``--minutes`` after the producer started it computes the Silver rows
    per minute, the percentiles of ``processed_at - kafka_timestamp`` (end to end),
-   ``ingested_at - kafka_timestamp`` (Kafka to Bronze: the time form of the Kafka lag, as the
-   progress the driver exposes has no offsets behind latest) and ``processed_at - ingested_at``
-   (Bronze to Silver), and a per-minute series to see a lag that grows.
+   ``ingested_at - kafka_timestamp`` (Kafka to Bronze: the time form of the Kafka lag) and
+   ``processed_at - ingested_at`` (Bronze to Silver), and a per-minute series to see a lag that
+   grows. The lag in offsets (``kafka_lag_offsets``) comes from the ``max_offsets_behind_latest``
+   of Bronze's log lines, when the driver logs it.
 6. Writes ``<out>/perf-<rate>.json`` (fixed keys, :data:`REPORT_KEYS`), prints a Markdown row for
    ``docs/performance.md`` and removes the project and its volumes (``--keep`` keeps the last).
 
@@ -40,7 +41,7 @@ import math
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -83,6 +84,13 @@ QUERIES: tuple[str, ...] = (
 #: Rate and seconds of the warm-up producer run (:func:`warmup_command`).
 WARMUP_RATE = 5
 WARMUP_S = 10
+#: What each ``/queries`` sample keeps of a query's last progress.
+QUERY_SAMPLE_KEYS: tuple[str, ...] = (
+    "batch_id",
+    "input_rows",
+    "batch_duration_ms",
+    "max_offsets_behind_latest",
+)
 #: Percentiles of every latency.
 PERCENTILES: tuple[float, ...] = (0.5, 0.95, 0.99)
 #: Keys of a report, always all of them.
@@ -100,6 +108,7 @@ REPORT_KEYS: tuple[str, ...] = (
     "silver",
     "latency_ms",
     "kafka_lag",
+    "kafka_lag_offsets",
     "per_minute",
     "batches",
     "resources",
@@ -308,6 +317,9 @@ class Batch:
     input_rows: int
     duration_ms: int
     at: datetime
+    #: ``max_offsets_behind_latest`` of the line: Kafka offsets behind the end of the topics (only
+    #: Bronze's Kafka source reports it; ``None`` before the driver logged it).
+    offsets_behind: int | None = None
 
 
 def parse_progress(log: str) -> list[Batch]:
@@ -324,11 +336,40 @@ def parse_progress(log: str) -> list[Batch]:
                     int(line["num_input_rows"]),
                     int(line["batch_duration_ms"]),
                     datetime.fromisoformat(str(line["timestamp"]).replace("Z", "+00:00")),
+                    _integer(line.get("max_offsets_behind_latest")),
                 )
             )
         except (KeyError, TypeError, ValueError):
             continue
     return found
+
+
+def _integer(value: Any) -> int | None:
+    try:
+        return None if value is None else int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def offsets_lag(found: Sequence[Batch], start: datetime, end: datetime) -> dict[str, Any] | None:
+    """The Kafka lag in offsets over the Bronze batches that ended in ``[start, end)``.
+
+    Median, p95 and maximum of their ``max_offsets_behind_latest``; ``None`` when no batch of the
+    window has it (a driver older than the field, or no Kafka source).
+    """
+    behind = [
+        float(b.offsets_behind)
+        for b in found
+        if b.query == "bronze" and b.offsets_behind is not None and start <= b.at < end
+    ]
+    if not behind:
+        return None
+    return {
+        "batches": len(behind),
+        "median": _rounded(percentile(behind, 0.5)),
+        "p95": _rounded(percentile(behind, 0.95)),
+        "max": _rounded(max(behind)),
+    }
 
 
 def _rounded(value: float | None, digits: int = 0) -> float | None:
@@ -357,7 +398,11 @@ def batch_stats(found: Sequence[Batch], start: datetime, end: datetime) -> dict[
 
 @dataclass(frozen=True)
 class Sample:
-    """One ``docker stats`` sample of every service, ``t_s`` seconds after the producer started."""
+    """One ``docker stats`` sample of every service, ``t_s`` seconds after the producer started.
+
+    A sample taken before the producer started has a negative ``t_s``: it is kept in the series
+    but left out of the peaks, the CPU means and the soak's trend.
+    """
 
     t_s: float
     memory_mib: dict[str, float]
@@ -365,10 +410,10 @@ class Sample:
 
 
 def resources(samples: Sequence[Sample], start_s: float, end_s: float) -> dict[str, Any]:
-    """Per watched service: peak memory over the run; mean and peak CPU within the window."""
+    """Per watched service: peak memory since the producer started; CPU in the window."""
     summary: dict[str, Any] = {}
     for service in WATCHED:
-        memory = [s.memory_mib[service] for s in samples if service in s.memory_mib]
+        memory = [s.memory_mib[service] for s in samples if service in s.memory_mib and s.t_s >= 0]
         cpu = [
             s.cpu_percent[service]
             for s in samples
@@ -386,13 +431,19 @@ def resources(samples: Sequence[Sample], start_s: float, end_s: float) -> dict[s
 def soak_summary(samples: Sequence[Sample], minutes: float) -> dict[str, Any]:
     """Memory of :data:`SOAK_WATCHED` per minute, at 0/15/30/45 min, its peak and its trend.
 
-    The trend is the least-squares slope (MiB per minute) over the whole run and over its second
-    half (after the warm-up); ``plateau`` holds when the second half's slope is below 1 MiB/min.
+    Only samples from the producer's start on count (minute 0 is its start). The value at a mark
+    is that of the nearest sample within :data:`NEAREST_MINUTES`, else ``None``. The trend is the
+    least-squares slope (MiB per minute) over the whole run and over its second half (after the
+    warm-up); ``plateau`` holds when the second half's slope is below 1 MiB/min.
     """
     summary: dict[str, Any] = {}
     marks = [m for m in (0, 15, 30, 45, 60, 90, 120) if m <= minutes]
     for service in SOAK_WATCHED:
-        series = [(s.t_s / 60, s.memory_mib[service]) for s in samples if service in s.memory_mib]
+        series = [
+            (s.t_s / 60, s.memory_mib[service])
+            for s in samples
+            if service in s.memory_mib and s.t_s >= 0
+        ]
         if not series:
             summary[service] = None
             continue
@@ -401,7 +452,7 @@ def soak_summary(samples: Sequence[Sample], minutes: float) -> dict[str, Any]:
         late = slope(second_half)
         summary[service] = {
             "per_minute_mib": [[round(t, 1), round(m, 1)] for t, m in series],
-            "at_minutes_mib": {str(m): round(_nearest(series, m), 1) for m in marks},
+            "at_minutes_mib": {str(m): _rounded(_nearest(series, m), 1) for m in marks},
             "peak_mib": round(max(m for _, m in series), 1),
             "slope_mib_per_min": _rounded(slope(series), 2),
             "slope_second_half_mib_per_min": _rounded(late, 2),
@@ -410,9 +461,15 @@ def soak_summary(samples: Sequence[Sample], minutes: float) -> dict[str, Any]:
     return summary
 
 
-def _nearest(series: Sequence[tuple[float, float]], minute: float) -> float:
-    """The value of the point of ``series`` nearest to ``minute``."""
-    return min(series, key=lambda point: abs(point[0] - minute))[1]
+#: How far (minutes) a sample may be from a mark of the soak summary to stand for it.
+NEAREST_MINUTES = 2.0
+
+
+def _nearest(series: Sequence[tuple[float, float]], minute: float) -> float | None:
+    """The value of the point of ``series`` nearest to ``minute``; ``None`` if none is within
+    :data:`NEAREST_MINUTES` (a gap in the samples must not borrow another minute's value)."""
+    point = min(series, key=lambda point: abs(point[0] - minute))
+    return point[1] if abs(point[0] - minute) <= NEAREST_MINUTES else None
 
 
 def _quantiles(values: Any) -> dict[str, float | None]:
@@ -430,11 +487,17 @@ def _number(value: Any) -> float | None:
         return None
 
 
+#: Largest growth of the per-minute p95 (ms per minute) a sustained run may show.
+MAX_P95_SLOPE_MS_PER_MIN = 2_000
+
+
 def sustained(per_minute: Sequence[Mapping[str, Any]], discard: float, minutes: float) -> bool:
     """Whether the pipeline kept up: end-to-end p95 did not grow across the window.
 
-    The last full minute's p95 must stay within twice the first window minute's plus 10 s. A
-    pipeline that falls behind accumulates a backlog, and its latency grows minute by minute.
+    A pipeline that falls behind accumulates a backlog, and its latency grows minute by minute.
+    The least-squares slope of the per-minute p95 over the window's minutes must be at most
+    :data:`MAX_P95_SLOPE_MS_PER_MIN` (2 s per minute: a backlog growing by 2 s every minute is a
+    deficit of about 3 % of the rate), and the last minute's p95 at most twice the first's.
     """
     inside = [
         row
@@ -444,9 +507,10 @@ def sustained(per_minute: Sequence[Mapping[str, Any]], discard: float, minutes: 
     ]
     if len(inside) < 2:
         return False
-    first = _number(inside[0]["total_p95_ms"]) or 0.0
-    last = _number(inside[-1]["total_p95_ms"]) or 0.0
-    return last <= 2 * first + 10_000
+    points = [(float(row["minute"]), _number(row["total_p95_ms"]) or 0.0) for row in inside]
+    trend = slope(points)
+    first, last = points[0][1], points[-1][1]
+    return trend is not None and trend <= MAX_P95_SLOPE_MS_PER_MIN and last <= 2 * first
 
 
 # --------------------------------------------------------------------------------------------
@@ -470,6 +534,7 @@ class Report:
     silver: dict[str, Any] = field(default_factory=dict)
     latency_ms: dict[str, Any] = field(default_factory=dict)
     kafka_lag: dict[str, Any] = field(default_factory=dict)
+    kafka_lag_offsets: dict[str, Any] | None = None
     per_minute: list[dict[str, Any]] = field(default_factory=list)
     batches: dict[str, Any] = field(default_factory=dict)
     resources: dict[str, Any] = field(default_factory=dict)
@@ -584,6 +649,9 @@ class PerfRun(StackRun):
             plan.kind, plan.run_id, plan.rate, plan.minutes, plan.discard, plan.project
         )
         self.samples: list[Sample] = []
+        # Samples taken before the producer started, stamped with the raw monotonic time until
+        # :meth:`produce` knows ``t0`` and makes their ``t_s`` negative.
+        self._before_producer: list[int] = []
         self._t0: float | None = None
         self._t0_wall: datetime | None = None
 
@@ -607,21 +675,23 @@ class PerfRun(StackRun):
         if usage is None:
             self.log(f"docker stats failed at {self._elapsed():.0f} s: sample skipped")
         else:
+            if self._t0 is None:
+                self._before_producer.append(len(self.samples))
             self.samples.append(
                 Sample(
-                    round(self._elapsed(), 1),
+                    self.clock.monotonic() if self._t0 is None else round(self._elapsed(), 1),
                     {k: v.memory_mib for k, v in usage.items() if v.memory_mib is not None},
                     {k: v.cpu_percent for k, v in usage.items() if v.cpu_percent is not None},
                 )
             )
         if self._t0 is None:
             return
-        queries = self.queries()
+        queries = self.queries(self.timeouts.sample)
         if queries is None:
             self.log(f"/queries failed at {self._elapsed():.0f} s: sample skipped")
         else:
             compact = {
-                name: {k: q.get(k) for k in ("batch_id", "input_rows", "batch_duration_ms")}
+                name: {k: q.get(k) for k in QUERY_SAMPLE_KEYS}
                 for name, q in queries.items()
                 if isinstance(q, dict)
             }
@@ -651,8 +721,12 @@ class PerfRun(StackRun):
     def produce(self) -> Background:
         self.log(f"starting producer run {self.plan.run_id}: {self.plan.rate:g} ev/s for "
                  f"{self.plan.duration_s} s")  # fmt: skip
-        self._t0 = self.clock.monotonic()
+        t0 = self._t0 = self.clock.monotonic()
         self._t0_wall = self.clock.now()
+        for index in self._before_producer:
+            self.samples[index] = replace(
+                self.samples[index], t_s=round(self.samples[index].t_s - t0, 1)
+            )
         self.report.started_at = iso(self._t0_wall)
         self._last_sample = None  # sample right away, with the producer's clock
         log = self.out_dir / f"{self.plan.name}.producer.log"
@@ -686,7 +760,9 @@ class PerfRun(StackRun):
             self.fail(f"compose logs failed: {tail(done.stderr)}")
             return
         (self.out_dir / f"{self.plan.name}.driver.log").write_text(done.stdout, encoding="utf-8")
-        self.report.batches = batch_stats(parse_progress(done.stdout), start, end)
+        found = parse_progress(done.stdout)
+        self.report.batches = batch_stats(found, start, end)
+        self.report.kafka_lag_offsets = offsets_lag(found, start, end)
 
     def analyse(self, t0: datetime, start: datetime, end: datetime) -> None:
         queries = analysis_queries(t0, start, end)

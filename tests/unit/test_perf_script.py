@@ -226,16 +226,42 @@ def test_percentile_and_slope(perf: ModuleType) -> None:
     assert perf.slope([(1, 1), (1, 2)]) is None
 
 
-def progress_line(query: str, batch: int, rows: int, ms: int, at: datetime) -> str:
-    return json.dumps(
-        {
-            "event": "query_progress",
-            "query": query,
-            "batch_id": batch,
-            "num_input_rows": rows,
-            "batch_duration_ms": ms,
-            "timestamp": at.isoformat().replace("+00:00", "Z"),
-        }
+def progress_line(
+    query: str, batch: int, rows: int, ms: int, at: datetime, behind: Any = "absent"
+) -> str:
+    line: dict[str, Any] = {
+        "event": "query_progress",
+        "query": query,
+        "batch_id": batch,
+        "num_input_rows": rows,
+        "batch_duration_ms": ms,
+        "timestamp": at.isoformat().replace("+00:00", "Z"),
+    }
+    if behind != "absent":
+        line["max_offsets_behind_latest"] = behind
+    return json.dumps(line)
+
+
+def test_the_kafka_lag_in_offsets_comes_from_bronze_s_log_lines(perf: ModuleType) -> None:
+    log = "\n".join(
+        [
+            progress_line("bronze", 1, 9, 900, T0 + timedelta(minutes=1), 99_999),  # before
+            progress_line("bronze", 2, 9, 900, T0 + timedelta(minutes=3), 1000),
+            progress_line("bronze", 3, 9, 900, T0 + timedelta(minutes=4), "3000"),
+            progress_line("bronze", 4, 9, 900, T0 + timedelta(minutes=5), None),
+            progress_line("bronze", 5, 9, 900, T0 + timedelta(minutes=5), "x"),
+            progress_line("silver", 6, 9, 900, T0 + timedelta(minutes=5), 50_000),
+        ]
+    )
+    found = perf.parse_progress(log)
+    start, end = T0 + timedelta(minutes=2), T0 + timedelta(minutes=6)
+
+    assert perf.offsets_lag(found, start, end) == {
+        "batches": 2, "median": 2000, "p95": 2900, "max": 3000,
+    }  # fmt: skip
+    assert (
+        perf.offsets_lag(perf.parse_progress(progress_line("bronze", 1, 9, 9, T0)), start, end)
+        is None
     )
 
 
@@ -307,12 +333,36 @@ def test_the_soak_summary_finds_a_plateau_or_a_rise(perf: ModuleType) -> None:
     assert perf.soak_summary([], 45) == {"streaming": None, "spark-worker": None}
 
 
+def test_samples_before_the_producer_are_left_out_of_the_peaks_and_the_soak(
+    perf: ModuleType,
+) -> None:
+    before = [sample(perf, -90, 9000, 400), sample(perf, -15, 265, 400)]
+    after = [sample(perf, m * 60, 1600 + m, 50) for m in range(42)]  # ends at minute 41
+
+    soak = perf.soak_summary([*before, *after], 45)["streaming"]
+    used = perf.resources([*before, *after], -100, 3000)["streaming"]
+
+    assert soak["at_minutes_mib"] == {"0": 1600.0, "15": 1615.0, "30": 1630.0, "45": None}
+    assert soak["per_minute_mib"][0] == [0.0, 1600.0]
+    assert soak["peak_mib"] == 1641.0
+    assert soak["slope_mib_per_min"] == pytest.approx(1.0)
+    assert used["memory_peak_mib"] == 1641.0  # not the 9000 of the start-up
+    assert perf.NEAREST_MINUTES == 2.0
+
+
 def test_sustained_means_the_latency_did_not_grow_across_the_window(perf: ModuleType) -> None:
     def minutes(*p95: float) -> list[dict[str, Any]]:
         return [{"minute": i, "total_p95_ms": v} for i, v in enumerate(p95)]
 
-    assert perf.sustained(minutes(99e3, 99e3, 10e3, 12e3, 11e3, 15e3), 2, 6)
+    assert perf.sustained(minutes(99e3, 99e3, 10e3, 12e3, 11e3, 15e3), 2, 6)  # +1.4 s/min
+    assert perf.sustained(minutes(0, 0, 24.1e3, 25.2e3, 21.0e3, 25.7e3), 2, 6)  # perf-1000
     assert not perf.sustained(minutes(5e3, 5e3, 10e3, 30e3, 60e3, 90e3), 2, 6)
+    # The old rule (last <= 2 x first + 10 s) let this one through: +10 s a minute.
+    assert not perf.sustained(minutes(0, 0, 24e3, 34e3, 44e3, 55e3), 2, 6)
+    # The baseline of the optimisations: +2.8 s a minute, a backlog that grows.
+    assert not perf.sustained(minutes(0, 0, 78.0e3, 85.6e3, 90.3e3, 85.9e3), 2, 6)
+    assert perf.MAX_P95_SLOPE_MS_PER_MIN == 2_000
+    assert not perf.sustained(minutes(0, 0, 10e3, 9e3, 8e3, 21e3), 2, 6)  # flat trend, last > 2x
     assert not perf.sustained(minutes(5e3, 5e3, 10e3), 2, 6)  # one minute is no trend
     assert not perf.sustained([], 2, 6)
 
@@ -423,6 +473,8 @@ class FakePerfDocker:
             return ok(1, "", f"{kind} broke")
         if kind == "ps":
             return ok(0, ps_answer(self.clock.t >= self.healthy_after_s), "")
+        if kind == "containers":
+            return ok(0, "\n".join(f"id-{s}" for s in ("streaming", "spark-worker", "kafka")), "")
         if kind == "queries":
             progress = {"batch_id": self.batch, "input_rows": 10, "batch_duration_ms": 900}
             body = {"queries": {"bronze": progress, "silver": progress, "other": "x"}}
@@ -440,6 +492,8 @@ class FakePerfDocker:
     def kind(tail: list[str]) -> str:
         if tail[:2] == ["ps", "--all"]:
             return "ps"
+        if tail == ["ps", "-q"]:
+            return "containers"
         if tail[:1] == ["exec"] and tail[-1] == "queries":
             return "queries"
         if tail[:1] == ["logs"]:
@@ -521,6 +575,7 @@ def test_a_full_run_measures_the_window_and_writes_its_files(
     assert 20 <= len(report.queries_samples) <= 27
     assert set(report.queries_samples[0]) == {"t_s", "bronze", "silver"}
     assert report.soak is None
+    assert report.kafka_lag_offsets is None  # the fake driver log has no offsets
     assert (world["out"] / "perf-1000.driver.log").read_text().count("query_progress") == 1
 
 
@@ -528,11 +583,21 @@ def test_the_measured_run_waits_for_the_driver_to_be_healthy(
     perf: ModuleType, world: dict[str, Any]
 ) -> None:
     world["docker"].healthy_after_s = 120
+    run = make_run(perf, world)
 
-    report = make_run(perf, world).execute()
+    report = run.execute()
 
     assert report.ok
     assert report.started_at >= "2026-11-08T10:02:00Z"
+    # The samples of the wait come before the producer: negative times, out of the peaks.
+    before = [s.t_s for s in run.samples if s.t_s < 0]
+    assert before
+    assert min(before) >= -200
+    assert [s.t_s for s in run.samples] == sorted(s.t_s for s in run.samples)
+    # docker stats names the project's containers, and every sample command is bounded.
+    stats = [c for c in world["docker"].calls if c[:2] == ["docker", "stats"]]
+    assert stats[0][-3:] == ["id-streaming", "id-spark-worker", "id-kafka"]
+    assert run.timeouts.sample == 30
 
 
 @pytest.mark.parametrize(
@@ -736,3 +801,35 @@ def test_a_failed_sample_is_logged_and_skipped(perf: ModuleType, world: dict[str
     assert any(m.startswith("docker stats failed at ") for m in world["messages"])
     assert any(m.startswith("/queries failed at ") for m in world["messages"])
     assert run.report.queries_samples == []
+
+
+def test_stats_reads_only_the_project_s_containers_with_the_sample_timeout(
+    stack: ModuleType,
+) -> None:
+    plan = type("P", (), {"project": PROJECT, "env_file": ".env", "network_file": "net.yaml"})()
+    calls: list[tuple[list[str], float]] = []
+    answers = {
+        "ps": stack.Completed(0, "abc\ndef\n", ""),
+        "stats": stack.Completed(
+            0, json.dumps({"Name": f"{PROJECT}-kafka-1", "MemUsage": "1GiB / 2GiB"}), ""
+        ),
+    }
+
+    def runner(argv: Sequence[str], timeout_s: float) -> Any:
+        calls.append((list(argv), timeout_s))
+        return answers["stats" if argv[1] == "stats" else "ps"]
+
+    run = stack.StackRun(plan, runner, FakeClock(), log=lambda _m: None)
+
+    assert run.stats() == {"kafka": stack.Usage(1024.0, None)}
+    assert calls == [
+        ([*BASE, "ps", "-q"], 30),
+        (["docker", "stats", "--no-stream", "--format", "{{json .}}", "abc", "def"], 30),
+    ]
+    answers["ps"] = stack.Completed(0, "", "")
+    assert run.stats() == {}  # nothing running: no docker stats at all
+    answers["ps"] = stack.Completed(1, "", "boom")
+    assert run.stats() is None
+    answers["ps"] = stack.Completed(0, "abc\n", "")
+    answers["stats"] = stack.Completed(124, "", "timed out")
+    assert run.stats() is None

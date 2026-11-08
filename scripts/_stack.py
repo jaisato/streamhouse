@@ -151,9 +151,18 @@ def logs_command(target: StackTarget, service: str) -> list[str]:
     return [*compose(target), "logs", "--no-color", "--no-log-prefix", service]
 
 
-def stats_command() -> list[str]:
-    """Memory and CPU of every running container, one JSON object per line."""
-    return ["docker", "stats", "--no-stream", "--format", "{{json .}}"]
+def project_containers_command(target: StackTarget) -> list[str]:
+    """The ids of the project's running containers, one per line."""
+    return [*compose(target), "ps", "-q"]
+
+
+def stats_command(*containers: str) -> list[str]:
+    """Memory and CPU of ``containers``, one JSON object per line.
+
+    Always with the containers named: without them ``docker stats`` reads every container of the
+    host, which is slower and, under load, can outlast the sample's timeout.
+    """
+    return ["docker", "stats", "--no-stream", "--format", "{{json .}}", *containers]
 
 
 def down_command(target: StackTarget) -> list[str]:
@@ -490,6 +499,9 @@ class Timeouts:
     poll: float = 5
     drain_poll: float = 15
     memory_every: float = 20
+    #: Each command of a sample (``compose ps``, ``docker stats``, ``/queries``): short, so a slow
+    #: sample is skipped instead of stalling the run's waits.
+    sample: float = 30
 
 
 class StackRun:
@@ -547,15 +559,24 @@ class StackRun:
         self.clock.sleep(seconds)
 
     def stats(self) -> dict[str, Usage] | None:
-        """One ``docker stats`` sample of the project's services; ``None`` if it failed."""
-        done = self.run(stats_command())
+        """One ``docker stats`` sample of the project's containers; ``None`` if it failed.
+
+        Both commands are bounded by ``timeouts.sample``.
+        """
+        found = self.run(project_containers_command(self.target), self.timeouts.sample)
+        if found.code != 0:
+            return None
+        containers = found.stdout.split()
+        if not containers:
+            return {}
+        done = self.run(stats_command(*containers), self.timeouts.sample)
         if done.code != 0:
             return None
         return parse_stats(done.stdout, self.target.project)
 
-    def queries(self) -> dict[str, Any] | None:
+    def queries(self, timeout_s: float | None = None) -> dict[str, Any] | None:
         """The driver's ``/queries`` answer, or ``None``."""
-        return parse_queries(self.run(control_command(self.target, "queries")))
+        return parse_queries(self.run(control_command(self.target, "queries"), timeout_s))
 
     def wait_until(self, check: Callable[[], bool], timeout_s: float, every_s: float) -> bool:
         """Polls ``check`` until it holds or ``timeout_s`` passes."""

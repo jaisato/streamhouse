@@ -82,7 +82,12 @@ def bronze_batch(rows: int) -> pa.RecordBatch:
 
 @pytest.fixture(scope="module")
 def decoded(spark: SparkSession) -> DataFrame:
-    """The decoded rows as a cached DataFrame, built once."""
+    """The decoded rows as a cached DataFrame, built once.
+
+    ``write_silver_batch`` persists and then unpersists its batch, so after its first round this
+    cache is gone and each later round reads the rows again from the in-memory Arrow data given
+    to ``createDataFrame``: cheap, local, and the same every round, so the means still compare.
+    """
     table = pa.Table.from_batches(list(decode_arrow_batches(iter([bronze_batch(ROWS)]))))
     df = spark.createDataFrame(table, schema=decoded_schema()).cache()
     assert df.count() == ROWS

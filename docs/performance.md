@@ -21,12 +21,15 @@ vacíen (el mismo criterio que `make chaos`) y entonces:
   `processed_at` (cuando Silver la escribió). Se descartan los 2 primeros minutos y la ventana medida va del minuto 2
   al 6. La latencia es `processed_at − kafka_timestamp` de las filas emitidas en la ventana (p50, p95, p99 y
   máximo); las filas por minuto de Silver son las que Silver escribió dentro de la ventana, divididas entre 4.
-- El retraso de Kafka se mide en tiempo: `ingested_at − kafka_timestamp`, lo que tarda un evento en salir de Kafka
-  hacia Bronze. El progreso que expone el driver no lleva `maxOffsetsBehindLatest`, así que no hay un retraso en
-  offsets medido; el informe da una estimación (p95 por la tasa).
+- El retraso de Kafka publicado se mide en tiempo: `ingested_at − kafka_timestamp`, lo que tarda un evento en salir
+  de Kafka hacia Bronze, con una estimación en eventos (p95 por la tasa). Las mediciones de esta página son anteriores
+  a que el driver registrara `max_offsets_behind_latest` (el `maxOffsetsBehindLatest` de la fuente de Kafka) en cada
+  línea `query_progress` y en `/queries`; desde entonces el informe da también `kafka_lag_offsets` (mediana, p95 y
+  máximo de los lotes de Bronze de la ventana), que en estos informes es `null`.
 - Una serie por minuto (filas, p50 y p95 de latencia, p95 y máximo del retraso de Kafka) dice si la latencia crece:
-  la ejecución se da por **sostenida** si el p95 del último minuto de la ventana no pasa de dos veces el del primero
-  más 10 s. Un pipeline que no da abasto acumula cola y su latencia sube minuto a minuto.
+  la ejecución se da por **sostenida** si la pendiente (mínimos cuadrados) del p95 por minuto dentro de la ventana no
+  pasa de +2 s por minuto (una cola que crece 2 s cada minuto es un déficit de un 3 % de la tasa) y el p95 del último
+  minuto no pasa del doble del primero. Un pipeline que no da abasto acumula cola y su latencia sube minuto a minuto.
 
 Cada tasa escribe `perf/perf-<tasa>.json` (claves fijas; `perf/` no va a git) e imprime una fila Markdown como las de
 abajo. El guion sale con 1 si el productor no lo entregó todo o el pipeline no se vació.
@@ -76,7 +79,9 @@ después (las tres a la vez; no se midieron por separado):
 
 El lote de Silver baja a la sexta parte y la latencia de extremo a extremo, a menos de un tercio. Bronze y las
 sesiones también van más rápido: `snapshotPartitions` abarata cada commit Delta, no solo los de Silver, y el worker
-deja de estar saturado (de 193 % a 154 % de CPU media sobre 200 %). El driver gasta más CPU (de 44 % a 109 %): cuatro
+trabaja menos (de 193 % a 154 % de CPU media; 200 % son sus dos ranuras de tarea, `SPARK_WORKER_CORES: 2`, y el
+contenedor no tiene límite de CPU). "Antes" tampoco era sostenido: su p95 por minuto subía 2,8 s cada minuto (78 →
+86 s en la ventana), por encima del criterio; "después", +0,06 s por minuto. El driver gasta más CPU (de 44 % a 109 %): cuatro
 commits a la vez y más lotes. Con 5 lotes en la ventana, las cifras de "antes" se apoyan en pocos lotes, pero la
 diferencia es de un orden de magnitud. Las tres optimizaciones se quedan.
 
@@ -123,16 +128,19 @@ Lo que dicen:
   `processed_at` al final de su lote. Al duplicar la tasa los lotes llevan el doble de filas y apenas tardan más
   (Silver: de 3 600 a 16 400 filas por lote, de 6,8 a 8,4 s de mediana). El p95 por minuto se mantiene plano en las
   cuatro (de 21 a 26 s), así que ninguna acumula cola.
-- **El worker se acerca a su techo de CPU a 2 450 ev/s**: 149 % de CPU media sobre 200 % entre 500 y 2 000 ev/s
-  (el tiempo de un lote es sobre todo espera de los commits Delta contra el almacén, no cálculo), pero 189 % a
-  2 450. Ahí la latencia todavía no crece, pero el margen es poco.
+- **El worker está cerca de saturar sus dos ranuras de tarea a 2 450 ev/s.** El contenedor no tiene límite de CPU
+  (solo de memoria); `SPARK_WORKER_CORES: 2` le da dos ranuras, que es lo que mide el 200 %. La CPU media fue de
+  149 % entre 500 y 2 000 ev/s (el tiempo de un lote es sobre todo espera de los commits Delta contra el almacén, no
+  cálculo) y de 189 % a 2 450; los picos, de 229 % a 332 % (los procesos de Python del decodificador y la JVM pasan
+  de las dos ranuras a ratos). Con las ranuras casi siempre ocupadas, el margen es poco aunque la latencia aún no
+  crezca.
 - **La memoria del worker también va justa**: 3,38 GiB de pico a 2 000 ev/s con un límite de 3,5 GB en compose (el
   heap del ejecutor de 1 500 MB, el del demonio, los procesos de Python del decodificador y RocksDB fuera del heap); la
   prueba de resistencia (abajo) llega a 3,45 GiB.
 
 **Tasa máxima sostenible observada: unos 2 400 ev/s** (2 450 pedidos, 2 390 entregados): la latencia y el retraso de
-Kafka siguen planos, pero el worker ya está al 95 % de su CPU, así que el techo de este stack (2 núcleos) está muy
-cerca. No se pudo pasar de ahí: con la configuración por defecto el simulador no genera más de unos 2 500 ev/s
+Kafka siguen planos, pero el worker está cerca de saturar sus dos ranuras de tarea (189 % de media), así que el
+techo de este stack está cerca. No se pudo pasar de ahí: con la configuración por defecto el simulador no genera más de unos 2 500 ev/s
 (4 000 ev/s piden 15 712 puntos de carga en una región y el máximo es 9 999; el productor sale con error y lo dice).
 Encontrar el punto en que Silver empieza a acumular necesitaría un simulador con más flota o un worker más pequeño.
 
@@ -149,15 +157,20 @@ OOM. Memoria (MiB; minuto 0 es el arranque del productor, con el driver recién 
 | `spark-worker` | 1 637 | 3 010 | 3 391 | 3 299 | 3 454 (min. 39) | +6,1 MiB/min | 3,5 GB (3 584 MiB) |
 
 El último muestreo es del minuto 41: los cuatro minutos finales y el vaciado no dejaron muestras (la causa no quedó
-registrada; el guion ahora anota cada muestreo fallido). Dos lecturas en mano con `docker stats` a los minutos 25 y 35
+registrada; lo más probable, `docker stats` sin contenedores, que leía todos los del host, incluidos otros ajenos al
+proyecto, agotando su tiempo de 120 s bajo carga). El guion ahora pide `docker stats` solo de los contenedores del
+proyecto, corta cada orden del muestreo a los 30 s y anota cada muestreo fallido. El resumen tampoco usa ya las
+muestras tomadas antes de arrancar el productor (tiempo negativo), y un minuto sin muestra a menos de 2 minutos queda
+vacío en vez de tomar la del minuto 41. Dos lecturas en mano con `docker stats` a los minutos 25 y 35
 (3 260 y 3 286 MiB del worker; 2 294 y 2 367 del driver) coinciden con la serie.
 
 - **El driver se estabiliza.** Sube en los primeros 5 minutos hasta unos 2,3 GiB y desde ahí oscila entre 2,1 y
   2,65 GiB sin tendencia (pendiente negativa en la segunda mitad): no hay fuga a la vista en 45 minutos. Su pico es
   el 86 % del límite de 3 GB. La duda que dejó la PR 8 ("el driver crece despacio") queda respondida para esta
   duración: crece al arrancar y luego se queda.
-- **El worker sigue subiendo, cada vez más despacio**: +2 745 MiB en el primer cuarto de hora (arranque de los
-  ejecutores y de los procesos de Python), +381 entre los minutos 15 y 30, y oscila entre 3,2 y 3,45 GiB después. Su
+- **El worker sigue subiendo, cada vez más despacio**: +1 372 MiB en el primer cuarto de hora (de 1 637 MiB al
+  arrancar el productor a 3 010; el ejecutor ya había arrancado con el driver, antes de la ejecución medida, y los
+  procesos de Python del decodificador crecen con la carga), +381 entre los minutos 15 y 30, y oscila entre 3,2 y 3,45 GiB después. Su
   pico es el 96 % del límite. Lo esperable: el estado de deduplicación de Silver (RocksDB, fuera del heap) guarda cada
   `event_id` durante la marca de agua de 1 hora, así que en una prueba de 45 minutos todavía está creciendo (a 500 ev/s
   llegaría a 1,8 millones de claves a la hora y a partir de ahí se vaciaría por la cola). Es una inferencia: el

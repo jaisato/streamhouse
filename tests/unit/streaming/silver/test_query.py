@@ -433,6 +433,51 @@ def test_a_failed_append_fails_the_batch_before_the_dlq(
     assert not batch.is_cached
 
 
+def test_a_replay_after_a_partial_failure_completes_the_batch_and_adds_nothing_twice(
+    spark: SparkSession, lake: FakeContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Batch 0 fails on Heartbeat after the quarantine may have committed; Structured Streaming
+    # replays batch 0: what committed is skipped by txnVersion, the rest is written once.
+    original = silver_query._append
+    failing = {SILVER_BY_TYPE[EventType.Heartbeat].name}
+    quarantine_committed = threading.Event()
+
+    def append(rows: DataFrame, ctx: StreamingContext, spec: TableSpec, batch_id: int) -> None:
+        if spec.name in failing:
+            assert quarantine_committed.wait(60)  # the quarantine commits first
+            raise RuntimeError("the store is down")
+        original(rows, ctx, spec, batch_id)
+        if spec == SILVER_QUARANTINE:
+            quarantine_committed.set()
+
+    monkeypatch.setattr(silver_query, "_append", append)
+    records = [
+        Record(encode_event(event(EventType.Heartbeat)), "a", 0),
+        Record(REJECTED[ContractErrorReason.INVALID_JSON], "b", 1),
+    ]
+    batch = decode(spark, records)
+    dlq = CapturedDlq()
+
+    with pytest.raises(RuntimeError, match="the store is down"):
+        write_silver_batch(batch, 0, as_context(lake), publish_dlq=dlq)
+    assert counts(spark, lake)[SILVER_QUARANTINE.name] == 1
+    assert counts(spark, lake)[SILVER_BY_TYPE[EventType.Heartbeat].name] == 0
+    assert dlq.calls == []
+
+    failing.clear()
+    write_silver_batch(batch, 0, as_context(lake), publish_dlq=dlq)  # the replay
+    after_replay = versions(spark, lake)
+    write_silver_batch(batch, 0, as_context(lake), publish_dlq=dlq)  # and once more
+
+    expected = {spec.name: 0 for spec in SILVER_SEVEN} | {
+        SILVER_QUARANTINE.name: 1,
+        SILVER_BY_TYPE[EventType.Heartbeat].name: 1,
+    }
+    assert counts(spark, lake) == expected
+    assert versions(spark, lake) == after_replay  # the second replay committed nothing
+    assert len(dlq.calls) == 2  # the DLQ is at least once: one per successful attempt
+
+
 def test_the_batch_is_counted_in_one_job_without_distinct_or_is_empty(
     spark: SparkSession, lake: FakeContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:

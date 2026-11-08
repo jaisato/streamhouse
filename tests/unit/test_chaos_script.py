@@ -364,6 +364,8 @@ class FakeDocker:
         if argv[:3] == ["docker", "run", "--rm"]:
             return ok(0, "", "")
         tail = argv[len(BASE) :]
+        if tail == ["ps", "-q"]:  # the project's running containers, for docker stats
+            return ok(0, "id-spark-worker\n", "")
         if tail[:2] == ["ps", "--all"] and tail[2] == "-q":
             return ok(0, f"id-{tail[3]}\n", "")
         if tail[:2] == ["ps", "--all"]:
