@@ -12,6 +12,22 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   ([ADR-0005](docs/adr/0005-un-solo-escritor-delta-y-driver-unico.md),
   [ADR-0006](docs/adr/0006-silver-valida-con-el-decodificador-del-contrato.md),
   [ADR-0007](docs/adr/0007-ventanas-sesiones-y-backfill.md), [docs/streaming.md](docs/streaming.md)):
+  - Rendimiento ([docs/performance.md](docs/performance.md)): `scripts/perf.py` y `make perf` miden el pipeline en un
+    proyecto de compose aislado (`streamhouse-perf`, uno nuevo por tasa): 6 minutos a cada tasa de `PERF_RATES`
+    (500, 1 000 y 2 000 ev/s), descartando los 2 primeros, con filas por minuto de Silver, latencias p50/p95/p99 de
+    Kafka a Silver (DuckDB sobre Silver), retraso de Kafka a Bronze, duraciones de los lotes de las cinco queries (del
+    log del driver) y memoria y CPU (`docker stats`); `SOAK=45` añade una prueba de resistencia. Informes JSON en
+    `perf/` (fuera de git). Medido en local: latencia p50 de 16,5 a 17,9 s y p95 de 24 s a las tres tasas, todas
+    sostenidas, y también a 2 450 ev/s (el techo del simulador; el worker ya al 95 % de CPU); driver estable en 45 minutos (2,1–2,65 GiB) y worker cerca de su límite (3,45 de 3,5 GB). Las piezas
+    de los guiones que manejan el stack aislado viven en `scripts/_stack.py`, compartido con `scripts/chaos.py`.
+  - Silver hace los commits Delta de los tipos presentes y de la cuarentena a la vez (hasta 4 hilos, en el pool
+    `silver` del planificador FAIR y con el grupo de trabajos del micro-lote), cuenta el lote con un solo `groupBy`
+    y la sesión fija `spark.databricks.delta.snapshotPartitions` a `shuffle_partitions`: a 1 000 ev/s el lote de
+    Silver pasó de 42,7 a 7,2 s de mediana y la latencia de Kafka a Silver, de 59 a 17 s de mediana.
+  - Micro-benchmarks de Silver (`tests/perf/test_bench_silver.py`: `typed_payload` y `write_silver_batch` sobre
+    20 000 filas) y `make bench-save`. El job Calidad del CI los ejecuta y `scripts/bench_compare.py` falla si una
+    media pasa de 3 veces la de `tests/perf/baseline.json` (sin referencia, o medida en otra CPU, solo avisa); el
+    `benchmark.json` queda como artefacto 14 días. Cómo regenerar la referencia, en `CONTRIBUTING.md`.
   - Guion de caos reproducible (`scripts/chaos.py`, `make chaos`, `make chaos-plan`; [docs/runbook.md](docs/runbook.md)):
     en un proyecto de compose aislado (`streamhouse-chaos`, volúmenes nuevos, sin puertos en el host), produce 6
     minutos a 200 eventos/s, mata con `SIGKILL` `spark-worker`, `streaming` y `kafka` en instantes fijados por la

@@ -7,11 +7,9 @@ answers each command from a script, a background producer and a clock that only 
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import sys
 from collections.abc import Callable, Iterator, Sequence
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -19,24 +17,17 @@ from typing import Any
 import pytest
 import yaml
 
+from tests.unit.script_modules import FakeClock, FakeProducer, script
+
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "scripts" / "chaos.py"
 RUN = "chaos-20261108T100000Z"
 
 
 @pytest.fixture(scope="module")
 def chaos() -> Iterator[ModuleType]:
-    """Load the script as a module (dataclasses need it in ``sys.modules`` while it loads)."""
-    spec = importlib.util.spec_from_file_location("chaos_script", SCRIPT)
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    try:
-        spec.loader.exec_module(module)
+    """Load the script as a module, with the ``_stack`` it imports."""
+    with script("chaos") as module:
         yield module
-    finally:
-        del sys.modules[spec.name]
 
 
 def plan_of(chaos: ModuleType, seed: int = 42, **overrides: Any) -> Any:
@@ -326,43 +317,6 @@ def test_drained_needs_three_answers_with_the_same_batches(chaos: ModuleType) ->
 
 
 # -- the run, with fakes ---------------------------------------------------------------------
-
-
-class FakeClock:
-    """Starts on 2026-11-08 10:00 UTC and only moves when slept."""
-
-    def __init__(self) -> None:
-        self.t = 0.0
-        self.start = datetime(2026, 11, 8, 10, 0, tzinfo=UTC)
-
-    def monotonic(self) -> float:
-        return self.t
-
-    def now(self) -> datetime:
-        return self.start + timedelta(seconds=self.t)
-
-    def sleep(self, seconds: float) -> None:
-        assert seconds >= 0
-        self.t += max(seconds, 0.001)
-
-
-class FakeProducer:
-    def __init__(self, code: int | None = 0) -> None:
-        self.code = code
-
-    def poll(self) -> int | None:
-        return self.code
-
-    def wait(self, timeout_s: float) -> int | None:
-        return self.code
-
-    totals: dict[str, Any] | None = {"produced": 10, "delivered": 10, "failed": 0}  # noqa: RUF012
-
-    def output(self) -> str:
-        progress = '{"produced": 4, "delivered": 3, "event": "producer_progress"}\n'
-        if self.code is None or self.totals is None:
-            return progress
-        return f'{progress}{json.dumps(self.totals)}\n{{"event": "bye"}}\n'
 
 
 class FakeDocker:

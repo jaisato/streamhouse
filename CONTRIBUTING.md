@@ -53,6 +53,25 @@ make ci                      # lo mismo que el CI: lint, tipos, tests, auditorí
   gh api -X PUT repos/jaisato/streamhouse/branches/main/protection --input .github/branch-protection.json
   ```
 
+## Micro-benchmarks y su referencia
+
+El job **Calidad** ejecuta, después de los tests unitarios, `uv run pytest tests/perf --benchmark-only
+--benchmark-json=benchmark.json` (sin cobertura) y compara las medias con `tests/perf/baseline.json` mediante
+`scripts/bench_compare.py --max-ratio 3.0`: falla si una media pasa de 3 veces la de la referencia. Sin referencia, o
+con una referencia medida en otra CPU (modelo, arquitectura y sistema de `machine_info`; el nombre del host no cuenta,
+cambia en cada runner), solo avisa. El `benchmark.json` de cada ejecución queda como artefacto `benchmark` 14 días.
+
+La referencia se mide en el runner, nunca en un portátil: compara runner con runner. Cuando una PR cambia el
+rendimiento a propósito (o la referencia se queda vieja tras cambiar de tipo de runner):
+
+1. Descarga el artefacto de la primera ejecución del CI de la PR:
+   `gh run download <run-id> -n benchmark -D /tmp/bench` (el id sale de `gh run list --branch <rama>`).
+2. Cópialo como referencia y haz commit en la misma PR: `cp /tmp/bench/benchmark.json tests/perf/baseline.json`.
+3. Explica el cambio de números en la descripción de la PR.
+
+`make bench-save` genera el mismo fichero en local; sirve para mirar los números, no para hacer commit de ellos
+(salvo que se ejecute en un runner equivalente).
+
 ## Estilo
 
 - Python 3.12, ruff con `line-length = 100` y mypy estricto sobre `src/`.

@@ -91,7 +91,7 @@ known-first-party = ["streamhouse"]
 python_version = "3.12"
 strict = true
 warn_unreachable = true
-files = ["src", "scripts/chaos.py"]
+files = ["src", "scripts/_stack.py", "scripts/chaos.py", "scripts/perf.py", "scripts/bench_compare.py"]
 plugins = ["pydantic.mypy"]
 
 [tool.pydantic-mypy]

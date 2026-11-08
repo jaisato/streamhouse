@@ -23,8 +23,12 @@ ENV_FILE ?= .env
 SEED ?= 42
 MINUTES ?= 6
 CHAOS_ARGS = --seed $(SEED) --minutes $(MINUTES) --env-file $(ENV_FILE)
+# Tasas (ev/s) y minutos de prueba de resistencia de `make perf` (0: sin ella).
+PERF_RATES ?= 500,1000,2000
+SOAK ?= 0
+PERF_ARGS = --rates=$(PERF_RATES) --minutes $(MINUTES) --soak $(SOAK) --env-file $(ENV_FILE)
 
-.PHONY: help install lock lint format typecheck test test-integration bench audit repo-checks ci clean env up down down-volumes ps logs streaming-logs smoke s3-compat schemas docker-build docker-build-spark hadolint topics produce lakehouse-show optimize vacuum retention backfill streaming-health chaos chaos-plan
+.PHONY: help install lock lint format typecheck test test-integration bench bench-save perf audit repo-checks ci clean env up down down-volumes ps logs streaming-logs smoke s3-compat schemas docker-build docker-build-spark hadolint topics produce lakehouse-show optimize vacuum retention backfill streaming-health chaos chaos-plan
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -57,8 +61,12 @@ test: ## Tests unitarios con cobertura (mínimo 85 %)
 test-integration: ## Tests de integración con Kafka, SeaweedFS y Postgres reales en contenedores (requiere Docker)
 	$(UV) run pytest -m integration tests/integration
 
-bench: ## Benchmarks de rendimiento (pytest-benchmark; no corren en CI)
+bench: ## Micro-benchmarks (pytest-benchmark): decodificador, typed_payload y escritura de Silver
 	$(UV) run pytest tests/perf --benchmark-only
+
+# El CI compara su resultado con esta referencia (scripts/bench_compare.py); se regenera en el runner.
+bench-save: ## Micro-benchmarks guardando la referencia en tests/perf/baseline.json (ver CONTRIBUTING)
+	$(UV) run pytest tests/perf --benchmark-only --benchmark-json=tests/perf/baseline.json
 
 audit: ## Auditoría de vulnerabilidades de las dependencias fijadas (pip-audit)
 	$(UV) export --frozen --all-extras --all-groups --no-emit-project --format requirements-txt \
@@ -137,6 +145,10 @@ streaming-health: ## Salud de cada query del driver de streaming y último mante
 # Proyecto de compose aislado (streamhouse-chaos), volúmenes nuevos y sin puertos en el host: no toca el stack local.
 chaos: docker-build docker-build-spark ## Caos reproducible: tumba worker, driver y broker, rellena y reconcilia (unos 12 min; informe en chaos-report.json)
 	$(UV) run python scripts/chaos.py $(CHAOS_ARGS)
+
+# Proyecto aislado (streamhouse-perf), uno nuevo por tasa; informes JSON en perf/ (fuera de git).
+perf: docker-build docker-build-spark ## Rendimiento a PERF_RATES ev/s durante MINUTES (unos 12 min por tasa); SOAK=<min> añade la de resistencia
+	$(UV) run python scripts/perf.py $(PERF_ARGS)
 
 chaos-plan: ## Imprime el guion de `make chaos` (instantes de cada caída y comandos) sin ejecutar nada
 	$(UV) run python scripts/chaos.py $(CHAOS_ARGS) --plan

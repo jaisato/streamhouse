@@ -65,6 +65,22 @@ jobs:
         id: tests
         run: uv run pytest --cov --cov-report=term-missing
 
+      # Micro-benchmarks sin cobertura. La comparación falla si una media pasa de 3 veces la de
+      # tests/perf/baseline.json; sin referencia, o medida en otra CPU, solo avisa (CONTRIBUTING.md).
+      - name: Micro-benchmarks (umbral 3x de la referencia)
+        id: bench
+        run: |
+          uv run pytest tests/perf --benchmark-only --benchmark-json=benchmark.json -q
+          uv run python scripts/bench_compare.py benchmark.json tests/perf/baseline.json --max-ratio 3.0
+
+      - name: Artefacto de los benchmarks
+        if: ${{ !cancelled() && steps.bench.outcome != 'skipped' && hashFiles('benchmark.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark
+          path: benchmark.json
+          retention-days: 14
+
       - name: Resumen de cobertura
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         run: |

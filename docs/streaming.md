@@ -397,34 +397,27 @@ schema_version:9.0,event_type:MeterValues,content_type:application/json,producer
 
 ### Rendimiento
 
-Un lote de Silver hace hasta siete commits Delta seguidos (los tipos presentes y la cuarentena), además de la
-decodificación y de un par de acciones sobre el lote en caché, y cada commit contra SeaweedFS en local cuesta segundos.
-El tiempo del lote apenas depende de cuántas filas trae. Medido en local (compose, el productor a 50 eventos por
-segundo con sus ráfagas): el primer lote, que se llevó 115 021 filas atrasadas de Bronze, tardó 25 s; los 17 lotes
-con datos siguientes, de 11 a 42 s (mediana 29 s) con entre 65 y 17 547 filas, y uno de 13 347 filas tardó 31 s y uno
-de 1 273, 32 s. En una segunda medición, con los valores por defecto y la carga de entonces, los lotes de 1 071 a 1 866
-filas tardaron de 10 a 19 s: el rango depende de la carga del worker y del almacén, no es fijo.
-Silver sigue el ritmo porque cada lote recoge todo lo que Bronze escribió mientras tanto, a costa de una latencia de
-Bronze a Silver de medio minuto a un minuto, y le quita núcleos a Bronze: con las dos queries en los 2 núcleos del
-worker, los lotes de Bronze pasaron de unos 6 s a entre 8 y 16 s (de 3 a 22 s en los extremos). La decodificación no
-es el cuello de botella: unos 60 000 mensajes por segundo y núcleo (`make bench`). La PR 9 hace en paralelo los commits
-por tipo y mide la latencia de Kafka a Silver.
+Medido con `make perf` en local (compose, un worker de 2 núcleos; condiciones y método en
+[performance.md](performance.md)). Un lote de Silver cuenta el lote con un solo `groupBy` y hace los commits Delta de
+los tipos presentes y de la cuarentena a la vez (hasta 4 hilos, en el pool `silver` del planificador FAIR), y la sesión
+reconstruye los snapshots de Delta con `shuffle_partitions` particiones en vez de 50. Con eso, a 1 000 ev/s el lote de
+Silver pasó de 42,7 s de mediana a 7,2 s y la latencia de Kafka a Silver, de 59 a 17 s de mediana (de 86 a 24 s de
+p95).
 
-Con las cinco queries en los mismos 2 núcleos (verificación de la PR 8, 25 minutos desde un stack vacío, lotes con filas
-sin contar los dos primeros de cada query):
+| ev/s | Latencia Kafka → Silver p50 / p95 / p99 | Lote de Bronze (mediana) | Lote de Silver (mediana / p95) | Filas por lote de Silver |
+|---:|---:|---:|---:|---:|
+| 500 | 16,5 / 24,1 / 26,8 s | 7,0 s | 6,8 / 12,5 s | 3 609 |
+| 1 000 | 16,8 / 24,1 / 27,3 s | 6,8 s | 7,2 / 12,4 s | 7 055 |
+| 2 000 | 17,9 / 24,4 / 26,3 s | 5,5 s | 8,4 / 11,9 s | 16 448 |
+| 2 450 | 17,2 / 23,5 / 24,9 s | 5,5 s | 8,5 / 13,6 s | 23 796 |
 
-| Query | Lotes | Duración (mín. / mediana / p90 / máx.) | Filas por lote |
-|---|---|---|---|
-| `bronze` | 64 | 3,5 / 10,7 / 14,1 / 18,5 s | 19–13 637 |
-| `silver` | 19 | 22 / 40 / 65 / 100 s | 628–13 274 |
-| `cp_metrics_1m` | 19 | 0,5 / 0,7 / 0,8 / 7,4 s | 478–9 967 |
-| `site_power_15m` | 6 | 3,0 / 7,4 / 16,5 / 20,0 s | 400–1 621 |
-| `charging_sessions` | 56 | 3,9 / 5,0 / 9,5 / 23,9 s | 2–48 |
-
-Silver es la que más sufre: su mediana pasó de unos 29 s a 40 s, y los lotes más largos coincidieron con el `OPTIMIZE`
-y el `VACUUM`. Eso alarga el retraso de los cubos, que esperan a Silver. `cp_metrics_1m` es barata porque casi todos
-sus lotes no cierran ningún minuto y no escriben nada; `charging_sessions` hace un `MERGE` en casi cada lote (su tabla
-llevaba 63 versiones a los 27 minutos).
+La latencia la marca el ciclo de los lotes (Kafka → Bronze unos 8 s de p95; Bronze → Silver un lote de Silver más),
+no el volumen: duplicar la tasa apenas alarga los lotes. Todas son sostenidas (la latencia por minuto no crece).
+Hasta 2 000 ev/s el worker usa 149 % de CPU de media sobre 200 %; a 2 450 (unos 2 400 entregados, el máximo que
+genera el simulador por defecto) llega a 189 %, y su memoria pasa de 3,1 a 3,45 GiB con un límite de 3,5 GB: el
+worker es lo primero que hay que ampliar con más carga. `cp_metrics_1m` sigue barata (1 a 1,3 s de mediana) y
+`charging_sessions` hace su `MERGE` en 2,4 a 2,7 s. La decodificación no es el cuello de botella: unos 50 000
+mensajes por segundo y núcleo (`make bench`).
 
 ## Agregados y sesiones
 
@@ -980,8 +973,12 @@ cinco queries a 50 eventos por segundo (`docker stats --no-stream` cada 100 s du
 productor y las cuatro operaciones del plano de control). Con Bronze y Silver solas (PR 7) eran 270–380 MiB, 2,0–2,4 GiB
 y 1,5–1,6 GiB. **El driver crece despacio:** llegó a 2,36 GiB a los 24 minutos, casi todo memoria anónima y sin ningún
 OOM. Eso era el 94 % del límite de entonces, 2,5 GB, así que el límite pasó a 3 GB, donde es un 79 %. Tras el reinicio
-volvió a 1,6 GiB. Una ejecución de horas no se ha medido: vigílalo con `docker stats` hasta que la PR 9 dimensione la
-memoria con `make perf`.
+volvió a 1,6 GiB. La prueba de resistencia de la PR 9 (`make perf`, 45 minutos a 500 eventos por segundo;
+[performance.md](performance.md#prueba-de-resistencia-45-minutos-a-500-evs)) lo acota: el driver sube a unos 2,3 GiB
+en los primeros minutos y se queda entre 2,1 y 2,65 GiB sin tendencia (86 % del límite en el pico). El que se acerca a
+su límite es el worker: 3,45 GiB de pico de 3,5 GB, todavía subiendo despacio a los 40 minutos, probablemente por el
+estado de deduplicación de RocksDB, que crece durante la primera hora (la marca de agua). Una ejecución de más de
+una hora queda pendiente (PR 10); vigílalo con `docker stats`.
 
 El driver es de solo lectura salvo `/tmp`, que es un volumen con nombre (`streaming-tmp`) y no un `tmpfs`: ahí van el
 latido, los directorios locales del driver y, solo con un master `local[*]`, el estado de RocksDB, y un `tmpfs` contaría

@@ -1,0 +1,894 @@
+"""Throughput, latency and resources of the streaming pipeline at fixed rates, on an isolated stack.
+
+``make perf`` runs it. For each rate of ``--rates`` (one fresh run each, so the rates compare):
+
+1. Starts an isolated compose project (``-p streamhouse-perf`` by default, fresh volumes, no host
+   ports; the network renamed by a small compose file in a temporary directory) with the
+   infrastructure and the streaming driver (its five queries), and waits until all are healthy.
+2. Runs the producer as a one-off container (``--run-id perf-<rate>-<ts>``, ``--rate``,
+   ``--duration`` = ``--minutes``, the steady faults without bursts). While it runs, every
+   ``--sample-seconds`` (15) it samples ``docker stats`` (memory and CPU of every service; the
+   report keeps ``streaming``, ``spark-worker`` and ``kafka``) and the driver's ``/queries``.
+3. Waits for the producer, then for Bronze and Silver to drain (the drain of ``chaos.py``).
+4. Reads the driver's log: one ``query_progress`` line per micro-batch, so the batch durations of
+   every query are complete (``/queries`` only shows the last batch of each poll).
+5. Runs DuckDB over Silver in a one-off container of the Spark image (the store has no host port):
+   the rows of every typed table, with ``kafka_timestamp`` (the producer's emit time),
+   ``ingested_at`` (Bronze) and ``processed_at`` (Silver). Over the window from minute
+   ``--discard`` to minute ``--minutes`` after the producer started it computes the Silver rows
+   per minute, the percentiles of ``processed_at - kafka_timestamp`` (end to end),
+   ``ingested_at - kafka_timestamp`` (Kafka to Bronze: the time form of the Kafka lag, as the
+   progress the driver exposes has no offsets behind latest) and ``processed_at - ingested_at``
+   (Bronze to Silver), and a per-minute series to see a lag that grows.
+6. Writes ``<out>/perf-<rate>.json`` (fixed keys, :data:`REPORT_KEYS`), prints a Markdown row for
+   ``docs/performance.md`` and removes the project and its volumes (``--keep`` keeps the last).
+
+``--soak MINUTES`` adds one longer run at ``--soak-rate`` after the rates, sampling every minute,
+and writes ``<out>/perf-soak.json`` with the memory of ``streaming`` and ``spark-worker`` per
+minute and its trend.
+
+Exit code 0 when every run's producer delivered everything and its pipeline drained; 1
+otherwise; 2 on a usage error. Nothing reads or prints the values of the env file, which only
+compose reads (``--env-file``).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from _stack import (
+    DEFAULT_FAULTS,
+    NETWORK_FILE,
+    Background,
+    Clock,
+    Runner,
+    Spawner,
+    StackRun,
+    SystemClock,
+    Timeouts,
+    compose,
+    down_command,
+    iso,
+    json_lines,
+    logs_command,
+    network_override,
+    popen_spawner,
+    producer_command,
+    producer_summary,
+    subprocess_runner,
+    tail,
+)
+
+#: Services whose memory and CPU the report keeps.
+WATCHED: tuple[str, ...] = ("streaming", "spark-worker", "kafka")
+#: Services whose memory the soak follows minute by minute.
+SOAK_WATCHED: tuple[str, ...] = ("streaming", "spark-worker")
+#: Queries of the driver, in the order the report lists them.
+QUERIES: tuple[str, ...] = (
+    "bronze",
+    "silver",
+    "cp_metrics_1m",
+    "site_power_15m",
+    "charging_sessions",
+)
+#: Rate and seconds of the warm-up producer run (:func:`warmup_command`).
+WARMUP_RATE = 5
+WARMUP_S = 10
+#: Percentiles of every latency.
+PERCENTILES: tuple[float, ...] = (0.5, 0.95, 0.99)
+#: Keys of a report, always all of them.
+REPORT_KEYS: tuple[str, ...] = (
+    "kind",
+    "run_id",
+    "rate",
+    "minutes",
+    "discard",
+    "project",
+    "started_at",
+    "window",
+    "producer",
+    "drained",
+    "silver",
+    "latency_ms",
+    "kafka_lag",
+    "per_minute",
+    "batches",
+    "resources",
+    "soak",
+    "queries_samples",
+    "failures",
+    "finished_at",
+    "ok",
+)
+#: The Python that runs inside a one-off container of the Spark image: DuckDB over the typed Silver
+#: tables of the run's object store, credentials from the container's environment. ``argv[1]`` is a
+#: JSON map of named SQL queries with ``{silver}`` where the union of the tables goes; it prints
+#: one JSON object with the rows of each.
+ANALYSIS_CODE = """\
+import json, sys
+from streamhouse.config import S3Settings, StreamingSettings
+from streamhouse.lakehouse import duck
+from streamhouse.lakehouse.specs import SILVER_BY_TYPE, table_uri
+streaming, s3 = StreamingSettings(), S3Settings()
+silver = " UNION ALL ".join(
+    f"SELECT '{t.value}' AS event_type, kafka_timestamp, ingested_at, processed_at "
+    f"FROM delta_scan('{duck.delta_uri(table_uri(streaming, spec))}')"
+    for t, spec in SILVER_BY_TYPE.items()
+)
+con = duck.connect(s3)
+con.execute("SET TimeZone = 'UTC'")
+out = {}
+for name, sql in json.loads(sys.argv[1]).items():
+    cursor = con.execute(sql.replace("{silver}", silver))
+    columns = [d[0] for d in cursor.description]
+    out[name] = [dict(zip(columns, row)) for row in cursor.fetchall()]
+print(json.dumps(out, default=str))
+"""
+
+# --------------------------------------------------------------------------------------------
+# The plan.
+
+
+@dataclass(frozen=True)
+class PerfPlan:
+    """One run: a rate for some minutes, or the soak."""
+
+    kind: str  # "rate" or "soak"
+    run_id: str
+    rate: float
+    minutes: float
+    discard: float
+    project: str
+    env_file: str
+    network_file: str
+    bucket: str = "lakehouse"
+    faults: str = DEFAULT_FAULTS
+    seed: int = 42
+    sample_s: float = 15
+
+    @property
+    def duration_s(self) -> int:
+        """Seconds the producer runs."""
+        return round(self.minutes * 60)
+
+    @property
+    def name(self) -> str:
+        """``perf-<rate>`` or ``perf-soak``: the report's file name without the extension."""
+        return "perf-soak" if self.kind == "soak" else f"perf-{self.rate:g}"
+
+
+def analysis_command(plan: PerfPlan, queries: Mapping[str, str]) -> list[str]:
+    """DuckDB over Silver in a one-off container of the Spark image (it has DuckDB).
+
+    ``HOME=/tmp``: DuckDB keeps its extensions under the home directory, and the image's root
+    file system is read-only. The entrypoint is the virtual environment's Python, not the CLI.
+    """
+    return [
+        *compose(plan), "run", "--rm", "-T", "--no-deps", "-e", "HOME=/tmp",
+        "--entrypoint", "/app/.venv/bin/python", "streaming",
+        "-c", ANALYSIS_CODE, json.dumps(queries),
+    ]  # fmt: skip
+
+
+def run_producer_command(plan: PerfPlan) -> list[str]:
+    """The measured producer run."""
+    return producer_command(
+        plan,
+        rate=plan.rate,
+        duration_s=plan.duration_s,
+        seed=plan.seed,
+        run_id=plan.run_id,
+        faults=plan.faults,
+        bucket=plan.bucket,
+    )
+
+
+def warmup_command(plan: PerfPlan) -> list[str]:
+    """A short producer run before the measured one: :data:`WARMUP_RATE` ev/s for
+    :data:`WARMUP_S` s, with the same seed.
+
+    The driver only becomes healthy once the producer has written the reference tables (it does
+    when it starts); with this run first, the driver is up before the measured run starts, and
+    its start-up never falls into the measured minutes. Its events are older than the window.
+    """
+    return producer_command(
+        plan,
+        rate=WARMUP_RATE,
+        duration_s=WARMUP_S,
+        seed=plan.seed,
+        run_id=f"{plan.run_id}-warmup",
+        faults=plan.faults,
+        bucket=plan.bucket,
+    )
+
+
+# --------------------------------------------------------------------------------------------
+# The SQL over Silver.
+
+
+def _literal(moment: datetime) -> str:
+    return f"TIMESTAMPTZ '{moment.strftime('%Y-%m-%d %H:%M:%S.%f')}+00'"
+
+
+def analysis_queries(t0: datetime, start: datetime, end: datetime) -> dict[str, str]:
+    """The named queries of :data:`ANALYSIS_CODE` for the window ``[start, end)``.
+
+    ``{silver}`` is the union of the typed tables (``event_type``, ``kafka_timestamp``,
+    ``ingested_at``, ``processed_at``). A row belongs to the window by its ``kafka_timestamp``
+    for the latencies, and by its ``processed_at`` for the throughput (what Silver wrote in the
+    window). The minutes of ``per_minute`` count from ``t0`` (the producer's start).
+    """
+    window = f"kafka_timestamp >= {_literal(start)} AND kafka_timestamp < {_literal(end)}"
+    written = f"processed_at >= {_literal(start)} AND processed_at < {_literal(end)}"
+    quantiles = "[" + ", ".join(f"{q:g}" for q in PERCENTILES) + "]"
+    rows = (
+        "WITH d AS (SELECT event_type, kafka_timestamp, processed_at, "
+        "epoch_ms(processed_at) - epoch_ms(kafka_timestamp) AS total_ms, "
+        "epoch_ms(ingested_at) - epoch_ms(kafka_timestamp) AS kafka_bronze_ms, "
+        "epoch_ms(processed_at) - epoch_ms(ingested_at) AS bronze_silver_ms "
+        "FROM ({silver}))"
+    )
+    t0_ms = round(t0.timestamp() * 1000)
+    # The literals are timestamps this script formats, never outside input.
+    summary = (
+        f"{rows} SELECT count(*) AS silver_rows, "  # noqa: S608
+        f"count(*) FILTER (WHERE {window}) AS window_rows, "
+        f"count(*) FILTER (WHERE {written}) AS written_rows, "
+        f"count(*) FILTER (WHERE {window} AND event_type = 'MeterValues') AS meter_values_rows, "
+        f"quantile_cont(total_ms, {quantiles}) FILTER (WHERE {window}) AS total_ms, "
+        f"max(total_ms) FILTER (WHERE {window}) AS total_max_ms, "
+        f"quantile_cont(kafka_bronze_ms, {quantiles}) FILTER (WHERE {window}) AS kafka_bronze_ms, "
+        f"max(kafka_bronze_ms) FILTER (WHERE {window}) AS kafka_bronze_max_ms, "
+        f"quantile_cont(bronze_silver_ms, {quantiles}) FILTER (WHERE {window}) "
+        "AS bronze_silver_ms, "
+        f"max(bronze_silver_ms) FILTER (WHERE {window}) AS bronze_silver_max_ms, "
+        "min(kafka_timestamp) AS first_kafka_timestamp, max(processed_at) AS last_processed_at "
+        "FROM d"
+    )
+    per_minute = (
+        f"{rows}, m AS (SELECT CAST(floor((epoch_ms(kafka_timestamp) - {t0_ms}) / 60000) AS "  # noqa: S608
+        "INTEGER) AS minute, total_ms, kafka_bronze_ms FROM d "
+        f"WHERE kafka_timestamp >= {_literal(t0)}) "
+        "SELECT minute, count(*) AS rows, quantile_cont(total_ms, 0.5) AS total_p50_ms, "
+        "quantile_cont(total_ms, 0.95) AS total_p95_ms, "
+        "quantile_cont(kafka_bronze_ms, 0.95) AS kafka_bronze_p95_ms, "
+        "max(kafka_bronze_ms) AS kafka_bronze_max_ms FROM m GROUP BY minute ORDER BY minute"
+    )
+    written_per_minute = (
+        f"{rows} SELECT CAST(floor((epoch_ms(processed_at) - {t0_ms}) / 60000) AS INTEGER) "  # noqa: S608
+        f"AS minute, count(*) AS rows FROM d WHERE processed_at >= {_literal(t0)} "
+        "GROUP BY minute ORDER BY minute"
+    )
+    return {"summary": summary, "per_minute": per_minute, "written_per_minute": written_per_minute}
+
+
+# --------------------------------------------------------------------------------------------
+# Pure computations over what the run collected.
+
+
+def percentile(values: Sequence[float], q: float) -> float | None:
+    """The ``q`` quantile (0..1) with linear interpolation, like ``quantile_cont``."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    position = q * (len(ordered) - 1)
+    low = math.floor(position)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
+
+
+def slope(points: Sequence[tuple[float, float]]) -> float | None:
+    """Least-squares slope of ``(x, y)`` points; ``None`` with fewer than two distinct ``x``."""
+    if len(points) < 2:
+        return None
+    n = len(points)
+    mean_x = sum(x for x, _ in points) / n
+    mean_y = sum(y for _, y in points) / n
+    spread = sum((x - mean_x) ** 2 for x, _ in points)
+    if spread == 0:
+        return None
+    return sum((x - mean_x) * (y - mean_y) for x, y in points) / spread
+
+
+@dataclass(frozen=True)
+class Batch:
+    """One ``query_progress`` line of the driver's log."""
+
+    query: str
+    batch_id: int
+    input_rows: int
+    duration_ms: int
+    at: datetime
+
+
+def parse_progress(log: str) -> list[Batch]:
+    """The ``query_progress`` lines of the driver's log (structlog JSON, one per micro-batch)."""
+    found: list[Batch] = []
+    for line in json_lines(log):
+        if line.get("event") != "query_progress":
+            continue
+        try:
+            found.append(
+                Batch(
+                    str(line["query"]),
+                    int(line["batch_id"]),
+                    int(line["num_input_rows"]),
+                    int(line["batch_duration_ms"]),
+                    datetime.fromisoformat(str(line["timestamp"]).replace("Z", "+00:00")),
+                )
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+    return found
+
+
+def _rounded(value: float | None, digits: int = 0) -> float | None:
+    return None if value is None else round(value, digits)
+
+
+def batch_stats(found: Sequence[Batch], start: datetime, end: datetime) -> dict[str, Any]:
+    """Per query, the batches with input rows that ended in ``[start, end)``.
+
+    ``count``, the median, p95 and maximum duration in ms, and the median rows per batch.
+    """
+    stats: dict[str, Any] = {}
+    names = [*QUERIES, *sorted({b.query for b in found} - set(QUERIES))]
+    for name in names:
+        chosen = [b for b in found if b.query == name and b.input_rows > 0 and start <= b.at < end]
+        durations = [float(b.duration_ms) for b in chosen]
+        stats[name] = {
+            "count": len(chosen),
+            "median_ms": _rounded(percentile(durations, 0.5)),
+            "p95_ms": _rounded(percentile(durations, 0.95)),
+            "max_ms": _rounded(max(durations)) if durations else None,
+            "median_rows": _rounded(percentile([float(b.input_rows) for b in chosen], 0.5)),
+        }
+    return stats
+
+
+@dataclass(frozen=True)
+class Sample:
+    """One ``docker stats`` sample of every service, ``t_s`` seconds after the producer started."""
+
+    t_s: float
+    memory_mib: dict[str, float]
+    cpu_percent: dict[str, float]
+
+
+def resources(samples: Sequence[Sample], start_s: float, end_s: float) -> dict[str, Any]:
+    """Per watched service: peak memory over the run; mean and peak CPU within the window."""
+    summary: dict[str, Any] = {}
+    for service in WATCHED:
+        memory = [s.memory_mib[service] for s in samples if service in s.memory_mib]
+        cpu = [
+            s.cpu_percent[service]
+            for s in samples
+            if service in s.cpu_percent and start_s <= s.t_s < end_s
+        ]
+        summary[service] = {
+            "memory_peak_mib": _rounded(max(memory), 1) if memory else None,
+            "memory_last_mib": _rounded(memory[-1], 1) if memory else None,
+            "cpu_mean_percent": _rounded(sum(cpu) / len(cpu), 1) if cpu else None,
+            "cpu_peak_percent": _rounded(max(cpu), 1) if cpu else None,
+        }
+    return summary
+
+
+def soak_summary(samples: Sequence[Sample], minutes: float) -> dict[str, Any]:
+    """Memory of :data:`SOAK_WATCHED` per minute, at 0/15/30/45 min, its peak and its trend.
+
+    The trend is the least-squares slope (MiB per minute) over the whole run and over its second
+    half (after the warm-up); ``plateau`` holds when the second half's slope is below 1 MiB/min.
+    """
+    summary: dict[str, Any] = {}
+    marks = [m for m in (0, 15, 30, 45, 60, 90, 120) if m <= minutes]
+    for service in SOAK_WATCHED:
+        series = [(s.t_s / 60, s.memory_mib[service]) for s in samples if service in s.memory_mib]
+        if not series:
+            summary[service] = None
+            continue
+
+        second_half = [point for point in series if point[0] >= minutes / 2]
+        late = slope(second_half)
+        summary[service] = {
+            "per_minute_mib": [[round(t, 1), round(m, 1)] for t, m in series],
+            "at_minutes_mib": {str(m): round(_nearest(series, m), 1) for m in marks},
+            "peak_mib": round(max(m for _, m in series), 1),
+            "slope_mib_per_min": _rounded(slope(series), 2),
+            "slope_second_half_mib_per_min": _rounded(late, 2),
+            "plateau": late is not None and late < 1.0,
+        }
+    return summary
+
+
+def _nearest(series: Sequence[tuple[float, float]], minute: float) -> float:
+    """The value of the point of ``series`` nearest to ``minute``."""
+    return min(series, key=lambda point: abs(point[0] - minute))[1]
+
+
+def _quantiles(values: Any) -> dict[str, float | None]:
+    listed = values if isinstance(values, list) else [None] * len(PERCENTILES)
+    return {
+        f"p{round(q * 100)}": _rounded(float(v)) if v is not None else None
+        for q, v in zip(PERCENTILES, listed, strict=False)
+    }
+
+
+def _number(value: Any) -> float | None:
+    try:
+        return None if value is None else float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def sustained(per_minute: Sequence[Mapping[str, Any]], discard: float, minutes: float) -> bool:
+    """Whether the pipeline kept up: end-to-end p95 did not grow across the window.
+
+    The last full minute's p95 must stay within twice the first window minute's plus 10 s. A
+    pipeline that falls behind accumulates a backlog, and its latency grows minute by minute.
+    """
+    inside = [
+        row
+        for row in per_minute
+        if discard <= int(row.get("minute", -1)) < minutes
+        and _number(row.get("total_p95_ms")) is not None
+    ]
+    if len(inside) < 2:
+        return False
+    first = _number(inside[0]["total_p95_ms"]) or 0.0
+    last = _number(inside[-1]["total_p95_ms"]) or 0.0
+    return last <= 2 * first + 10_000
+
+
+# --------------------------------------------------------------------------------------------
+# The report.
+
+
+@dataclass
+class Report:
+    """The report of one run; :meth:`to_dict` has exactly :data:`REPORT_KEYS`."""
+
+    kind: str
+    run_id: str
+    rate: float
+    minutes: float
+    discard: float
+    project: str
+    started_at: str | None = None
+    window: dict[str, Any] = field(default_factory=dict)
+    producer: dict[str, Any] = field(default_factory=dict)
+    drained: bool = False
+    silver: dict[str, Any] = field(default_factory=dict)
+    latency_ms: dict[str, Any] = field(default_factory=dict)
+    kafka_lag: dict[str, Any] = field(default_factory=dict)
+    per_minute: list[dict[str, Any]] = field(default_factory=list)
+    batches: dict[str, Any] = field(default_factory=dict)
+    resources: dict[str, Any] = field(default_factory=dict)
+    soak: dict[str, Any] | None = None
+    queries_samples: list[dict[str, Any]] = field(default_factory=list)
+    failures: list[str] = field(default_factory=list)
+    finished_at: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        """The producer delivered everything, the pipeline drained and nothing else failed."""
+        return self.drained and not self.failures
+
+    def to_dict(self) -> dict[str, Any]:
+        values = {key: getattr(self, key) for key in REPORT_KEYS if key != "ok"}
+        values["ok"] = self.ok
+        return {key: values[key] for key in REPORT_KEYS}
+
+
+def write_report(report: Report, path: Path) -> None:
+    path.write_text(json.dumps(report.to_dict(), indent=2) + "\n", encoding="utf-8")
+
+
+#: Header of the Markdown table :func:`markdown_row` fills.
+MARKDOWN_HEADER = (
+    "| ev/s pedidos | ev/s entregados | filas Silver/min | p50 | p95 | p99 | Kafka→Bronze p95 "
+    "| lote Bronze mediana/p95 | lote Silver mediana/p95 | memoria pico driver/worker/kafka "
+    "| CPU media driver/worker | ¿sostenido? |\n"
+    "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|"
+)
+
+
+def _seconds(ms: Any) -> str:
+    value = _number(ms)
+    return "—" if value is None else f"{value / 1000:.1f} s"
+
+
+def _pair(stats: Any, unit: Callable[[Any], str] = _seconds) -> str:
+    if not isinstance(stats, dict):
+        return "—"
+    return f"{unit(stats.get('median_ms'))} / {unit(stats.get('p95_ms'))}"
+
+
+def markdown_row(report: Report) -> str:
+    """One row of :data:`MARKDOWN_HEADER` for ``docs/performance.md``."""
+    res = report.resources
+
+    def memory(service: str) -> str:
+        value = (res.get(service) or {}).get("memory_peak_mib")
+        return "—" if value is None else f"{value / 1024:.2f}"
+
+    def cpu(service: str) -> str:
+        value = (res.get(service) or {}).get("cpu_mean_percent")
+        return "—" if value is None else f"{value:.0f} %"
+
+    delivered = report.producer.get("rate_delivered")
+    per_min = report.silver.get("written_rows_per_min")
+    latency = report.latency_ms
+    cells = [
+        f"{report.rate:g}",
+        "—" if delivered is None else f"{delivered:.0f}",
+        "—" if per_min is None else f"{per_min:,.0f}".replace(",", " "),
+        _seconds(latency.get("p50")),
+        _seconds(latency.get("p95")),
+        _seconds(latency.get("p99")),
+        _seconds(report.kafka_lag.get("p95")),
+        _pair(report.batches.get("bronze")),
+        _pair(report.batches.get("silver")),
+        f"{memory('streaming')} / {memory('spark-worker')} / {memory('kafka')} GiB",
+        f"{cpu('streaming')} / {cpu('spark-worker')}",
+        "sí" if report.silver.get("sustained") else "no",
+    ]
+    return "| " + " | ".join(cells) + " |"
+
+
+# --------------------------------------------------------------------------------------------
+# The run.
+
+
+@dataclass
+class PerfTimeouts(Timeouts):
+    """:class:`Timeouts` plus the analysis; ``memory_every`` is the plan's ``sample_s``."""
+
+    analysis: float = 900
+    drain: float = 900
+
+
+class PerfRun(StackRun):
+    """One measured run of ``plan`` on its isolated project."""
+
+    name = "perf"
+
+    def __init__(
+        self,
+        plan: PerfPlan,
+        runner: Runner,
+        spawn: Spawner,
+        clock: Clock,
+        *,
+        out_dir: Path,
+        timeouts: PerfTimeouts | None = None,
+        log: Callable[[str], None] | None = None,
+    ) -> None:
+        timeouts = timeouts or PerfTimeouts()
+        timeouts.memory_every = plan.sample_s
+        super().__init__(plan, runner, clock, timeouts=timeouts, log=log)
+        self.plan = plan
+        self.perf_timeouts = timeouts
+        self.spawn = spawn
+        self.out_dir = out_dir
+        self.report = Report(
+            plan.kind, plan.run_id, plan.rate, plan.minutes, plan.discard, plan.project
+        )
+        self.samples: list[Sample] = []
+        self._t0: float | None = None
+        self._t0_wall: datetime | None = None
+
+    def fail(self, message: str) -> None:
+        self.report.failures.append(message)
+        self.log(f"failure: {message}")
+
+    @property
+    def path(self) -> Path:
+        return self.out_dir / f"{self.plan.name}.json"
+
+    def _elapsed(self) -> float:
+        return 0.0 if self._t0 is None else self.clock.monotonic() - self._t0
+
+    def sample(self) -> None:
+        """``docker stats`` of every service and, once the producer runs, ``/queries``.
+
+        A failed sample is logged (with its time) and skipped, so a gap in the series shows.
+        """
+        usage = self.stats()
+        if usage is None:
+            self.log(f"docker stats failed at {self._elapsed():.0f} s: sample skipped")
+        else:
+            self.samples.append(
+                Sample(
+                    round(self._elapsed(), 1),
+                    {k: v.memory_mib for k, v in usage.items() if v.memory_mib is not None},
+                    {k: v.cpu_percent for k, v in usage.items() if v.cpu_percent is not None},
+                )
+            )
+        if self._t0 is None:
+            return
+        queries = self.queries()
+        if queries is None:
+            self.log(f"/queries failed at {self._elapsed():.0f} s: sample skipped")
+        else:
+            compact = {
+                name: {k: q.get(k) for k in ("batch_id", "input_rows", "batch_duration_ms")}
+                for name, q in queries.items()
+                if isinstance(q, dict)
+            }
+            self.report.queries_samples.append({"t_s": round(self._elapsed(), 1), **compact})
+
+    # -- steps -----------------------------------------------------------------------------
+
+    def start(self) -> bool:
+        """A clean project (``down -v`` of any leftover), the infrastructure, the driver.
+
+        The warm-up producer run writes the reference tables the driver waits for.
+        """
+        self.run(down_command(self.plan), self.timeouts.startup)
+        if not self.start_infra() or not self.start_streaming():
+            return False
+        self.log(f"warm-up producer run: {WARMUP_RATE} ev/s for {WARMUP_S} s")
+        done = self.run(warmup_command(self.plan), self.timeouts.startup)
+        if done.code != 0:
+            self.fail(f"the warm-up producer failed: {tail(done.stderr or done.stdout)}")
+            return False
+        if not self.wait_until(self.stack_ready, self.timeouts.startup, self.timeouts.poll):
+            self.fail("the streaming driver did not become healthy")
+            return False
+        self.log("driver healthy: its five queries run")
+        return True
+
+    def produce(self) -> Background:
+        self.log(f"starting producer run {self.plan.run_id}: {self.plan.rate:g} ev/s for "
+                 f"{self.plan.duration_s} s")  # fmt: skip
+        self._t0 = self.clock.monotonic()
+        self._t0_wall = self.clock.now()
+        self.report.started_at = iso(self._t0_wall)
+        self._last_sample = None  # sample right away, with the producer's clock
+        log = self.out_dir / f"{self.plan.name}.producer.log"
+        return self.spawn(run_producer_command(self.plan), log)
+
+    def finish_producer(self, producer: Background) -> None:
+        """Samples until the producer exits; the run fails unless it delivered everything."""
+        limit = self.plan.duration_s + self.timeouts.producer_grace
+        self.wait_until(lambda: producer.poll() is not None, limit, self.timeouts.poll)
+        code = producer.wait(self.timeouts.producer_grace)
+        stats = producer_summary(producer.output())
+        delivered = stats.get("delivered") if stats else None
+        self.report.producer = {
+            "exit_code": code,
+            "stats": stats,
+            "rate_delivered": (
+                round(delivered / self.plan.duration_s, 1) if isinstance(delivered, int) else None
+            ),
+        }
+        self.log(f"producer ended with exit code {code}: {stats}")
+        if code != 0:
+            self.fail(f"the producer exited with code {code}")
+        if stats is None:
+            self.fail("the producer printed no totals")
+        elif stats.get("failed") != 0:
+            self.fail(f"the producer failed to deliver {stats.get('failed')}")
+
+    def collect_batches(self, start: datetime, end: datetime) -> None:
+        done = self.run(logs_command(self.plan, "streaming"), self.timeouts.operation)
+        if done.code != 0:
+            self.fail(f"compose logs failed: {tail(done.stderr)}")
+            return
+        (self.out_dir / f"{self.plan.name}.driver.log").write_text(done.stdout, encoding="utf-8")
+        self.report.batches = batch_stats(parse_progress(done.stdout), start, end)
+
+    def analyse(self, t0: datetime, start: datetime, end: datetime) -> None:
+        queries = analysis_queries(t0, start, end)
+        self.log("analysing Silver with DuckDB")
+        done = self.run(analysis_command(self.plan, queries), self.perf_timeouts.analysis)
+        try:
+            answer = json.loads(done.stdout.strip().splitlines()[-1]) if done.code == 0 else None
+        except (ValueError, IndexError):
+            answer = None
+        if not isinstance(answer, dict) or not answer.get("summary"):
+            self.fail(f"the Silver analysis failed: {tail(done.stderr)}")
+            return
+        self.fill(answer)
+
+    def fill(self, answer: Mapping[str, Any]) -> None:
+        """The report's Silver, latency, lag and per-minute fields from the analysis."""
+        summary = answer["summary"][0]
+        window_min = self.plan.minutes - self.plan.discard
+        written = _number(summary.get("written_rows")) or 0.0
+        window_rows = _number(summary.get("window_rows")) or 0.0
+        per_minute = list(answer.get("per_minute") or [])
+        written_per_minute = {
+            int(row["minute"]): int(row["rows"]) for row in answer.get("written_per_minute") or []
+        }
+        for row in per_minute:
+            row["written_rows"] = written_per_minute.get(int(row["minute"]))
+        self.report.per_minute = per_minute
+        self.report.silver = {
+            "rows": summary.get("silver_rows"),
+            "window_rows": summary.get("window_rows"),
+            "written_rows": summary.get("written_rows"),
+            "meter_values_rows": summary.get("meter_values_rows"),
+            "input_rows_per_min": round(window_rows / window_min) if window_min > 0 else None,
+            "written_rows_per_min": round(written / window_min) if window_min > 0 else None,
+            "sustained": sustained(per_minute, self.plan.discard, self.plan.minutes),
+            "first_kafka_timestamp": summary.get("first_kafka_timestamp"),
+            "last_processed_at": summary.get("last_processed_at"),
+        }
+        self.report.latency_ms = {
+            **_quantiles(summary.get("total_ms")),
+            "max": _rounded(_number(summary.get("total_max_ms"))),
+            "bronze_to_silver": {
+                **_quantiles(summary.get("bronze_silver_ms")),
+                "max": _rounded(_number(summary.get("bronze_silver_max_ms"))),
+            },
+        }
+        lag = _quantiles(summary.get("kafka_bronze_ms"))
+        p95 = lag.get("p95")
+        self.report.kafka_lag = {
+            "source": "Bronze ingested_at - kafka_timestamp (time behind the producer)",
+            **lag,
+            "max": _rounded(_number(summary.get("kafka_bronze_max_ms"))),
+            "records_behind_p95_estimate": (
+                None if p95 is None else round(p95 / 1000 * self.plan.rate)
+            ),
+        }
+
+    def execute(self) -> Report:
+        """The whole run but the teardown."""
+        if not self.start():
+            return self.report
+        producer = self.produce()
+        self.finish_producer(producer)
+        self.report.drained = self.drain()
+        t0 = self._t0_wall or self.clock.now()
+        start = t0 + timedelta(minutes=self.plan.discard)
+        end = t0 + timedelta(minutes=self.plan.minutes)
+        self.report.window = {"start": iso(start), "end": iso(end)}
+        self.collect_batches(start, end)
+        self.analyse(t0, start, end)
+        start_s, end_s = self.plan.discard * 60, self.plan.minutes * 60
+        self.report.resources = resources(self.samples, start_s, end_s)
+        if self.plan.kind == "soak":
+            self.report.soak = soak_summary(self.samples, self.plan.minutes)
+        return self.report
+
+
+# --------------------------------------------------------------------------------------------
+# Command line.
+
+
+def parse_rates(text: str) -> list[float]:
+    """``"500,1000,2000"`` to rates; an empty text is no rate (only the soak)."""
+    rates = [float(part) for part in text.split(",") if part.strip()]
+    if any(rate <= 0 for rate in rates):
+        raise ValueError("rates must be positive")
+    return rates
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
+    parser.add_argument("--rates", default="500,1000,2000", help="comma-separated ev/s")
+    parser.add_argument("--minutes", type=float, default=6, help="minutes the producer runs")
+    parser.add_argument("--discard", type=float, default=2, help="first minutes left out")
+    parser.add_argument("--soak", type=float, default=0, help="minutes of the soak run (0: none)")
+    parser.add_argument("--soak-rate", type=float, default=500, help="ev/s of the soak run")
+    parser.add_argument("--sample-seconds", type=float, default=15, help="sampling period")
+    parser.add_argument("--project", default="streamhouse-perf", help="compose project name")
+    parser.add_argument(
+        "--env-file", default=".env", help="env file compose reads (never read here)"
+    )
+    parser.add_argument("--bucket", default="lakehouse", help="STREAMHOUSE_S3_LAKEHOUSE_BUCKET")
+    parser.add_argument(
+        "--faults", default=DEFAULT_FAULTS, help="producer faults file inside the app image"
+    )
+    parser.add_argument("--seed", type=int, default=42, help="seed of the producer")
+    parser.add_argument("--out", default="perf", help="directory of the reports")
+    parser.add_argument("--keep", action="store_true", help="leave the last stack up")
+    args = parser.parse_args(argv)
+    try:
+        args.rate_list = parse_rates(args.rates)
+    except ValueError as error:
+        parser.error(f"--rates: {error}")
+    if args.minutes <= 0 or not 0 <= args.discard < args.minutes:
+        parser.error("--minutes must be positive and --discard in [0, minutes)")
+    if args.soak < 0 or args.soak_rate <= 0 or args.sample_seconds <= 0:
+        parser.error("--soak, --soak-rate and --sample-seconds must be positive")
+    if not args.rate_list and not args.soak:
+        parser.error("nothing to run: no --rates and no --soak")
+    if args.project == "streamhouse":
+        parser.error("--project streamhouse is the local stack: pick another name")
+    return args
+
+
+def plans(args: argparse.Namespace, clock: Clock, network_file: str) -> list[PerfPlan]:
+    """The runs, in order: each rate, then the soak."""
+    stamp = f"{clock.now():%Y%m%dT%H%M%SZ}"
+    common = {
+        "project": args.project,
+        "env_file": args.env_file,
+        "network_file": network_file,
+        "bucket": args.bucket,
+        "faults": args.faults,
+        "seed": args.seed,
+    }
+    found = [
+        PerfPlan(
+            kind="rate",
+            run_id=f"perf-{rate:g}-{stamp}",
+            rate=rate,
+            minutes=args.minutes,
+            discard=args.discard,
+            sample_s=args.sample_seconds,
+            **common,
+        )
+        for rate in args.rate_list
+    ]
+    if args.soak:
+        found.append(
+            PerfPlan(
+                kind="soak",
+                run_id=f"perf-soak-{stamp}",
+                rate=args.soak_rate,
+                minutes=args.soak,
+                discard=min(args.discard, args.soak / 2),
+                sample_s=60,
+                **common,
+            )
+        )
+    return found
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    runner: Runner = subprocess_runner,
+    spawn: Spawner = popen_spawner,
+    clock: Clock | None = None,
+    log: Callable[[str], None] | None = None,
+) -> int:
+    args = parse_args(argv)
+    clock = clock or SystemClock()
+    if not Path(args.env_file).is_file():
+        print(f"perf: no env file at {args.env_file} (make env, or --env-file)", file=sys.stderr)
+        return 2
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="streamhouse-perf-") as scratch:
+        network_file = Path(scratch) / NETWORK_FILE
+        network_file.write_text(network_override(args.project), encoding="utf-8")
+        runs = plans(args, clock, str(network_file))
+        rows: list[str] = []
+        ok = True
+        for index, plan in enumerate(runs):
+            run = PerfRun(plan, runner, spawn, clock, out_dir=out_dir, log=log)
+            try:
+                run.execute()
+            finally:
+                run.teardown(args.keep and index == len(runs) - 1)
+                run.report.finished_at = iso(clock.now())
+                write_report(run.report, run.path)
+            for failure in run.report.failures:
+                run.log(f"FAILED: {failure}")
+            run.log(f"report in {run.path}: ok={run.report.ok}")
+            ok = ok and run.report.ok
+            if plan.kind == "rate":
+                rows.append(markdown_row(run.report))
+    if rows:
+        print(MARKDOWN_HEADER)
+        print("\n".join(rows))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
