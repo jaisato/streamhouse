@@ -10,7 +10,7 @@ from streamhouse.config import ReferenceSettings, S3Settings, StreamingSettings
 from streamhouse.orchestration import schedules
 
 
-def test_the_dag_schedules_of_this_pr() -> None:
+def test_the_dag_schedules() -> None:
     assert dict(schedules.DAG_SCHEDULES) == {
         "streaming_health": "*/15 * * * *",
         "streaming_backfill": "10 * * * *",
@@ -18,6 +18,7 @@ def test_the_dag_schedules_of_this_pr() -> None:
         "lakehouse_vacuum_weekly": "30 3 * * 0",
         "orchestration_smoke": None,
         "lakehouse_reconcile": None,
+        "silver_to_gold_dbt": "asset:silver",
     }
 
 

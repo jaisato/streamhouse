@@ -8,6 +8,34 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
+- Fase 3, Gold con dbt 1.12.6 y DuckDB ([ADR-0009](docs/adr/0009-dbt-duckdb-y-marts-parquet.md),
+  [docs/data-model.md](docs/data-model.md)):
+  - Proyecto `dbt/` (dbt-duckdb 1.11.1, sin el plugin `delta`): fuentes `delta_scan` sobre `charging_sessions` y
+    `cp_metrics_1m` y `read_parquet` sobre la referencia, cinco vistas de staging y un esquema en estrella de ocho
+    marts `external`, un Parquet por modelo en `s3://lakehouse/gold/`, reconstruidos enteros en cada ejecución:
+    `fact_charging_session`, `fact_meter_reading_1min`, `dim_charge_point`, `dim_site`, `dim_driver` (solo el
+    seudónimo), `dim_tariff`, `dim_date` y `dim_time`. Claves suplentes `md5`, miembro desconocido en cada dimensión,
+    fechas `yyyymmdd` y horas `hhmm` en UTC, y las diferencias de dialecto en macros `duckdb__`/`databricks__`.
+  - 83 tests de datos (con el genérico propio `non_negative` y los enumerados del contrato), tres singulares y cuatro
+    unitarios, que corren sobre los modelos `external`.
+  - `streamhouse gold build --target prod|ci [--select …]`: dbt en el mismo proceso, con el entorno derivado de los
+    ajustes (las credenciales en `DBT_ENV_SECRET_*`, que dbt borra de sus registros) solo mientras corre. `ci` lee
+    las tablas pequeñas de `tests/fixtures/lakehouse` (`make lakehouse-fixtures`, con el Spark del proyecto) sin S3;
+    `make dbt-test` es un paso del CI y de `make ci`; `make gold-build` construye contra el stack.
+  - DAG `silver_to_gold_dbt`, disparado por el asset `silver` de cada `streaming_backfill`: tarea Docker `dbt_build`
+    (`gold build --target prod`), 2 reintentos, 45 minutos de plazo, emite el asset `gold`.
+  - Extra `quality` (dbt, Great Expectations, pandas, PyArrow) en la imagen de la aplicación, con el proyecto dbt y las
+    extensiones `httpfs` y `delta` de DuckDB horneadas: las tareas ya no descargan nada. La imagen pasa de unos 650 MB
+    a 1,65 GB. dbt obliga a bajar tres dependencias del lock: protobuf 7.36.2 → 6.33.6, pathspec 1.1.1 → 1.0.4 y
+    more-itertools 11.2.1 → 10.8.0.
+  - Medido en el stack local: la tarea `dbt_build` tarda 6–8 s con 227 MiB de pico; dos reconstrucciones sin datos
+    nuevos dan los mismos marts; un lector concurrente no ve ningún error mientras se reescriben
+    ([Medido](docs/data-model.md#medido)).
+  - `STREAMHOUSE_STREAMING_REFERENCE_PREFIX` llega a los contenedores de tarea (`schedules.FORWARDED_ENV`), y en
+    compose el productor, el driver y el scheduler leen ese mismo mando.
+  - `gold build` trata un SIGTERM como Ctrl+C: matar la tarea en Airflow para y borra su contenedor al momento, en vez
+    de dejarlo parado tras los 10 s de gracia de Docker.
+
 - Fase 3, orquestación con Airflow 3.3.2 (perfil `orchestration`;
   [ADR-0008](docs/adr/0008-airflow-por-componentes-y-proxy-del-socket.md),
   [docs/orchestration.md](docs/orchestration.md)):
