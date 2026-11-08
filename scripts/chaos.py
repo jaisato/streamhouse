@@ -69,6 +69,10 @@ JOBS: tuple[str, ...] = ("topics-init", "objectstore-init")
 KILLER_IMAGE = "chrislusf/seaweedfs:4.51"
 #: Queries whose progress tells that the pipeline drained.
 DRAIN_QUERIES: tuple[str, ...] = ("bronze", "silver")
+#: The producer's faults file inside the app image: the default defects without bursts. The burst
+#: schedule of config/faults.yaml is aligned to the wall clock and stops emitting for 270 s before
+#: each burst, so a crash could land on an idle Kafka and a run could drop its queued tail.
+DEFAULT_FAULTS = "/app/config/faults-steady.yaml"
 #: Hours of Bronze the final backfill looks back on.
 BACKFILL_HOURS = 1
 #: The ``producer_id`` header of compose's producer (the default of
@@ -102,6 +106,8 @@ EVENT_KEYS: tuple[str, ...] = (
     "healthy_at",
     "recovery_s",
     "late_event",
+    "load_before",
+    "load_after",
 )
 #: Polls in a row in which Bronze and Silver must show the same batch to count as drained.
 DRAIN_QUIET_POLLS = 3
@@ -132,6 +138,7 @@ class ChaosPlan:
     bucket: str
     producer_id: str
     events: tuple[KillEvent, ...]
+    faults: str = DEFAULT_FAULTS
 
     @property
     def duration_s(self) -> int:
@@ -160,6 +167,7 @@ def make_plan(
     network_file: str,
     bucket: str = "lakehouse",
     producer_id: str = DEFAULT_PRODUCER_ID,
+    faults: str = DEFAULT_FAULTS,
 ) -> ChaosPlan:
     """The plan of a run; same arguments, same plan."""
     return ChaosPlan(
@@ -173,6 +181,7 @@ def make_plan(
         bucket=bucket,
         producer_id=producer_id,
         events=kill_schedule(seed, minutes),
+        faults=faults,
     )
 
 
@@ -210,7 +219,7 @@ def producer_command(plan: ChaosPlan) -> list[str]:
         "--duration", str(plan.duration_s),
         "--seed", str(plan.seed),
         "--run-id", plan.run_id,
-        "--faults", "/app/config/faults.yaml",
+        "--faults", plan.faults,
         "--manifest", f"s3://{bucket}/manifests",
         "--reference", f"s3://{bucket}/reference",
     ]  # fmt: skip
@@ -460,15 +469,35 @@ def parse_ps(text: str) -> dict[str, ServiceState]:
         raise ValueError(f"unexpected compose ps row: {error}") from None
 
 
-def producer_summary(output: str) -> dict[str, Any] | None:
-    """The producer's final totals: the last output line that is a JSON object with ``produced``."""
-    for line in reversed(output.strip().splitlines()):
+def _json_lines(output: str) -> list[dict[str, Any]]:
+    documents: list[dict[str, Any]] = []
+    for line in output.strip().splitlines():
         try:
             document = json.loads(line)
         except ValueError:
             continue
-        if isinstance(document, dict) and "produced" in document:
-            return document
+        if isinstance(document, dict):
+            documents.append(document)
+    return documents
+
+
+def producer_summary(output: str) -> dict[str, Any] | None:
+    """The producer's final totals: the last JSON line with ``produced`` that is not a log event.
+
+    Its progress lines carry the same counters plus ``event``: a producer killed before printing
+    its totals has none.
+    """
+    for document in reversed(_json_lines(output)):
+        if "produced" in document and "event" not in document:
+            return dict(document)
+    return None
+
+
+def producer_progress(output: str) -> dict[str, Any] | None:
+    """``produced`` and ``delivered`` of the last ``producer_progress`` line (one every 10 s)."""
+    for document in reversed(_json_lines(output)):
+        if document.get("event") == "producer_progress":
+            return {"produced": document.get("produced"), "delivered": document.get("delivered")}
     return None
 
 
@@ -592,6 +621,10 @@ class EventRecord:
     recovery_s: float | None = None
     #: The crash or the recovery fell after the producer's planned end.
     late_event: bool = False
+    #: Load right before the crash and right after the recovery: the producer's last progress
+    #: line and the last ``input_rows`` of Bronze and Silver.
+    load_before: dict[str, Any] | None = None
+    load_after: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {key: getattr(self, key) for key in EVENT_KEYS}
@@ -695,6 +728,7 @@ class Chaos:
         self.report = Report(plan.run_id, plan.seed, plan.rate, plan.minutes, plan.project)
         self._last_sample: float | None = None
         self._ps_warned = False
+        self._producer: Background | None = None
 
     def _stderr(self, message: str) -> None:
         print(f"{_iso(self.clock.now())} chaos: {message}", file=sys.stderr, flush=True)
@@ -804,12 +838,30 @@ class Chaos:
         self.report.started_at = _iso(self.clock.now())
         t0 = self.clock.monotonic()
         producer = self.spawn(producer_command(self.plan), self.producer_log)
+        self._producer = producer
         self.log("starting the streaming driver")
         done = self.run(up_streaming_command(self.plan), self.timeouts.startup)
         if done.code != 0:
             self.report.failures.append(f"starting streaming failed: {_tail(done.stderr)}")
             return None
         return producer, t0
+
+    def load(self) -> dict[str, Any]:
+        """What flows now: the producer's last progress and the last Bronze/Silver batch rows."""
+        progress = None if self._producer is None else producer_progress(self._producer.output())
+        done = self.run(control_command(self.plan, "queries"))
+        try:
+            queries = json.loads(done.stdout)["queries"] if done.code == 0 else {}
+        except (ValueError, KeyError, TypeError):
+            queries = {}
+        if not isinstance(queries, dict):
+            queries = {}
+        snapshot: dict[str, Any] = dict(progress or {"produced": None, "delivered": None})
+        for name in DRAIN_QUERIES:
+            query = queries.get(name)
+            rows = query.get("input_rows") if isinstance(query, dict) else None
+            snapshot[f"{name}_input_rows"] = rows
+        return snapshot
 
     def crash(self, event: KillEvent, t0: float) -> EventRecord:
         record = EventRecord(event.service, event.at_s)
@@ -825,6 +877,7 @@ class Chaos:
         if before is None or before.pid <= 0:
             self.report.failures.append(f"cannot find the main process of {event.service}")
             return record
+        record.load_before = self.load()
         killed = self.clock.monotonic()
         record.killed_s = round(killed - t0, 1)
         record.killed_at = _iso(self.clock.now())
@@ -843,6 +896,8 @@ class Chaos:
         record.recovery_s = round(self.clock.monotonic() - killed, 1)
         record.status = "recovered"
         self.log(f"{event.service} healthy again after {record.recovery_s} s")
+        record.load_after = self.load()
+        self.log(f"load before {record.load_before}, after {record.load_after}")
         healthy_s = self.clock.monotonic() - t0
         if healthy_s > self.plan.duration_s:
             record.late_event = True
@@ -992,6 +1047,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--bucket", default="lakehouse", help="STREAMHOUSE_S3_LAKEHOUSE_BUCKET")
     parser.add_argument("--producer-id", default=DEFAULT_PRODUCER_ID, help="producer_id header")
+    parser.add_argument(
+        "--faults", default=DEFAULT_FAULTS, help="producer faults file inside the app image"
+    )
     parser.add_argument("--run-id", help="producer run id (default: chaos-<UTC timestamp>)")
     parser.add_argument("--keep", action="store_true", help="leave the stack and volumes up")
     parser.add_argument("--plan", action="store_true", help="print the script and exit")
@@ -1040,6 +1098,7 @@ def _plan_from(args: argparse.Namespace, clock: Clock, network_file: str) -> Cha
         network_file=network_file,
         bucket=args.bucket,
         producer_id=args.producer_id,
+        faults=args.faults,
     )
 
 

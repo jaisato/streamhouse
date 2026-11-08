@@ -115,29 +115,29 @@ borró.
 ### Caos
 
 `make chaos` ([Caos reproducible](runbook.md#caos-reproducible) en el runbook) lo comprueba con cifras. Levanta un
-proyecto de compose aislado, produce 6 minutos a 200 eventos/s y mata con `SIGKILL` el worker, el driver y el broker
-en instantes fijados por la semilla. Después espera a que cada uno vuelva, drena, lanza el backfill y hace una
-reconciliación estricta, sin margen de tardíos: sin `--late-cutoff`, todo evento esperado que falte en Silver cuenta
-como perdido. Ejecución de referencia (semilla 42, 8 de noviembre de 2026, `chaos-20261108T024314Z`):
+proyecto de compose aislado, produce 6 minutos a 200 eventos/s con carga sostenida (`config/faults-steady.yaml`: los
+defectos de siempre, sin ráfagas) y mata con `SIGKILL` el worker, el driver y el broker en instantes fijados por la
+semilla. Después espera a que cada uno vuelva, drena, lanza el backfill y hace una reconciliación estricta, sin margen
+de tardíos: sin `--late-cutoff`, todo evento esperado que falte en Silver cuenta como perdido. Ejecución de referencia
+(semilla 42, 8 de noviembre de 2026, `chaos-20261108T030314Z`):
 
-| Servicio | Caída (s desde el inicio) | De `SIGKILL` a `healthy` |
-|---|---|---|
-| `spark-worker` | 95,4 | 6,1 s |
-| `streaming` | 163,3 | 47,1 s |
-| `kafka` | 264,5 | 16,3 s |
+| Servicio | Caída (s desde el inicio) | De `SIGKILL` a `healthy` | Entregados por el productor antes / después | Filas del último lote de Bronze / Silver antes de la caída |
+|---|---|---|---|---|
+| `spark-worker` | 96,0 | 6,0 s | 19 039 / 21 060 | 2 016 / 2 107 |
+| `streaming` | 163,9 | 41,9 s | 32 704 / 42 145 | 3 572 / 16 396 |
+| `kafka` | 265,3 | 24,0 s | 55 762 / 59 549 | 1 733 / 7 951 |
 
-El productor entregó los 21 379 registros que emitió (0 fallidos). El drenaje acabó 41 s después de que terminara el
-productor. El backfill leyó las 21 379 filas de Bronze en 4,1 s y no insertó ninguna. La reconciliación estricta
-salió `ok`: los 21 077 eventos esperados están en Silver exactamente una vez (0 perdidos, 0 duplicados, 0
-`pending_late`) y los 102 malformados están en la cuarentena. Picos de memoria: worker 2,2 GiB, driver 1,8 GiB, Kafka
-514 MiB, SeaweedFS 419 MiB y master 272 MiB.
+El productor emitió unos 193 eventos/s sin pausa durante los 6 minutos y entregó los 69 232 registros (0 fallidos).
+Mientras Kafka estuvo caído, unos 1 300 registros se quedaron esperando confirmación y se entregaron al volver. El
+drenaje acabó 95 s después de que terminara el productor. El backfill leyó las 69 232 filas de Bronze en 5,6 s y no
+insertó ninguna. La reconciliación estricta salió `ok`: los 68 220 eventos esperados están en Silver exactamente una
+vez (0 perdidos, 0 duplicados, 0 `pending_late`) y los 311 malformados están en la cuarentena. Picos de memoria:
+worker 2,6 GiB, driver 1,9 GiB, Kafka 528 MiB, SeaweedFS 467 MiB y master 268 MiB.
 
-El volumen depende de la hora de inicio. La ráfaga de `config/faults.yaml` va alineada con el reloj: cada 10 minutos
-los dispositivos pasan 270 s sin emitir y después vacían su cola a 10×, y lo que sigue en cola al final se descarta.
-En esta ejecución el productor entró en ese hueco a los 113 s. Por eso el driver y el broker cayeron con Kafka quieto
-y salieron 21 379 registros, no unos 69 000. Otra ejecución anterior, con el productor emitiendo, dio tiempos
-parecidos: 5,9 s, 53,0 s y 24,2 s. Qué hacer cuando cae cada pieza, y en el caso de la retención, está en el
-[runbook](runbook.md#recuperación).
+Por qué sin ráfagas: la de `config/faults.yaml` va alineada con el reloj y deja 270 s sin emitir antes de cada una.
+En una ejecución anterior con ese fichero, el productor entró en el hueco a los 113 s: el driver y el broker cayeron
+con Kafka quieto y solo salieron 21 379 registros. Qué hacer cuando cae cada pieza, y en el caso de la retención,
+está en el [runbook](runbook.md#recuperación).
 
 ## La tabla Bronze
 

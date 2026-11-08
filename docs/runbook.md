@@ -18,7 +18,7 @@ worker vuelve a arrancar, se registra en el master y el master le da a la aplica
 RocksDB de las queries con estado vivía en el `/tmp` del worker y se reconstruye desde el checkpoint. Ningún lote se
 confirma a medias: el que se interrumpió se repite entero.
 
-**Qué ves.** `spark-worker` pasa por `health: starting` y vuelve a `healthy` en unos segundos (medido: 6,1 s). El
+**Qué ves.** `spark-worker` pasa por `health: starting` y vuelve a `healthy` en unos segundos (medido: 6,0 s). El
 driver sigue `healthy`, salvo que el hueco dure más que su ventana de latido. En `make streaming-logs` vuelven las
 líneas `query_progress` en cuanto el ejecutor nuevo coge el lote.
 
@@ -34,7 +34,7 @@ duplica: Bronze y los agregados usan el número de lote del sink de Delta, y Sil
 `txnAppId`/`txnVersion` ([Idempotencia](streaming.md#idempotencia-y-reinicio-del-checkpoint)). La DLQ es al menos una
 vez: un rechazado puede salir dos veces en `ev.dlq`, pero nunca dos veces en la cuarentena.
 
-**Qué ves.** `streaming` pasa por `health: starting` hasta el primer latido de la nueva ejecución (medido: 47,1 s
+**Qué ves.** `streaming` pasa por `health: starting` hasta el primer latido de la nueva ejecución (medido: 41,9 s
 desde el `SIGKILL` hasta `healthy`). Mientras tanto, `make streaming-health` no llega al plano de control. Kafka y
 Bronze absorben lo que se produce en ese rato, y el driver lo lee al volver.
 
@@ -47,7 +47,7 @@ Bronze absorben lo que se produce en ese rato, y el driver lo lee al volver.
 que no se confirma y lo reintenta (`acks=all`, idempotente, con un `delivery.timeout.ms` de 10 minutos). La query
 `bronze` del driver reintenta la conexión y sigue en sus offsets.
 
-**Qué ves.** `kafka` vuelve a `healthy` en unos 20 s (medido: 16,3 s). El latido del productor envejece mientras no
+**Qué ves.** `kafka` vuelve a `healthy` en unos 25 s (medido: 24,0 s). El latido del productor envejece mientras no
 se confirma nada, y su healthcheck puede pasar a `unhealthy` si el broker tarda más de un minuto. El driver puede
 seguir `healthy`: un lote vacío también cuenta como progreso.
 
@@ -101,7 +101,12 @@ Qué hace `scripts/chaos.py`:
    de compose que el guion escribe en un directorio temporal y borra al acabar), porque `compose.yaml` la llama `streamhouse`. Lee los secretos de
    `.env` solo a través de compose (`--env-file`). El guion nunca abre ese fichero ni imprime sus valores.
 2. **Produce.** Arranca la infraestructura, después el productor como contenedor puntual (`--run-id chaos-<fecha>`,
-   200 eventos/s, `--minutes`, con los mismos fallos inyectados y destinos que compose) y después el driver.
+   200 eventos/s, `--minutes`, con los mismos destinos que compose) y después el driver. El productor usa
+   `config/faults-steady.yaml` (`--faults /app/config/faults-steady.yaml`, cambiable con `--faults`): los mismos
+   defectos que `config/faults.yaml` pero sin ráfagas. La ráfaga de `config/faults.yaml` va alineada con el reloj:
+   cada 10 minutos los dispositivos pasan 270 s sin emitir y después vacían su cola a 10×. Una caída que cae en ese
+   hueco encuentra Kafka quieto, y lo que sigue en cola al final de la ejecución se descarta. El caos tiene que tumbar
+   piezas con carga sostenida.
 3. **Tumba.** En tres instantes fijados por la semilla (hacia el 25 %, el 50 % y el 75 % de la duración) mata
    `spark-worker`, `streaming` y `kafka`, por ese orden. Antes de cada caída espera a que todo esté `healthy`. Cada
    caída es un `SIGKILL` del proceso principal del contenedor desde otro contenedor en el espacio de PID del host.

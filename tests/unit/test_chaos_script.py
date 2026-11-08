@@ -125,7 +125,7 @@ def test_the_producer_is_a_one_off_container_with_the_run_options(chaos: ModuleT
     assert chaos.producer_command(plan_of(chaos)) == [
         *BASE, "run", "--rm", "-T", "--no-deps", "producer", "produce",
         "--rate", "200", "--duration", "360", "--seed", "42", "--run-id", RUN,
-        "--faults", "/app/config/faults.yaml",
+        "--faults", "/app/config/faults-steady.yaml",
         "--manifest", "s3://lakehouse/manifests", "--reference", "s3://lakehouse/reference",
     ]  # fmt: skip
 
@@ -136,11 +136,26 @@ def test_the_producer_keeps_compose_s_faults_and_destinations(chaos: ModuleType)
     command = compose["services"]["producer"]["command"]
     ours = chaos.producer_command(plan_of(chaos))
 
-    for option in ("--faults", "--manifest", "--reference"):
+    for option in ("--manifest", "--reference"):
         theirs = command[command.index(option) + 1].replace(
             "${STREAMHOUSE_S3_LAKEHOUSE_BUCKET:-lakehouse}", "lakehouse"
         )
         assert ours[ours.index(option) + 1] == theirs
+
+
+def test_the_producer_runs_without_bursts_by_default_and_faults_can_be_changed(
+    chaos: ModuleType,
+) -> None:
+    """The burst schedule is aligned to the wall clock: its 270 s offline window could swallow
+    the crashes, so the chaos produces under sustained load."""
+    assert chaos.DEFAULT_FAULTS == "/app/config/faults-steady.yaml"
+    assert (ROOT / "config" / "faults-steady.yaml").is_file()
+    custom = chaos.producer_command(plan_of(chaos, faults="/app/config/faults.yaml"))
+    assert custom[custom.index("--faults") + 1] == "/app/config/faults.yaml"
+    assert "--faults /app/config/faults-steady.yaml" in "\n".join(chaos.plan_lines(plan_of(chaos)))
+    args = chaos.parse_args(["--faults", "/app/config/faults.yaml"])
+    assert args.faults == "/app/config/faults.yaml"
+    assert chaos.parse_args([]).faults == chaos.DEFAULT_FAULTS
 
 
 def test_the_crash_is_a_sigkill_from_the_host_pid_namespace(chaos: ModuleType) -> None:
@@ -344,9 +359,10 @@ class FakeProducer:
     totals: dict[str, Any] | None = {"produced": 10, "delivered": 10, "failed": 0}  # noqa: RUF012
 
     def output(self) -> str:
+        progress = '{"produced": 4, "delivered": 3, "event": "producer_progress"}\n'
         if self.code is None or self.totals is None:
-            return "2026-11-08 progress line\n"
-        return f'2026-11-08 progress line\n{json.dumps(self.totals)}\n{{"event": "bye"}}\n'
+            return progress
+        return f'{progress}{json.dumps(self.totals)}\n{{"event": "bye"}}\n'
 
 
 class FakeDocker:
@@ -482,6 +498,10 @@ def test_a_full_run_records_each_recovery_and_reconciles(
         assert 30 <= event.recovery_s <= 30 + run.timeouts.poll
         assert event.status == "recovered"
         assert not event.late_event
+        for load in (event.load_before, event.load_after):
+            assert set(load) == {"produced", "delivered", "bronze_input_rows", "silver_input_rows"}
+            assert load["delivered"] == 3
+    assert report.events[0].load_before["bronze_input_rows"] == 10  # the first /queries answer
     assert report.backfill == world["docker"].backfill  # its watermark: information only
     assert report.drained_at is not None
     assert report.producer["exit_code"] == 0
@@ -886,3 +906,17 @@ def test_producer_summary_takes_the_last_totals(chaos: ModuleType) -> None:
 
     assert chaos.producer_summary(lines) == {"produced": 2, "failed": 0}
     assert chaos.producer_summary("nothing\n") is None
+    progress_only = '{"produced": 5, "delivered": 5, "failed": 0, "event": "producer_progress"}\n'
+    assert chaos.producer_summary(progress_only) is None  # a killed producer printed no totals
+
+
+def test_producer_progress_takes_the_last_progress_line(chaos: ModuleType) -> None:
+    lines = (
+        '{"produced": 5, "delivered": 4, "event": "producer_progress"}\n'
+        "librdkafka noise\n"
+        '{"produced": 9, "delivered": 8, "event": "producer_progress"}\n'
+        '{"produced": 9, "delivered": 9, "failed": 0}\n'
+    )
+
+    assert chaos.producer_progress(lines) == {"produced": 9, "delivered": 8}
+    assert chaos.producer_progress("") is None

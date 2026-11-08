@@ -187,7 +187,7 @@ class FaultConfig:
 
         Only the keys present change; an unknown key, here or in ``burst``, is a ``ValueError`` that
         names it. A ``burst`` section (``enabled``, ``every_s``, ``duration_s``, ``multiplier``)
-        overrides the default schedule, or removes it with ``enabled: false``.
+        overrides the default schedule, or removes it with ``enabled: false`` (or ``burst: null``).
         """
         # Imported here: the reconciler imports FaultKind from this module in the Spark image,
         # which has no PyYAML (the ``producer`` extra).
@@ -214,6 +214,8 @@ class FaultConfig:
 
 
 def _burst_from(section: object) -> BurstSchedule | None:
+    if section is None:  # ``burst: null``: no schedule, like ``enabled: false``
+        return None
     if not isinstance(section, Mapping):
         raise ValueError("burst must be a mapping of settings")
     unknown = sorted(str(key) for key in section if key not in _BURST_KEYS)

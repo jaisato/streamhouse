@@ -15,9 +15,12 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   - Guion de caos reproducible (`scripts/chaos.py`, `make chaos`, `make chaos-plan`; [docs/runbook.md](docs/runbook.md)):
     en un proyecto de compose aislado (`streamhouse-chaos`, volúmenes nuevos, sin puertos en el host), produce 6
     minutos a 200 eventos/s, mata con `SIGKILL` `spark-worker`, `streaming` y `kafka` en instantes fijados por la
-    semilla, mide lo que tarda cada uno en volver a `healthy` (medido: 6,1, 47,1 y 16,3 s), drena, lanza el backfill
+    semilla, mide lo que tarda cada uno en volver a `healthy` (medido: 6,0, 41,9 y 24,0 s), drena, lanza el backfill
     y hace una reconciliación estricta: sin margen de tardíos, sin `--late-cutoff` (0 perdidos, 0 duplicados y 0
-    `pending_late` de 21 077 eventos; 102 malformados en cuarentena). Escribe `chaos-report.json` con claves fijas y
+    `pending_late` de 68 220 eventos; 311 malformados en cuarentena). El productor usa `config/faults-steady.yaml`
+    (nuevo: los defectos de `config/faults.yaml` sin ráfagas, `burst: null`; el guion acepta `--faults`), porque la
+    ráfaga alineada con el reloj deja 270 s sin emitir y una caída en ese hueco encuentra Kafka quieto.
+    `FaultConfig.from_yaml` acepta `burst: null`. Escribe `chaos-report.json` con claves fijas y
     sale con 1 si un servicio no vuelve, si el productor no lo entrega todo o si la reconciliación no es `ok` con
     `pending_late` 0. Runbook nuevo con la recuperación del worker, del driver y del broker y el caso de la retención
     de Kafka. `lakehouse reconcile --late-cutoff` acepta también milisegundos de época (el `silver_watermark_ms` del
