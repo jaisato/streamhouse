@@ -516,6 +516,32 @@ def test_the_command_defaults_and_exits_0_when_ok(cli: dict[str, Any]) -> None:
     assert "OK" in result.stdout
 
 
+def test_the_command_runs_without_the_control_token(
+    cli: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Airflow's reconcile container never gets the driver's token; the command never uses it."""
+    monkeypatch.delenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN")
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_BUCKET", "other")
+
+    result = CliRunner().invoke(app, ["lakehouse", "reconcile", "--run-id", RUN])
+
+    assert result.exit_code == 0, result.output
+    assert cli["seen"]["uris"]["quarantine"] == "s3a://other/silver/quarantine"
+
+
+def test_an_invalid_streaming_variable_still_names_it(
+    cli: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN")
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_TRIGGER_SECONDS", "0")
+
+    result = CliRunner().invoke(app, ["lakehouse", "reconcile", "--run-id", RUN])
+
+    assert result.exit_code == 1
+    assert "STREAMHOUSE_STREAMING_TRIGGER_SECONDS" in result.stderr
+    assert "STREAMHOUSE_STREAMING_CONTROL_TOKEN" not in result.stderr
+
+
 def test_the_options_override_the_defaults(cli: dict[str, Any]) -> None:
     result = CliRunner().invoke(
         app,
