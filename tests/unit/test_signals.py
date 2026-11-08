@@ -10,8 +10,9 @@ from __future__ import annotations
 import os
 import secrets
 import signal
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -24,8 +25,18 @@ from streamhouse.lakehouse import duck
 from streamhouse.signals import sigterm_interrupts
 
 
+@pytest.fixture
+def default_sigterm() -> Iterator[None]:
+    """SIGTERM with its default disposition: the state of PID 1 in a task container."""
+    previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    yield
+    signal.signal(signal.SIGTERM, previous)
+
+
 def _terminated_inside_the_block() -> None:
     with sigterm_interrupts():
+        # Without the helper the SIGTERM below would kill pytest: check before sending it.
+        assert signal.getsignal(signal.SIGTERM) is signal.default_int_handler
         os.kill(os.getpid(), signal.SIGTERM)
         for _ in range(100):  # the handler runs between bytecodes, well before this ends
             time.sleep(0.01)
@@ -37,28 +48,55 @@ def _fails_inside_the_block() -> None:
         raise ZeroDivisionError
 
 
-def test_a_sigterm_raises_keyboard_interrupt_and_the_old_handler_comes_back() -> None:
-    received: list[int] = []
-    previous = signal.signal(signal.SIGTERM, lambda signum, _frame: received.append(signum))
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            _terminated_inside_the_block()
-        restored = signal.getsignal(signal.SIGTERM)
-        assert restored is not signal.default_int_handler
-        assert callable(restored)
-        restored(signal.SIGTERM, None)
-        assert received == [signal.SIGTERM]
-    finally:
-        signal.signal(signal.SIGTERM, previous)
+def test_a_sigterm_raises_keyboard_interrupt_and_the_default_comes_back(
+    default_sigterm: None,
+) -> None:
+    with pytest.raises(KeyboardInterrupt):
+        _terminated_inside_the_block()
+    assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
 
 
-def test_the_old_handler_comes_back_when_the_block_fails() -> None:
-    previous = signal.getsignal(signal.SIGTERM)
-
+def test_the_default_comes_back_when_the_block_fails(default_sigterm: None) -> None:
     with pytest.raises(ZeroDivisionError):
         _fails_inside_the_block()
 
-    assert signal.getsignal(signal.SIGTERM) is previous
+    assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+
+
+def test_a_handler_someone_installed_is_left_alone() -> None:
+    # A command called from a process with its own handling (a service, a test runner) must not
+    # replace it: only the default disposition, the one PID 1 ignores, is the problem.
+    received: list[int] = []
+    handler = lambda signum, _frame: received.append(signum)  # noqa: E731
+    previous = signal.signal(signal.SIGTERM, handler)
+    try:
+        with sigterm_interrupts():
+            assert signal.getsignal(signal.SIGTERM) is handler
+            os.kill(os.getpid(), signal.SIGTERM)
+            for _ in range(100):
+                if received:
+                    break
+                time.sleep(0.01)
+        assert signal.getsignal(signal.SIGTERM) is handler
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert received == [signal.SIGTERM]
+
+
+def test_outside_the_main_thread_it_does_nothing(default_sigterm: None) -> None:
+    # signal.signal raises ValueError off the main thread: CliRunner in a test thread, for one.
+    seen: list[Any] = []
+
+    def in_a_thread() -> None:
+        with sigterm_interrupts():
+            seen.append(signal.getsignal(signal.SIGTERM))
+
+    thread = threading.Thread(target=in_a_thread)
+    thread.start()
+    thread.join()
+
+    assert seen == [signal.SIG_DFL]
+    assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
 
 
 # --- each one-off command installs it -------------------------------------------------------
@@ -106,7 +144,7 @@ COMMANDS: dict[str, list[str]] = {
 
 @pytest.mark.parametrize("command", sorted(COMMANDS))
 def test_each_one_off_command_runs_with_sigterm_interrupting_it(
-    command: str, environment: Path, monkeypatch: pytest.MonkeyPatch
+    command: str, environment: Path, monkeypatch: pytest.MonkeyPatch, default_sigterm: None
 ) -> None:
     before = signal.getsignal(signal.SIGTERM)
     handlers = _Handlers()
@@ -118,3 +156,22 @@ def test_each_one_off_command_runs_with_sigterm_interrupting_it(
 
     assert handlers.seen == [signal.default_int_handler]
     assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_validate_is_interruptible_while_it_imports_great_expectations(
+    environment: Path, monkeypatch: pytest.MonkeyPatch, default_sigterm: None
+) -> None:
+    # Importing Great Expectations takes seconds: a stop during it must not wait out the grace.
+    from streamhouse.quality import cli as quality_cli
+
+    seen: list[Any] = []
+    monkeypatch.setattr(
+        quality_cli,
+        "_quiet_great_expectations",
+        lambda: seen.append(signal.getsignal(signal.SIGTERM)),
+    )
+
+    CliRunner().invoke(app, COMMANDS["quality-validate"])
+
+    assert seen
+    assert all(handler is signal.default_int_handler for handler in seen)

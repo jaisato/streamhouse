@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import signal
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -16,9 +17,18 @@ def sigterm_interrupts() -> Iterator[None]:
     kept working. The Docker provider does not expose ``init``, so the command asks for the
     interrupt itself. Long-running services (the producer, the streaming driver) have their own
     handling and do not use this.
+
+    Only the default disposition is replaced: a handler somebody else installed keeps working.
+    Outside the main thread, where Python does not allow changing it, nothing happens.
     """
-    previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
+    if (
+        threading.current_thread() is not threading.main_thread()
+        or signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL
+    ):
+        yield
+        return
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         yield
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)

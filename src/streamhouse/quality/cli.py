@@ -245,16 +245,16 @@ def validate(
     layers = LAYERS if layer is LayerChoice.all else (layer.value,)
     where = _locations(source, command, needs_gold="gold" in layers)
 
-    _quiet_great_expectations()
-    from streamhouse.lakehouse import duck
-    from streamhouse.quality import frames, runner, suites
-
-    _quiet_great_expectations()
-
     collected: list[SuiteResult] = []
     done: list[str] = []
     unreadable: str | None = None
-    with _workspace(where) as output, sigterm_interrupts():
+    # Importing Great Expectations takes seconds: a stop during it must not wait out the grace.
+    with sigterm_interrupts(), _workspace(where) as output:
+        _quiet_great_expectations()
+        from streamhouse.lakehouse import duck
+        from streamhouse.quality import frames, runner, suites
+
+        _quiet_great_expectations()
         try:
             con = duck.connect(where.s3)
         except RuntimeError as error:
