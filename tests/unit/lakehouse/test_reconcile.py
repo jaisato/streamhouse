@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import secrets
+import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -420,6 +422,30 @@ def test_a_late_cutoff_without_offset_is_read_as_utc(cli: dict[str, Any]) -> Non
     assert cli["seen"]["late_cutoff"] == datetime(2026, 11, 6, 10, 0, tzinfo=UTC)
 
 
+def test_a_late_cutoff_in_epoch_milliseconds_is_accepted(cli: dict[str, Any]) -> None:
+    """The backfill answers ``silver_watermark_ms``: it can be passed as it comes."""
+    millis = int(datetime(2026, 11, 6, 10, 0, 0, 123000, tzinfo=UTC).timestamp() * 1000)
+
+    result = CliRunner().invoke(
+        app, ["lakehouse", "reconcile", "--run-id", RUN, "--late-cutoff", str(millis)]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert cli["seen"]["late_cutoff"] == datetime(2026, 11, 6, 10, 0, 0, 123000, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("value", ["-5", "1.5e12", "99999999999999999999"])
+def test_a_late_cutoff_that_is_neither_iso_nor_milliseconds_is_a_usage_error(
+    cli: dict[str, Any], value: str
+) -> None:
+    result = CliRunner().invoke(
+        app, ["lakehouse", "reconcile", "--run-id", RUN, "--late-cutoff", value]
+    )
+
+    assert result.exit_code == 2
+    assert cli["seen"] == {}
+
+
 def test_an_invalid_late_cutoff_is_a_usage_error(cli: dict[str, Any]) -> None:
     result = CliRunner().invoke(
         app, ["lakehouse", "reconcile", "--run-id", RUN, "--late-cutoff", "yesterday"]
@@ -438,6 +464,14 @@ def test_without_the_producer_settings_the_quarantine_is_not_filtered(
 
     assert result.exit_code == 0, result.output
     assert cli["seen"]["producer_id"] is None
+    assert "no producer_id: counting every quarantine row" in result.stderr
+
+
+def test_a_producer_id_leaves_no_note_on_stderr(cli: dict[str, Any]) -> None:
+    result = CliRunner().invoke(app, ["lakehouse", "reconcile", "--run-id", RUN])
+
+    assert result.exit_code == 0, result.output
+    assert "producer_id" not in result.stderr
 
 
 def test_the_command_exits_1_and_lists_the_ids_when_the_run_is_not_ok(cli: dict[str, Any]) -> None:
@@ -508,3 +542,15 @@ def test_the_command_without_settings_names_the_missing_variables(
 
 def test_the_command_requires_a_run_id() -> None:
     assert CliRunner().invoke(app, ["lakehouse", "reconcile"]).exit_code == 2
+
+
+def test_the_reconciler_imports_without_the_producer_extra() -> None:
+    """The Spark image has DuckDB but not PyYAML (the ``producer`` extra): ``make chaos`` runs the
+    reconciler there."""
+    code = (
+        "import sys; sys.modules['yaml'] = None\n"
+        "import streamhouse.lakehouse.reconcile, streamhouse.lakehouse.cli\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+
+    assert done.returncode == 0, done.stderr

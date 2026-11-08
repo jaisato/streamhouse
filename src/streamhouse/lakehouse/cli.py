@@ -113,9 +113,18 @@ def _render(entries: list[dict[str, Any]]) -> list[str]:
 
 
 def _parse_cutoff(value: str | None) -> datetime | None:
-    """An ISO 8601 instant (no offset means UTC), or a usage error."""
+    """An ISO 8601 instant (no offset means UTC) or epoch milliseconds, or a usage error.
+
+    Milliseconds are what the backfill answers (``silver_watermark_ms``), so its value can be
+    passed as it comes.
+    """
     if value is None:
         return None
+    if value.isascii() and value.isdigit():
+        try:
+            return datetime.fromtimestamp(int(value) / 1000, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            raise typer.BadParameter(f"{value!r} is out of range as epoch milliseconds") from None
     try:
         parsed = datetime.fromisoformat(value)
     except ValueError:
@@ -147,8 +156,9 @@ def reconcile_command(
         str | None,
         typer.Option(
             "--late-cutoff",
-            help="ISO 8601 instant (no offset means UTC), the 'silver_watermark_ms' of the last "
-            "backfill: expected events from then on that Silver lacks are pending, not missing.",
+            help="ISO 8601 instant (no offset means UTC) or epoch milliseconds, the "
+            "'silver_watermark_ms' of the last backfill: expected events from then on that "
+            "Silver lacks are pending, not missing.",
         ),
     ] = None,
     producer_id: Annotated[
@@ -187,6 +197,10 @@ def reconcile_command(
         event_type.value: table_uri(streaming, spec) for event_type, spec in SILVER_BY_TYPE.items()
     }
     uris[reconciler.QUARANTINE] = table_uri(streaming, SILVER_QUARANTINE)
+    if producer_id is None:
+        producer_id = _default_producer_id()
+        if producer_id is None:
+            typer.echo("note: no producer_id: counting every quarantine row", err=True)
     try:
         con = duck.connect(s3)
         try:
@@ -196,7 +210,7 @@ def reconcile_command(
                 run_id,
                 uris,
                 late_cutoff=cutoff,
-                producer_id=producer_id if producer_id is not None else _default_producer_id(),
+                producer_id=producer_id,
             )
         finally:
             con.close()

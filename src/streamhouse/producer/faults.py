@@ -36,8 +36,6 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-import yaml
-
 from streamhouse.contracts.events import Event, MeterValues, SessionEnded
 from streamhouse.contracts.headers import build_headers
 from streamhouse.contracts.serde import encode_event
@@ -191,6 +189,10 @@ class FaultConfig:
         names it. A ``burst`` section (``enabled``, ``every_s``, ``duration_s``, ``multiplier``)
         overrides the default schedule, or removes it with ``enabled: false``.
         """
+        # Imported here: the reconciler imports FaultKind from this module in the Spark image,
+        # which has no PyYAML (the ``producer`` extra).
+        import yaml
+
         with Path(path).open(encoding="utf-8") as handle:
             document = yaml.safe_load(handle)
         if document is None:
