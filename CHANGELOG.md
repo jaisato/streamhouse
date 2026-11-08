@@ -21,11 +21,10 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
       malformados en cuarentena) y sale con 1 si falta o sobra algo. Los eventos esperados con hora real posterior al
       corte (`--late-cutoff`, en ISO o en milisegundos de época: el `silver_watermark_ms` del backfill, campo nuevo de
       `BackfillResult`, tal cual) son `pending_late`: aviso, no fallo. Sin `producer_id` avisa por stderr y cuenta toda
-      la cuarentena; con él, cuenta solo las filas de ese productor puestas en cuarentena (`quarantined_at`, o
-      `kafka_timestamp` si es nulo) entre la primera emisión de la ejecución y 2 horas después de la última, o con
-      `kafka_timestamp` dentro de la ejecución (un backfill del productor), así que varias ejecuciones del simulador
-      sobre el mismo stack se reconcilian cada una con lo suyo (dos del mismo productor solapadas o a menos de 2 horas
-      siguen mezclándose). El reconciliador ya no importa el paquete del productor (el nombre del fallo `MALFORMED` vive en
+      la cuarentena; con él, cuenta solo las filas de ese productor cuyo `kafka_timestamp` (la hora de emisión que
+      pone el productor, también en un backfill) cae entre la primera y la última emisión de la ejecución, redondeadas
+      hacia fuera al milisegundo, así que varias ejecuciones del simulador sobre el mismo stack se reconcilian cada una
+      con lo suyo (solo se mezclan dos del mismo productor cuyas emisiones se solapan). El reconciliador ya no importa el paquete del productor (el nombre del fallo `MALFORMED` vive en
       `streamhouse.contracts.enums`) y `streamhouse.producer.faults` importa PyYAML solo al leer el YAML: fallaba en la
       imagen de Spark, que no trae PyYAML. El test de integración de Silver lo usa.
     - Caos reproducible (`scripts/chaos.py`, `make chaos`, `make chaos-plan`; `SEED`, `MINUTES` y `ENV_FILE`): en un

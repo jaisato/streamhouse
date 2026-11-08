@@ -143,10 +143,10 @@ ya no están disponibles), el driver sale con 1 y compose lo reinicia en bucle. 
 5. Si guardas el manifiesto del productor de esa ventana, `streamhouse lakehouse reconcile --run-id <id>` contará como
    perdidos los eventos borrados. Es correcto: la ventana anotada es lo que explica ese fallo.
    El reconciliador acota la cuarentena a la ejecución: con `--producer-id` (por defecto, el del simulador) cuenta
-   solo las filas de ese productor puestas en cuarentena entre la primera emisión del manifiesto y 2 horas después
-   de la última, o enviadas a Kafka durante la ejecución (así encuentra también las de un backfill del productor),
-   y sirve contra el stack vivo aunque haya habido otras ejecuciones. Su límite: dos ejecuciones del mismo productor
-   solapadas, o separadas por menos de 2 horas, se cuentan las filas una a otra.
+   solo las filas de ese productor cuyo `kafka_timestamp`, la hora de emisión que pone el productor (también en un
+   backfill), cae entre la primera y la última emisión del manifiesto, así que sirve contra el stack vivo aunque haya
+   habido otras ejecuciones. Su límite: dos ejecuciones del mismo productor cuyas emisiones se solapan en el tiempo se
+   cuentan las filas una a otra.
    El reconciliador corre donde haya DuckDB; en un contenedor puntual de la imagen de Spark necesita `-e HOME=/tmp`
    (la raíz del contenedor es de solo lectura y DuckDB guarda sus extensiones en el directorio personal) y red: cada
    ejecución descarga las extensiones `delta` y `httpfs` de DuckDB. Meterlas en la imagen queda para la PR de

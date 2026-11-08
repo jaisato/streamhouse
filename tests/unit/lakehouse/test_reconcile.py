@@ -98,10 +98,10 @@ def headers(producer: str) -> list[dict[str, str]]:
 
 def rejected(
     producer: str,
+    kafka_timestamp: datetime | None = T0,
     quarantined_at: datetime | None = T0,
-    kafka_timestamp: datetime | None = None,
 ) -> dict[str, Any]:
-    """A quarantine row of ``producer``: by default quarantined at ``T0``, when the manifest's
+    """A quarantine row of ``producer``: by default sent to Kafka at ``T0``, when the manifest's
     entries are emitted."""
     return {
         "headers": headers(producer),
@@ -134,7 +134,7 @@ def lakehouse(spark: SparkSession, tmp_path: Path) -> Callable[..., dict[str, st
                     "topic": "charging.events",
                     "offset": n,
                     "reason": "INVALID_JSON",
-                    **(row if isinstance(row, dict) else {"headers": row, "quarantined_at": T0}),
+                    **(row if isinstance(row, dict) else {"headers": row, "kafka_timestamp": T0}),
                 }
                 for n, row in enumerate(quarantine)
             ]
@@ -301,53 +301,59 @@ def test_the_producer_id_filters_the_quarantine_by_header(
 def test_two_runs_of_one_producer_each_count_only_their_own_quarantine_rows(
     lakehouse: Callable[..., dict[str, str]], con: duckdb.DuckDBPyConnection, tmp_path: Path
 ) -> None:
-    """Every simulator run shares one producer id: the run's time window tells them apart."""
-    later = T0 + timedelta(days=1)
-    malformed = entry(None, None, FaultKind.MALFORMED)
+    """Every simulator run shares one producer id: the emission window tells them apart, even when
+    the second run starts a minute after the first ends and Silver quarantines both later."""
+    end = T0 + timedelta(minutes=6)
+    later = end + timedelta(minutes=1)
+    quarantined = later + timedelta(minutes=30)
     quarantine: list[list[dict[str, str]] | dict[str, Any]] = [
-        rejected("sim", T0 + timedelta(minutes=5)),
-        rejected("sim", later + timedelta(minutes=5)),
-        rejected("sim", later + timedelta(minutes=6)),
+        rejected("sim", T0 + timedelta(minutes=5), quarantined),
+        rejected("sim", later, quarantined),
+        rejected("sim", later + timedelta(minutes=2), quarantined),
     ]
-    uris = lakehouse([malformed], {}, quarantine)
+    first = [
+        entry(None, None, FaultKind.MALFORMED, emitted_at=T0),
+        entry(eid(), emitted_at=end),
+    ]
+    uris = lakehouse(first, {}, quarantine)
     second = entry(None, None, FaultKind.MALFORMED, emitted_at=later)
-    write_manifest(tmp_path / "manifest", [second, second], run_id="run-2")
+    second_last = entry(None, None, FaultKind.MALFORMED, emitted_at=later + timedelta(minutes=2))
+    write_manifest(tmp_path / "manifest", [second, second_last], run_id="run-2")
 
     first_run = run(con, tmp_path, uris, producer_id="sim")
     second_run = reconcile(con, str(tmp_path / "manifest"), "run-2", uris, producer_id="sim")
 
     assert (first_run.quarantined_expected, first_run.quarantined_found) == (1, 1)
-    assert first_run.ok
     assert (second_run.quarantined_expected, second_run.quarantined_found) == (2, 2)
     assert second_run.ok
 
 
-def test_the_quarantine_window_runs_from_the_first_emission_to_two_hours_after_the_last(
+def test_the_window_is_the_emissions_rounded_outward_to_the_millisecond(
     lakehouse: Callable[..., dict[str, str]], con: duckdb.DuckDBPyConnection, tmp_path: Path
 ) -> None:
-    last = T0 + timedelta(minutes=10)
-    end = last + timedelta(hours=2)
-    ms = timedelta(milliseconds=1)
+    """Kafka timestamps are milliseconds: the first emission is floored and the last one ceiled,
+    so the producer's truncated stamps are always inside."""
+    us, ms = timedelta(microseconds=1), timedelta(milliseconds=1)
+    first = T0 + 400 * us
+    last = T0 + timedelta(minutes=10) + 600 * us
     manifest = [
-        entry(None, None, FaultKind.MALFORMED, emitted_at=T0),
-        entry(None, None, FaultKind.MALFORMED, emitted_at=last),
+        entry(None, None, FaultKind.MALFORMED, emitted_at=first),
         entry(None, None, FaultKind.MALFORMED, emitted_at=last),
     ]
+    floor_ms, ceil_ms = T0, T0 + timedelta(minutes=10) + ms
     quarantine: list[list[dict[str, str]] | dict[str, Any]] = [
-        rejected("sim", T0 - ms),  # before the run: another run's
-        rejected("sim", T0),  # the first instant: in
-        rejected("sim", end),  # the last instant: in
-        rejected("sim", end + ms),  # after the slack: another run's
-        rejected("sim", None, T0 + timedelta(minutes=1)),  # no quarantined_at: Kafka's time, in
-        rejected("sim", None, end + timedelta(minutes=1)),  # Kafka's time, out
-        rejected("sim", None, None),  # no time at all: never counted for a run
+        rejected("sim", floor_ms),  # exactly the lower bound: in
+        rejected("sim", ceil_ms),  # exactly the upper bound: in
+        rejected("sim", floor_ms - ms),  # 1 ms before: another run's
+        rejected("sim", ceil_ms + ms),  # 1 ms after: another run's
+        rejected("sim", floor_ms - ms, quarantined_at=first),  # quarantined in it: irrelevant
+        rejected("sim", None),  # no Kafka timestamp: never counted for a run
     ]
     uris = lakehouse(manifest, {}, quarantine)
 
     result = run(con, tmp_path, uris, producer_id="sim")
 
-    assert timedelta(hours=2) == reconcile_module.QUARANTINE_SLACK
-    assert (result.quarantined_expected, result.quarantined_found, result.ok) == (3, 3, True)
+    assert (result.quarantined_expected, result.quarantined_found, result.ok) == (2, 2, True)
 
 
 def test_a_producer_backfill_run_is_found_by_the_kafka_timestamp_of_its_rejects(
@@ -363,10 +369,10 @@ def test_a_producer_backfill_run_is_found_by_the_kafka_timestamp_of_its_rejects(
         entry(None, None, FaultKind.MALFORMED, emitted_at=last),
     ]
     quarantine: list[list[dict[str, str]] | dict[str, Any]] = [
-        rejected("sim", T0, past),  # quarantined now, emitted at the run's first instant
-        rejected("sim", T0, last),  # the last instant
-        rejected("sim", T0, last + timedelta(milliseconds=1)),  # after the run: not its own
-        rejected("sim", T0, past - timedelta(days=2)),  # an older backfill's
+        rejected("sim", past, quarantined_at=T0),  # quarantined now, emitted at the first instant
+        rejected("sim", last, quarantined_at=T0),  # the last instant
+        rejected("sim", last + timedelta(milliseconds=1), quarantined_at=T0),  # after the run
+        rejected("sim", past - timedelta(days=2), quarantined_at=T0),  # an older backfill's
     ]
     uris = lakehouse(manifest, {}, quarantine)
 

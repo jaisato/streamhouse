@@ -254,10 +254,10 @@ Queda abierto:
   contra el stack vivo, donde la marca de agua de Silver va una hora por detrás: qué corte darle y cuándo un
   `pending_late` pasa a ser una pérdida.
 - **La cuarentena por ejecución.** Con `--producer-id`, `lakehouse reconcile` cuenta solo las filas de ese productor
-  puestas en cuarentena entre la primera emisión del manifiesto y 2 horas después de la última, o enviadas a Kafka
-  durante la ejecución (las de un backfill del productor), así que varias ejecuciones del simulador sobre el mismo
-  stack se reconcilian cada una con lo suyo. No separa dos ejecuciones del mismo productor solapadas o separadas por
-  menos de 2 horas: cada una cuenta también los rechazos de la otra.
+  cuyo `kafka_timestamp` (la hora de emisión que pone el productor, también en un backfill) cae entre la primera y la
+  última emisión del manifiesto, así que varias ejecuciones del simulador sobre el mismo stack se reconcilian cada una
+  con lo suyo. No separa dos ejecuciones del mismo productor cuyas emisiones se solapan en el tiempo: cada una cuenta
+  también los rechazos de la otra.
 - **El umbral de los micro-benchmarks** solo avisa hasta que `tests/perf/baseline.json`, medido en el runner del CI,
   esté en el repositorio ([CONTRIBUTING](../CONTRIBUTING.md#micro-benchmarks-y-su-referencia)).
 - **La parada más larga que la retención** tiene procedimiento, pero no ensayo.

@@ -9,12 +9,11 @@ are reported apart as ``pending_late`` instead of ``missing``.
 
 Silver keeps the event ids, so the first two questions are scoped to the run by the manifest's ids.
 The quarantine rows carry no event id: with a ``producer_id`` they are scoped to the run by that
-header and by time, the rows whose ``quarantined_at`` (Kafka's timestamp when it is null) lies
-between the run's first emission and :data:`QUARANTINE_SLACK` after its last one, or whose Kafka
-timestamp lies between its first and last emissions. The producer stamps each record with its
-emission time in milliseconds, so the second test finds the rejects of a backfill run (emitted in
-the past, quarantined now) too. Two runs of the same producer still count each other's rejects
-when one starts less than :data:`QUARANTINE_SLACK` after the other ends, or when they overlap.
+header and by their Kafka timestamp, which must lie between the run's first and last emissions
+(rounded outward to the millisecond). The producer stamps each record with ``min(emit_at, now)``
+truncated to the millisecond, its emission time in a real-time run and in a backfill alike, so
+neither Silver's lag nor a backfill needs a slack. Only runs of the same producer whose emission
+windows overlap still count each other's rejects.
 """
 
 from __future__ import annotations
@@ -30,9 +29,6 @@ from streamhouse.contracts.enums import MALFORMED_FAULT
 from streamhouse.lakehouse.duck import delta_uri, parquet_glob
 
 QUARANTINE = "quarantine"
-#: How long after a run's last emission its rejects can still reach the quarantine: Silver's lag
-#: plus the backfill that may run after the drain.
-QUARANTINE_SLACK = timedelta(hours=2)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 #: Ids listed per category by :meth:`Reconciliation.render` before "... and N more".
 _RENDERED_IDS = 10
@@ -55,17 +51,16 @@ _TYPES_SQL = "SELECT DISTINCT event_type FROM streamhouse_reconcile_expected"
 _COUNT_SQL = "SELECT count(*) FROM streamhouse_reconcile_expected WHERE event_type = ?"
 _MALFORMED_SQL = "SELECT count(*) FROM read_parquet(?) WHERE delivered AND fault = ?"
 _QUARANTINE_SQL = "SELECT count(*) FROM delta_scan(?)"
-#: The run's window in microseconds since the epoch: its first emission, floored to the
-#: millisecond of the Kafka timestamp; its last emission; and the last one plus the slack.
+#: The run's emission window in microseconds since the epoch, rounded outward to the millisecond
+#: of the Kafka timestamps: the first emission floored, the last one ceiled.
 _WINDOW_SQL = (
-    "SELECT epoch_ms(min(emitted_at)) * 1000, epoch_us(max(emitted_at)), "
-    "epoch_us(max(emitted_at)) + ? FROM read_parquet(?)"
+    "SELECT CAST(floor(epoch_us(min(emitted_at)) / 1000.0) * 1000 AS BIGINT), "
+    "CAST(ceil(epoch_us(max(emitted_at)) / 1000.0) * 1000 AS BIGINT) FROM read_parquet(?)"
 )
 _QUARANTINE_BY_RUN_SQL = (
     "SELECT count(*) FROM delta_scan(?) "
     "WHERE len(list_filter(headers, h -> h.key = 'producer_id' AND h.value = ?)) > 0 "
-    "AND (epoch_us(coalesce(quarantined_at, kafka_timestamp)) BETWEEN ? AND ? "
-    "OR epoch_us(kafka_timestamp) BETWEEN ? AND ?)"
+    "AND epoch_us(kafka_timestamp) BETWEEN ? AND ?"
 )
 
 
@@ -170,11 +165,10 @@ def reconcile(
     ``late_cutoff`` (naive means UTC) turns the absent ids whose UUIDv7 time is at or after it into
     ``pending_late``; without it every absent id is ``missing``. The quarantine holds the rejects
     of every producer and every run, so ``producer_id`` keeps only the rows whose ``producer_id``
-    header matches and whose ``quarantined_at`` (or, when null, ``kafka_timestamp``) lies within
-    ``[min(emitted_at), max(emitted_at) + QUARANTINE_SLACK]`` of the manifest, or whose
-    ``kafka_timestamp`` lies within ``[min(emitted_at), max(emitted_at)]`` (a backfill run), bounds
-    included and the first one floored to the millisecond. Without it all rows count, whatever
-    their time, which is right only for an isolated run (a quarantine that holds nothing else).
+    header matches and whose ``kafka_timestamp`` lies within ``[floor_ms(min(emitted_at)),
+    ceil_ms(max(emitted_at))]`` of the manifest, bounds included; a row without one never counts.
+    Without it all rows count, whatever their time, which is right only for an isolated run (a
+    quarantine that holds nothing else).
     """
     manifest = parquet_glob(f"{manifest_uri.rstrip('/')}/{run_id}")
     tables = {name: uri for name, uri in uris.items() if name != QUARANTINE}
@@ -205,9 +199,8 @@ def reconcile(
         if producer_id is None:
             quarantined_found = _scalar(con, _QUARANTINE_SQL, [quarantine])
         else:
-            slack_us = QUARANTINE_SLACK // timedelta(microseconds=1)
-            first, last, until = con.execute(_WINDOW_SQL, [slack_us, manifest]).fetchall()[0]
-            params = [quarantine, producer_id, first, until, first, last]
+            first, last = con.execute(_WINDOW_SQL, [manifest]).fetchall()[0]
+            params = [quarantine, producer_id, first, last]
             quarantined_found = _scalar(con, _QUARANTINE_BY_RUN_SQL, params)
     finally:
         con.execute("DROP TABLE IF EXISTS streamhouse_reconcile_expected")
