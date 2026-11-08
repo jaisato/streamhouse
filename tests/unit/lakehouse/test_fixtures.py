@@ -8,8 +8,11 @@ pinned case is where the module docstring says it is.
 
 from __future__ import annotations
 
+import contextlib
+import io
 from collections import Counter
 from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import ModuleType
@@ -129,13 +132,52 @@ def test_the_rejected_records_are_quarantined_with_a_reason(fixtures: ModuleType
 # --- the versioned copy ------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class Regenerated:
+    """What ``main --out <tmp>`` wrote and printed, run on the tests' Spark session."""
+
+    out: Path
+    printed: str
+
+
 @pytest.fixture(scope="module")
-def regenerated(
+def regeneration(
     fixtures: ModuleType, spark: SparkSession, tmp_path_factory: pytest.TempPathFactory
-) -> Path:
+) -> Regenerated:
     out = tmp_path_factory.mktemp("lakehouse-fixtures")
-    fixtures.generate(spark, out)
-    return out
+    printed = io.StringIO()
+    # main() stops the session it is given: the shared one must survive for the other tests.
+    with pytest.MonkeyPatch.context() as patch, contextlib.redirect_stdout(printed):
+        patch.setattr(spark, "stop", lambda: None)
+        assert fixtures.main(["--out", str(out)], session=lambda _work: spark) == 0
+    return Regenerated(out, printed.getvalue())
+
+
+@pytest.fixture(scope="module")
+def regenerated(regeneration: Regenerated) -> Path:
+    return regeneration.out
+
+
+def test_main_prints_the_inventory_of_what_it_wrote(
+    fixtures: ModuleType, regeneration: Regenerated
+) -> None:
+    tables = {table.name: table for table in fixtures.inventory(regeneration.out)}
+    lines = regeneration.printed.splitlines()
+
+    assert set(tables) == {spec.path for spec in fixtures.DELTA_TABLES} | {
+        f"reference/{name}" for name in fixtures.REFERENCE_TABLES
+    }
+    sessions = tables["aggregates/charging_sessions"]
+    assert (sessions.rows, sessions.version) == (24, 2)
+    metrics, charge_points = tables["aggregates/cp_metrics_1m"], tables["reference/charge_points"]
+    assert (metrics.rows, metrics.version) == (92, 1)
+    assert (charge_points.rows, charge_points.version) == (48, None)
+    assert all(table.size > 0 for table in tables.values())
+    assert len(lines) == len(tables) + 1
+    assert lines[0].split()[:3] == ["bronze/events", "231", "rows"]
+    assert " v 1 " in lines[0]  # the version, right-aligned in two characters
+    assert lines[-1].startswith("total ")
+    assert lines[-1].endswith(f"bytes under {regeneration.out}")
 
 
 def test_the_versioned_fixtures_are_what_the_script_writes(
@@ -154,6 +196,27 @@ def test_the_versioned_fixtures_are_what_the_script_writes(
         assert _rows(con, sql, str(FIXTURES / part)) == expected, name
 
 
+def _describe_parquet(con: duckdb.DuckDBPyConnection, path: Path) -> list[tuple[Any, ...]]:
+    literal = str(path).replace("'", "''")  # DESCRIBE takes no parameters
+    return _rows(con, f"DESCRIBE SELECT * FROM read_parquet('{literal}')")  # noqa: S608
+
+
+def test_the_versioned_fixtures_have_the_scripts_versions_and_reference_schemas(
+    fixtures: ModuleType, regenerated: Path, con: duckdb.DuckDBPyConnection
+) -> None:
+    for spec in fixtures.DELTA_TABLES:
+        expected = duck.read_log(con, _delta(regenerated, spec))
+        versioned = duck.read_log(con, _delta(FIXTURES, spec))
+        assert expected is not None, spec.name
+        assert versioned is not None, spec.name
+        assert versioned.version == expected.version, spec.name
+    for name in fixtures.REFERENCE_TABLES:
+        part = Path("reference") / name / "part-00000.parquet"
+        expected_schema = _describe_parquet(con, regenerated / part)
+        assert expected_schema, name
+        assert _describe_parquet(con, FIXTURES / part) == expected_schema, name
+
+
 def test_the_versioned_tree_has_no_stray_files(fixtures: ModuleType, regenerated: Path) -> None:
     def tree(base: Path) -> set[str]:
         return {
@@ -167,7 +230,12 @@ def test_the_versioned_tree_has_no_stray_files(fixtures: ModuleType, regenerated
 
 
 def test_the_fixtures_stay_small() -> None:
-    total = sum(path.stat().st_size for path in FIXTURES.rglob("*") if path.is_file())
+    # The data only: the README may grow with the documentation of the cases.
+    total = sum(
+        path.stat().st_size
+        for path in FIXTURES.rglob("*")
+        if path.is_file() and path != FIXTURES / "README.md"
+    )
 
     assert total < 300_000
 

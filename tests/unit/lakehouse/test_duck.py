@@ -522,15 +522,24 @@ def test_without_a_directory_duckdb_keeps_its_default(
 def test_a_real_connection_installs_into_and_loads_from_the_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The extensions DuckDB already downloaded, copied into the directory: no network needed.
+    # The delta extension DuckDB already downloaded, copied into the directory: no network
+    # needed. Only this DuckDB's build of it, not the whole cache (~100 MB per version).
+    monkeypatch.delenv(duck.EXTENSION_DIRECTORY_ENV, raising=False)
     cache = duck.connect()
     try:
-        [(default,)] = cache.execute("SELECT current_setting('extension_directory')").fetchall()
+        [(loaded_from,)] = cache.execute(
+            "SELECT install_path FROM duckdb_extensions() WHERE extension_name = 'delta'"
+        ).fetchall()
+        [(platform,)] = cache.execute("PRAGMA platform").fetchall()
     finally:
         cache.close()
-    monkeypatch.delenv(duck.EXTENSION_DIRECTORY_ENV, raising=False)
+    source = Path(loaded_from).parent
+    assert source.parts[-2:] == (f"v{duckdb.__version__}", platform)
     target = tmp_path / "extensions"
-    shutil.copytree(Path(default).expanduser(), target)
+    build = target / f"v{duckdb.__version__}" / platform
+    build.mkdir(parents=True)
+    for extension in source.glob("delta*"):
+        shutil.copy2(extension, build / extension.name)
 
     con = duck.connect(extension_directory=str(target))
     try:
