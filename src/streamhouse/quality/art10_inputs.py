@@ -12,6 +12,9 @@ reservoir as the row-by-row expectations.
 
 The days of the window with data are counted per source, and each metric looks at its own:
 sessions by ``start_date_key``, meter readings by ``date_key`` and Bronze by ``ingest_date``.
+
+Before the first Gold build there are no marts: the sessions and meter readings count as empty, so
+every metric that needs them is ``insufficient_data`` instead of an error.
 """
 
 # Every SQL below interpolates only this module's table and column names, an int() sample size and
@@ -59,6 +62,27 @@ def load_inputs(
     bronze = duck.delta_uri(f"{lakehouse}/{BRONZE_EVENTS.path}")
     quarantine = duck.delta_uri(f"{lakehouse}/{SILVER_QUARANTINE.path}")
     first_key, last_key = date_key(reference_start), date_key(reference_end)
+    malformed_current = _malformed(con, quarantine, bronze, report_date, report_date)
+    malformed_reference = _malformed(con, quarantine, bronze, reference_start, reference_end)
+    bronze_days = _distinct_days(
+        con, "delta_scan", bronze, "ingest_date", reference_start, reference_end
+    )
+    if not (_exists(con, sessions) and _exists(con, readings)):
+        # A stack just created: the first `silver_to_gold_dbt` has not run yet. There is nothing
+        # to compare, and the report says so; the Delta tables and the reference must be there.
+        return Art10Inputs(
+            report_date=report_date,
+            reference_start=reference_start,
+            reference_end=reference_end,
+            current={},
+            reference={},
+            sessions_by_region={},
+            connectors_by_region=_connectors_by_region(con, reference_root),
+            null_rates={},
+            malformed_current=malformed_current,
+            malformed_reference=malformed_reference,
+            reference_days={"sessions": 0, "readings": 0, "bronze": bronze_days},
+        )
 
     def series(start: date, end: date) -> dict[str, list[float]]:
         condition, parameters = _sessions_between(start, end)
@@ -81,8 +105,8 @@ def load_inputs(
         sessions_by_region=_sessions_by_region(con, sessions, report_date),
         connectors_by_region=_connectors_by_region(con, reference_root),
         null_rates=_null_rates(con, sessions, report_date),
-        malformed_current=_malformed(con, quarantine, bronze, report_date, report_date),
-        malformed_reference=_malformed(con, quarantine, bronze, reference_start, reference_end),
+        malformed_current=malformed_current,
+        malformed_reference=malformed_reference,
         reference_days={
             "sessions": _distinct_days(
                 con, "read_parquet", sessions, "start_date_key", first_key, last_key
@@ -90,11 +114,18 @@ def load_inputs(
             "readings": _distinct_days(
                 con, "read_parquet", readings, "date_key", first_key, last_key
             ),
-            "bronze": _distinct_days(
-                con, "delta_scan", bronze, "ingest_date", reference_start, reference_end
-            ),
+            "bronze": bronze_days,
         },
     )
+
+
+def _exists(con: duckdb.DuckDBPyConnection, uri: str) -> bool:
+    """Whether the object is there; a store that cannot be listed still raises.
+
+    The pattern needs a wildcard: over S3, ``glob`` of a plain path returns it without looking.
+    """
+    row = con.execute("SELECT count(*) FROM glob(?)", [f"{uri}*"]).fetchone()
+    return bool(row and row[0])
 
 
 def _sessions_between(start: date, end: date) -> tuple[str, list[int | date]]:

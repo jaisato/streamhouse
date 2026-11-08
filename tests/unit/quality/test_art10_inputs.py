@@ -369,3 +369,61 @@ def test_the_report_on_the_fixtures_is_insufficient(
     assert report.status == "insufficient_data"
     assert {metric.status for metric in report.metrics} == {"insufficient_data"}
     assert all(metric.value is None for metric in report.metrics)
+
+
+# --- a fresh stack: Gold has not been built yet --------------------------------------------------
+
+
+def test_a_lakehouse_without_marts_has_no_sessions_but_keeps_the_rest(
+    con: duckdb.DuckDBPyConnection, gold: Gold, tmp_path: Path
+) -> None:
+    # On a stack just created the first `silver_to_gold_dbt` has not run: nothing to compare yet.
+    inputs = _load(con, gold, gold_root=str(tmp_path / "empty"))
+    assert inputs.current == {}
+    assert inputs.reference == {}
+    assert inputs.sessions_by_region == {}
+    assert inputs.null_rates == {}
+    assert inputs.reference_days == {"sessions": 0, "readings": 0, "bronze": 2}
+    assert inputs.malformed_current == (0, 90)
+    assert sum(inputs.connectors_by_region.values()) == 96
+
+
+def test_a_lakehouse_without_marts_reports_insufficient_data(
+    con: duckdb.DuckDBPyConnection, gold: Gold, tmp_path: Path
+) -> None:
+    inputs = _load(con, gold, gold_root=str(tmp_path / "empty"))
+    report = build_report(inputs, generated_at=datetime(2026, 11, 4, tzinfo=UTC))
+    assert report.status == "insufficient_data"
+    assert {metric.status for metric in report.metrics} == {"insufficient_data"}
+    assert {metric.detail["reason"] for metric in report.metrics} == {"too_few_current_rows"}
+
+
+def test_the_marts_are_listed_with_a_wildcard_because_s3_globs_a_plain_path_blindly() -> None:
+    # Over S3, glob('s3://b/x.parquet') answers one row whether or not the object exists.
+    class Connection:
+        def __init__(self) -> None:
+            self.parameters: list[str] = []
+
+        def execute(self, _query: str, parameters: list[str]) -> Connection:
+            self.parameters = parameters
+            return self
+
+        def fetchone(self) -> tuple[int]:
+            return (0,)
+
+    connection = Connection()
+    assert art10_inputs._exists(connection, "s3://b/gold/x.parquet") is False  # type: ignore[arg-type]
+    assert connection.parameters == ["s3://b/gold/x.parquet*"]
+
+
+def test_a_missing_store_is_still_an_error_and_not_a_fresh_stack(
+    con: duckdb.DuckDBPyConnection, gold: Gold, tmp_path: Path
+) -> None:
+    # Only the marts may be missing: the Delta tables and the reference are the driver's own.
+    with pytest.raises(duckdb.IOException):
+        _load(
+            con,
+            gold,
+            gold_root=str(tmp_path / "empty"),
+            reference_root=str(tmp_path / "elsewhere"),
+        )
