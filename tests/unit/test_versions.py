@@ -27,6 +27,7 @@ ORCHESTRATION_KEYS = {
     "AIRFLOW_VERSION",
     "AIRFLOW_IMAGE_TAG",
     "AIRFLOW_PROVIDERS_DOCKER_VERSION",
+    "AIRFLOW_PROVIDERS_POSTGRES_VERSION",
     "DOCKER_SOCKET_PROXY_TAG",
 }
 
@@ -44,7 +45,7 @@ def test_versions_env_has_the_eight_keys() -> None:
     assert set(versions.versions_env()) == KEYS
 
 
-def test_orchestration_versions_env_has_the_four_airflow_keys() -> None:
+def test_orchestration_versions_env_has_the_five_airflow_keys() -> None:
     assert set(orchestration_versions.versions_env()) == ORCHESTRATION_KEYS
 
 
@@ -63,6 +64,8 @@ def test_the_airflow_values() -> None:
         "AIRFLOW_VERSION": "3.3.2",
         "AIRFLOW_IMAGE_TAG": "slim-3.3.2-python3.12",
         "AIRFLOW_PROVIDERS_DOCKER_VERSION": "4.6.1",
+        # The one in Airflow's constraints-3.3.2/constraints-3.12.txt.
+        "AIRFLOW_PROVIDERS_POSTGRES_VERSION": "7.0.2",
         "DOCKER_SOCKET_PROXY_TAG": "v0.5.0",
     }
 

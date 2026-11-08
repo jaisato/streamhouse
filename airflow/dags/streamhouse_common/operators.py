@@ -2,8 +2,12 @@
 
 It runs a one-off ``streamhouse`` command in the application image with every risky knob fixed:
 no host mounts, no privileges, an unprivileged user, a memory cap, one task container at a time
-(pool ``docker_tasks``), and never an image pull. A DAG passes only ``task_id``, ``command`` and
-ordinary ``BaseOperator`` arguments (``retries``, ``execution_timeout``…).
+(pool ``docker_tasks``), and never an image pull. Arguments are an allowlist: ``task_id``,
+``command``, the ``BaseOperator`` ones (``retries``, ``execution_timeout``, ``outlets``…) and
+``environment``, ``container_name``, ``working_dir``, ``skip_on_exit_code``, ``xcom_all`` and
+``do_xcom_push``; any other ``DockerOperator`` knob (``entrypoint``, ``port_bindings``,
+``env_file``…) raises ``TypeError``. No XCom is pushed unless the task passes
+``do_xcom_push=True`` (then the last log line is the XCom).
 
 The image, the Docker daemon and the network are read from the scheduler's environment in
 ``execute()``, never while parsing, because the DAG processor does not have that environment:
@@ -19,10 +23,13 @@ database, nor shown in the UI.
 
 from __future__ import annotations
 
+import inspect
 import os
+import re
 from typing import Any
 
 from airflow.providers.docker.operators.docker import DockerOperator
+from airflow.sdk import BaseOperator
 from airflow.sdk.exceptions import AirflowException
 
 from streamhouse.orchestration.schedules import (
@@ -42,26 +49,23 @@ NETWORK_ENV = "STREAMHOUSE_DOCKER_NETWORK"
 #: The application image runs as user 10001, which has no home directory; DuckDB needs one.
 TASK_HOME = "/tmp"  # noqa: S108 - a container's own /tmp, not the host's
 
-#: Arguments a DAG cannot pass: the operator fixes them, or resolves them at run time.
-FIXED_ARGUMENTS = frozenset(
-    {
-        "image",
-        "docker_url",
-        "network_mode",
-        "user",
-        "mem_limit",
-        "mounts",
-        "privileged",
-        "cap_add",
-        "private_environment",
-        "pool",
-        "labels",
-        "force_pull",
-        "auto_remove",
-        "mount_tmp_dir",
-        "timeout",
-    }
+#: Arguments the operator fixes itself (``pool`` is also a ``BaseOperator`` argument).
+FIXED_BY_OPERATOR = frozenset({"task_id", "command", "pool"})
+
+#: The ``DockerOperator`` arguments a DAG may pass, besides the ``BaseOperator`` ones.
+DOCKER_ARGUMENTS = frozenset(
+    {"environment", "container_name", "working_dir", "skip_on_exit_code", "xcom_all"}
 )
+
+#: Every keyword argument a DAG may pass besides ``task_id`` and ``command``.
+ALLOWED_ARGUMENTS = (
+    frozenset(inspect.signature(BaseOperator.__init__).parameters)
+    - {"self", "kwargs"}
+    - FIXED_BY_OPERATOR
+) | DOCKER_ARGUMENTS
+
+#: Names that look like a secret: they never go into the rendered ``environment``.
+SECRET_LIKE = re.compile(r"SECRET|TOKEN|PASSWORD|KEY", re.IGNORECASE)
 
 #: Placeholder of the image until ``execute()`` reads it from ``STREAMHOUSE_APP_IMAGE``.
 UNRESOLVED_IMAGE = f"${IMAGE_ENV}"
@@ -71,16 +75,21 @@ class StreamhouseDockerOperator(DockerOperator):
     """Run ``streamhouse <command>`` in the application image, with the safe values fixed."""
 
     def __init__(self, *, task_id: str, command: list[str], **kwargs: Any) -> None:
-        fixed = sorted(FIXED_ARGUMENTS & kwargs.keys())
-        if fixed:
-            raise TypeError(f"StreamhouseDockerOperator fija estos argumentos: {', '.join(fixed)}")
-        environment = kwargs.pop("environment", None) or {}
-        forwarded = sorted(set(FORWARDED_ENV) & environment.keys())
-        if forwarded:
-            raise ValueError(
-                "estas variables viajan solo en private_environment (environment se muestra en "
-                f"la UI): {', '.join(forwarded)}"
+        rejected = sorted(kwargs.keys() - ALLOWED_ARGUMENTS)
+        if rejected:
+            raise TypeError(
+                f"StreamhouseDockerOperator no admite estos argumentos: {', '.join(rejected)}"
             )
+        environment = kwargs.pop("environment", None) or {}
+        secret = sorted(
+            name for name in environment if name in FORWARDED_ENV or SECRET_LIKE.search(name)
+        )
+        if secret:
+            raise ValueError(
+                "environment se renderiza y se muestra en la UI; estas variables no pueden ir en "
+                f"él (los ajustes S3 viajan solos en private_environment): {', '.join(secret)}"
+            )
+        kwargs.setdefault("do_xcom_push", False)
         super().__init__(
             task_id=task_id,
             command=command,

@@ -94,25 +94,92 @@ def _operator(operators: ModuleType, **kwargs: Any) -> Any:
 # --- Construction ------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("argument", "value"),
-    [
-        ("image", "alpine:latest"),
-        ("docker_url", "unix://var/run/docker.sock"),
-        ("network_mode", "host"),
-        ("user", "root"),
-        ("mem_limit", "64g"),
-        ("mounts", [{"source": "/", "target": "/host", "type": "bind"}]),
-        ("privileged", True),
-        ("cap_add", ["SYS_ADMIN"]),
-        ("private_environment", {"AWS_SECRET_ACCESS_KEY": "x"}),
-    ],
+#: Every DockerOperator argument a DAG may not pass: the fixed ones and the risky knobs.
+REJECTED = (
+    # fixed by the operator or resolved in execute()
+    "image",
+    "docker_url",
+    "network_mode",
+    "user",
+    "mem_limit",
+    "mounts",
+    "privileged",
+    "cap_add",
+    "private_environment",
+    "pool",
+    "labels",
+    "force_pull",
+    "auto_remove",
+    "mount_tmp_dir",
+    "timeout",
+    # risky: escape the CLI, reach the host, log in to registries, render values in the UI
+    "entrypoint",
+    "ipc_mode",
+    "port_bindings",
+    "extra_hosts",
+    "device_requests",
+    "ulimits",
+    "shm_size",
+    "docker_conn_id",
+    "env_file",
+    "retrieve_output",
+    "retrieve_output_path",
+    "host_tmp_dir",
+    "tmp_dir",
+    "tls_ca_cert",
+    "tls_client_cert",
+    "tls_client_key",
+    "tls_hostname",
+    "tls_ssl_version",
+    "tls_verify",
+    "api_version",
+    "cpus",
+    "dns",
+    "dns_search",
+    "hostname",
+    "tty",
+    "log_opts_max_size",
+    "log_opts_max_file",
+    # not an argument of anything
+    "not_an_argument",
 )
-def test_the_fixed_arguments_cannot_be_overridden(
-    operators: ModuleType, argument: str, value: object
-) -> None:
+
+
+@pytest.mark.parametrize("argument", REJECTED)
+def test_only_the_allowed_arguments_are_accepted(operators: ModuleType, argument: str) -> None:
     with pytest.raises(TypeError, match=argument):
-        _operator(operators, **{argument: value})
+        _operator(operators, **{argument: object()})
+
+
+def test_the_rejected_list_covers_every_docker_argument_outside_the_allowlist(
+    operators: ModuleType,
+) -> None:
+    import inspect
+
+    from airflow.providers.docker.operators.docker import DockerOperator
+
+    docker_only = set(inspect.signature(DockerOperator.__init__).parameters) - {"self", "kwargs"}
+    allowed = operators.ALLOWED_ARGUMENTS | {"task_id", "command"}
+
+    assert docker_only - allowed <= set(REJECTED)
+    assert not allowed & set(REJECTED)
+    assert {"retries", "execution_timeout", "outlets", "do_xcom_push"} <= allowed
+
+
+def test_default_args_cannot_change_the_fixed_values(operators: ModuleType) -> None:
+    from airflow.sdk import DAG
+
+    with DAG(
+        "default_args_probe",
+        schedule=None,
+        default_args={"pool": "default_pool", "retries": 3, "image": "alpine", "user": "root"},
+    ):
+        op = _operator(operators)
+
+    assert op.pool == DOCKER_TASKS_POOL
+    assert op.retries == 3
+    assert op.user == TASK_USER
+    assert op.image == operators.UNRESOLVED_IMAGE
 
 
 def test_the_operator_fixes_the_safe_values(operators: ModuleType) -> None:
@@ -130,6 +197,11 @@ def test_the_operator_fixes_the_safe_values(operators: ModuleType) -> None:
     assert op.cap_add is None
     assert op.labels == {"org.streamhouse.task": "app_image_version"}
     assert op.command == ["--version"]
+    assert op.do_xcom_push is False
+
+
+def test_a_task_opts_in_to_push_the_last_log_line(operators: ModuleType) -> None:
+    assert _operator(operators, do_xcom_push=True).do_xcom_push is True
 
 
 def test_the_environment_sets_home_and_keeps_the_callers_keys(operators: ModuleType) -> None:
@@ -163,6 +235,16 @@ def test_the_image_and_the_daemon_are_not_resolved_while_parsing(
     assert op._private_environment == {}
 
 
+@pytest.mark.parametrize(
+    "name", ["AWS_SECRET_ACCESS_KEY", "api_token", "DB_PASSWORD", "STREAMHOUSE_PRODUCER_KEY"]
+)
+def test_the_rendered_environment_refuses_names_that_look_secret(
+    operators: ModuleType, name: str
+) -> None:
+    with pytest.raises(ValueError, match=name):
+        _operator(operators, environment={name: "x"})
+
+
 # --- execute -----------------------------------------------------------------------------------
 
 
@@ -174,7 +256,7 @@ def test_execute_runs_the_app_image_on_the_stack_network(
 
     result = op.execute({})
 
-    assert result == "streamhouse 0.1.0"
+    assert result is None  # no XCom unless the task opts in
     assert op.docker_url == DOCKER_URL
     assert fake_api.container["image"] == APP_IMAGE
     assert fake_api.container["user"] == TASK_USER
@@ -210,6 +292,42 @@ def test_execute_forwards_only_the_object_store_settings_privately(
     # The rendered field (stored in the metadata database and shown in the UI) has no secret.
     assert SECRET not in str(op.environment)
     assert set(op.environment) == {"HOME"}
+
+
+@pytest.mark.usefixtures("docker_env")
+def test_an_opted_in_task_returns_the_last_log_line(
+    operators: ModuleType, fake_api: FakeDockerAPI
+) -> None:
+    assert _operator(operators, do_xcom_push=True).execute({}) == "streamhouse 0.1.0"
+
+
+@pytest.mark.usefixtures("docker_env")
+def test_the_docker_client_talks_to_the_proxy_with_the_task_timeout(
+    operators: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import airflow.providers.docker.operators.docker as docker_module
+
+    api = FakeDockerAPI()
+    hooks: list[dict[str, Any]] = []
+
+    class FakeHook:
+        def __init__(self, **kwargs: Any) -> None:
+            hooks.append(kwargs)
+            self.api_client = api
+
+        @staticmethod
+        def construct_tls_config(**_: Any) -> bool:
+            return False
+
+    monkeypatch.setattr(docker_module, "DockerHook", FakeHook)
+
+    _operator(operators).execute({})
+
+    assert len(hooks) == 1
+    assert hooks[0]["base_url"] == DOCKER_URL
+    assert hooks[0]["timeout"] == DOCKER_CLIENT_TIMEOUT_S
+    assert hooks[0]["docker_conn_id"] is None
+    assert api.container["image"] == APP_IMAGE
 
 
 @pytest.mark.usefixtures("docker_env")

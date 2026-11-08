@@ -50,6 +50,10 @@ def test_the_build_args_default_to_the_pinned_versions() -> None:
         _arg_default("AIRFLOW_PROVIDERS_DOCKER_VERSION")
         == orchestration_versions.AIRFLOW_PROVIDERS_DOCKER_VERSION
     )
+    assert (
+        _arg_default("AIRFLOW_PROVIDERS_POSTGRES_VERSION")
+        == orchestration_versions.AIRFLOW_PROVIDERS_POSTGRES_VERSION
+    )
     assert _arg_default("UV_VERSION") == versions.UV_VERSION
 
 
@@ -59,6 +63,7 @@ def test_the_stages_start_from_the_tags_of_versions_env() -> None:
     assert froms == [
         "FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv",
         "FROM python:3.12-slim-bookworm AS wheel",
+        "FROM python:3.12-slim-bookworm AS constraints",
         "FROM apache/airflow:${AIRFLOW_IMAGE_TAG}",
     ]
 
@@ -70,13 +75,52 @@ def test_the_wheel_is_built_with_uv() -> None:
     assert any("uv build --wheel" in line for line in wheel)
 
 
-def test_airflow_and_the_docker_provider_are_pinned_to_the_orchestration_versions() -> None:
+def test_airflow_and_both_providers_are_pinned_to_the_orchestration_versions() -> None:
     installs = [line for line in RUNTIME if "pip install" in line]
 
     assert len(installs) == 2
     assert all("--no-cache-dir" in line for line in installs)
-    assert '"apache-airflow[postgres]==${AIRFLOW_VERSION}"' in installs[0]
+    assert '"apache-airflow==${AIRFLOW_VERSION}"' in installs[0]
     assert '"apache-airflow-providers-docker==${AIRFLOW_PROVIDERS_DOCKER_VERSION}"' in installs[0]
+    assert (
+        '"apache-airflow-providers-postgres==${AIRFLOW_PROVIDERS_POSTGRES_VERSION}"' in installs[0]
+    )
+    # No extra: an extra would pull providers that no pin and no constraint covers.
+    assert "[postgres]" not in DOCKERFILE
+
+
+def _stage(name: str) -> list[str]:
+    return _instructions(DOCKERFILE.split(f"AS {name}\n")[1].split("\nFROM ")[0])
+
+
+def test_the_rest_of_the_resolution_follows_airflows_official_constraints() -> None:
+    constraints = " ".join(_stage("constraints"))
+    install = next(line for line in RUNTIME if "pip install" in line)
+
+    assert (
+        "https://raw.githubusercontent.com/apache/airflow/"
+        "constraints-${AIRFLOW_VERSION}/constraints-3.12.txt" in constraints
+    )
+    # Our three pins win over the constraints: their lines are removed from the file.
+    for package in (
+        "apache-airflow",
+        "apache-airflow-providers-docker",
+        "apache-airflow-providers-postgres",
+    ):
+        assert package in constraints
+    assert "from=constraints" in install
+    assert "--constraint " in install
+
+
+def test_pip_check_runs_before_the_wheel_without_dependencies() -> None:
+    # The wheel is installed with --no-deps on purpose, so `pip check` would fail after it: it
+    # validates Airflow's own resolution first and the build stops if it is inconsistent.
+    runs = [line for line in RUNTIME if line.startswith("RUN ")]
+    check = next(i for i, line in enumerate(runs) if line == "RUN pip check")
+    wheel = next(i for i, line in enumerate(runs) if "--no-deps" in line)
+    airflow = next(i for i, line in enumerate(runs) if "apache-airflow==" in line)
+
+    assert airflow < check < wheel
 
 
 def test_the_project_wheel_brings_no_dependencies() -> None:
@@ -160,6 +204,16 @@ def test_the_init_job_migrates_the_database_before_anything_else() -> None:
     assert commands[0] == "airflow db migrate"
 
 
+def test_the_init_job_creates_the_passwords_file_private_from_the_start() -> None:
+    # No window with default permissions: the file is born 0600, not chmod-ed after writing.
+    text = INIT.read_text()
+
+    assert "os.open(" in text
+    assert "os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600" in text
+    assert "os.fchmod(" in text
+    assert 'open(sys.argv[1], "w"' not in text
+
+
 def test_the_init_job_creates_the_pools_the_dags_use() -> None:
     pools = re.findall(r"^airflow pools set (\S+) (\d+) ", INIT.read_text(), re.M)
 
@@ -190,6 +244,9 @@ def test_the_init_job_writes_the_passwords_file_privately_and_without_echoing_th
     tmp_path: Path,
 ) -> None:
     passwords = tmp_path / "auth" / "passwords.json"
+    passwords.parent.mkdir()
+    passwords.write_text("old")
+    passwords.chmod(0o644)  # a previous run left it readable: it must end private anyway
 
     result = _run_init(
         tmp_path,

@@ -20,9 +20,11 @@ mkdir -p "$(dirname "$passwords_file")"
 # Las contraseñas pasan por el entorno, nunca por argumentos (visibles en ps) ni por la salida.
 python3 -c '
 import json, os, sys
-with open(sys.argv[1], "w", encoding="utf-8") as handle:
+# Nace con 0600 y fchmod corrige uno que ya existía con otros permisos, antes de escribir nada.
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+os.fchmod(fd, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as handle:
     json.dump({"admin": os.environ["AIRFLOW_ADMIN_PASSWORD"], "demo": os.environ["AIRFLOW_DEMO_PASSWORD"]}, handle)
-os.chmod(sys.argv[1], 0o600)  # umask no cambia los permisos de un fichero que ya existía
 ' "$passwords_file"
 echo "fichero de contraseñas escrito en $passwords_file"
 

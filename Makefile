@@ -119,6 +119,7 @@ docker-build-airflow: ## Construye la imagen de Airflow con los DAG horneados (s
 	. docker/versions.env && docker build -f docker/airflow/Dockerfile \
 		--build-arg "AIRFLOW_IMAGE_TAG=$$AIRFLOW_IMAGE_TAG" --build-arg "AIRFLOW_VERSION=$$AIRFLOW_VERSION" \
 		--build-arg "AIRFLOW_PROVIDERS_DOCKER_VERSION=$$AIRFLOW_PROVIDERS_DOCKER_VERSION" \
+		--build-arg "AIRFLOW_PROVIDERS_POSTGRES_VERSION=$$AIRFLOW_PROVIDERS_POSTGRES_VERSION" \
 		--build-arg "UV_VERSION=$$UV_VERSION" \
 		-t streamhouse-airflow:local .
 

@@ -1,7 +1,8 @@
 # Imagen de Airflow de streamhouse: api-server, scheduler, dag-processor y el trabajo airflow-init
 # (docker/airflow/init.sh). Parte de la imagen oficial `slim` y le añade:
-#   - el extra `postgres` (metadatos en el Postgres del stack) y el provider de Docker, fijados a
-#     las versiones de src/streamhouse/orchestration/versions.py;
+#   - los providers de Postgres (metadatos en el Postgres del stack) y de Docker, fijados como
+#     Airflow a src/streamhouse/orchestration/versions.py; el resto de la resolución sigue las
+#     constraints oficiales de Airflow para esa versión y Python 3.12, y `pip check` la valida;
 #   - el paquete streamhouse como wheel SIN dependencias: dentro de Airflow solo se usa
 #     streamhouse.orchestration, que es solo biblioteca estándar; pydantic, pyspark y el resto de
 #     dependencias de la aplicación no entran ni pueden cambiar las de Airflow;
@@ -11,6 +12,7 @@
 # `make docker-build-airflow` las pasa desde ese fichero.
 
 ARG AIRFLOW_IMAGE_TAG=slim-3.3.2-python3.12
+ARG AIRFLOW_VERSION=3.3.2
 ARG UV_VERSION=0.13.7
 
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
@@ -28,20 +30,37 @@ COPY src ./src
 RUN uv build --wheel --out-dir /dist
 
 
+# Constraints oficiales de Airflow sin las líneas de los tres paquetes que fijamos nosotros (el
+# provider de Docker de las constraints es más antiguo): así ganan nuestros pins y nada más se mueve.
+FROM python:3.12-slim-bookworm AS constraints
+
+ARG AIRFLOW_VERSION
+ADD https://raw.githubusercontent.com/apache/airflow/constraints-${AIRFLOW_VERSION}/constraints-3.12.txt /constraints/official.txt
+RUN grep -v -E '^(apache-airflow|apache-airflow-providers-docker|apache-airflow-providers-postgres)==' \
+        /constraints/official.txt > /constraints/filtered.txt
+
+
 FROM apache/airflow:${AIRFLOW_IMAGE_TAG}
 
-ARG AIRFLOW_VERSION=3.3.2
+ARG AIRFLOW_VERSION
 ARG AIRFLOW_PROVIDERS_DOCKER_VERSION=4.6.1
+ARG AIRFLOW_PROVIDERS_POSTGRES_VERSION=7.0.2
 
 LABEL org.opencontainers.image.source="https://github.com/jaisato/streamhouse" \
       org.opencontainers.image.title="streamhouse-airflow" \
       org.opencontainers.image.description="Airflow de streamhouse con los DAG horneados y el operador Docker restringido"
 
 # La imagen base corre como `airflow` (50000) con su entorno en /home/airflow/.local: pip instala
-# ahí sin root. Repetir apache-airflow==versión impide que el provider arrastre otro Airflow.
-RUN pip install --no-cache-dir \
-        "apache-airflow[postgres]==${AIRFLOW_VERSION}" \
-        "apache-airflow-providers-docker==${AIRFLOW_PROVIDERS_DOCKER_VERSION}"
+# ahí sin root. Repetir apache-airflow==versión impide que un provider arrastre otro Airflow.
+RUN --mount=type=bind,from=constraints,source=/constraints,target=/tmp/constraints \
+    pip install --no-cache-dir --constraint /tmp/constraints/filtered.txt \
+        "apache-airflow==${AIRFLOW_VERSION}" \
+        "apache-airflow-providers-docker==${AIRFLOW_PROVIDERS_DOCKER_VERSION}" \
+        "apache-airflow-providers-postgres==${AIRFLOW_PROVIDERS_POSTGRES_VERSION}"
+
+# Antes del wheel: tras él `pip check` fallaría a propósito (va sin dependencias). Aquí una
+# resolución incoherente de Airflow y sus providers rompe la construcción.
+RUN pip check
 
 # El wheel llega por un montaje de la etapa `wheel`: no queda copia en ninguna capa.
 RUN --mount=type=bind,from=wheel,source=/dist,target=/tmp/dist \
