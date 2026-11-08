@@ -48,6 +48,10 @@ def spark_conf(
             "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider"
         ),
         "spark.sql.shuffle.partitions": str(settings.shuffle_partitions),
+        # Delta rebuilds a table's snapshot (the log replay) with a shuffle of 50 partitions by
+        # default, on every commit and every read: for the small logs of a micro-batch that is
+        # mostly task overhead on a two-core worker. The session's shuffle size is enough.
+        "spark.databricks.delta.snapshotPartitions": str(settings.shuffle_partitions),
         "spark.driver.memory": settings.driver_memory,
         **DELTA_COMPATIBILITY_DEFAULTS,
         "spark.scheduler.mode": "FAIR",
