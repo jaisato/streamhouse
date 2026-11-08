@@ -69,7 +69,7 @@ Todos en UTC, con `catchup=False`, `max_active_runs=1`, `start_date` 2026-11-01 
 | `lakehouse_maintenance_daily` | `30 2 * * *` | `wait_for_driver` → `apply_retention` → `optimize_tables` | `control_plane` | 30 y 60 min | 4, a 10 min | `POST /maintenance/retention` y después `POST /maintenance/optimize` |
 | `lakehouse_vacuum_weekly` | `30 3 * * 0` | `wait_for_driver` → `vacuum_tables` | `control_plane` | 60 min | 4, a 10 min | `POST /maintenance/vacuum?retain_hours=168` |
 | `orchestration_smoke` | manual | `app_image_version` | `docker_tasks` | 5 min | 0 | contenedor de la imagen de la aplicación con `--version`; el XCom es `streamhouse <versión>` |
-| `lakehouse_reconcile` | manual | `reconcile_run` | `docker_tasks` | 15 min | 0 | contenedor con `lakehouse reconcile --run-id … --producer-id … [--manifest …] --json`; el XCom es el informe JSON |
+| `lakehouse_reconcile` | manual | `reconcile_run` | `docker_tasks` | 15 min | 0 | contenedor con `lakehouse reconcile --run-id … --producer-id … [--manifest …] --json` (DuckDB, del extra `lakehouse` de la imagen); el XCom es el informe JSON |
 
 - **`wait_for_driver`**, el sensor antes de cada operación: `GET /health` cada 60 s, en modo `reschedule` (libera el
   hueco entre comprobaciones), hasta 15 minutos. Un 503 o un driver que no contesta es «todavía no»; un 401 (token
@@ -205,16 +205,11 @@ En el stack local del 08-11-2026, como un proyecto de compose aparte y con la im
 | DAG en pausa | Una ejecución manual de `orchestration_smoke` en pausa siguió en `queued` 45 s y arrancó al despausarlo. Al despausar `streaming_backfill`, `lakehouse_maintenance_daily`, `streaming_health` y `lakehouse_vacuum_weekly`, cada uno lanzó al momento su último intervalo vencido. |
 | `orchestration_smoke` | Verde en 3,5 s; XCom `streamhouse 0.1.0`; `docker ps -a` sin contenedores de tarea después. |
 | `streaming_backfill` | Verde; el driver registra `control_request` `POST /backfill` 200 (1,7 s) y el asset `silver` recibe un evento por ejecución. |
-| `lakehouse_reconcile` | Sobre una ejecución del simulador de 2 minutos a 50 ev/s (`--run-id verify-pr10-1`, 6 089 eventos, tras parar el productor y lanzar el backfill): verde en 4 s, `ok: true`, 5 993 esperados y encontrados en las seis tablas, `missing` y `duplicated` vacíos, 31 de 31 malformados en la cuarentena, `pending_late` 0. Ver la nota de abajo. |
+| `lakehouse_reconcile` | Sobre una ejecución del simulador de 2 minutos a 50 ev/s (6 089 eventos, tras parar el productor y lanzar el backfill), con `streamhouse-app:local` tal cual: verde en 4 s, `ok: true`, 5 993 esperados y encontrados en las seis tablas, `missing` y `duplicated` vacíos, 31 de 31 malformados en la cuarentena, `pending_late` 0. |
 | 409 | Un `POST /maintenance/optimize` externo en bucle (desde el scheduler, con el token del entorno) mientras se lanzaba `lakehouse_maintenance_daily`: `apply_retention` recibió 409 (`ControlPlaneBusy: … another operation (optimize) is running`), quedó `up_for_retry`, repitió a los 10 minutos exactos y la ejecución terminó verde (retención y OPTIMIZE). |
 | `lakehouse_vacuum_weekly` | Verde; `POST /maintenance/vacuum` 200 en 146 s. |
 | Proxy desde el scheduler | La matriz de [Seguridad](#seguridad-del-socket-y-del-proxy); desde el api-server y el dag-processor, `docker-socket-proxy` no resuelve. |
 | Pools | Al despausar a la vez, el backfill (5,3 s) terminó antes de que empezara la retención: `control_plane` no solapa operaciones. |
-
-> **`lakehouse_reconcile` necesita DuckDB en la imagen de la aplicación**, y `streamhouse-app:local` todavía no lo trae
-> (lo añade el extra `quality` de la PR 11). Con la imagen de esta PR la tarea falla con
-> `ModuleNotFoundError: No module named 'duckdb'`; la verificación de arriba usó una copia de la imagen con
-> `duckdb==1.5.6` instalado encima, solo para la prueba.
 
 ## Runbook
 

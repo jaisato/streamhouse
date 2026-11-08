@@ -2414,6 +2414,10 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+lakehouse = [
+    { name = "duckdb" },
+    { name = "pyarrow" },
+]
 producer = [
     { name = "confluent-kafka" },
     { name = "pyarrow" },
@@ -2459,9 +2463,11 @@ requires-dist = [
     { name = "boto3", marker = "extra == 'serving'", specifier = ">=1.43,<2" },
     { name = "confluent-kafka", marker = "extra == 'producer'", specifier = ">=2.16,<3" },
     { name = "delta-spark", marker = "extra == 'streaming'", specifier = "==4.4.1" },
+    { name = "duckdb", marker = "extra == 'lakehouse'", specifier = ">=1.5.6,<2" },
     { name = "duckdb", marker = "extra == 'streaming'", specifier = ">=1.5.6,<2" },
     { name = "pandas", marker = "extra == 'streaming'", specifier = ">=2.2,<3" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'serving'", specifier = ">=3.3,<4" },
+    { name = "pyarrow", marker = "extra == 'lakehouse'", specifier = ">=26,<27" },
     { name = "pyarrow", marker = "extra == 'producer'", specifier = ">=26,<27" },
     { name = "pyarrow", marker = "extra == 'streaming'", specifier = ">=26,<27" },
     { name = "pydantic", specifier = ">=2.14,<3" },
@@ -2472,7 +2478,7 @@ requires-dist = [
     { name = "typer", specifier = ">=0.27,<1" },
     { name = "uuid-utils", specifier = ">=1.2,<2" },
 ]
-provides-extras = ["producer", "streaming", "serving"]
+provides-extras = ["producer", "streaming", "lakehouse", "serving"]
 
 [package.metadata.requires-dev]
 airflow = [

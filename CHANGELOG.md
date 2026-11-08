@@ -33,6 +33,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     matriz del proxy y la memoria de cada servicio ([Lo verificado](docs/orchestration.md#lo-verificado)).
   - `lakehouse reconcile` ya no pide `STREAMHOUSE_STREAMING_CONTROL_TOKEN`: solo lee dónde están las tablas, y el
     contenedor de Airflow no recibe ese token.
+  - Extra `lakehouse` (DuckDB y PyArrow, sin Spark), instalado en la imagen de la aplicación (unos 84 MB más) para que
+    `lakehouse_reconcile` corra en ella.
 
 - Fase 2 (streaming), de Kafka a Bronze, Silver y los agregados
   ([ADR-0005](docs/adr/0005-un-solo-escritor-delta-y-driver-unico.md),

@@ -208,7 +208,9 @@ entregó.
 ### La imagen
 
 `make docker-build` construye `streamhouse-app:local` (`Dockerfile` en dos etapas: uv resuelve `uv.lock` con `--locked`
-y la imagen final solo lleva el entorno virtual, sin uv, sin compiladores y sin JVM). El contexto de construcción lo
+y la imagen final solo lleva el entorno virtual, sin uv, sin compiladores y sin JVM). Lleva los extras `producer` (el
+simulador), `serving` (`ops smoke`) y `lakehouse` (DuckDB y PyArrow, sin Spark: `lakehouse show` y `reconcile`, que
+la tarea `lakehouse_reconcile` de Airflow ejecuta en esta imagen); ocupa unos 650 MB. El contexto de construcción lo
 cierra `.dockerignore`: ni `.env` ni `.git` entran en una capa. `make hadolint` comprueba el `Dockerfile`, y el CI lo
 hace en cada PR; la imagen solo se construye en `integration.yml`, al fusionar en `main`.
 
@@ -417,8 +419,9 @@ OK     limpieza           93 ms  borrados 53 objeto(s) en lakehouse y 1 en expor
 3/3 OK
 ```
 
-- PySpark, delta-spark y DuckDB son el extra `streaming` del proyecto; `make s3-compat` los fija además con `uv run
-  --with` a las versiones con las que se midió esta prueba (DuckDB 1.5.5; el extra pide 1.5.6 o posterior).
+- PySpark, delta-spark y DuckDB son el extra `streaming` del proyecto (DuckDB sin Spark es el extra `lakehouse`);
+  `make s3-compat` los fija además con `uv run --with` a las versiones con las que se midió esta prueba (DuckDB 1.5.5;
+  el extra pide 1.5.6 o posterior).
 - La primera ejecución necesita red y tarda algo más de 3 minutos: uv construye antes PySpark a partir de su sdist
   (1 min 30 s, una sola vez y fuera del tiempo del script) y el script tarda unos 110 s más, porque Spark resuelve y
   descarga 37 jars de Maven (70 s; unos 700 MB de descarga que ocupan 1,4 GB en disco, en `~/.ivy2.5.2`) y DuckDB baja
