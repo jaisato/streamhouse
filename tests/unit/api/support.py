@@ -103,7 +103,7 @@ class FakeProbe:
     """A probe that answers ``ok`` with ``detail``, after ``release`` is set if one is given.
 
     A held probe waits at most 5 s, so a test that fails before releasing it leaves no thread
-    behind for long; ``calls`` counts the times it ran.
+    behind for long; ``calls`` counts the times it ran and ``entered`` is set once it has started.
     """
 
     name: str
@@ -111,9 +111,11 @@ class FakeProbe:
     detail: str = "fine"
     release: threading.Event | None = None
     calls: list[None] = field(default_factory=list)
+    entered: threading.Event = field(default_factory=threading.Event)
 
     def __call__(self) -> ProbeResult:
         self.calls.append(None)
+        self.entered.set()
         if self.release is not None:
             self.release.wait(5)
         return ProbeResult(self.name, self.ok, self.detail)

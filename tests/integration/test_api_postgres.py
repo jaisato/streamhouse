@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import secrets
 import threading
+import time
 import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +20,7 @@ from alembic.runtime.migration import MigrationContext
 from psycopg import sql
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from streamhouse.api.audit import AuditAction, AuditEntry, AuditLog
 from streamhouse.api.db import audit_log, make_engine, metadata
@@ -109,6 +111,29 @@ def test_the_engine_runs_read_committed_whatever_the_server_default(
     with pg_engine.connect() as conn:
         assert conn.execute(text("SHOW transaction_isolation")).scalar_one() == "read committed"
     assert plain_session_shows(db_settings, pg_engine, "transaction_isolation") == "repeatable read"
+
+
+def test_the_engine_gives_up_connecting_after_five_seconds(pg_engine: Engine) -> None:
+    """The driver got the timeout: psycopg reports the parameters it connected with."""
+    with pg_engine.connect() as conn:
+        dbapi = conn.connection.dbapi_connection
+        assert isinstance(dbapi, psycopg.Connection)
+        assert dbapi.info.get_parameters()["connect_timeout"] == "5"
+
+
+def test_a_full_pool_fails_a_checkout_after_five_seconds(pg_engine: Engine) -> None:
+    """Five pooled and ten overflow connections in use: the next one waits 5 s, then fails."""
+    held = [pg_engine.connect() for _ in range(15)]
+    try:
+        started = time.monotonic()
+        with pytest.raises(PoolTimeoutError):
+            pg_engine.connect()
+        waited = time.monotonic() - started
+    finally:
+        for conn in held:
+            conn.close()
+
+    assert 4.5 <= waited < 15
 
 
 def test_a_new_database_is_at_the_head_revision(pg_engine: Engine) -> None:

@@ -35,6 +35,10 @@ from sqlalchemy.engine import make_url
 from streamhouse.config import DatabaseSettings
 
 POOL_SIZE = 5
+#: Seconds to open a connection to Postgres, and to wait for one from a full pool, before the
+#: request fails as ``database_unavailable`` rather than hang.
+CONNECT_TIMEOUT_S = 5
+POOL_TIMEOUT_S = 5
 
 metadata = MetaData()
 
@@ -97,15 +101,18 @@ def make_engine(settings: DatabaseSettings) -> Engine:
     COMMITTED`` whatever the server's default, as the audit chain's lock needs: each statement
     then reads what was committed before it, so an append that waited for the lock reads the head
     the previous one left. ``pool_pre_ping`` replaces a connection the server closed (a restart,
-    an idle timeout) before handing it out.
+    an idle timeout) before handing it out. Opening a connection gives up after
+    :data:`CONNECT_TIMEOUT_S` and waiting for one from a full pool after :data:`POOL_TIMEOUT_S`,
+    so a database that does not answer fails a request in seconds instead of holding its thread.
     """
     url = make_url(settings.dsn()).set(drivername="postgresql+psycopg")
     return create_engine(
         url,
         pool_size=POOL_SIZE,
+        pool_timeout=POOL_TIMEOUT_S,
         pool_pre_ping=True,
         isolation_level="READ COMMITTED",
-        connect_args={"options": "-c TimeZone=UTC"},
+        connect_args={"options": "-c TimeZone=UTC", "connect_timeout": CONNECT_TIMEOUT_S},
     )
 
 

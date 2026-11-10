@@ -10,7 +10,7 @@ the bucket of the streaming job (``STREAMHOUSE_STREAMING_BUCKET``), not in the l
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated
 
 import duckdb
@@ -19,7 +19,13 @@ from sqlalchemy import Engine
 
 from streamhouse.api.audit import AuditLog
 from streamhouse.api.db import make_engine
-from streamhouse.api.health import PROBE_TIMEOUT_S, Probe, lakehouse_probe, postgres_probe
+from streamhouse.api.health import (
+    PROBE_TIMEOUT_S,
+    Probe,
+    ProbeRunner,
+    lakehouse_probe,
+    postgres_probe,
+)
 from streamhouse.api.keys import KeyStore
 from streamhouse.api.ratelimit import TokenBucketLimiter
 from streamhouse.api.security import LABEL_API_KEY, derive_subkey
@@ -33,7 +39,9 @@ from streamhouse.lakehouse.specs import CHARGING_SESSIONS
 class ApiContext:
     """Everything a request may need, made once for the process.
 
-    ``probes`` are the checks of ``/ready``, which waits ``probe_timeout_s`` for them in all.
+    ``probes`` are the checks of ``/ready``, each waited for ``probe_timeout_s`` from the start of
+    its execution; ``readiness`` runs them for every call of ``/ready``, with at most one
+    execution of each in flight (:class:`~streamhouse.api.health.ProbeRunner`).
     """
 
     settings: ApiSettings
@@ -44,6 +52,11 @@ class ApiContext:
     clock: Clock
     probes: Sequence[Probe]
     probe_timeout_s: float = PROBE_TIMEOUT_S
+    readiness: ProbeRunner = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        # Frozen: the field made from the others is set past the dataclass's own __setattr__.
+        object.__setattr__(self, "readiness", ProbeRunner(self.probes, self.probe_timeout_s))
 
 
 def build_context(

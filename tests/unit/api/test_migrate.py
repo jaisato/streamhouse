@@ -160,12 +160,18 @@ def test_the_engine_reaches_postgres_through_psycopg_with_a_pool_of_five() -> No
     assert settings.password.get_secret_value() not in repr(engine)
 
 
+def test_a_request_waits_five_seconds_at_most_for_a_connection_from_a_full_pool() -> None:
+    engine = make_engine(a_database())
+
+    assert engine.pool.timeout() == 5  # type: ignore[attr-defined]
+
+
 class _Stop(Exception):
     """Stops a connection attempt once its parameters are known."""
 
 
-def test_every_session_of_the_engine_runs_in_utc() -> None:
-    engine = make_engine(a_database())
+def connect_params(engine: Engine) -> dict[str, Any]:
+    """The parameters the engine hands the driver to open a connection, without opening it."""
     seen: dict[str, Any] = {}
 
     @event.listens_for(engine, "do_connect")
@@ -175,8 +181,16 @@ def test_every_session_of_the_engine_runs_in_utc() -> None:
 
     with pytest.raises(_Stop):
         engine.connect()
+    return seen
 
-    assert seen["options"] == "-c TimeZone=UTC"
+
+def test_every_session_of_the_engine_runs_in_utc() -> None:
+    assert connect_params(make_engine(a_database()))["options"] == "-c TimeZone=UTC"
+
+
+def test_opening_a_connection_gives_up_after_five_seconds() -> None:
+    """A database that does not answer fails the request in seconds instead of holding it."""
+    assert connect_params(make_engine(a_database()))["connect_timeout"] == 5
 
 
 # --- times read back --------------------------------------------------------------------------

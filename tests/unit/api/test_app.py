@@ -12,6 +12,8 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import create_engine
+from sqlalchemy.exc import IntegrityError, InterfaceError, ProgrammingError, SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from structlog.testing import capture_logs
 
 import streamhouse
@@ -24,7 +26,7 @@ from streamhouse.api.errors import ApiError
 from streamhouse.api.health import PROBE_TIMEOUT_S, ProbeResult
 from streamhouse.api.keys import KeyStore
 from streamhouse.api.migrate import HEAD
-from streamhouse.api.security import LABEL_API_KEY, derive_subkey
+from streamhouse.api.security import LABEL_API_KEY, derive_subkey, generate_key
 from streamhouse.clock import SystemClock
 from streamhouse.config import ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings
 from tests.unit.api.conftest import FakeClock
@@ -262,6 +264,78 @@ def test_an_unexpected_error_is_a_500_that_tells_nothing_but_the_request_id(
     assert (line["status"], line["request_id"]) == (500, request_id)
 
 
+# --- a database that does not answer ----------------------------------------------------------
+
+
+def test_a_database_that_does_not_answer_is_unavailable_even_to_authenticate(
+    clock: FakeClock,
+) -> None:
+    def refuse() -> sqlite3.Connection:
+        raise sqlite3.OperationalError("could not connect to db.internal:5432 as streamhouse")
+
+    broken = create_engine("sqlite://", creator=refuse)
+    with (
+        api_context(clock, engine=broken) as ctx,
+        TestClient(create_app(ctx)) as client,
+        capture_logs() as logs,
+    ):
+        me = client.get("/me", headers=bearer(generate_key()))
+        health = client.get("/health")
+
+    assert me.status_code == 503
+    assert me.headers["retry-after"] == "5"
+    assert me.json()["error"] == "database_unavailable"
+    assert "db.internal" not in me.text
+    assert "Error" not in me.text
+    [unavailable] = [log for log in logs if log["event"] == "api_database_unavailable"]
+    assert (unavailable["error"], unavailable["request_id"]) == (
+        "OperationalError",
+        me.headers["x-request-id"],
+    )
+    assert health.status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "code"),
+    [
+        (
+            InterfaceError("SELECT 1", {}, Exception("connection already closed")),
+            503,
+            "database_unavailable",
+        ),
+        (
+            PoolTimeoutError("QueuePool limit of size 5 overflow 10 reached"),
+            503,
+            "database_unavailable",
+        ),
+        (
+            ProgrammingError("SELECT nope", {}, Exception("syntax error at nope")),
+            500,
+            "internal_error",
+        ),
+        (IntegrityError("INSERT", {}, Exception("duplicate key")), 500, "internal_error"),
+    ],
+    ids=["interface", "pool_timeout", "programming", "integrity"],
+)
+def test_only_the_errors_of_a_database_that_does_not_answer_are_unavailable(
+    ctx: ApiContext, error: SQLAlchemyError, status: int, code: str
+) -> None:
+    app = create_app(ctx)
+
+    @app.get("/query")
+    def query() -> None:
+        raise error
+
+    with capture_logs():
+        response = TestClient(app, raise_server_exceptions=False).get("/query")
+
+    assert response.status_code == status
+    assert response.json()["error"] == code
+    assert ("Retry-After" in response.headers) is (status == 503)
+    for text in ("connection already closed", "QueuePool", "syntax error", "duplicate key"):
+        assert text not in response.text
+
+
 # --- the context ------------------------------------------------------------------------------
 
 
@@ -328,6 +402,7 @@ def test_the_context_is_built_from_the_settings(
     assert isinstance(ctx.audit, AuditLog)
     assert ctx.audit.clock is ctx.clock
     assert ctx.probe_timeout_s == PROBE_TIMEOUT_S
+    assert (ctx.readiness.probes, ctx.readiness.timeout_s) == (tuple(ctx.probes), PROBE_TIMEOUT_S)
     # The keys are hashed with the subkey of the pepper, as the CLI's keys are.
     key, record = ctx.keys.create("operator", None, "on call")
     same_pepper = KeyStore(engine, derive_subkey(api.key_pepper, LABEL_API_KEY), ctx.clock)

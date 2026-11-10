@@ -2,6 +2,7 @@
 
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,7 +16,13 @@ from structlog.testing import capture_logs
 
 from streamhouse.api import health
 from streamhouse.api.app import create_app
-from streamhouse.api.health import ProbeResult, lakehouse_probe, postgres_probe, run_probes
+from streamhouse.api.health import (
+    ProbeResult,
+    ProbeRunner,
+    lakehouse_probe,
+    postgres_probe,
+    run_probes,
+)
 from streamhouse.api.migrate import HEAD
 from streamhouse.lakehouse import duck
 from streamhouse.lakehouse.specs import CHARGING_SESSIONS
@@ -96,6 +103,110 @@ def test_a_probe_still_running_at_the_deadline_is_a_timeout() -> None:
 
 def test_no_probes_is_nothing_to_wait_for() -> None:
     assert run_probes([]) == []
+
+
+# --- one execution of each probe in flight ----------------------------------------------------
+
+
+class Ticking:
+    """A monotonic clock that moves ``step`` seconds at each reading, until it is frozen."""
+
+    def __init__(self, step: float) -> None:
+        self.now = 0.0
+        self.step = step
+        self.frozen = False
+
+    def __call__(self) -> float:
+        if not self.frozen:
+            self.now += self.step
+        return self.now
+
+
+def eventually(condition: Callable[[], bool], timeout_s: float = 5.0) -> None:
+    """Wait for ``condition`` to hold, looking every millisecond for ``timeout_s`` at most."""
+    deadline = time.monotonic() + timeout_s
+    while not condition():
+        assert time.monotonic() < deadline, "the condition never held"
+        time.sleep(0.001)
+
+
+def test_a_call_while_a_probe_hangs_past_its_deadline_is_a_timeout_at_once_running_nothing() -> (
+    None
+):
+    """Each reading of the clock jumps past any deadline: a call that waited would hang here."""
+    release = threading.Event()
+    held = FakeProbe("lakehouse", release=release)
+    runner = ProbeRunner([held], timeout_s=1.0, monotonic=Ticking(step=10.0))
+    try:
+        with capture_logs() as logs:
+            first = runner.run()
+            assert held.entered.wait(5)
+            second = runner.run()
+        calls_while_hung, in_flight = len(held.calls), runner.in_flight()
+    finally:
+        release.set()
+
+    assert first == second == [ProbeResult("lakehouse", False, "timeout")]
+    assert calls_while_hung == 1
+    assert in_flight == {"lakehouse": 2}  # the second call joined the first execution
+    assert [(log["event"], log["probe"]) for log in logs] == [
+        ("api_probe_timed_out", "lakehouse")
+    ] * 2
+    assert logs[1]["running_s"] > logs[0]["running_s"]  # one execution, still running
+
+
+def test_calls_at_the_same_time_share_one_execution_and_all_get_its_result() -> None:
+    release = threading.Event()
+    slow = FakeProbe("postgres", detail=f"revision {HEAD}", release=release)
+    runner = ProbeRunner([slow], timeout_s=5.0)
+    results: list[list[ProbeResult]] = []
+    callers = [threading.Thread(target=lambda: results.append(runner.run())) for _ in range(5)]
+    for caller in callers:
+        caller.start()
+    try:
+        eventually(lambda: runner.in_flight() == {"postgres": 5})
+    finally:
+        release.set()
+    for caller in callers:
+        caller.join(5)
+
+    assert results == [[ProbeResult("postgres", True, f"revision {HEAD}")]] * 5
+    assert len(slow.calls) == 1
+
+
+def test_once_the_hung_execution_ends_the_next_call_runs_the_probe_again() -> None:
+    release = threading.Event()
+    held = FakeProbe("lakehouse", release=release)
+    clock = Ticking(step=10.0)
+    runner = ProbeRunner([held], timeout_s=1.0, monotonic=clock)
+    with capture_logs():
+        assert runner.run() == [ProbeResult("lakehouse", False, "timeout")]
+    release.set()
+    eventually(lambda: not runner.in_flight())
+    clock.frozen = True  # from now on the deadline of an execution is a second away
+
+    again = runner.run()
+
+    assert again == [ProbeResult("lakehouse", True, "fine")]
+    assert len(held.calls) == 2
+
+
+def test_each_probe_has_its_execution_of_its_own() -> None:
+    """A hung probe holds back nobody else: the others run and land on every call."""
+    release = threading.Event()
+    held, fine = FakeProbe("lakehouse", release=release), FakeProbe("postgres")
+    runner = ProbeRunner([held, fine], timeout_s=0.5)
+    try:
+        with capture_logs():
+            results = [runner.run() for _ in range(3)]
+    finally:
+        release.set()
+
+    assert (
+        results
+        == [[ProbeResult("lakehouse", False, "timeout"), ProbeResult("postgres", True, "fine")]] * 3
+    )
+    assert (len(held.calls), len(fine.calls)) == (1, 3)
 
 
 # --- postgres_probe ---------------------------------------------------------------------------
@@ -276,3 +387,31 @@ def test_not_ready_when_a_probe_runs_out_of_time(clock: FakeClock) -> None:
 
     assert (status, headers["retry-after"]) == (503, "5")
     assert body["detail"]["checks"]["lakehouse"] == {"ok": False, "detail": "timeout"}
+
+
+def test_ready_runs_a_hung_probe_once_however_often_it_is_asked(clock: FakeClock) -> None:
+    """Anyone may ask /ready: asking again while a probe hangs must not start another thread."""
+    release = threading.Event()
+    held = FakeProbe("lakehouse", release=release)
+    try:
+        with (
+            capture_logs(),
+            api_context(clock, probes=[held], probe_timeout_s=0.5) as ctx,
+            TestClient(create_app(ctx)) as client,
+        ):
+            first = client.get("/ready")
+            assert held.entered.wait(5)
+            again = [client.get("/ready") for _ in range(3)]
+            calls_while_hung = len(held.calls)
+            release.set()
+            eventually(lambda: not ctx.readiness.in_flight())
+            after = client.get("/ready")
+    finally:
+        release.set()
+
+    for response in (first, *again):
+        assert response.status_code == 503
+        assert response.json()["detail"]["checks"]["lakehouse"]["detail"] == "timeout"
+    assert calls_while_hung == 1
+    assert after.status_code == 200
+    assert len(held.calls) == 2
