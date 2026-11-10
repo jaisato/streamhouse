@@ -1,0 +1,180 @@
+"""The API database: its tables, the migrations that build them and the engine that reaches them."""
+
+import secrets
+from datetime import UTC, datetime, timedelta, timezone
+from typing import Any
+
+import pytest
+from alembic.autogenerate import compare_metadata
+from alembic.runtime.migration import MigrationContext
+from pydantic import SecretStr
+from sqlalchemy import Engine, event, inspect, text
+from sqlalchemy.exc import IntegrityError
+
+from streamhouse.api.db import as_utc, make_engine, metadata
+from streamhouse.api.migrate import (
+    HEAD,
+    chain_lock_sql,
+    current_revision,
+    postgres_only_ddl,
+    upgrade,
+)
+from streamhouse.config import DatabaseSettings
+from tests.unit.api.conftest import memory_engine
+
+# --- migrations -------------------------------------------------------------------------------
+
+
+def test_upgrade_brings_an_empty_database_to_the_head_revision() -> None:
+    engine = memory_engine()
+    assert current_revision(engine) is None
+
+    upgrade(engine)
+
+    assert HEAD == "0001"
+    assert current_revision(engine) == HEAD
+    assert {"api_keys", "audit_log"} <= set(inspect(engine).get_table_names())
+
+
+def test_upgrading_a_database_at_the_head_changes_nothing(engine: Engine) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO api_keys (id, key_id, secret_hash, role, subject, label, created_at)"
+                " VALUES ('0' , '0123456789abcdef', x'00', 'operator', NULL, 'kept', '2026-11-10')"
+            )
+        )
+
+    upgrade(engine)
+
+    assert current_revision(engine) == HEAD
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT label FROM api_keys")).scalars().all() == ["kept"]
+
+
+def test_the_migrations_build_exactly_the_tables_the_code_queries(engine: Engine) -> None:
+    with engine.connect() as conn:
+        differences = compare_metadata(MigrationContext.configure(conn), metadata)
+
+    assert differences == []
+
+
+def test_postgres_gets_the_triggers_that_keep_the_audit_log_append_only() -> None:
+    ddl = postgres_only_ddl("postgresql")
+
+    script = "\n".join(ddl)
+    assert "RAISE EXCEPTION 'audit_log is append-only'" in script
+    assert "CREATE TRIGGER audit_log_append_only BEFORE UPDATE OR DELETE ON audit_log" in script
+    assert "FOR EACH ROW EXECUTE FUNCTION audit_log_append_only()" in script
+    assert "BEFORE TRUNCATE ON audit_log" in script
+    assert "FOR EACH STATEMENT EXECUTE FUNCTION audit_log_append_only()" in script
+
+
+def test_other_databases_get_no_postgres_only_statements() -> None:
+    assert postgres_only_ddl("sqlite") == []
+
+
+def test_the_chain_lock_is_a_transaction_advisory_lock_that_only_postgres_takes() -> None:
+    assert chain_lock_sql("postgresql") == ["SELECT pg_advisory_xact_lock(7243)"]
+    assert chain_lock_sql("sqlite") == []
+
+
+# --- constraints of the tables ----------------------------------------------------------------
+
+_KEY_ROW = (
+    "INSERT INTO api_keys (id, key_id, secret_hash, role, subject, label, created_at)"
+    " VALUES ('1', '0123456789abcdef', x'00', :role, :subject, 'x', '2026-11-10')"
+)
+
+
+@pytest.mark.parametrize(
+    ("role", "subject"),
+    [
+        ("admin", None),  # not a role
+        ("operator", "someone"),  # an operator acts for nobody
+        ("holder", None),  # a holder key is the key of a holder
+        ("third_party", None),  # and a third-party key, the key of an organisation
+    ],
+)
+def test_the_table_refuses_a_role_or_a_subject_that_does_not_fit(
+    engine: Engine, role: str, subject: str | None
+) -> None:
+    with pytest.raises(IntegrityError), engine.begin() as conn:
+        conn.execute(text(_KEY_ROW), {"role": role, "subject": subject})
+
+
+def test_the_audit_log_refuses_an_outcome_it_does_not_know(engine: Engine) -> None:
+    with pytest.raises(IntegrityError), engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO audit_log (occurred_at, action, outcome, details, prev_hash, row_hash)"
+                " VALUES ('2026-11-10', 'data.read', 'maybe', '{}', x'00', x'01')"
+            )
+        )
+
+
+# --- the engine -------------------------------------------------------------------------------
+
+
+def a_database(**changes: Any) -> DatabaseSettings:
+    values: dict[str, Any] = {
+        "host": "db.internal",
+        "port": 5433,
+        "name": "api",
+        "user": "svc",
+        # Delimiters of a URI on purpose: the engine must get the password back intact.
+        "password": SecretStr(f"{secrets.token_hex(8)}/@:#"),
+        "_env_file": None,
+    }
+    return DatabaseSettings(**(values | changes))
+
+
+def test_the_engine_reaches_postgres_through_psycopg_with_a_pool_of_five() -> None:
+    settings = a_database()
+
+    engine = make_engine(settings)
+
+    assert engine.url.drivername == "postgresql+psycopg"
+    assert (engine.url.host, engine.url.port, engine.url.database) == ("db.internal", 5433, "api")
+    assert engine.url.username == "svc"
+    assert engine.url.password == settings.password.get_secret_value()
+    assert engine.pool.size() == 5  # type: ignore[attr-defined]
+    assert settings.password.get_secret_value() not in repr(engine)
+
+
+class _Stop(Exception):
+    """Stops a connection attempt once its parameters are known."""
+
+
+def test_every_session_of_the_engine_runs_in_utc() -> None:
+    engine = make_engine(a_database())
+    seen: dict[str, Any] = {}
+
+    @event.listens_for(engine, "do_connect")
+    def _capture(_dialect: Any, _record: Any, _args: Any, params: dict[str, Any]) -> None:
+        seen.update(params)
+        raise _Stop
+
+    with pytest.raises(_Stop):
+        engine.connect()
+
+    assert seen["options"] == "-c TimeZone=UTC"
+
+
+# --- times read back --------------------------------------------------------------------------
+
+
+def test_a_naive_time_is_read_as_utc() -> None:
+    naive = datetime(2026, 11, 10, 12, 0, 0, 1)
+
+    assert as_utc(naive) == datetime(2026, 11, 10, 12, 0, 0, 1, tzinfo=UTC)
+    assert as_utc(naive).tzinfo is UTC
+
+
+def test_an_aware_time_is_moved_to_utc() -> None:
+    madrid = timezone(timedelta(hours=1))
+
+    moved = as_utc(datetime(2026, 11, 10, 13, 0, tzinfo=madrid))
+
+    assert moved == datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
+    assert moved.tzinfo is UTC

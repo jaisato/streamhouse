@@ -1,0 +1,283 @@
+"""The audit log: an append-only table whose rows are chained by SHA-256 (ADR-0011).
+
+Each row stores ``row_hash = SHA-256(prev_hash || canonical_json(entry))``, where ``prev_hash``
+is the ``row_hash`` of the row before it, or :data:`GENESIS` for the first. Editing a row breaks
+the chain at that row and removing one breaks it at the next, and :meth:`AuditLog.verify` reports
+where. An append runs in the transaction of the change it audits, after taking the chain's lock
+(:func:`streamhouse.api.migrate.chain_lock_sql`): concurrent writers read the head of the chain
+one at a time, and a change that rolls back takes its row with it. That needs ``READ
+COMMITTED``, Postgres's default: a transaction that keeps one snapshot would read a stale head.
+In Postgres, a trigger also refuses ``UPDATE``, ``DELETE`` and ``TRUNCATE`` on the table.
+
+What the chain cannot show: rows cut from the end (the shorter chain is still whole) or a chain
+rewritten from some row onwards by someone who can write the table and drop its triggers. That
+is why ``verify`` reports the head hash and the row count: kept somewhere else, they expose both.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+from typing import Any, Literal
+from uuid import UUID
+
+from sqlalchemy import Connection, Engine, Row, insert, select, text
+
+from streamhouse.api.db import as_utc, audit_log
+from streamhouse.api.migrate import chain_lock_sql
+from streamhouse.clock import Clock
+
+#: The ``prev_hash`` of the first row.
+GENESIS = bytes(32)
+
+#: What ``details`` may hold: no floats, because ``verify`` hashes the details again as the
+#: database gives them back, and Postgres does not give every float back as it was written.
+type JsonValue = str | int | bool | list[JsonValue] | Mapping[str, JsonValue] | None
+
+Outcome = Literal["allowed", "denied", "error"]
+BreakReason = Literal["prev_hash_mismatch", "row_hash_mismatch"]
+
+
+class AuditAction(StrEnum):
+    """What an audit row records."""
+
+    KEY_CREATED = "key.created"
+    KEY_REVOKED = "key.revoked"
+    DATA_READ = "data.read"
+    SESSIONS_READ = "sessions.read"
+    GRANT_CREATED = "grant.created"
+    GRANT_REVOKED = "grant.revoked"
+    GRANT_EXPIRED = "grant.expired"
+    GRANT_DATA_READ = "grant.data.read"
+    EXPORT_REQUESTED = "export.requested"
+    EXPORT_SUCCEEDED = "export.succeeded"
+    EXPORT_FAILED = "export.failed"
+    EXPORT_URL_ISSUED = "export.url_issued"
+    EXPORT_EXPIRED = "export.expired"
+    ACCESS_DENIED = "access.denied"
+
+
+@dataclass(frozen=True, slots=True)
+class AuditEntry:
+    """What one audit row says: who did what, about whom, with which outcome.
+
+    ``action`` is an :class:`AuditAction`; ``holder`` is the ``driver_pseudo_id`` whose data the
+    action concerns, if any.
+    """
+
+    occurred_at: datetime
+    request_id: str | None
+    actor_key_id: str | None
+    actor_role: str | None
+    action: str
+    holder: str | None
+    grant_id: UUID | None
+    outcome: Outcome
+    details: Mapping[str, JsonValue]
+
+
+@dataclass(frozen=True, slots=True)
+class VerifyResult:
+    """What :meth:`AuditLog.verify` found.
+
+    ``rows`` counts the rows found intact from the start of the chain and ``head_hash`` is the
+    ``row_hash`` (hex) of the last of them, ``None`` if there is none. On a break,
+    ``first_broken_id`` is the first row that does not follow and ``reason`` says why:
+    ``prev_hash_mismatch`` (a row before it was removed or edited) or ``row_hash_mismatch`` (the
+    row itself was edited).
+    """
+
+    ok: bool
+    rows: int
+    head_hash: str | None
+    first_broken_id: int | None
+    reason: BreakReason | None
+
+
+def canonical_json(entry: AuditEntry) -> bytes:
+    """Return the bytes the chain hashes for ``entry``.
+
+    JSON with sorted keys, no spaces and UTF-8 text without escapes; times in UTC as
+    ``YYYY-MM-DDTHH:MM:SS.ffffffZ`` (a naive one is read as UTC) and UUIDs as text. A float
+    anywhere in ``details`` raises :class:`TypeError`, as does any value that is not text, an
+    integer, a boolean, a null, a list or a mapping with text keys.
+    """
+    document = {
+        "occurred_at": _timestamp(entry.occurred_at),
+        "request_id": entry.request_id,
+        "actor_key_id": entry.actor_key_id,
+        "actor_role": entry.actor_role,
+        "action": str(entry.action),
+        "holder": entry.holder,
+        "grant_id": None if entry.grant_id is None else str(entry.grant_id),
+        "outcome": entry.outcome,
+        "details": _plain(entry.details),
+    }
+    serialised = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return serialised.encode("utf-8")
+
+
+def chain_hash(prev: bytes, entry: AuditEntry) -> bytes:
+    """Return ``SHA-256(prev || canonical_json(entry))``: the ``row_hash`` of ``entry``."""
+    return hashlib.sha256(prev + canonical_json(entry)).digest()
+
+
+class AuditLog:
+    """Appends to the audit chain, verifies it and reads its newest rows.
+
+    ``clock`` is the source of ``occurred_at`` for the entries its callers build.
+    """
+
+    def __init__(self, clock: Clock) -> None:
+        self.clock = clock
+
+    def append(self, conn: Connection, entry: AuditEntry) -> int:
+        """Chain ``entry`` to the head of the log in the transaction of ``conn``; return its id.
+
+        The row is only there once the caller commits, and goes away if the caller rolls back.
+        """
+        for statement in chain_lock_sql(conn.dialect.name):
+            conn.execute(text(statement))
+        head = conn.execute(
+            select(audit_log.c.row_hash).order_by(audit_log.c.id.desc()).limit(1)
+        ).scalar()
+        prev_hash = GENESIS if head is None else head
+        row_hash = chain_hash(prev_hash, entry)  # refuses a bad entry before anything is written
+        inserted = conn.execute(
+            insert(audit_log)
+            .values(
+                occurred_at=as_utc(entry.occurred_at),
+                request_id=entry.request_id,
+                actor_key_id=entry.actor_key_id,
+                actor_role=entry.actor_role,
+                action=str(entry.action),
+                holder=entry.holder,
+                grant_id=entry.grant_id,
+                outcome=entry.outcome,
+                details=_plain(entry.details),
+                prev_hash=prev_hash,
+                row_hash=row_hash,
+            )
+            .returning(audit_log.c.id)
+        )
+        row_id: int = inserted.scalar_one()
+        return row_id
+
+    def verify(self, engine: Engine, *, batch: int = 10_000) -> VerifyResult:
+        """Walk the chain from its first row, ``batch`` rows per query, up to the first break.
+
+        The order is that of the ids, never their count: a gap that a rolled back append left
+        in the identity is not a break.
+        """
+        if batch < 1:
+            raise ValueError(f"batch must be at least 1, not {batch}")
+        expected, rows, last_id = GENESIS, 0, 0
+        with engine.connect() as conn:
+            while True:
+                page = conn.execute(
+                    select(audit_log)
+                    .where(audit_log.c.id > last_id)
+                    .order_by(audit_log.c.id)
+                    .limit(batch)
+                ).all()
+                for row in page:
+                    reason = _break_in(row, expected)
+                    if reason is not None:
+                        return _verified(expected, rows, broken_id=row.id, reason=reason)
+                    expected, rows = row.row_hash, rows + 1
+                if len(page) < batch:
+                    return _verified(expected, rows)
+                last_id = page[-1].id
+
+    def recent(self, engine: Engine, limit: int) -> list[dict[str, Any]]:
+        """Return the newest ``limit`` rows, newest first, with JSON values only.
+
+        Times come as ``YYYY-MM-DDTHH:MM:SS.ffffffZ``, hashes as hex and the grant id as text.
+        """
+        if limit < 1:
+            raise ValueError(f"limit must be at least 1, not {limit}")
+        with engine.connect() as conn:
+            rows = conn.execute(
+                select(audit_log).order_by(audit_log.c.id.desc()).limit(limit)
+            ).all()
+        return [
+            {
+                "id": row.id,
+                "occurred_at": _timestamp(row.occurred_at),
+                "request_id": row.request_id,
+                "actor_key_id": row.actor_key_id,
+                "actor_role": row.actor_role,
+                "action": row.action,
+                "holder": row.holder,
+                "grant_id": None if row.grant_id is None else str(row.grant_id),
+                "outcome": row.outcome,
+                "details": row.details,
+                "prev_hash": row.prev_hash.hex(),
+                "row_hash": row.row_hash.hex(),
+            }
+            for row in rows
+        ]
+
+
+def _break_in(row: Row[Any], expected_prev: bytes) -> BreakReason | None:
+    """Tell why ``row`` does not follow a row whose ``row_hash`` is ``expected_prev``, if so."""
+    if row.prev_hash != expected_prev:
+        return "prev_hash_mismatch"
+    entry = AuditEntry(
+        occurred_at=row.occurred_at,
+        request_id=row.request_id,
+        actor_key_id=row.actor_key_id,
+        actor_role=row.actor_role,
+        action=row.action,
+        holder=row.holder,
+        grant_id=row.grant_id,
+        outcome=row.outcome,
+        details=row.details,
+    )
+    try:
+        intact = chain_hash(row.prev_hash, entry) == row.row_hash
+    except TypeError:  # a float in the details: append refuses those, so someone edited the row
+        intact = False
+    return None if intact else "row_hash_mismatch"
+
+
+def _verified(
+    head: bytes, rows: int, *, broken_id: int | None = None, reason: BreakReason | None = None
+) -> VerifyResult:
+    """The result of a walk that found ``rows`` intact rows ending at ``head``, then stopped."""
+    return VerifyResult(
+        ok=reason is None,
+        rows=rows,
+        head_hash=head.hex() if rows else None,
+        first_broken_id=broken_id,
+        reason=reason,
+    )
+
+
+def _timestamp(value: datetime) -> str:
+    return as_utc(value).replace(tzinfo=None).isoformat(timespec="microseconds") + "Z"
+
+
+def _plain(value: object) -> JsonValue:
+    """Return ``value`` as plain JSON values (mappings become dicts), checking every one."""
+    if value is None or isinstance(value, str | int):  # bool is an int
+        return value
+    if isinstance(value, float):
+        raise TypeError(
+            "audit details hold no floats: Postgres does not give every float back as written;"
+            " store the value as text or as an integer of a smaller unit"
+        )
+    if isinstance(value, list):
+        return [_plain(item) for item in value]
+    if isinstance(value, Mapping):
+        if not all(isinstance(key, str) for key in value):
+            raise TypeError("audit details take text keys only")
+        return {key: _plain(item) for key, item in value.items()}
+    raise TypeError(
+        "audit details hold text, integers, booleans, nulls, lists and mappings only,"
+        f" not {type(value).__name__}"
+    )
