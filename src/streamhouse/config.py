@@ -74,6 +74,19 @@ class KafkaSettings(BaseSettings):
 _MIN_PEPPER_LENGTH = 16
 
 
+def _require_a_long_pepper(value: SecretStr) -> SecretStr:
+    """Reject a pepper shorter than 16 characters (an empty one keys the HMAC with nothing).
+
+    The message is fixed text: it never repeats the value nor its length.
+    """
+    if len(value.get_secret_value()) < _MIN_PEPPER_LENGTH:
+        raise PydanticCustomError(
+            "pepper_too_short",
+            "debe tener al menos 16 caracteres; make env genera 48 con openssl rand -hex 24",
+        )
+    return value
+
+
 class ProducerSettings(BaseSettings):
     """The event simulator (``STREAMHOUSE_PRODUCER_*``).
 
@@ -90,20 +103,35 @@ class ProducerSettings(BaseSettings):
 
     @field_validator("pepper")
     @classmethod
-    def _require_a_long_pepper(cls, value: SecretStr) -> SecretStr:
-        """Reject a pepper shorter than 16 characters (an empty one keys the HMAC with nothing).
-
-        The message is fixed text: it never repeats the value nor its length.
-        """
-        if len(value.get_secret_value()) < _MIN_PEPPER_LENGTH:
-            raise PydanticCustomError(
-                "pepper_too_short",
-                "debe tener al menos 16 caracteres; make env genera 48 con openssl rand -hex 24",
-            )
-        return value
+    def _pepper_is_long_enough(cls, value: SecretStr) -> SecretStr:
+        return _require_a_long_pepper(value)
 
 
 _ENDPOINT_FORMAT = "debe ser una URL http:// o https:// con host, por ejemplo http://localhost:8333"
+
+
+def _require_http_url_without_credentials(value: str) -> str:
+    """Reject an endpoint boto3 cannot use, or one that carries a user or a password.
+
+    ``localhost:8333`` parses as scheme ``localhost``, which boto3 refuses. The credentials
+    belong in ``STREAMHOUSE_S3_ACCESS_KEY`` and ``STREAMHOUSE_S3_SECRET_KEY``: an endpoint gets
+    printed (the smoke check) and handed out (in presigned links), so a ``user:password@`` would
+    travel with it. No message repeats ``value``, nor the text of the parser's own error, which
+    quotes the whole netloc.
+    """
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        raise PydanticCustomError("endpoint_url", _ENDPOINT_FORMAT) from None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise PydanticCustomError("endpoint_url", _ENDPOINT_FORMAT)
+    if "@" in parts.netloc:
+        raise PydanticCustomError(
+            "endpoint_credentials",
+            "no debe incluir usuario ni contraseña: las credenciales van en "
+            "STREAMHOUSE_S3_ACCESS_KEY y STREAMHOUSE_S3_SECRET_KEY",
+        )
+    return value
 
 
 class S3Settings(BaseSettings):
@@ -121,27 +149,8 @@ class S3Settings(BaseSettings):
 
     @field_validator("endpoint")
     @classmethod
-    def _require_http_url_without_credentials(cls, value: str) -> str:
-        """Reject an endpoint boto3 cannot use, or one that carries a user or a password.
-
-        ``localhost:8333`` parses as scheme ``localhost``, which boto3 refuses. The credentials
-        belong in ``access_key`` and ``secret_key``: the smoke check prints the endpoint, so a
-        ``user:password@`` here would end up in its output. No message repeats ``value``, nor the
-        text of the parser's own error, which quotes the whole netloc.
-        """
-        try:
-            parts = urlsplit(value)
-        except ValueError:
-            raise PydanticCustomError("endpoint_url", _ENDPOINT_FORMAT) from None
-        if parts.scheme not in ("http", "https") or not parts.hostname:
-            raise PydanticCustomError("endpoint_url", _ENDPOINT_FORMAT)
-        if "@" in parts.netloc:
-            raise PydanticCustomError(
-                "endpoint_credentials",
-                "no debe incluir usuario ni contraseña: las credenciales van en "
-                "STREAMHOUSE_S3_ACCESS_KEY y STREAMHOUSE_S3_SECRET_KEY",
-            )
-        return value
+    def _endpoint_is_an_http_url_without_credentials(cls, value: str) -> str:
+        return _require_http_url_without_credentials(value)
 
     @property
     def buckets(self) -> tuple[str, ...]:
@@ -320,6 +329,55 @@ class DatabaseSettings(BaseSettings):
         name = quote(self.name, safe="")
         host = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
         return f"postgresql://{user}:{password}@{host}:{self.port}/{name}"
+
+
+class ApiSettings(BaseSettings):
+    """The data portability API (``STREAMHOUSE_API_*``).
+
+    ``key_pepper`` keys the HMAC subkeys of :mod:`streamhouse.api.security` (API key hashes and
+    cursors): it has no default, follows the producer pepper's rule, and changing it invalidates
+    every API key issued. The rate limit is a token bucket per key that holds
+    ``rate_limit_burst`` requests and earns ``rate_limit_per_minute``. ``export_url_ttl_seconds``
+    is the lifetime of a presigned export link, at most the 7 days SigV4 allows.
+    ``public_s3_endpoint`` is the address of the store those links point at (the signature
+    covers the host): it follows the rule of ``STREAMHOUSE_S3_ENDPOINT``, and empty means none.
+    """
+
+    model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_API_")
+
+    key_pepper: SecretStr
+    bind_host: str = "127.0.0.1"
+    port: int = 8000
+    rate_limit_per_minute: int = Field(default=120, gt=0)
+    rate_limit_burst: int = Field(default=30, gt=0)
+    default_page_size: int = 1000
+    max_page_size: int = 10_000
+    settle_seconds: int = 7200
+    max_concurrent_queries: int = 4
+    duckdb_memory_limit: str = "256MB"
+    duckdb_threads: int = 2
+    gold_prefix: str = "gold"
+    export_url_ttl_seconds: int = Field(default=900, gt=0, le=604_800)
+    export_retention_days: int = 7
+    max_open_exports: int = 3
+    public_s3_endpoint: str | None = None
+
+    @field_validator("key_pepper")
+    @classmethod
+    def _key_pepper_is_long_enough(cls, value: SecretStr) -> SecretStr:
+        return _require_a_long_pepper(value)
+
+    @field_validator("public_s3_endpoint", mode="before")
+    @classmethod
+    def _empty_public_s3_endpoint_is_none(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
+    @field_validator("public_s3_endpoint")
+    @classmethod
+    def _public_s3_endpoint_is_an_http_url_without_credentials(
+        cls, value: str | None
+    ) -> str | None:
+        return None if value is None else _require_http_url_without_credentials(value)
 
 
 def describe_settings_error(error: ValidationError, model: type[BaseSettings]) -> list[str]:
