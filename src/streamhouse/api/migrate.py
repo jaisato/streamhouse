@@ -76,8 +76,10 @@ def chain_lock_sql(dialect: str) -> list[str]:
     """Return the statements that take the audit chain's lock; none for another dialect.
 
     ``pg_advisory_xact_lock`` waits for the lock and holds it until the transaction ends, so the
-    appends of concurrent transactions read the head of the chain one after another. SQLite gets
-    none: it only serves tests that append from a single thread.
+    appends of concurrent transactions read the head of the chain one after another, as long as
+    each statement reads what was committed before it (``READ COMMITTED``, which
+    :func:`streamhouse.api.db.make_engine` sets; the unique ``prev_hash`` refuses a fork if not).
+    SQLite gets none: it only serves tests that append from a single thread.
     """
     if dialect != "postgresql":
         return []

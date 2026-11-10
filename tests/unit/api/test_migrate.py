@@ -103,6 +103,24 @@ def test_the_table_refuses_a_role_or_a_subject_that_does_not_fit(
         conn.execute(text(_KEY_ROW), {"role": role, "subject": subject})
 
 
+_AUDIT_ROW = (
+    "INSERT INTO audit_log (occurred_at, action, outcome, details, prev_hash, row_hash)"
+    " VALUES ('2026-11-10', 'data.read', 'allowed', '{}', :prev, :row)"
+)
+
+
+@pytest.mark.parametrize("head", [bytes(32), b"\x01" * 32], ids=["genesis", "a_row"])
+def test_the_audit_log_refuses_a_second_row_after_the_same_head(
+    engine: Engine, head: bytes
+) -> None:
+    """A chain does not fork: each row, the genesis too, is followed by at most one."""
+    with engine.begin() as conn:
+        conn.execute(text(_AUDIT_ROW), {"prev": head, "row": b"\x0a" * 32})
+
+    with pytest.raises(IntegrityError, match="prev_hash"), engine.begin() as conn:
+        conn.execute(text(_AUDIT_ROW), {"prev": head, "row": b"\x0b" * 32})
+
+
 def test_the_audit_log_refuses_an_outcome_it_does_not_know(engine: Engine) -> None:
     with pytest.raises(IntegrityError), engine.begin() as conn:
         conn.execute(

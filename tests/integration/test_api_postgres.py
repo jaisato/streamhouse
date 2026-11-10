@@ -1,4 +1,4 @@
-"""The API schema on a real Postgres: append-only triggers, the chain lock and sessions in UTC.
+"""The API schema on a real Postgres: append-only triggers, a chain that never forks, UTC sessions.
 
 Each test gets a database of its own in the shared container, created with a random name and
 migrated to the head revision, so no test sees the rows of another.
@@ -14,12 +14,14 @@ from concurrent.futures import ThreadPoolExecutor
 
 import psycopg
 import pytest
+from alembic.autogenerate import compare_metadata
+from alembic.runtime.migration import MigrationContext
 from psycopg import sql
 from sqlalchemy import Engine, func, select, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from streamhouse.api.audit import AuditAction, AuditEntry, AuditLog
-from streamhouse.api.db import audit_log, make_engine
+from streamhouse.api.db import audit_log, make_engine, metadata
 from streamhouse.api.keys import KeyStore
 from streamhouse.api.migrate import HEAD, current_revision, upgrade
 from streamhouse.clock import SystemClock
@@ -64,25 +66,59 @@ def append(engine: Engine, n: int) -> int:
         return AuditLog(CLOCK).append(conn, an_entry(n))
 
 
+def set_database_default(
+    db_settings: DatabaseSettings, engine: Engine, setting: str, value: str
+) -> None:
+    """Change what each new session of the engine's database gets unless it asks otherwise."""
+    with psycopg.connect(db_settings.dsn(), autocommit=True) as admin:
+        admin.execute(
+            sql.SQL("ALTER DATABASE {} SET {} = {}").format(
+                sql.Identifier(str(engine.url.database)),
+                sql.Identifier(setting),
+                sql.Literal(value),
+            )
+        )
+    engine.dispose()  # the pooled sessions predate the change
+
+
+def plain_session_shows(db_settings: DatabaseSettings, engine: Engine, setting: str) -> str:
+    """What a session of the engine's database shows without the engine's options."""
+    plain_dsn = db_settings.model_copy(update={"name": engine.url.database}).dsn()
+    with psycopg.connect(plain_dsn) as plain:
+        row = plain.execute(sql.SQL("SHOW {}").format(sql.Identifier(setting))).fetchone()
+    assert row is not None
+    return str(row[0])
+
+
 def test_the_engine_opens_sessions_in_utc_whatever_the_server_default(
     pg_engine: Engine, db_settings: DatabaseSettings
 ) -> None:
-    name = sql.Identifier(str(pg_engine.url.database))
-    with psycopg.connect(db_settings.dsn(), autocommit=True) as admin:
-        admin.execute(sql.SQL("ALTER DATABASE {} SET TimeZone = 'Europe/Madrid'").format(name))
-    pg_engine.dispose()  # the next session starts after the change
+    set_database_default(db_settings, pg_engine, "timezone", "Europe/Madrid")
 
     with pg_engine.connect() as conn:
-        assert conn.execute(text("SHOW TimeZone")).scalar_one() == "UTC"
-    # Without the engine's option a session gets the database's default.
-    with psycopg.connect(
-        db_settings.model_copy(update={"name": pg_engine.url.database}).dsn()
-    ) as plain:
-        assert plain.execute("SHOW TimeZone").fetchone() == ("Europe/Madrid",)
+        assert conn.execute(text("SHOW timezone")).scalar_one() == "UTC"
+    assert plain_session_shows(db_settings, pg_engine, "timezone") == "Europe/Madrid"
+
+
+def test_the_engine_runs_read_committed_whatever_the_server_default(
+    pg_engine: Engine, db_settings: DatabaseSettings
+) -> None:
+    """The chain lock only works if each statement reads what was committed before it."""
+    set_database_default(db_settings, pg_engine, "default_transaction_isolation", "repeatable read")
+
+    with pg_engine.connect() as conn:
+        assert conn.execute(text("SHOW transaction_isolation")).scalar_one() == "read committed"
+    assert plain_session_shows(db_settings, pg_engine, "transaction_isolation") == "repeatable read"
 
 
 def test_a_new_database_is_at_the_head_revision(pg_engine: Engine) -> None:
     assert current_revision(pg_engine) == HEAD
+
+
+def test_the_migrated_schema_is_the_one_the_code_queries(pg_engine: Engine) -> None:
+    """The twin of the SQLite check, with the JSONB and BIGINT variants and every constraint."""
+    with pg_engine.connect() as conn:
+        assert compare_metadata(MigrationContext.configure(conn), metadata) == []
 
 
 def test_upgrading_again_changes_nothing(pg_engine: Engine) -> None:
@@ -129,6 +165,27 @@ def test_concurrent_appends_build_a_single_chain(pg_engine: Engine) -> None:
         assert conn.execute(select(func.count()).select_from(audit_log)).scalar_one() == 400
     result = AuditLog(CLOCK).verify(pg_engine, batch=64)
     assert (result.ok, result.rows) == (True, 400)
+
+
+def test_a_transaction_that_reads_a_stale_head_cannot_fork_the_chain(pg_engine: Engine) -> None:
+    """Should a session ever leave READ COMMITTED, the unique prev_hash refuses the second child.
+
+    Under REPEATABLE READ the snapshot predates the lock, so the append reads the head as it was
+    before a concurrent append committed and links its row to the same head.
+    """
+    append(pg_engine, 1)
+    with pg_engine.connect() as stale:
+        stale.execution_options(isolation_level="REPEATABLE READ")
+        transaction = stale.begin()
+        stale.execute(text("SELECT 1"))  # the snapshot is taken here
+        append(pg_engine, 2)
+
+        with pytest.raises(IntegrityError, match="audit_log_prev_hash_key"):
+            AuditLog(CLOCK).append(stale, an_entry(3))
+        transaction.rollback()
+
+    result = AuditLog(CLOCK).verify(pg_engine)
+    assert (result.ok, result.rows) == (True, 2)
 
 
 def test_an_append_rolled_back_leaves_a_gap_in_the_ids_but_not_in_the_chain(

@@ -60,7 +60,9 @@ api_keys = Table(
 )
 
 #: The audit chain (:mod:`streamhouse.api.audit`). The id always comes from the identity, so the
-#: order of the ids is the order in which the rows joined the chain.
+#: order of the ids is the order in which the rows joined the chain. ``prev_hash`` is unique: in a
+#: chain each row, and :data:`~streamhouse.api.audit.GENESIS`, is followed by one row at most, so
+#: an append that read a stale head fails instead of forking the chain.
 audit_log = Table(
     "audit_log",
     metadata,
@@ -81,6 +83,7 @@ audit_log = Table(
     Column("details", JSON().with_variant(JSONB(), "postgresql"), nullable=False),
     Column("prev_hash", LargeBinary, nullable=False),
     Column("row_hash", LargeBinary, nullable=False),
+    UniqueConstraint("prev_hash", name="audit_log_prev_hash_key"),
     UniqueConstraint("row_hash", name="audit_log_row_hash_key"),
     CheckConstraint("outcome IN ('allowed', 'denied', 'error')", name="audit_log_outcome_check"),
 )
@@ -90,14 +93,18 @@ def make_engine(settings: DatabaseSettings) -> Engine:
     """Return a pooled engine on the Postgres of ``settings``, through psycopg.
 
     Every session runs in UTC whatever the server's default, so ``timestamptz`` values come back
-    in UTC and date arithmetic in SQL means the same everywhere. ``pool_pre_ping`` replaces a
-    connection the server closed (a restart, an idle timeout) before handing it out.
+    in UTC and date arithmetic in SQL means the same everywhere. Every transaction runs in ``READ
+    COMMITTED`` whatever the server's default, as the audit chain's lock needs: each statement
+    then reads what was committed before it, so an append that waited for the lock reads the head
+    the previous one left. ``pool_pre_ping`` replaces a connection the server closed (a restart,
+    an idle timeout) before handing it out.
     """
     url = make_url(settings.dsn()).set(drivername="postgresql+psycopg")
     return create_engine(
         url,
         pool_size=POOL_SIZE,
         pool_pre_ping=True,
+        isolation_level="READ COMMITTED",
         connect_args={"options": "-c TimeZone=UTC"},
     )
 

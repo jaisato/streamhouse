@@ -232,14 +232,18 @@ def test_the_longest_and_shortest_organisation_names_are_valid(store: KeyStore) 
 # --- audit ------------------------------------------------------------------------------------
 
 
-def test_creating_a_key_audits_key_created(engine: Engine, store: KeyStore) -> None:
-    key, _ = a_holder_key(store)
+def test_creating_a_key_audits_key_created_at_the_time_of_the_clock(
+    engine: Engine, store: KeyStore, clock: FakeClock
+) -> None:
+    clock.advance(timedelta(seconds=90, microseconds=7))
+    key, record = a_holder_key(store)
 
     [row] = AuditLog(FakeClock()).recent(engine, 10)
 
     assert row["action"] == "key.created"
     assert row["outcome"] == "allowed"
-    assert row["occurred_at"] == "2026-11-10T12:00:00.000000Z"
+    assert row["occurred_at"] == "2026-11-10T12:01:30.000007Z"
+    assert record.created_at == START + timedelta(seconds=90, microseconds=7)
     assert row["holder"] == HOLDER
     assert (row["actor_key_id"], row["actor_role"], row["request_id"]) == (None, None, None)
     assert row["details"] == {"key_id": key.key_id, "role": "holder"}

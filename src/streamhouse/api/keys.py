@@ -16,10 +16,10 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from sqlalchemy import Engine, Row, insert, select, update
+from sqlalchemy import Connection, Engine, Row, insert, select, update
 from uuid_utils.compat import uuid7
 
-from streamhouse.api.audit import AuditAction, AuditEntry, AuditLog
+from streamhouse.api.audit import AuditAction, AuditLog
 from streamhouse.api.db import api_keys, as_utc
 from streamhouse.api.security import (
     ApiKey,
@@ -111,7 +111,7 @@ class KeyStore:
                     revoked_at=None,
                 )
             )
-            self._audit.append(conn, _key_entry(AuditAction.KEY_CREATED, now, record))
+            self._audit_change(conn, AuditAction.KEY_CREATED, record)
         return key, record
 
     def authenticate(self, raw: str) -> KeyRecord | None:
@@ -149,8 +149,18 @@ class KeyStore:
             ).first()
             if row is None:
                 return False
-            self._audit.append(conn, _key_entry(AuditAction.KEY_REVOKED, now, _record(row)))
+            self._audit_change(conn, AuditAction.KEY_REVOKED, _record(row))
         return True
+
+    def _audit_change(self, conn: Connection, action: AuditAction, record: KeyRecord) -> None:
+        """Audit a change to ``record`` in ``conn``; the store does not know who asked for it."""
+        entry = self._audit.entry(
+            action,
+            "allowed",
+            holder=record.subject if record.role == "holder" else None,
+            details={"key_id": record.key_id, "role": record.role},
+        )
+        self._audit.append(conn, entry)
 
     def list(self) -> builtins.list[KeyRecord]:
         """Return every key, revoked and expired ones too, oldest first."""
@@ -190,19 +200,4 @@ def _record(row: Row[Any]) -> KeyRecord:
         created_at=as_utc(row.created_at),
         expires_at=None if row.expires_at is None else as_utc(row.expires_at),
         revoked_at=None if row.revoked_at is None else as_utc(row.revoked_at),
-    )
-
-
-def _key_entry(action: AuditAction, at: datetime, record: KeyRecord) -> AuditEntry:
-    """The audit entry of a change to ``record``; the store does not know who asked for it."""
-    return AuditEntry(
-        occurred_at=at,
-        request_id=None,
-        actor_key_id=None,
-        actor_role=None,
-        action=action,
-        holder=record.subject if record.role == "holder" else None,
-        grant_id=None,
-        outcome="allowed",
-        details={"key_id": record.key_id, "role": record.role},
     )

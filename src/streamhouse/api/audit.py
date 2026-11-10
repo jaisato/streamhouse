@@ -5,9 +5,14 @@ is the ``row_hash`` of the row before it, or :data:`GENESIS` for the first. Edit
 the chain at that row and removing one breaks it at the next, and :meth:`AuditLog.verify` reports
 where. An append runs in the transaction of the change it audits, after taking the chain's lock
 (:func:`streamhouse.api.migrate.chain_lock_sql`): concurrent writers read the head of the chain
-one at a time, and a change that rolls back takes its row with it. That needs ``READ
-COMMITTED``, Postgres's default: a transaction that keeps one snapshot would read a stale head.
-In Postgres, a trigger also refuses ``UPDATE``, ``DELETE`` and ``TRUNCATE`` on the table.
+one at a time, and a change that rolls back takes its row with it.
+
+Reading the right head needs ``READ COMMITTED``, which :func:`streamhouse.api.db.make_engine`
+sets on every transaction: a transaction that kept one snapshot (``REPEATABLE READ``) would have
+taken it before the lock and could read a head that is no longer the last. Should that happen
+anyway, the chain fails closed: ``prev_hash`` is unique, so the second row after the same head
+is refused with an integrity error, and the change it audits rolls back with it. In Postgres, a
+trigger also refuses ``UPDATE``, ``DELETE`` and ``TRUNCATE`` on the table.
 
 What the chain cannot show: rows cut from the end (the shorter chain is still whole) or a chain
 rewritten from some row onwards by someone who can write the table and drop its triggers. That
@@ -127,13 +132,42 @@ def chain_hash(prev: bytes, entry: AuditEntry) -> bytes:
 
 
 class AuditLog:
-    """Appends to the audit chain, verifies it and reads its newest rows.
+    """Builds audit entries, appends them to the chain, verifies it and reads its newest rows.
 
-    ``clock`` is the source of ``occurred_at`` for the entries its callers build.
+    ``clock`` stamps the entries :meth:`entry` builds, which is how the code of the service
+    builds them; an :class:`AuditEntry` made by hand is for the tests and for :meth:`verify`.
     """
 
     def __init__(self, clock: Clock) -> None:
         self.clock = clock
+
+    def entry(
+        self,
+        action: str,
+        outcome: Outcome,
+        *,
+        request_id: str | None = None,
+        actor_key_id: str | None = None,
+        actor_role: str | None = None,
+        holder: str | None = None,
+        grant_id: UUID | None = None,
+        details: Mapping[str, JsonValue] | None = None,
+    ) -> AuditEntry:
+        """Return an entry of ``action`` with ``outcome``, stamped with the clock's time now.
+
+        No ``details`` means empty ones.
+        """
+        return AuditEntry(
+            occurred_at=self.clock.now(),
+            request_id=request_id,
+            actor_key_id=actor_key_id,
+            actor_role=actor_role,
+            action=action,
+            holder=holder,
+            grant_id=grant_id,
+            outcome=outcome,
+            details={} if details is None else details,
+        )
 
     def append(self, conn: Connection, entry: AuditEntry) -> int:
         """Chain ``entry`` to the head of the log in the transaction of ``conn``; return its id.

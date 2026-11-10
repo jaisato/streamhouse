@@ -280,8 +280,61 @@ def test_an_append_rolled_back_with_its_transaction_leaves_the_chain_intact(
     assert (result.ok, result.rows) == (True, 3)
 
 
-def test_the_log_keeps_the_clock_its_callers_stamp_entries_with(clock: FakeClock) -> None:
-    assert AuditLog(clock).clock is clock
+# --- entries stamped by the log -----------------------------------------------------------------
+
+
+def test_an_entry_of_the_log_bears_the_time_of_its_clock(clock: FakeClock) -> None:
+    clock.set(datetime(2026, 11, 11, 8, 15, 0, 250, tzinfo=UTC))
+
+    entry = AuditLog(clock).entry(AuditAction.ACCESS_DENIED, "denied")
+
+    assert entry == AuditEntry(
+        occurred_at=datetime(2026, 11, 11, 8, 15, 0, 250, tzinfo=UTC),
+        request_id=None,
+        actor_key_id=None,
+        actor_role=None,
+        action=AuditAction.ACCESS_DENIED,
+        holder=None,
+        grant_id=None,
+        outcome="denied",
+        details={},
+    )
+
+
+def test_an_entry_of_the_log_carries_what_its_caller_gives(clock: FakeClock) -> None:
+    grant = uuid.uuid4()
+
+    entry = AuditLog(clock).entry(
+        AuditAction.GRANT_DATA_READ,
+        "allowed",
+        request_id="req-7",
+        actor_key_id="0123456789abcdef",
+        actor_role="third_party",
+        holder=HOLDER,
+        grant_id=grant,
+        details={"rows": 2},
+    )
+
+    assert entry == dataclasses.replace(
+        FIXED, occurred_at=START, request_id="req-7", grant_id=grant, details={"rows": 2}
+    )
+
+
+def test_each_entry_is_stamped_when_the_log_builds_it(engine: Engine, clock: FakeClock) -> None:
+    log = AuditLog(clock)
+    first = log.entry(AuditAction.DATA_READ, "allowed")
+    clock.advance(timedelta(minutes=1))
+    second = log.entry(AuditAction.DATA_READ, "error")
+    with engine.begin() as conn:
+        log.append(conn, first)
+        log.append(conn, second)
+
+    newest, oldest = log.recent(engine, 2)
+
+    assert oldest["occurred_at"] == "2026-11-10T12:00:00.000000Z"
+    assert newest["occurred_at"] == "2026-11-10T12:01:00.000000Z"
+    assert (oldest["details"], newest["details"]) == ({}, {})
+    assert log.verify(engine).ok
 
 
 # --- verify -----------------------------------------------------------------------------------

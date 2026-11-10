@@ -67,6 +67,7 @@ def upgrade() -> None:
         ),
         sa.Column("prev_hash", sa.LargeBinary(), nullable=False),
         sa.Column("row_hash", sa.LargeBinary(), nullable=False),
+        sa.UniqueConstraint("prev_hash", name="audit_log_prev_hash_key"),
         sa.UniqueConstraint("row_hash", name="audit_log_row_hash_key"),
         sa.CheckConstraint(
             "outcome IN ('allowed', 'denied', 'error')", name="audit_log_outcome_check"
