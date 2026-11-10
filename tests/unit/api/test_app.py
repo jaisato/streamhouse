@@ -1,0 +1,345 @@
+"""The app: its assembly, its errors as JSON, /health, /me, the operator's audit and the context."""
+
+import secrets
+import sqlite3
+from collections.abc import Callable, Iterator
+from dataclasses import asdict
+from typing import Any
+
+import duckdb
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+from sqlalchemy import create_engine
+from structlog.testing import capture_logs
+
+import streamhouse
+from streamhouse.api import context as context_module
+from streamhouse.api import health
+from streamhouse.api.app import create_app
+from streamhouse.api.audit import AuditLog
+from streamhouse.api.context import ApiContext, build_context
+from streamhouse.api.errors import ApiError
+from streamhouse.api.health import PROBE_TIMEOUT_S, ProbeResult
+from streamhouse.api.keys import KeyStore
+from streamhouse.api.migrate import HEAD
+from streamhouse.api.security import LABEL_API_KEY, derive_subkey
+from streamhouse.clock import SystemClock
+from streamhouse.config import ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings
+from tests.unit.api.conftest import FakeClock
+from tests.unit.api.support import (
+    HOLDER,
+    ORGANISATION,
+    FakeProbe,
+    api_context,
+    bearer,
+    holder_key,
+    operator_key,
+    third_party_key,
+    thread_safe_engine,
+)
+
+
+@pytest.fixture
+def ctx(clock: FakeClock) -> Iterator[ApiContext]:
+    with api_context(clock) as ctx:
+        yield ctx
+
+
+@pytest.fixture
+def client(ctx: ApiContext) -> Iterator[TestClient]:
+    with TestClient(create_app(ctx)) as client:
+        yield client
+
+
+# --- the app ----------------------------------------------------------------------------------
+
+
+def test_the_app_is_named_versioned_and_holds_its_context(ctx: ApiContext) -> None:
+    app = create_app(ctx)
+
+    assert app.title == "streamhouse API"
+    assert app.version == streamhouse.__version__
+    assert app.state.ctx is ctx
+
+
+def test_the_docs_are_swagger_ui_without_redoc(client: TestClient) -> None:
+    docs = client.get("/docs")
+
+    assert docs.status_code == 200
+    assert "swagger-ui" in docs.text
+    assert client.get("/redoc").status_code == 404
+    assert client.get("/docs/oauth2-redirect").status_code == 404
+
+
+def test_the_schema_declares_bearer_keys_on_the_routes_that_need_one(client: TestClient) -> None:
+    response = client.get("/openapi.json")
+    schema = response.json()
+
+    assert "shk_" not in response.text
+    assert schema["info"] == {"title": "streamhouse API", "version": streamhouse.__version__}
+    assert schema["components"]["securitySchemes"]["HTTPBearer"]["scheme"] == "bearer"
+    secured = {
+        (path, method)
+        for path, operations in schema["paths"].items()
+        for method, operation in operations.items()
+        if operation.get("security")
+    }
+    assert secured == {("/me", "get"), ("/admin/audit", "get"), ("/admin/audit/verify", "post")}
+    assert {"/health", "/ready"} <= schema["paths"].keys()
+
+
+# --- /health ----------------------------------------------------------------------------------
+
+
+def test_health_answers_without_asking_the_database_or_the_probes(clock: FakeClock) -> None:
+    connections: list[None] = []
+
+    def refuse() -> sqlite3.Connection:
+        connections.append(None)
+        raise sqlite3.OperationalError("the database is down")
+
+    probe = FakeProbe("postgres", ok=False)
+    broken = create_engine("sqlite://", creator=refuse)
+    with (
+        api_context(clock, engine=broken, probes=[probe]) as ctx,
+        TestClient(create_app(ctx)) as client,
+    ):
+        response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "version": streamhouse.__version__}
+    assert connections == []
+    assert probe.calls == []
+
+
+# --- /me --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("key_of", "role", "subject"),
+    [
+        (holder_key, "holder", HOLDER),
+        (third_party_key, "third_party", ORGANISATION),
+        (operator_key, "operator", None),
+    ],
+)
+def test_me_describes_the_key_of_any_role_and_its_rate_limit(
+    client: TestClient,
+    ctx: ApiContext,
+    key_of: Callable[[ApiContext], Any],
+    role: str,
+    subject: str | None,
+) -> None:
+    key = key_of(ctx)
+
+    response = client.get("/me", headers=bearer(key))
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "key_id": key.key_id,
+        "role": role,
+        "subject": subject,
+        "rate_limit": {"per_minute": 120, "burst": 30},
+    }
+
+
+# --- /admin/audit -----------------------------------------------------------------------------
+
+
+def test_the_operator_reads_the_newest_audit_rows(client: TestClient, ctx: ApiContext) -> None:
+    holder_key(ctx)
+    third_party_key(ctx)
+    key = operator_key(ctx)  # three keys created: three rows
+
+    newest_two = client.get("/admin/audit", params={"limit": 2}, headers=bearer(key))
+    every_row = client.get("/admin/audit", headers=bearer(key))
+
+    assert newest_two.status_code == 200
+    assert newest_two.json() == ctx.audit.recent(ctx.engine, 2)
+    assert newest_two.json()[0]["details"] == {"key_id": key.key_id, "role": "operator"}
+    assert [row["id"] for row in every_row.json()] == [3, 2, 1]
+
+
+@pytest.mark.parametrize("limit", ["0", "501", "-7777", "999999", "lots-of-rows"])
+def test_an_audit_limit_out_of_range_is_an_invalid_request_that_does_not_echo_it(
+    client: TestClient, ctx: ApiContext, limit: str
+) -> None:
+    response = client.get(
+        "/admin/audit", params={"limit": limit}, headers=bearer(operator_key(ctx))
+    )
+
+    assert response.status_code == 422
+    body = response.json()
+    assert body["error"] == "invalid_request"
+    [problem] = body["detail"]
+    assert problem["loc"] == ["query", "limit"]
+    assert "input" not in problem
+    if len(limit) > 3:
+        assert limit not in response.text
+
+
+def test_the_operator_verifies_the_chain(client: TestClient, ctx: ApiContext) -> None:
+    holder_key(ctx)
+    key = operator_key(ctx)
+
+    response = client.post("/admin/audit/verify", headers=bearer(key))
+
+    assert response.status_code == 200
+    assert response.json() == asdict(ctx.audit.verify(ctx.engine))
+    assert (response.json()["ok"], response.json()["rows"]) == (True, 2)
+
+
+# --- errors -----------------------------------------------------------------------------------
+
+
+def test_a_route_that_does_not_exist_is_not_found(client: TestClient) -> None:
+    response = client.get("/nowhere")
+
+    assert response.status_code == 404
+    assert response.json() == {"error": "not_found", "detail": None}
+
+
+def test_a_method_the_route_lacks_is_not_allowed(client: TestClient) -> None:
+    response = client.delete("/health")
+
+    assert response.status_code == 405
+    assert response.json() == {"error": "method_not_allowed", "detail": None}
+    assert response.headers["allow"] == "GET"
+
+
+def test_an_http_exception_keeps_a_detail_of_its_own(ctx: ApiContext) -> None:
+    app = create_app(ctx)
+
+    @app.get("/taken")
+    def taken() -> None:
+        raise HTTPException(409, detail="that name is taken")
+
+    response = TestClient(app).get("/taken")
+
+    assert response.status_code == 409
+    assert response.json() == {"error": "conflict", "detail": "that name is taken"}
+
+
+def test_an_api_error_answers_with_its_status_code_detail_and_headers(ctx: ApiContext) -> None:
+    app = create_app(ctx)
+
+    @app.get("/teapot")
+    def teapot() -> None:
+        raise ApiError(418, "teapot", {"brews": ["tea"]}, headers={"X-Brew": "tea"})
+
+    response = TestClient(app).get("/teapot")
+
+    assert response.status_code == 418
+    assert response.json() == {"error": "teapot", "detail": {"brews": ["tea"]}}
+    assert response.headers["x-brew"] == "tea"
+
+
+def test_an_unexpected_error_is_a_500_that_tells_nothing_but_the_request_id(
+    ctx: ApiContext,
+) -> None:
+    app = create_app(ctx)
+
+    @app.get("/boom")
+    def boom() -> None:
+        raise RuntimeError("secreto")
+
+    with capture_logs() as logs:
+        response = TestClient(app, raise_server_exceptions=False).get("/boom")
+
+    request_id = response.headers["x-request-id"]
+    assert response.status_code == 500
+    assert response.json() == {"error": "internal_error", "detail": {"request_id": request_id}}
+    assert "secreto" not in response.text
+    [error] = [log for log in logs if log["event"] == "api_internal_error"]
+    assert (error["request_id"], error["error"], error["log_level"]) == (
+        request_id,
+        "RuntimeError",
+        "error",
+    )
+    [line] = [log for log in logs if log["event"] == "api_request"]
+    assert (line["status"], line["request_id"]) == (500, request_id)
+
+
+# --- the context ------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def settings() -> tuple[ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings]:
+    return (
+        ApiSettings(
+            key_pepper=SecretStr(secrets.token_hex(24)),
+            rate_limit_per_minute=60,
+            rate_limit_burst=2,
+            duckdb_memory_limit="128MB",
+            duckdb_threads=1,
+        ),
+        DatabaseSettings(host="db.internal", password=SecretStr(secrets.token_hex(12))),
+        S3Settings(
+            access_key=SecretStr(secrets.token_hex(8)), secret_key=SecretStr(secrets.token_hex(16))
+        ),
+        StreamingLocationSettings(bucket="streaming-bucket"),
+    )
+
+
+def test_the_context_reaches_postgres_through_psycopg(
+    settings: tuple[ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings],
+) -> None:
+    ctx = build_context(*settings)
+    try:
+        assert ctx.engine.url.drivername == "postgresql+psycopg"
+        assert ctx.engine.url.host == "db.internal"
+    finally:
+        ctx.engine.dispose()
+
+
+def test_the_context_is_built_from_the_settings(
+    settings: tuple[ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api, db, s3, location = settings
+    engine = thread_safe_engine()
+    monkeypatch.setattr(
+        context_module, "make_engine", lambda given: engine if given is db else None
+    )
+    connected: list[S3Settings | None] = []
+    read: list[tuple[str, list[Any]]] = []
+
+    def connect(given: S3Settings | None = None) -> duckdb.DuckDBPyConnection:
+        connected.append(given)
+        return duckdb.connect()
+
+    def read_log(con: duckdb.DuckDBPyConnection, uri: str) -> None:
+        limits = (
+            "SELECT current_setting('TimeZone'), current_setting('memory_limit'),"
+            " current_setting('threads')"
+        )
+        read.append((uri, list(con.execute(limits).fetchone() or ())))
+
+    monkeypatch.setattr(context_module, "connect", connect)
+    monkeypatch.setattr(health, "read_log", read_log)
+
+    ctx = build_context(api, db, s3, location)
+
+    assert ctx.settings is api
+    assert ctx.engine is engine
+    assert isinstance(ctx.clock, SystemClock)
+    assert isinstance(ctx.audit, AuditLog)
+    assert ctx.audit.clock is ctx.clock
+    assert ctx.probe_timeout_s == PROBE_TIMEOUT_S
+    # The keys are hashed with the subkey of the pepper, as the CLI's keys are.
+    key, record = ctx.keys.create("operator", None, "on call")
+    same_pepper = KeyStore(engine, derive_subkey(api.key_pepper, LABEL_API_KEY), ctx.clock)
+    assert same_pepper.authenticate(str(key)) == record
+    # The limiter follows the settings: a burst of 2.
+    assert [ctx.limiter.check("k").allowed for _ in range(3)] == [True, True, False]
+    # The probes: the database at the head revision, then the sessions in the streaming bucket.
+    assert [probe() for probe in ctx.probes] == [
+        ProbeResult("postgres", True, f"revision {HEAD}"),
+        ProbeResult("lakehouse", False, "no Delta table"),
+    ]
+    assert connected == [s3]
+    # In UTC and within the API's limits of DuckDB: 128MB is 122.0 MiB to DuckDB.
+    assert read == [("s3://streaming-bucket/aggregates/charging_sessions", ["UTC", "122.0 MiB", 1])]
+    engine.dispose()
