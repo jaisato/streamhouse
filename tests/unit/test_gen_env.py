@@ -98,6 +98,7 @@ def test_the_secrets_section_holds_the_secrets_of_the_stack(project: Path) -> No
         "STREAMHOUSE_S3_SECRET_KEY",
         "STREAMHOUSE_PRODUCER_PEPPER",
         "STREAMHOUSE_STREAMING_CONTROL_TOKEN",
+        "STREAMHOUSE_API_KEY_PEPPER",
         "AIRFLOW_FERNET_KEY",
         "AIRFLOW_JWT_SECRET",
         "AIRFLOW_API_SECRET_KEY",
@@ -111,7 +112,7 @@ def test_fills_every_empty_secret_with_random_hex_but_the_fernet_key(project: Pa
 
     secrets = _generated(project)
     hex_secrets = {k: v for k, v in secrets.items() if not k.endswith("_FERNET_KEY")}
-    assert len(hex_secrets) == 11
+    assert len(hex_secrets) == 12
     assert all(re.fullmatch(r"[0-9a-f]{48}", value) for value in hex_secrets.values())
     assert len(set(secrets.values())) == len(secrets)
 

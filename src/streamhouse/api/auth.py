@@ -29,6 +29,13 @@ from streamhouse.logging import get_logger
 #: Seconds a client is told to wait when its access could not be audited.
 AUDIT_RETRY_AFTER_S = 5
 
+#: The error codes of a route that needs a key (:func:`authenticate`), for
+#: :func:`~streamhouse.api.errors.error_responses`: the key, its rate limit and the database it is
+#: looked up in.
+KEY_ERRORS = ("unauthorized", "rate_limited", "database_unavailable")
+#: Those of a route only some roles may use (:func:`require_role`): a refusal, and its audit.
+ROLE_ERRORS = (*KEY_ERRORS, "forbidden", "audit_unavailable")
+
 #: Parses the header; refusing is :func:`authenticate`'s job, so the answer is always the same.
 _BEARER = HTTPBearer(
     auto_error=False, description="An API key, as `streamhouse api keys create` prints it."

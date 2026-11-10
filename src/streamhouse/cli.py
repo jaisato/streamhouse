@@ -10,6 +10,7 @@ import typer
 from pydantic import ValidationError
 
 from streamhouse import __version__
+from streamhouse.api.cli import api_app
 from streamhouse.config import (
     DatabaseSettings,
     KafkaSettings,
@@ -47,6 +48,8 @@ app.add_typer(streaming_app, name="streaming")
 app.add_typer(lakehouse_app, name="lakehouse")
 app.add_typer(gold_app, name="gold")
 app.add_typer(quality_app, name="quality")
+# FastAPI, uvicorn and SQLAlchemy load inside the commands of `api`, never for the help.
+app.add_typer(api_app, name="api")
 
 
 def _print_version(value: bool) -> None:

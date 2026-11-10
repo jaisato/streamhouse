@@ -25,6 +25,10 @@ _SHARED_PROCESSORS: list[Processor] = [
     structlog.processors.format_exc_info,
 ]
 
+#: Loggers kept at WARNING whatever the level: Alembic logs one line per plugin at INFO the first
+#: time it is imported, before any command of ``streamhouse api`` has done anything.
+_QUIET_LOGGERS = ("alembic.runtime.plugins",)
+
 
 class _CurrentStdoutHandler(_StreamHandler):
     """Stream handler that writes to whatever ``sys.stdout`` is when a record is emitted.
@@ -71,6 +75,8 @@ def configure_logging(level: LogLevel = "INFO", json_output: bool = True) -> Non
     root = logging.getLogger()
     root.handlers[:] = [handler]
     root.setLevel(level)
+    for name in _QUIET_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
 
 
 def get_logger(name: str) -> structlog.stdlib.BoundLogger:

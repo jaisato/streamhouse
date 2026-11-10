@@ -263,6 +263,22 @@ def test_the_maintenance_targets_call_the_control_plane_through_the_cli(
     assert re.search(r"^HOURS \?= 24$", makefile, re.M)
 
 
+@pytest.mark.parametrize(
+    ("target", "command"),
+    [
+        ("api-serve", "streamhouse api serve"),
+        ("api-migrate", "streamhouse api migrate"),
+        ("api-audit-verify", "streamhouse api audit verify"),
+        ("openapi", "streamhouse api openapi --out docs/openapi.json"),
+    ],
+)
+def test_the_api_targets_run_the_api_commands_of_the_cli(target: str, command: str) -> None:
+    assert _recipe(target).strip() == f"$(UV) run {command}"
+    assert re.search(
+        rf"^\.PHONY:.* {re.escape(target)}( |$)", (ROOT / "Makefile").read_text(), re.M
+    )
+
+
 def test_ci_does_not_build_images() -> None:
     # In a private repository every minute is paid: pull requests only lint the Dockerfile.
     text = (ROOT / ".github" / "workflows" / "ci.yml").read_text()

@@ -1,0 +1,510 @@
+"""``streamhouse api``: serve, migrate, openapi, keys and audit verify, over a SQLite file.
+
+The commands reach the database through :func:`streamhouse.api.db.make_engine`, which the fixtures
+replace with an engine on a file of the test's own; the settings come from the environment, as in
+the containers.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import typing
+from collections.abc import Iterator
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+import typer.main
+import uvicorn
+from fastapi import FastAPI
+from pydantic import SecretStr
+from sqlalchemy import Engine, create_engine, select, update
+from typer.testing import CliRunner
+
+from streamhouse.api import cli as api_cli
+from streamhouse.api import db as db_module
+from streamhouse.api import keys as keys_module
+from streamhouse.api.audit import AuditLog
+from streamhouse.api.db import audit_log
+from streamhouse.api.keys import KeyStore
+from streamhouse.api.migrate import HEAD, current_revision, upgrade
+from streamhouse.api.openapi import offline_app, render
+from streamhouse.api.security import LABEL_API_KEY, derive_subkey, parse_key
+from streamhouse.cli import app
+from streamhouse.clock import SystemClock
+from streamhouse.config import DatabaseSettings
+from tests.unit.api.support import HOLDER, ORGANISATION
+
+ROOT = Path(__file__).resolve().parents[3]
+PEPPER = "STREAMHOUSE_API_KEY_PEPPER"
+
+runner = CliRunner()
+
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_BOX = re.compile(r"[\s│╭╮╰╯─]+")
+
+
+def _message(output: str) -> str:
+    """The text of the output in one line: on GitHub Actions Typer forces colour, and rich draws
+    a usage error in a box whose lines it wraps."""
+    return _BOX.sub(" ", _ANSI.sub("", output))
+
+
+@dataclass
+class Database:
+    """The API database of a test: a SQLite file, an engine on it for the test's own reads, and
+    the settings each ``make_engine`` of the commands was called with."""
+
+    path: Path
+    engine: Engine
+    opened_with: list[DatabaseSettings] = field(default_factory=list)
+
+
+@pytest.fixture
+def database(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Database]:
+    """An unmigrated SQLite file that every ``make_engine`` of the commands opens."""
+    monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", secrets.token_hex(12))
+    path = tmp_path / "api.db"
+    database = Database(path, create_engine(f"sqlite:///{path}"))
+
+    def make_engine(settings: DatabaseSettings) -> Engine:
+        database.opened_with.append(settings)
+        return create_engine(f"sqlite:///{path}")
+
+    monkeypatch.setattr(db_module, "make_engine", make_engine)
+    yield database
+    database.engine.dispose()
+
+
+@pytest.fixture
+def migrated(database: Database) -> Database:
+    upgrade(database.engine)
+    return database
+
+
+@pytest.fixture
+def pepper(monkeypatch: pytest.MonkeyPatch) -> SecretStr:
+    value = secrets.token_hex(24)
+    monkeypatch.setenv(PEPPER, value)
+    return SecretStr(value)
+
+
+def _store(database: Database, pepper: SecretStr | None = None) -> KeyStore:
+    """A key store on the test's database; with no pepper, one of its own (to audit rows only)."""
+    key_pepper = pepper if pepper is not None else SecretStr(secrets.token_hex(24))
+    return KeyStore(database.engine, derive_subkey(key_pepper, LABEL_API_KEY), SystemClock())
+
+
+def test_the_api_group_holds_serve_migrate_openapi_keys_and_audit() -> None:
+    # Read from the command objects: the rendered help is colour-dependent.
+    group = typer.main.get_command(app).commands["api"]  # type: ignore[attr-defined]
+
+    assert set(group.commands) == {"serve", "migrate", "openapi", "keys", "audit"}
+    assert set(group.commands["keys"].commands) == {"create", "revoke", "list"}
+    assert set(group.commands["audit"].commands) == {"verify"}
+
+
+def test_the_roles_of_the_cli_are_those_of_the_key_store() -> None:
+    assert typing.get_args(api_cli.KeyRole) == typing.get_args(keys_module.Role)
+
+
+# --- keys create --------------------------------------------------------------------------------
+
+
+def test_keys_create_prints_once_a_key_that_authenticates_and_the_database_does_not_keep(
+    migrated: Database, pepper: SecretStr
+) -> None:
+    result = runner.invoke(
+        app,
+        ["api", "keys", "create", "--role", "holder", "--subject", HOLDER, "--label", "phone"],
+    )
+
+    assert result.exit_code == 0, result.output
+    key = result.stdout.strip()
+    record = _store(migrated, pepper).authenticate(key)
+    assert record is not None
+    assert (record.role, record.subject, record.label, record.expires_at) == (
+        "holder",
+        HOLDER,
+        "phone",
+        None,
+    )
+    # The key alone on stdout, so that a script can take it; the warning on stderr.
+    assert "not shown again" in _message(result.stderr)
+    assert key not in result.stderr
+    assert parse_key(key).secret.encode() not in migrated.path.read_bytes()
+
+
+def test_keys_create_with_an_expiry_makes_a_key_that_lasts_that_many_days(
+    migrated: Database, pepper: SecretStr
+) -> None:
+    result = runner.invoke(
+        app, ["api", "keys", "create", "--role", "operator", "--expires-days", "30"]
+    )
+
+    assert result.exit_code == 0, result.output
+    (record,) = _store(migrated, pepper).list()
+    assert record.expires_at is not None
+    lifetime = record.expires_at - record.created_at
+    assert timedelta(days=30) - timedelta(seconds=5) < lifetime <= timedelta(days=30)
+    assert record.expires_at.strftime("%Y-%m-%dT%H:%M:%SZ") in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        pytest.param(["--role", "holder"], "driver_pseudo_id", id="holder-without-subject"),
+        pytest.param(
+            ["--role", "holder", "--subject", ORGANISATION], "driver_pseudo_id", id="holder-slug"
+        ),
+        pytest.param(["--role", "third_party"], "an organisation", id="third-party-no-subject"),
+        pytest.param(
+            ["--role", "operator", "--subject", ORGANISATION],
+            "an operator key has no subject",
+            id="operator-with-subject",
+        ),
+        pytest.param(["--role", "admin"], "third_party", id="unknown-role"),
+        pytest.param(["--role", "operator", "--expires-days", "0"], "--expires-days", id="no-days"),
+        pytest.param(
+            ["--role", "operator", "--expires-days", str(api_cli.MAX_EXPIRES_DAYS + 1)],
+            "--expires-days",
+            id="past-what-a-date-can-hold",
+        ),
+    ],
+)
+def test_arguments_that_do_not_make_a_key_are_a_usage_error_and_create_nothing(
+    migrated: Database, pepper: SecretStr, arguments: list[str], message: str
+) -> None:
+    result = runner.invoke(app, ["api", "keys", "create", *arguments])
+
+    assert result.exit_code == 2
+    assert message in _message(result.output)
+    assert _store(migrated, pepper).list() == []
+
+
+# --- keys list ----------------------------------------------------------------------------------
+
+
+def test_keys_list_shows_every_key_with_its_state_and_no_secret(
+    migrated: Database, pepper: SecretStr
+) -> None:
+    store = _store(migrated, pepper)
+    holder, _ = store.create("holder", HOLDER, "phone")
+    operator, _ = store.create("operator", None, "on call")
+    old, _ = store.create(
+        "third_party", ORGANISATION, "pilot", expires_at=datetime(2026, 1, 1, tzinfo=UTC)
+    )
+    store.revoke(operator.key_id)
+
+    result = runner.invoke(app, ["api", "keys", "list"])
+
+    assert result.exit_code == 0, result.output
+    header, *lines = result.stdout.splitlines()
+    assert header.split() == ["KEY_ID", "ROLE", "STATE", "CREATED", "EXPIRES", "SUBJECT", "LABEL"]
+    rows = {line.split()[0]: line.split() for line in lines}
+    assert rows.keys() == {holder.key_id, operator.key_id, old.key_id}
+    assert rows[holder.key_id][1:3] == ["holder", "active"]
+    assert rows[holder.key_id][4:] == ["never", HOLDER, "phone"]
+    assert rows[operator.key_id][1:3] == ["operator", "revoked"]
+    assert rows[operator.key_id][5:] == ["-", "on", "call"]
+    # SQLite gives the times back naive: the list reads them as the UTC they are.
+    assert rows[old.key_id][1:3] == ["third_party", "expired"]
+    assert rows[old.key_id][4:] == ["2026-01-01T00:00:00Z", ORGANISATION, "pilot"]
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", rows[old.key_id][3])
+    assert "shk_" not in result.output
+    for key in (holder, operator, old):
+        assert key.secret not in result.output
+
+
+def test_keys_list_without_keys_says_so(migrated: Database, pepper: SecretStr) -> None:
+    result = runner.invoke(app, ["api", "keys", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == ""
+    assert "no API keys" in result.stderr
+
+
+# --- keys revoke --------------------------------------------------------------------------------
+
+
+def test_keys_revoke_revokes_the_key_once_and_for_all(
+    migrated: Database, pepper: SecretStr
+) -> None:
+    store = _store(migrated, pepper)
+    key, _ = store.create("operator", None, "on call")
+
+    result = runner.invoke(app, ["api", "keys", "revoke", key.key_id])
+    again = runner.invoke(app, ["api", "keys", "revoke", key.key_id])
+
+    assert result.exit_code == 0, result.output
+    assert key.key_id in result.stdout
+    assert store.authenticate(str(key)) is None
+    assert again.exit_code == 1
+    assert "no active key" in again.output
+
+
+def test_keys_revoke_of_a_key_that_does_not_exist_exits_1(
+    migrated: Database, pepper: SecretStr
+) -> None:
+    result = runner.invoke(app, ["api", "keys", "revoke", secrets.token_hex(8)])
+
+    assert result.exit_code == 1
+    assert "no active key" in result.output
+
+
+def test_keys_revoke_refuses_what_is_not_a_key_id_without_echoing_it(
+    migrated: Database, pepper: SecretStr
+) -> None:
+    store = _store(migrated, pepper)
+    key, _ = store.create("operator", None, "on call")
+
+    # The whole key, pasted where its id goes: the secret must not come back on the screen.
+    result = runner.invoke(app, ["api", "keys", "revoke", str(key)])
+
+    assert result.exit_code == 2
+    assert "16 hex digits" in _message(result.output)
+    assert key.secret not in result.output
+    assert store.authenticate(str(key)) is not None
+    assert migrated.opened_with == []
+
+
+# --- audit verify -------------------------------------------------------------------------------
+
+
+def test_audit_verify_of_a_whole_chain_exits_0_with_its_rows_and_head(migrated: Database) -> None:
+    store = _store(migrated)
+    store.create("operator", None, "on call")
+    store.create("holder", HOLDER, "phone")
+    walk = AuditLog(SystemClock()).verify(migrated.engine)
+
+    result = runner.invoke(app, ["api", "audit", "verify"])
+
+    assert result.exit_code == 0, result.output
+    assert walk.ok
+    assert walk.head_hash is not None
+    assert "2 rows" in result.stdout
+    assert walk.head_hash in result.stdout
+
+
+def test_audit_verify_json_is_the_result_of_the_walk(migrated: Database) -> None:
+    _store(migrated).create("operator", None, "on call")
+
+    result = runner.invoke(app, ["api", "audit", "verify", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == asdict(AuditLog(SystemClock()).verify(migrated.engine))
+
+
+def test_audit_verify_names_the_first_broken_row_and_exits_1(migrated: Database) -> None:
+    store = _store(migrated)
+    store.create("operator", None, "on call")
+    store.create("holder", HOLDER, "phone")
+    with migrated.engine.begin() as conn:
+        first, second = conn.execute(select(audit_log.c.id).order_by(audit_log.c.id)).scalars()
+        head = conn.execute(select(audit_log.c.row_hash).where(audit_log.c.id == first)).scalar()
+        conn.execute(update(audit_log).where(audit_log.c.id == second).values(outcome="denied"))
+    assert isinstance(head, bytes)
+
+    as_json = runner.invoke(app, ["api", "audit", "verify", "--json"])
+    as_text = runner.invoke(app, ["api", "audit", "verify"])
+
+    assert as_json.exit_code == 1
+    assert json.loads(as_json.stdout) == {
+        "ok": False,
+        "rows": 1,
+        "head_hash": head.hex(),
+        "first_broken_id": second,
+        "reason": "row_hash_mismatch",
+    }
+    assert as_text.exit_code == 1
+    assert f"broken at row {second}" in as_text.stdout
+    assert "row_hash_mismatch" in as_text.stdout
+
+
+# --- migrate ------------------------------------------------------------------------------------
+
+
+def test_migrate_brings_the_database_of_the_settings_to_the_newest_revision(
+    database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DB_HOST", "postgres")
+
+    result = runner.invoke(app, ["api", "migrate"])
+    again = runner.invoke(app, ["api", "migrate"])
+
+    assert result.exit_code == 0, result.output
+    assert HEAD in result.stdout
+    assert current_revision(database.engine) == HEAD
+    assert again.exit_code == 0, again.output  # nothing left to do
+    assert [settings.host for settings in database.opened_with] == ["postgres", "postgres"]
+
+
+@pytest.mark.parametrize("command", [["migrate"], ["audit", "verify"]])
+def test_migrate_and_audit_verify_need_the_database_but_not_the_pepper(
+    migrated: Database, monkeypatch: pytest.MonkeyPatch, command: list[str]
+) -> None:
+    assert PEPPER not in os.environ
+
+    with_database = runner.invoke(app, ["api", *command])
+    monkeypatch.delenv("STREAMHOUSE_DB_PASSWORD")
+    without = runner.invoke(app, ["api", *command])
+
+    assert with_database.exit_code == 0, with_database.output
+    assert without.exit_code == 1
+    assert "Falta la variable STREAMHOUSE_DB_PASSWORD" in without.output
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(["serve"], id="serve"),
+        pytest.param(["keys", "create", "--role", "operator"], id="keys-create"),
+        pytest.param(["keys", "list"], id="keys-list"),
+        pytest.param(["keys", "revoke", "0123456789abcdef"], id="keys-revoke"),
+    ],
+)
+def test_the_commands_that_hash_keys_exit_1_naming_the_pepper_without_it(
+    migrated: Database, command: list[str]
+) -> None:
+    result = runner.invoke(app, ["api", *command])
+
+    assert result.exit_code == 1
+    assert f"Falta la variable {PEPPER}" in result.output
+    assert migrated.opened_with == []  # refused before opening the database
+
+
+def test_a_database_that_does_not_answer_ends_the_command_with_its_message(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", secrets.token_hex(12))
+    unreachable = f"sqlite:///{tmp_path / 'no-such-directory' / 'api.db'}"
+    monkeypatch.setattr(db_module, "make_engine", lambda settings: create_engine(unreachable))
+
+    result = runner.invoke(app, ["api", "migrate"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)  # an exit of its own, not a traceback
+    assert "the API database did not answer: unable to open database file" in result.output
+
+
+# --- serve --------------------------------------------------------------------------------------
+
+
+def test_serve_runs_the_app_of_the_settings_in_a_single_uvicorn_process(
+    pepper: SecretStr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    environment = {
+        "STREAMHOUSE_DB_HOST": "postgres",
+        "STREAMHOUSE_DB_PASSWORD": secrets.token_hex(12),
+        "STREAMHOUSE_S3_ACCESS_KEY": secrets.token_hex(8),
+        "STREAMHOUSE_S3_SECRET_KEY": secrets.token_hex(16),
+        "STREAMHOUSE_API_BIND_HOST": "192.0.2.10",
+        "STREAMHOUSE_API_PORT": "8001",
+    }
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    calls: list[tuple[Any, dict[str, Any]]] = []
+
+    def run(served: Any, **options: Any) -> None:
+        calls.append((served, options))
+
+    monkeypatch.setattr(uvicorn, "run", run)
+
+    result = runner.invoke(app, ["api", "serve"])
+
+    assert result.exit_code == 0, result.output
+    ((served, options),) = calls
+    assert options == {
+        "host": "192.0.2.10",
+        "port": 8001,
+        "workers": 1,
+        "log_config": None,
+        "access_log": False,
+        "proxy_headers": True,
+    }
+    assert isinstance(served, FastAPI)
+    ctx = served.state.ctx
+    assert ctx.settings.key_pepper == pepper
+    assert ctx.engine.url.drivername == "postgresql+psycopg"
+    assert ctx.engine.url.host == "postgres"
+
+
+# --- openapi ------------------------------------------------------------------------------------
+
+
+def test_openapi_writes_the_document_the_repository_keeps(tmp_path: Path) -> None:
+    out = tmp_path / "out" / "openapi.json"
+
+    result = runner.invoke(app, ["api", "openapi", "--out", str(out)])
+
+    assert result.exit_code == 0, result.output
+    assert out.read_text(encoding="utf-8") == (ROOT / "docs" / "openapi.json").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_openapi_writes_docs_openapi_json_by_default_and_needs_no_setting(tmp_path: Path) -> None:
+    assert not [name for name in os.environ if name.startswith("STREAMHOUSE_")]
+
+    # The conftest runs every test from its own temporary directory.
+    result = runner.invoke(app, ["api", "openapi"])
+
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "docs" / "openapi.json").read_text(encoding="utf-8") == render(offline_app())
+
+
+def test_openapi_check_accepts_the_document_of_the_repository() -> None:
+    out = ROOT / "docs" / "openapi.json"
+
+    result = runner.invoke(app, ["api", "openapi", "--check", "--out", str(out)])
+
+    assert result.exit_code == 0, result.output
+    assert "up to date" in result.output
+
+
+def test_openapi_check_shows_a_short_diff_of_a_stale_document_and_leaves_it_alone(
+    tmp_path: Path,
+) -> None:
+    document = json.loads(render(offline_app()))
+    del document["paths"]
+    stale = tmp_path / "openapi.json"
+    stale.write_text(json.dumps(document, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    before = stale.read_text(encoding="utf-8")
+
+    result = runner.invoke(app, ["api", "openapi", "--check", "--out", str(stale)])
+
+    assert result.exit_code == 1
+    lines = result.output.splitlines()
+    assert any(line.startswith("+") and '"paths"' in line for line in lines)
+    assert "more lines of diff" in result.output
+    assert len(lines) <= api_cli.DIFF_LINES + 2
+    assert lines[-1].endswith("run `make openapi`")
+    assert stale.read_text(encoding="utf-8") == before
+
+
+def test_openapi_check_shows_the_whole_diff_when_it_is_short(tmp_path: Path) -> None:
+    document = json.loads(render(offline_app()))
+    document["info"]["version"] = "0.0.0"
+    stale = tmp_path / "openapi.json"
+    stale.write_text(json.dumps(document, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+    result = runner.invoke(app, ["api", "openapi", "--check", "--out", str(stale)])
+
+    assert result.exit_code == 1
+    assert '-    "version": "0.0.0"' in result.output.splitlines()
+    assert "more lines of diff" not in result.output
+
+
+def test_openapi_check_of_a_file_that_does_not_exist_exits_1(tmp_path: Path) -> None:
+    result = runner.invoke(
+        app, ["api", "openapi", "--check", "--out", str(tmp_path / "openapi.json")]
+    )
+
+    assert result.exit_code == 1
+    assert "run `make openapi`" in result.output
+    assert not (tmp_path / "openapi.json").exists()

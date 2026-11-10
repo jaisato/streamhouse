@@ -1,0 +1,348 @@
+"""``streamhouse api``: serve the portability API and look after its database, keys and audit log.
+
+FastAPI, uvicorn, SQLAlchemy and Alembic (the serving extra) are imported inside the commands:
+``streamhouse --help`` and ``api --help`` load none of them. What each command reads:
+
+- ``serve``: the API settings, the database, the object store and the streaming bucket; one
+  uvicorn process (ADR-0011), which is what lets the rate limit live in memory.
+- ``keys create|revoke|list``: the API settings (the pepper keys the HMAC of the secrets) and the
+  database.
+- ``migrate`` and ``audit verify``: the database alone; they never see the pepper.
+- ``openapi``: nothing: the document depends on the routes alone.
+
+Exit codes: 0 done; 1 a setting is missing or not valid, the database did not answer, ``audit
+verify`` found a break, ``keys revoke`` found no active key with that id or ``openapi --check``
+found a difference; 2 a usage error (Click's own, and a subject that does not fit the role).
+"""
+
+from __future__ import annotations
+
+import difflib
+import json
+import re
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import asdict
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated, Literal, NoReturn
+
+import typer
+
+from streamhouse.clock import SystemClock
+from streamhouse.config import (
+    ApiSettings,
+    DatabaseSettings,
+    S3Settings,
+    StreamingLocationSettings,
+    load_settings,
+)
+
+if TYPE_CHECKING:
+    from sqlalchemy import Engine
+
+    from streamhouse.api.keys import KeyRecord, KeyStore
+
+api_app = typer.Typer(
+    help="Serve the data portability API and look after its database, keys and audit log.",
+    no_args_is_help=True,
+)
+keys_app = typer.Typer(help="Create, revoke and list the API keys.", no_args_is_help=True)
+audit_app = typer.Typer(help="Check the audit log.", no_args_is_help=True)
+api_app.add_typer(keys_app, name="keys")
+api_app.add_typer(audit_app, name="audit")
+
+#: The roles of :data:`streamhouse.api.keys.Role`, spelt here so that the help needs no SQLAlchemy.
+KeyRole = Literal["holder", "third_party", "operator"]
+#: Where ``api openapi`` writes the document unless told otherwise: the repository's copy.
+OPENAPI_PATH = Path("docs", "openapi.json")
+#: The lines of diff ``api openapi --check`` shows at most.
+DIFF_LINES = 40
+#: The longest life of a key, in days (a hundred years): with a bound, no number of days given
+#: overflows the expiry date into a traceback.
+MAX_EXPIRES_DAYS = 36_500
+
+_KEY_ID = re.compile(r"[0-9a-f]{16}")
+_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _fail(lines: Sequence[str]) -> NoReturn:
+    for line in lines:
+        typer.echo(line, err=True)
+    raise typer.Exit(code=1)
+
+
+def _database_settings() -> DatabaseSettings:
+    errors: list[str] = []
+    database = load_settings(DatabaseSettings, errors)
+    if database is None:
+        _fail(errors)
+    return database
+
+
+@contextmanager
+def _engine(settings: DatabaseSettings) -> Iterator[Engine]:
+    """An engine on the API database, disposed of on the way out.
+
+    A database that does not answer (down, unreachable, refusing the login) ends the command with
+    exit 1 and the driver's message, which names the server and the user but never the password.
+    """
+    from sqlalchemy.exc import InterfaceError, OperationalError
+
+    from streamhouse.api import db
+
+    engine = db.make_engine(settings)
+    try:
+        yield engine
+    except (OperationalError, InterfaceError) as error:
+        _fail([f"the API database did not answer: {error.orig}"])
+    finally:
+        engine.dispose()
+
+
+@contextmanager
+def _key_store() -> Iterator[KeyStore]:
+    """The key store of the settings: the pepper's subkey for API keys, on the API database."""
+    errors: list[str] = []
+    settings = load_settings(ApiSettings, errors)
+    database = load_settings(DatabaseSettings, errors)
+    if settings is None or database is None:
+        _fail(errors)
+
+    from streamhouse.api.keys import KeyStore
+    from streamhouse.api.security import LABEL_API_KEY, derive_subkey
+
+    with _engine(database) as engine:
+        yield KeyStore(engine, derive_subkey(settings.key_pepper, LABEL_API_KEY), SystemClock())
+
+
+@api_app.command("serve")
+def serve() -> None:
+    """Serve the API on STREAMHOUSE_API_BIND_HOST:STREAMHOUSE_API_PORT with one uvicorn process."""
+    errors: list[str] = []
+    settings = load_settings(ApiSettings, errors)
+    database = load_settings(DatabaseSettings, errors)
+    s3 = load_settings(S3Settings, errors)
+    location = load_settings(StreamingLocationSettings, errors)
+    if settings is None or database is None or s3 is None or location is None:
+        _fail(errors)
+
+    import uvicorn
+
+    from streamhouse.api.app import create_app
+    from streamhouse.api.context import build_context
+
+    ctx = build_context(settings, database, s3, location)
+    try:
+        # One worker: the rate limit lives in its memory. Uvicorn's loggers keep the handler of
+        # configure_logging (log_config=None), and the app logs each request itself, without the
+        # query string (no access log). The forwarded headers are those of the proxy in front.
+        uvicorn.run(
+            create_app(ctx),
+            host=settings.bind_host,
+            port=settings.port,
+            workers=1,
+            log_config=None,
+            access_log=False,
+            proxy_headers=True,
+        )
+    finally:
+        ctx.engine.dispose()
+
+
+@api_app.command("migrate")
+def migrate() -> None:
+    """Bring the API database to the newest revision of its migrations and print that revision."""
+    database = _database_settings()
+
+    from streamhouse.api import migrate as migrations
+
+    with _engine(database) as engine:
+        migrations.upgrade(engine)
+        revision = migrations.current_revision(engine)
+    typer.echo(f"API database at revision {revision}")
+
+
+@api_app.command("openapi")
+def openapi(
+    out: Annotated[
+        Path, typer.Option("--out", help="The file to write; with --check, the one to compare.")
+    ] = OPENAPI_PATH,
+    check: Annotated[
+        bool,
+        typer.Option("--check", help="Only compare: exit 1 with a short diff if --out differs."),
+    ] = False,
+) -> None:
+    """Write the OpenAPI document of the API (docs/openapi.json is the repository's copy)."""
+    from streamhouse.api.openapi import offline_app, render
+
+    document = render(offline_app())
+    if not check:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(document, encoding="utf-8")
+        typer.echo(out)
+        return
+    current = out.read_text(encoding="utf-8") if out.is_file() else ""
+    if current != document:
+        _fail([*_short_diff(current, document, str(out)), f"{out} is stale: run `make openapi`"])
+    typer.echo(f"{out} is up to date")
+
+
+def _short_diff(current: str, document: str, name: str) -> list[str]:
+    """The unified diff from ``current`` to ``document``, cut after :data:`DIFF_LINES` lines."""
+    lines = list(
+        difflib.unified_diff(
+            current.splitlines(),
+            document.splitlines(),
+            fromfile=name,
+            tofile="the API",
+            lineterm="",
+            n=1,
+        )
+    )
+    if len(lines) <= DIFF_LINES:
+        return lines
+    return [*lines[:DIFF_LINES], f"... and {len(lines) - DIFF_LINES} more lines of diff"]
+
+
+@keys_app.command("create")
+def keys_create(
+    role: Annotated[
+        KeyRole,
+        typer.Option(
+            "--role", help="holder (reads a driver's data), third_party (under a grant), operator."
+        ),
+    ],
+    subject: Annotated[
+        str | None,
+        typer.Option(
+            "--subject",
+            help="holder: its driver_pseudo_id; third_party: its organisation; operator: none.",
+            show_default=False,
+        ),
+    ] = None,
+    label: Annotated[str, typer.Option("--label", help="What the key is for.")] = "",
+    expires_days: Annotated[
+        int | None,
+        typer.Option(
+            "--expires-days",
+            min=1,
+            max=MAX_EXPIRES_DAYS,
+            help="Days the key lasts; default: until revoked.",
+            show_default=False,
+        ),
+    ] = None,
+) -> None:
+    """Create a key and print it, once: only its HMAC is kept, so nobody can show it again."""
+    with _key_store() as store:
+        expires_at = None
+        if expires_days is not None:
+            expires_at = SystemClock().now() + timedelta(days=expires_days)
+        try:
+            key, record = store.create(role, subject, label, expires_at=expires_at)
+        except ValueError as error:
+            # The subject does not fit the role; the store's message never quotes it.
+            raise typer.BadParameter(str(error), param_hint="'--subject'") from None
+    # The key alone on stdout, for a script to take; what it is on stderr.
+    typer.echo(str(key))
+    typer.echo(
+        f"key {record.key_id}: {record.role}, expires {_time(record.expires_at, 'never')}."
+        " Keep it now: it is not shown again.",
+        err=True,
+    )
+
+
+@keys_app.command("revoke")
+def keys_revoke(
+    key_id: Annotated[
+        str,
+        typer.Argument(
+            help="The id of the key: the 16 hex digits after shk_ (keys list shows them).",
+            show_default=False,
+        ),
+    ],
+) -> None:
+    """Revoke a key: from now on it authenticates nothing. The revocation is audited."""
+    if _KEY_ID.fullmatch(key_id) is None:
+        # Never quoted: a whole key pasted here would put its secret on the screen.
+        raise typer.BadParameter(
+            "a key id is the 16 hex digits after shk_ (keys list shows them)",
+            param_hint="'KEY_ID'",
+        )
+    with _key_store() as store:
+        revoked = store.revoke(key_id)
+    if not revoked:
+        _fail([f"no active key with id {key_id}"])
+    typer.echo(f"revoked {key_id}")
+
+
+@keys_app.command("list")
+def keys_list() -> None:
+    """List every key, revoked and expired ones too, oldest first; never a secret."""
+    with _key_store() as store:
+        records = store.list()
+    if not records:
+        typer.echo("no API keys", err=True)
+        return
+    now = SystemClock().now()
+    rows = [
+        ("KEY_ID", "ROLE", "STATE", "CREATED", "EXPIRES", "SUBJECT", "LABEL"),
+        *(_row(record, now) for record in records),
+    ]
+    widths = [max(len(cell) for cell in column) for column in zip(*rows, strict=True)]
+    for row in rows:
+        cells = (cell.ljust(width) for cell, width in zip(row, widths, strict=True))
+        typer.echo("  ".join(cells).rstrip())
+
+
+def _row(record: KeyRecord, now: datetime) -> tuple[str, ...]:
+    if record.revoked_at is not None:
+        state = "revoked"
+    elif record.expires_at is not None and now >= record.expires_at:
+        state = "expired"
+    else:
+        state = "active"
+    return (
+        record.key_id,
+        record.role,
+        state,
+        _time(record.created_at, "-"),
+        _time(record.expires_at, "never"),
+        record.subject or "-",
+        record.label,
+    )
+
+
+def _time(value: datetime | None, missing: str) -> str:
+    return missing if value is None else value.strftime(_TIME_FORMAT)
+
+
+@audit_app.command("verify")
+def audit_verify(
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Print the result as one JSON object.")
+    ] = False,
+) -> None:
+    """Walk the audit chain from its first row: exit 0 if it is whole, 1 at its first break.
+
+    The rows found whole and the hash of the last are printed either way: kept somewhere else,
+    they reveal what the chain cannot, rows cut from its end.
+    """
+    database = _database_settings()
+
+    from streamhouse.api.audit import AuditLog
+
+    with _engine(database) as engine:
+        result = AuditLog(SystemClock()).verify(engine)
+    head = result.head_hash or "-"
+    if as_json:
+        typer.echo(json.dumps(asdict(result), sort_keys=True))
+    elif result.ok:
+        typer.echo(f"audit chain whole: {result.rows} rows, head {head}")
+    else:
+        typer.echo(
+            f"audit chain broken at row {result.first_broken_id} ({result.reason}):"
+            f" {result.rows} rows whole before it, head {head}"
+        )
+    if not result.ok:
+        raise typer.Exit(code=1)

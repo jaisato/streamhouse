@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 import streamhouse
 from streamhouse.api.context import Ctx
-from streamhouse.api.errors import ApiError
+from streamhouse.api.errors import ApiError, error_responses
 
 #: Seconds a client is told to wait before asking ``/ready`` again.
 READY_RETRY_AFTER_S = 5
@@ -38,7 +38,7 @@ def health() -> Health:
     return Health(status="ok", version=streamhouse.__version__)
 
 
-@router.get("/ready")
+@router.get("/ready", responses=error_responses("not_ready"))
 def ready(ctx: Ctx) -> Ready:
     """Every probe passed within the deadline; otherwise 503 ``not_ready`` with each check.
 
