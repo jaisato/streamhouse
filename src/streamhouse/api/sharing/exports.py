@@ -99,8 +99,9 @@ class ExportJobStore:
     """The queue of exports in the ``export_jobs`` table: requested, claimed, finished, expired.
 
     The store does not decide who may do what: the routes do, and hand it the holder and the
-    principal that asked, which the audit rows name. Completing and failing a job only change
-    one that is running, so a worker that took too long cannot overwrite what came after.
+    principal that asked, which the audit rows name. Completing and failing a job take the job as
+    it was claimed and only change it while it is running that same attempt, so a worker that
+    took so long that its job went back to the queue cannot overwrite what came after.
     """
 
     def __init__(self, engine: Engine, audit: AuditLog, clock: Clock) -> None:
@@ -219,17 +220,18 @@ class ExportJobStore:
         return _job(row)
 
     def complete(
-        self, job_id: UUID, prefix: str, manifest: Mapping[str, Any], expires_at: datetime
+        self, claimed: ExportJob, prefix: str, manifest: Mapping[str, Any], expires_at: datetime
     ) -> ExportJob | None:
-        """Mark the running export ``job_id`` succeeded and audit ``export.succeeded``.
+        """Mark the export succeeded, in the attempt ``claimed``, and audit ``export.succeeded``.
 
-        Its files are under ``prefix``, described by ``manifest``, until ``expires_at``. Returns
-        the job as it is afterwards; ``None``, and nothing written, if it is not running.
+        ``claimed`` is the job as :meth:`claim_next` gave it. Its files are under ``prefix``,
+        described by ``manifest``, until ``expires_at``. Returns the job as it is afterwards;
+        ``None``, and nothing written, unless it is still running that same attempt.
         """
         with self._engine.begin() as conn:
             row = conn.execute(
                 update(export_jobs)
-                .where(export_jobs.c.id == job_id, export_jobs.c.status == "running")
+                .where(*_running(claimed))
                 .values(
                     status="succeeded",
                     finished_at=self._clock.now(),
@@ -251,17 +253,17 @@ class ExportJobStore:
             self._audit.append(conn, entry)
         return done
 
-    def fail(self, job_id: UUID, error: BaseException) -> ExportJob | None:
-        """Mark the running export ``job_id`` failed and audit ``export.failed``.
+    def fail(self, claimed: ExportJob, error: BaseException) -> ExportJob | None:
+        """Mark the export failed, in the attempt ``claimed``, and audit ``export.failed``.
 
-        What it keeps of ``error``, which its holder reads, is its type and the first line of its
-        text without any place it names (no URL, credentials, host or quoted path), bounded at
+        ``claimed`` is the job as :meth:`claim_next` gave it. What it keeps of ``error``, which
+        its holder reads, is its type and the first line of its text without any place it names
+        (no URL, credentials, host or quoted path), bounded at
         :data:`~streamhouse.api.error_text.MAX_ERROR_TEXT` characters. Returns the job as it is
-        afterwards; ``None``, and nothing written, if it is not running.
+        afterwards; ``None``, and nothing written, unless it is still running that same attempt.
         """
-        running = (export_jobs.c.id == job_id, export_jobs.c.status == "running")
         with self._engine.begin() as conn:
-            failed = self._fail(conn, _shown(error), *running)
+            failed = self._fail(conn, _shown(error), *_running(claimed))
         return failed[0] if failed else None
 
     def requeue_stale(self, now: datetime, older_than: timedelta, max_attempts: int = 3) -> int:
@@ -333,6 +335,16 @@ class ExportJobStore:
             )
             self._audit.append(conn, entry)
         return failed
+
+
+def _running(claimed: ExportJob) -> tuple[ColumnElement[bool], ...]:
+    """The export of ``claimed`` while it runs the attempt ``claimed`` is: each claim counts one
+    more, so a later attempt of the same job never matches."""
+    return (
+        export_jobs.c.id == claimed.id,
+        export_jobs.c.status == "running",
+        export_jobs.c.attempts == claimed.attempts,
+    )
 
 
 def _shown(error: BaseException) -> str:

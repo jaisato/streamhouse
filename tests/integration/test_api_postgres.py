@@ -564,11 +564,13 @@ def test_an_export_goes_through_the_queue_in_postgres_with_its_audit_trail(
     manifest = {"types": {"sessions": {"rows": 2, "sha256": "ab" * 32}}, "schema_version": 1}
     done = store.request(holder, ExportRequest(format="csv"), actor)
     stale = store.request(holder, ExportRequest(types=["sessions"]), actor)
-    claims = [store.claim_next(), store.claim_next()]
-    assert [claimed.id for claimed in claims if claimed is not None] == [done.id, stale.id]
+    first, second = store.claim_next(), store.claim_next()
+    assert first is not None
+    assert second is not None
+    assert (first.id, second.id) == (done.id, stale.id)
 
     finished = store.complete(
-        done.id, f"s3://exports/holders/{holder}/{done.id}/", manifest, CLOCK.now()
+        first, f"s3://exports/holders/{holder}/{done.id}/", manifest, CLOCK.now()
     )
 
     assert finished is not None

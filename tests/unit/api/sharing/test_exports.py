@@ -167,9 +167,9 @@ def test_a_running_export_is_still_open_and_a_finished_one_is_not(
     with pytest.raises(TooManyExports):
         store.request(HOLDER, ExportRequest(), ACTOR)
 
-    store.complete(running.id, prefix_of(running), MANIFEST, START + timedelta(days=7))
+    store.complete(running, prefix_of(running), MANIFEST, START + timedelta(days=7))
     store.request(HOLDER, ExportRequest(), ACTOR)
-    store.fail(claimed(store).id, RuntimeError("the lakehouse is down"))
+    store.fail(claimed(store), RuntimeError("the lakehouse is down"))
     store.request(HOLDER, ExportRequest(), ACTOR)
 
     with pytest.raises(TooManyExports):
@@ -252,7 +252,7 @@ def test_a_completed_export_keeps_where_its_files_are_and_until_when(
     job = claimed(store)
     clock.advance(timedelta(minutes=2))
 
-    done = store.complete(job.id, prefix_of(job), MANIFEST, START + timedelta(days=7))
+    done = store.complete(job, prefix_of(job), MANIFEST, START + timedelta(days=7))
 
     assert done == replace(
         job,
@@ -271,7 +271,7 @@ def test_a_completion_is_audited_with_whose_export_and_until_when(
     store.request(HOLDER, ExportRequest(), ACTOR)
     job = claimed(store)
 
-    store.complete(job.id, prefix_of(job), MANIFEST, START + timedelta(days=7))
+    store.complete(job, prefix_of(job), MANIFEST, START + timedelta(days=7))
 
     row = audit_rows(engine)[-1]
     assert (row["action"], row["outcome"]) == ("export.succeeded", "allowed")
@@ -290,7 +290,7 @@ def test_a_failed_export_says_what_went_wrong_in_one_line_without_any_place(
         " at seaweedfs:8333 (10.0.0.7)\nthe second line of the error"
     )
 
-    failed = store.fail(job.id, error)
+    failed = store.fail(job, error)
 
     assert failed == replace(
         job,
@@ -305,7 +305,7 @@ def test_the_error_of_a_failed_export_is_cut_short(store: ExportJobStore) -> Non
     store.request(HOLDER, ExportRequest(), ACTOR)
     job = claimed(store)
 
-    failed = store.fail(job.id, RuntimeError("x" * 1_000))
+    failed = store.fail(job, RuntimeError("x" * 1_000))
 
     assert failed is not None
     assert failed.error == ("RuntimeError: " + "x" * 1_000)[:MAX_ERROR_TEXT]
@@ -327,7 +327,7 @@ def test_an_error_without_text_or_one_that_names_the_store_shows_its_type(
 ) -> None:
     store.request(HOLDER, ExportRequest(), ACTOR)
 
-    failed = store.fail(claimed(store).id, error)
+    failed = store.fail(claimed(store), error)
 
     assert failed is not None
     assert failed.error == shown
@@ -339,7 +339,7 @@ def test_a_failure_is_audited_as_an_error_with_what_went_wrong(
     store.request(HOLDER, ExportRequest(), ACTOR)
     job = claimed(store)
 
-    store.fail(job.id, RuntimeError("the lakehouse is down"))
+    store.fail(job, RuntimeError("the lakehouse is down"))
 
     row = audit_rows(engine)[-1]
     assert (row["action"], row["outcome"]) == ("export.failed", "error")
@@ -354,21 +354,55 @@ def test_a_failure_is_audited_as_an_error_with_what_went_wrong(
 def test_only_a_running_export_completes_or_fails(store: ExportJobStore, engine: Engine) -> None:
     pending = store.request(HOLDER, ExportRequest(), ACTOR)
 
-    assert store.complete(pending.id, prefix_of(pending), MANIFEST, START) is None
-    assert store.fail(pending.id, RuntimeError("late")) is None
-    assert store.complete(uuid4(), "s3://exports/x/", MANIFEST, START) is None
+    assert store.complete(pending, prefix_of(pending), MANIFEST, START) is None
+    assert store.fail(pending, RuntimeError("late")) is None
+    assert store.complete(replace(pending, id=uuid4()), "s3://exports/x/", MANIFEST, START) is None
 
     assert store.get(pending.id, HOLDER) == pending
     assert actions(engine) == ["export.requested"]
 
 
+def test_an_attempt_taken_back_and_claimed_again_neither_completes_nor_fails(
+    store: ExportJobStore, engine: Engine, clock: FakeClock
+) -> None:
+    """A worker that took too long finishes on the next attempt's job: it must not touch it."""
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    late = claimed(store)
+    clock.advance(timedelta(hours=1))
+    store.requeue_stale(clock.now(), STALE)
+    current = claimed(store)
+    assert (late.id, late.attempts, current.attempts) == (current.id, 1, 2)
+
+    assert store.complete(late, prefix_of(late), MANIFEST, START + timedelta(days=7)) is None
+    assert store.fail(late, RuntimeError("late")) is None
+
+    assert store.get(current.id, HOLDER) == current
+    assert actions(engine) == ["export.requested"]
+    done = store.complete(current, prefix_of(current), MANIFEST, START + timedelta(days=7))
+    assert done is not None
+    assert (done.status, done.attempts) == ("succeeded", 2)
+
+
+def test_the_current_attempt_of_an_export_may_fail(store: ExportJobStore, clock: FakeClock) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    claimed(store)
+    clock.advance(timedelta(hours=1))
+    store.requeue_stale(clock.now(), STALE)
+    current = claimed(store)
+
+    failed = store.fail(current, RuntimeError("down"))
+
+    assert failed is not None
+    assert (failed.status, failed.attempts) == ("failed", 2)
+
+
 def test_a_finished_export_neither_completes_nor_fails_again(store: ExportJobStore) -> None:
     store.request(HOLDER, ExportRequest(), ACTOR)
     job = claimed(store)
-    done = store.complete(job.id, prefix_of(job), MANIFEST, START + timedelta(days=7))
+    done = store.complete(job, prefix_of(job), MANIFEST, START + timedelta(days=7))
 
-    assert store.fail(job.id, RuntimeError("late")) is None
-    assert store.complete(job.id, "s3://exports/other/", {}, START) is None
+    assert store.fail(job, RuntimeError("late")) is None
+    assert store.complete(job, "s3://exports/other/", {}, START) is None
     assert store.get(job.id, HOLDER) == done
 
 
@@ -459,8 +493,8 @@ def test_only_running_exports_are_taken_back(store: ExportJobStore, clock: FakeC
     store.request(HOLDER, ExportRequest(), ACTOR)
     waiting = store.request(OTHER_HOLDER, ExportRequest(), OTHER_ACTOR)
     first = claimed(store)
-    done = store.complete(first.id, prefix_of(first), MANIFEST, START + timedelta(days=7))
-    failed = store.fail(claimed(store).id, RuntimeError("down"))
+    done = store.complete(first, prefix_of(first), MANIFEST, START + timedelta(days=7))
+    failed = store.fail(claimed(store), RuntimeError("down"))
     assert done is not None
     assert failed is not None
     clock.advance(timedelta(days=1))
@@ -482,8 +516,8 @@ def test_a_succeeded_export_past_its_expiry_is_expired_once(
     store.request(HOLDER, ExportRequest(), ACTOR)
     store.request(OTHER_HOLDER, ExportRequest(), OTHER_ACTOR)
     first, second = claimed(store), claimed(store)
-    week = store.complete(first.id, prefix_of(first), MANIFEST, START + timedelta(days=7))
-    longer = store.complete(second.id, prefix_of(second), MANIFEST, START + timedelta(days=8))
+    week = store.complete(first, prefix_of(first), MANIFEST, START + timedelta(days=7))
+    longer = store.complete(second, prefix_of(second), MANIFEST, START + timedelta(days=8))
     assert week is not None
     assert longer is not None
 
@@ -500,8 +534,8 @@ def test_the_exports_due_together_come_by_their_expiry_each_audited(
     store.request(HOLDER, ExportRequest(), ACTOR)
     store.request(OTHER_HOLDER, ExportRequest(), OTHER_ACTOR)
     first, second = claimed(store), claimed(store)
-    store.complete(first.id, prefix_of(first), MANIFEST, START + timedelta(days=8))
-    store.complete(second.id, prefix_of(second), MANIFEST, START + timedelta(days=7))
+    store.complete(first, prefix_of(first), MANIFEST, START + timedelta(days=8))
+    store.complete(second, prefix_of(second), MANIFEST, START + timedelta(days=7))
 
     expired = store.expire_due(START + timedelta(days=9))
 
@@ -518,7 +552,7 @@ def test_an_expiry_is_audited_with_whose_export(
 ) -> None:
     store.request(HOLDER, ExportRequest(), ACTOR)
     job = claimed(store)
-    store.complete(job.id, prefix_of(job), MANIFEST, START + timedelta(days=7))
+    store.complete(job, prefix_of(job), MANIFEST, START + timedelta(days=7))
     clock.set(START + timedelta(days=8))
 
     store.expire_due(clock.now())
@@ -533,7 +567,7 @@ def test_an_expiry_is_audited_with_whose_export(
 def test_only_a_succeeded_export_expires(store: ExportJobStore, clock: FakeClock) -> None:
     store.request(HOLDER, ExportRequest(), ACTOR)
     store.request(HOLDER, ExportRequest(), ACTOR)
-    store.fail(claimed(store).id, RuntimeError("down"))
+    store.fail(claimed(store), RuntimeError("down"))
     clock.advance(timedelta(days=30))
 
     assert store.expire_due(clock.now()) == []
