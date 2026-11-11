@@ -40,6 +40,7 @@ import typer
 
 from streamhouse.clock import SystemClock
 from streamhouse.config import (
+    MEMORY_LIMIT_PATTERN,
     ApiSettings,
     DatabaseSettings,
     S3Settings,
@@ -217,6 +218,13 @@ def serve() -> None:
         ctx.engine.dispose()
 
 
+def _memory_limit(value: str) -> str:
+    """A memory limit of DuckDB as the settings take one; a usage error otherwise."""
+    if re.fullmatch(MEMORY_LIMIT_PATTERN, value) is None:
+        raise typer.BadParameter("a positive whole number of KB, MB or GB, such as 256MB")
+    return value
+
+
 @exports_app.command("run")
 def run_exports(
     max_jobs: Annotated[
@@ -232,12 +240,21 @@ def run_exports(
         int,
         typer.Option("--retention-days", min=1, help="Days an export is kept once written."),
     ] = 7,
+    duckdb_memory_limit: Annotated[
+        str,
+        typer.Option(
+            "--duckdb-memory-limit",
+            callback=_memory_limit,
+            help="The memory of its DuckDB, as STREAMHOUSE_API_EXPORT_DUCKDB_MEMORY_LIMIT.",
+        ),
+    ] = ApiSettings.model_fields["export_duckdb_memory_limit"].default,
 ) -> None:
     """Run the exports in the queue, up to --max-jobs, and print how many were done and failed.
 
     The worker of ``serve`` runs them on its own: this empties the queue by hand. Each export is
     written to the exports bucket from the tables of the streaming bucket, with the DuckDB of that
-    worker (its default memory limit and threads). A job that fails is kept as failed and does
+    worker (its default threads, and the memory of --duckdb-memory-limit, by default the
+    worker's). A job that fails is kept as failed and does
     not change the exit code; a store that does not answer, which leaves the jobs in the queue,
     ends it with 1.
     """
@@ -256,11 +273,10 @@ def run_exports(
     from streamhouse.api.sharing.export_objects import S3ExportObjects
     from streamhouse.api.sharing.exports import ExportJobStore
 
-    defaults = ApiSettings.model_fields
     connections = export_connections(
         s3,
-        memory_limit=defaults["export_duckdb_memory_limit"].default,
-        threads=defaults["duckdb_threads"].default,
+        memory_limit=duckdb_memory_limit,
+        threads=ApiSettings.model_fields["duckdb_threads"].default,
     )
     clock = SystemClock()
     pool = DuckPool(connections, 1)

@@ -331,6 +331,10 @@ class DatabaseSettings(BaseSettings):
         return f"postgresql://{user}:{password}@{host}:{self.port}/{name}"
 
 
+#: A memory limit of DuckDB as the settings take one: a positive whole number of KB, MB or GB.
+MEMORY_LIMIT_PATTERN = r"^[1-9][0-9]*(KB|MB|GB)$"
+
+
 class ApiSettings(BaseSettings):
     """The data portability API (``STREAMHOUSE_API_*``).
 
@@ -365,7 +369,7 @@ class ApiSettings(BaseSettings):
     max_page_size: int = Field(default=10_000, ge=1)
     settle_seconds: int = Field(default=7200, ge=0)
     max_concurrent_queries: int = Field(default=4, ge=1)
-    duckdb_memory_limit: str = Field(default="256MB", pattern=r"^[1-9][0-9]*(KB|MB|GB)$")
+    duckdb_memory_limit: str = Field(default="256MB", pattern=MEMORY_LIMIT_PATTERN)
     duckdb_threads: int = Field(default=2, ge=1)
     request_threads: int = Field(default=16, ge=4, le=64)
     export_url_ttl_seconds: int = Field(default=900, gt=0, le=604_800)
@@ -373,7 +377,7 @@ class ApiSettings(BaseSettings):
     max_open_exports: int = Field(default=3, ge=1)
     export_worker_enabled: bool = True
     export_poll_seconds: float = Field(default=5.0, gt=0)
-    export_duckdb_memory_limit: str = Field(default="256MB", pattern=r"^[1-9][0-9]*(KB|MB|GB)$")
+    export_duckdb_memory_limit: str = Field(default="256MB", pattern=MEMORY_LIMIT_PATTERN)
     public_s3_endpoint: str | None = None
 
     @field_validator("key_pepper")

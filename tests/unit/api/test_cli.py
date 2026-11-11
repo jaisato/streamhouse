@@ -1096,10 +1096,27 @@ def test_exports_run_takes_how_many_jobs_and_how_settled_and_long_lived(
     assert run.options == {"settle_seconds": 0, "retention_days": 1, "max_jobs": 2}
 
 
+def test_exports_run_takes_the_memory_limit_of_its_duckdb(
+    migrated: Database, runs: list[Run]
+) -> None:
+    result = runner.invoke(app, ["api", "exports", "run", "--duckdb-memory-limit", "128MB"])
+
+    assert result.exit_code == 0, result.output
+    [run] = runs
+    assert run.duckdb[1] == "122.0 MiB"  # 128MB to DuckDB
+
+
 @pytest.mark.parametrize(
     "option",
-    [["--max-jobs", "0"], ["--settle-seconds", "-1"], ["--retention-days", "0"]],
-    ids=["no-jobs", "negative-settling", "no-retention"],
+    [
+        ["--max-jobs", "0"],
+        ["--settle-seconds", "-1"],
+        ["--retention-days", "0"],
+        ["--duckdb-memory-limit", "256"],
+        ["--duckdb-memory-limit", "1.5GB"],
+        ["--duckdb-memory-limit", "0MB"],
+    ],
+    ids=["no-jobs", "negative-settling", "no-retention", "no-unit", "fraction", "zero"],
 )
 def test_exports_run_refuses_options_out_of_their_values_before_opening_anything(
     migrated: Database, runs: list[Run], option: list[str]
