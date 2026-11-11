@@ -12,12 +12,13 @@ FastAPI, uvicorn, SQLAlchemy and Alembic (the serving extra) are imported inside
 - ``migrate`` and ``audit verify``: the database alone; they never see the pepper.
 - ``openapi``: nothing: the document depends on the routes alone.
 
-Exit codes: 0 done; 1 a setting is missing or not valid, the database did not answer or refused
-a statement, the database was never migrated (every command but ``migrate`` and ``openapi``),
-``audit verify`` found a break, ``keys revoke`` found no active key with that id, ``keys demo``
-could not read the sessions or found none, or ``openapi --check`` found a difference; 2 a usage
-error (Click's own, a subject that does not fit the role and a ``keys revoke`` id that is not 16
-hex digits).
+Exit codes: 0 done (``migrate`` on a database at a later revision too, which it leaves as it is);
+1 a setting is missing or not valid, the database did not answer or refused a statement, the
+database was never migrated (every command but ``migrate`` and ``openapi``), ``migrate`` found a
+revision it cannot place, ``audit verify`` found a break, ``keys revoke`` found no active key
+with that id, ``keys demo`` could not read the sessions or found none, or ``openapi --check``
+found a difference; 2 a usage error (Click's own, a subject that does not fit the role and a
+``keys revoke`` id that is not 16 hex digits).
 """
 
 from __future__ import annotations
@@ -190,14 +191,32 @@ def serve() -> None:
 
 @api_app.command("migrate")
 def migrate() -> None:
-    """Bring the API database to the newest revision of its migrations and print that revision."""
+    """Bring the API database to the newest revision of this code and print that revision.
+
+    A database at a later revision, which a newer image migrated, is left as it is: this code
+    runs on it. A revision this code cannot place (not four digits, or one it does not have)
+    ends the command with one line.
+    """
     database = _database_settings()
 
+    from alembic.util import CommandError
+
     from streamhouse.api import migrate as migrations
+    from streamhouse.api.error_text import describe
 
     with _engine(database) as engine:
-        migrations.upgrade(engine)
+        try:
+            migrations.upgrade(engine)
+        except (CommandError, migrations.UnknownRevision) as error:
+            _fail([f"the API database could not be migrated: {describe(error)}"])
         revision = migrations.current_revision(engine)
+    if migrations.standing(revision) is migrations.Standing.AHEAD:
+        typer.echo(
+            f"the API database is at revision {revision}, later than this code's"
+            f" {migrations.HEAD}: left as it is",
+            err=True,
+        )
+        return
     typer.echo(f"API database at revision {revision}")
 
 

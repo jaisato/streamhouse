@@ -11,7 +11,7 @@ from typing import Any
 import duckdb
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, text
 from structlog.testing import capture_logs
 
 from streamhouse.api import health
@@ -372,6 +372,37 @@ def test_postgres_is_not_ready_before_its_migration() -> None:
 
     assert postgres_probe(engine)() == ProbeResult(
         "postgres", False, f"revision none, expected {HEAD}"
+    )
+
+
+def at_revision(engine: Engine, revision: str) -> Engine:
+    """``engine``, its Alembic revision set to ``revision`` as other code would have left it."""
+    with engine.begin() as conn:
+        conn.execute(
+            text("UPDATE alembic_version SET version_num = :revision"), {"revision": revision}
+        )
+    return engine
+
+
+def test_postgres_ahead_of_the_code_is_ready_and_says_so(engine: Engine) -> None:
+    """A newer image migrated it: this one runs on it, as each change of the schema only adds."""
+    assert postgres_probe(at_revision(engine, "0099"))() == ProbeResult(
+        "postgres", True, f"revision 0099 ahead of code {HEAD}"
+    )
+
+
+def test_postgres_behind_the_code_is_not_ready(engine: Engine) -> None:
+    assert postgres_probe(at_revision(engine, "0000"))() == ProbeResult(
+        "postgres", False, f"revision 0000, expected {HEAD}"
+    )
+
+
+@pytest.mark.parametrize("revision", ["abcd", "1"])
+def test_postgres_at_a_revision_that_is_not_four_digits_is_not_ready(
+    engine: Engine, revision: str
+) -> None:
+    assert postgres_probe(at_revision(engine, revision))() == ProbeResult(
+        "postgres", False, f"revision {revision} not recognised"
     )
 
 

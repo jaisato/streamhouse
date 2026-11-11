@@ -7,7 +7,10 @@ from typing import Any
 
 import pytest
 from alembic.autogenerate import compare_metadata
+from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
+from alembic.util import CommandError
 from pydantic import SecretStr
 from sqlalchemy import Engine, event, inspect, text
 from sqlalchemy.exc import IntegrityError
@@ -15,9 +18,13 @@ from sqlalchemy.exc import IntegrityError
 from streamhouse.api.db import as_utc, make_engine, metadata
 from streamhouse.api.migrate import (
     HEAD,
+    SCRIPT_LOCATION,
+    Standing,
+    UnknownRevision,
     chain_lock_sql,
     current_revision,
     postgres_only_ddl,
+    standing,
     upgrade,
 )
 from streamhouse.config import DatabaseSettings
@@ -65,6 +72,100 @@ def test_reading_the_revision_writes_no_log_line(
 
     logged = [record.getMessage() for record in caplog.records if record.name.startswith("alembic")]
     assert logged == []
+
+
+def stamp(engine: Engine, revision: str) -> None:
+    """Set the revision Alembic reads, as a migration of other code would have left it."""
+    with engine.begin() as conn:
+        conn.execute(
+            text("UPDATE alembic_version SET version_num = :revision"), {"revision": revision}
+        )
+
+
+def test_the_revisions_are_numbered_in_four_digits_from_0001_up_to_the_head() -> None:
+    """The order of the revisions is their number: that is how a database ahead is told apart."""
+    config = Config()
+    config.set_main_option("script_location", SCRIPT_LOCATION)
+    scripts = list(reversed(list(ScriptDirectory.from_config(config).walk_revisions())))
+
+    assert [script.revision for script in scripts] == [
+        f"{number:04d}" for number in range(1, len(scripts) + 1)
+    ]
+    assert [script.down_revision for script in scripts] == [
+        None,
+        *(script.revision for script in scripts[:-1]),
+    ]
+    assert scripts[-1].revision == HEAD
+
+
+@pytest.mark.parametrize(
+    ("revision", "expected"),
+    [
+        (None, Standing.BEHIND),  # never migrated
+        ("0000", Standing.BEHIND),
+        (HEAD, Standing.AT_HEAD),
+        (f"{int(HEAD) + 1:04d}", Standing.AHEAD),
+        ("0099", Standing.AHEAD),
+        ("9999", Standing.AHEAD),
+    ],
+)
+def test_a_revision_stands_behind_at_or_ahead_of_the_head_by_its_number(
+    revision: str | None, expected: Standing
+) -> None:
+    assert standing(revision) is expected
+
+
+@pytest.mark.parametrize(
+    "revision",
+    # The last is 0001 in Arabic-Indic digits: int() reads it as 1, but it is no revision id.
+    [
+        *("", "1", "001", "00001", "0x01", " 001", "abcd"),
+        "\N{ARABIC-INDIC DIGIT ZERO}" * 3 + "\N{ARABIC-INDIC DIGIT ONE}",
+    ],
+)
+def test_a_revision_that_is_not_four_digits_is_not_recognised(revision: str) -> None:
+    with pytest.raises(UnknownRevision, match="not four digits"):
+        standing(revision)
+
+
+def test_a_database_ahead_of_the_code_is_left_as_it_is(engine: Engine) -> None:
+    """A newer image migrated it; this one runs on it, as each change of the schema only adds."""
+    with engine.begin() as conn:
+        conn.execute(text(_KEY_ROW), {"role": "operator", "subject": None})
+    stamp(engine, "0099")
+    tables = sorted(inspect(engine).get_table_names())
+
+    upgrade(engine)
+
+    assert current_revision(engine) == "0099"
+    assert sorted(inspect(engine).get_table_names()) == tables
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT key_id FROM api_keys")).scalars().all() == [
+            "0123456789abcdef"
+        ]
+
+
+@pytest.mark.parametrize("revision", ["abcd", "1"])
+def test_a_database_at_a_revision_that_is_not_four_digits_is_refused_and_left_as_it_is(
+    engine: Engine, revision: str
+) -> None:
+    stamp(engine, revision)
+
+    with pytest.raises(UnknownRevision):
+        upgrade(engine)
+
+    assert current_revision(engine) == revision
+
+
+def test_a_database_at_a_revision_the_code_does_not_know_is_refused_by_alembic(
+    engine: Engine,
+) -> None:
+    stamp(engine, "0000")  # four digits and behind, but no revision of this code is called so
+
+    with pytest.raises(CommandError, match="0000"):
+        upgrade(engine)
+
+    assert current_revision(engine) == "0000"
 
 
 def test_the_migrations_build_exactly_the_tables_the_code_queries(engine: Engine) -> None:

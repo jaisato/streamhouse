@@ -8,6 +8,12 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Cambiado
 
+- **La API vuelve atrás sin bajar la base** ([runbook](docs/api.md#volver-a-una-imagen-anterior),
+  [ADR-0011](docs/adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md)). Los cambios de esquema solo añaden, y
+  las revisiones son cuatro cifras que se comparan como números. Con la base en una revisión posterior a la del
+  código, `streamhouse api migrate` avisa, no la toca y termina con 0, y `/ready` la da por buena (`revision X ahead
+  of code Y`). Una revisión que no son cuatro cifras, o que el código no tiene, termina `api migrate` con una línea y
+  salida 1, sin traza.
 - Los workflows ya no se ejecutan al fusionar en `main`: el CI (`ci.yml`) corre solo en cada PR y la integración
   (`integration.yml`), solo a mano, para gastar menos minutos de Actions. La protección de `main` pasa a exigir la
   rama al día (`strict: true`), para que lo que se fusiona sea siempre lo que probó el CI de la PR.

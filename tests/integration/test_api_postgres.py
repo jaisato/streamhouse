@@ -33,6 +33,7 @@ from streamhouse.api.app import create_app
 from streamhouse.api.audit import AuditAction, AuditEntry, AuditLog
 from streamhouse.api.context import assemble_context
 from streamhouse.api.db import audit_log, make_engine, metadata
+from streamhouse.api.health import lakehouse_probe, postgres_probe
 from streamhouse.api.keys import KeyStore
 from streamhouse.api.migrate import AUDIT_CHAIN_LOCK, HEAD, current_revision, upgrade
 from streamhouse.api.portability.duckpool import DuckPool
@@ -359,6 +360,66 @@ def test_a_holder_walks_their_data_with_the_keys_and_the_audit_in_postgres(
     assert result.rows == 2 + len(pages_read) + 1  # two keys created, then every page read
 
 
+def point_the_cli_at(database: DatabaseSettings, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give ``streamhouse api`` the settings of ``database`` and a pepper, as the containers do."""
+    for name, value in {
+        "HOST": database.host,
+        "PORT": str(database.port),
+        "NAME": database.name,
+        "USER": database.user,
+        "PASSWORD": database.password.get_secret_value(),
+    }.items():
+        monkeypatch.setenv(f"STREAMHOUSE_DB_{name}", value)
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+
+
+def test_an_older_image_runs_on_a_database_that_a_newer_one_migrated(
+    pg_engine: Engine, new_database: DatabaseSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The database is ahead of the code: `api migrate` leaves it as it is and exits 0, `/ready`
+    is ready and says so, and the routes on the tables this code knows go on working."""
+    append(pg_engine, 0)
+    with pg_engine.begin() as conn:
+        conn.execute(text("UPDATE alembic_version SET version_num = '0099'"))
+    point_the_cli_at(new_database, monkeypatch)
+
+    migrated = CliRunner().invoke(app, ["api", "migrate"])
+
+    assert migrated.exit_code == 0, migrated.output
+    assert f"revision 0099, later than this code's {HEAD}: left as it is" in migrated.output
+    assert current_revision(pg_engine) == "0099"
+    with pg_engine.connect() as conn:
+        assert compare_metadata(MigrationContext.configure(conn), metadata) == []
+
+    holder = HOLDERS["HOLDER_A"]
+    settings = ApiSettings(key_pepper=SecretStr(secrets.token_hex(24)), _env_file=None)
+    pool = DuckPool(duck.connect, settings.max_concurrent_queries)
+    sources = DataSources.from_root(LAKEHOUSE_FIXTURES)
+    probes = (postgres_probe(pg_engine), lakehouse_probe(pool, sources.sessions))
+    ctx = assemble_context(settings, pg_engine, CLOCK, probes, duck=pool, sources=sources)
+    key, _ = ctx.keys.create("holder", holder, "phone")
+    operator, _ = ctx.keys.create("operator", None, "on call")
+    try:
+        with TestClient(create_app(ctx)) as client:
+            ready = client.get("/ready")
+            sessions = _walk(client, "/me/sessions", str(key), limit=2)
+            audit = client.get("/admin/audit", headers={"Authorization": f"Bearer {operator}"})
+    finally:
+        pool.close()
+
+    assert ready.status_code == 200, ready.text
+    assert ready.json()["checks"]["postgres"] == {
+        "ok": True,
+        "detail": f"revision 0099 ahead of code {HEAD}",
+    }
+    session_ids = [session["session_id"] for page in sessions for session in page["data"]]
+    assert session_ids == HOLDERS["sessions"][holder]
+    assert audit.status_code == 200
+    assert audit.json()[0]["action"] == "sessions.read"
+    result = ctx.audit.verify(pg_engine)
+    assert (result.ok, result.rows) == (True, 1 + 2 + len(sessions))
+
+
 SUBJECT = secrets.token_hex(32)
 
 
@@ -379,15 +440,7 @@ def test_the_cli_on_a_database_never_migrated_asks_to_migrate_it_and_shows_no_sq
 ) -> None:
     """Postgres answers a missing table with a ProgrammingError whose text quotes the statement
     and, unless hidden, its parameters: a secret's HMAC, the subject and the label."""
-    for name, value in {
-        "HOST": new_database.host,
-        "PORT": str(new_database.port),
-        "NAME": new_database.name,
-        "USER": new_database.user,
-        "PASSWORD": new_database.password.get_secret_value(),
-    }.items():
-        monkeypatch.setenv(f"STREAMHOUSE_DB_{name}", value)
-    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+    point_the_cli_at(new_database, monkeypatch)
 
     result = CliRunner().invoke(app, ["api", *command])
 

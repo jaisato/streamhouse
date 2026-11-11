@@ -574,6 +574,57 @@ def test_migrate_brings_the_database_of_the_settings_to_the_newest_revision(
     assert [settings.host for settings in database.opened_with] == ["postgres", "postgres"]
 
 
+def _stamp(database: Database, revision: str) -> None:
+    """Set the revision Alembic reads, as a migration of other code would have left it."""
+    with database.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE alembic_version SET version_num = ?", (revision,))
+
+
+def _said(output: str) -> list[str]:
+    """The lines of ``output`` that are no log record: Alembic logs as it starts, in JSON."""
+    lines = output.strip().splitlines()
+    return [line for line in lines if not (line.startswith("{") and '"logger"' in line)]
+
+
+def test_migrate_leaves_a_database_ahead_of_the_code_as_it_is_and_says_so(
+    migrated: Database,
+) -> None:
+    """An older image started on a database that a newer one migrated: nothing to do, exit 0."""
+    _store(migrated).create("operator", None, "on call")
+    _stamp(migrated, "0099")
+
+    result = runner.invoke(app, ["api", "migrate"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == ""
+    assert result.stderr.strip().splitlines() == [
+        f"the API database is at revision 0099, later than this code's {HEAD}: left as it is"
+    ]
+    assert current_revision(migrated.engine) == "0099"
+    assert AuditLog(SystemClock()).verify(migrated.engine).rows == 1
+
+
+@pytest.mark.parametrize(
+    ("revision", "error"),
+    [
+        ("abcd", "UnknownRevision: revision 'abcd' is not four digits"),
+        ("0000", "CommandError: Can't locate revision identified by '0000'"),
+    ],
+    ids=["not-four-digits", "unknown-to-alembic"],
+)
+def test_migrate_on_a_revision_it_cannot_place_exits_1_with_one_line_and_changes_nothing(
+    migrated: Database, revision: str, error: str
+) -> None:
+    _stamp(migrated, revision)
+
+    result = runner.invoke(app, ["api", "migrate"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)  # an exit of its own, not a traceback
+    assert _said(result.output) == [f"the API database could not be migrated: {error}"]
+    assert current_revision(migrated.engine) == revision
+
+
 @pytest.mark.parametrize("command", [["migrate"], ["audit", "verify"]])
 def test_migrate_and_audit_verify_need_the_database_but_not_the_pepper(
     migrated: Database, monkeypatch: pytest.MonkeyPatch, command: list[str]

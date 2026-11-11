@@ -1,4 +1,4 @@
-"""The readiness probes of ``/ready``: Postgres at the head revision and the lakehouse readable.
+"""The readiness probes of ``/ready``: Postgres migrated for this code and the lakehouse readable.
 
 Each probe runs in a thread of its own, at most one execution of it at a time, under a deadline,
 and the result of an execution is kept for :data:`PROBE_CACHE_S` (:class:`ProbeRunner`): a
@@ -21,7 +21,7 @@ from typing import Protocol
 from sqlalchemy import Engine, text
 
 from streamhouse.api.error_text import log_fields
-from streamhouse.api.migrate import HEAD, current_revision
+from streamhouse.api.migrate import HEAD, Standing, UnknownRevision, current_revision, standing
 from streamhouse.api.portability.duckpool import DuckPool, PoolBusy
 from streamhouse.lakehouse.duck import read_log
 from streamhouse.logging import get_logger
@@ -73,14 +73,24 @@ class _Check:
 
 
 def postgres_probe(engine: Engine) -> Probe:
-    """Ready when the database of ``engine`` answers ``SELECT 1`` and is at :data:`HEAD`."""
+    """Ready when the database of ``engine`` answers ``SELECT 1`` and is not behind :data:`HEAD`.
+
+    A database ahead of :data:`HEAD`, migrated by later code, is ready: this code runs on it
+    (:mod:`streamhouse.api.migrate`). One at a revision that is not four digits is not.
+    """
 
     def check() -> tuple[bool, str]:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
         revision = current_revision(engine)
-        if revision != HEAD:
+        try:
+            where = standing(revision)
+        except UnknownRevision:
+            return False, f"revision {revision} not recognised"
+        if where is Standing.BEHIND:
             return False, f"revision {revision or 'none'}, expected {HEAD}"
+        if where is Standing.AHEAD:
+            return True, f"revision {revision} ahead of code {HEAD}"
         return True, f"revision {HEAD}"
 
     return _Check("postgres", check)

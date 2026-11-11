@@ -4,6 +4,12 @@ The scripts live in the package (``streamhouse.api:migrations``), so the wheel c
 ``streamhouse api migrate`` needs nothing beside the installed package. They run online only, on
 the connection :func:`upgrade` hands to ``env.py``: there is no offline (``--sql``) mode.
 
+Revisions are four digits, numbered from ``0001`` in the order they were written, and compared as
+numbers (:func:`standing`). Each change of the schema only adds (tables, columns that take a null
+or have a default, indexes), so the code of a revision runs on a database one revision ahead of
+it: an older image can start on a database that a newer one migrated, which is how a release is
+rolled back. Nothing is ever migrated down.
+
 The statements only Postgres understands are built here rather than in the revisions, so a
 revision runs the same code on Postgres and on the SQLite of the unit tests, and those tests
 cover the statements too.
@@ -11,15 +17,20 @@ cover the statements too.
 
 from __future__ import annotations
 
+import re
+from enum import StrEnum
+
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Engine, column, inspect, select, table
+from sqlalchemy import Connection, Engine, column, inspect, select, table
 
-#: The newest revision: ``/ready`` fails on a database at any other.
+#: The newest revision of this code: ``/ready`` fails on a database behind it.
 HEAD = "0001"
 SCRIPT_LOCATION = "streamhouse.api:migrations"
 #: Where Alembic keeps the revision of the database: its default table, one row per head.
 _VERSION = table("alembic_version", column("version_num"))
+#: The id of a revision: four ASCII digits.
+_REVISION_ID = re.compile(r"[0-9]{4}")
 #: The key of the transaction advisory lock that serialises the appends to the audit chain.
 AUDIT_CHAIN_LOCK = 7243
 #: How long an append waits for that lock before it gives up, in milliseconds: a transaction that
@@ -48,9 +59,46 @@ FOR EACH STATEMENT EXECUTE FUNCTION audit_log_append_only()
 """
 
 
+class Standing(StrEnum):
+    """Where a database stands against the revisions of this code."""
+
+    #: Never migrated, or at an older revision: migrating brings it to :data:`HEAD`.
+    BEHIND = "behind"
+    AT_HEAD = "at_head"
+    #: Migrated by newer code: this code runs on it and leaves it as it is.
+    AHEAD = "ahead"
+
+
+class UnknownRevision(ValueError):
+    """A database at a revision that is not four digits: none of this code nor of later code."""
+
+
+def standing(revision: str | None) -> Standing:
+    """Where a database at ``revision`` (``None``: never migrated) stands against :data:`HEAD`.
+
+    :class:`UnknownRevision` if ``revision`` is not four digits.
+    """
+    if revision is None:
+        return Standing.BEHIND
+    if _REVISION_ID.fullmatch(revision) is None:
+        raise UnknownRevision(f"revision {revision!r} is not four digits")
+    number, head = int(revision), int(HEAD)
+    if number < head:
+        return Standing.BEHIND
+    return Standing.AT_HEAD if number == head else Standing.AHEAD
+
+
 def upgrade(engine: Engine, revision: str = "head") -> None:
-    """Migrate the database of ``engine`` to ``revision``, in one transaction where it can."""
+    """Migrate the database of ``engine`` to ``revision``, in one transaction where it can.
+
+    A database ahead of :data:`HEAD` is left as it is: later code migrated it, and this code runs
+    on it. One at a revision that is not four digits raises :class:`UnknownRevision`, and one at
+    any other revision this code does not have raises Alembic's
+    :class:`~alembic.util.CommandError`; both are left as they are.
+    """
     with engine.begin() as connection:
+        if standing(_revision_of(connection)) is Standing.AHEAD:
+            return
         config = Config()
         config.set_main_option("script_location", SCRIPT_LOCATION)
         config.attributes["connection"] = connection
@@ -64,12 +112,14 @@ def current_revision(engine: Engine) -> str | None:
     one is made, and the Postgres probe of ``/ready`` asks for the revision on every run.
     """
     with engine.connect() as connection:
-        if not inspect(connection).has_table(_VERSION.name):
-            return None
-        revision: str | None = connection.execute(
-            select(_VERSION.c.version_num)
-        ).scalar_one_or_none()
-        return revision
+        return _revision_of(connection)
+
+
+def _revision_of(connection: Connection) -> str | None:
+    if not inspect(connection).has_table(_VERSION.name):
+        return None
+    revision: str | None = connection.execute(select(_VERSION.c.version_num)).scalar_one_or_none()
+    return revision
 
 
 def postgres_only_ddl(dialect: str) -> list[str]:

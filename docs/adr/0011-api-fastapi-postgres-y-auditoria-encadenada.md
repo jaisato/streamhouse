@@ -146,3 +146,22 @@ El límite de `api` no esperó a la PR 15: subió a 1 024 MiB con la PR 14
 512 MiB, el kernel mató `api` con 40 clientes pidiendo páginas de 10 000 filas, y, una vez escrita cada página dentro de
 su hueco del semáforo de DuckDB, los picos medidos siguieron en 623–684 MiB, por encima de 512. Lo decidido arriba sobre
 la base no cambia.
+
+## Actualización (11-nov-2026): la vuelta atrás
+
+La consecuencia «Volver a una imagen anterior no funciona contra una base más nueva» se resuelve antes de escribir la
+migración `0002`, con una política de vuelta atrás:
+
+- **Los cambios de esquema son compatibles una revisión hacia atrás**: solo se añaden tablas, columnas que admiten
+  nulos o tienen valor por defecto, e índices. El código de una revisión funciona sobre una base que va una por
+  delante.
+- **Las revisiones son números de cuatro cifras** (`0001`, `0002`…) y se comparan como enteros.
+- **Con la base por delante del código**, `api migrate` avisa, no la toca y termina con 0, y la sonda de Postgres de
+  `/ready` la da por buena con el detalle `revision X ahead of code Y`. Volver atrás es desplegar la imagen anterior:
+  no hay bajadas de revisión.
+- **Con la base por detrás o sin migrar**, todo sigue como arriba: `/ready` en rojo y `api migrate` migra.
+- **Una revisión que no son cuatro cifras, o que el código no tiene**, termina `api migrate` con una línea y salida 1,
+  sin traza, y deja `/ready` en rojo.
+
+El procedimiento está en el [runbook](../api.md#volver-a-una-imagen-anterior). Lo decidido arriba sobre la base no
+cambia.
