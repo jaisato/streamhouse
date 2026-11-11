@@ -550,10 +550,34 @@ def test_audit_verify_names_the_first_broken_row_and_exits_1(migrated: Database)
         "head_hash": head.hex(),
         "first_broken_id": second,
         "reason": "row_hash_mismatch",
+        "breaks": 1,
     }
     assert as_text.exit_code == 1
-    assert f"broken at row {second}" in as_text.stdout
-    assert "row_hash_mismatch" in as_text.stdout
+    assert as_text.stdout.strip() == (
+        f"audit chain broken at row {second} (row_hash_mismatch), 1 break in all:"
+        f" 1 rows whole before it, head {head.hex()}"
+    )
+
+
+def test_audit_verify_counts_every_break_of_the_chain(migrated: Database) -> None:
+    store = _store(migrated)
+    for label in ("first", "second", "third"):
+        store.create("operator", None, label)
+    with migrated.engine.begin() as conn:
+        ids = conn.execute(select(audit_log.c.id).order_by(audit_log.c.id)).scalars().all()
+        edited = update(audit_log).where(audit_log.c.id.in_([ids[0], ids[2]]))
+        conn.execute(edited.values(outcome="denied"))
+
+    as_json = runner.invoke(app, ["api", "audit", "verify", "--json"])
+    as_text = runner.invoke(app, ["api", "audit", "verify"])
+
+    assert as_json.exit_code == as_text.exit_code == 1
+    walk = json.loads(as_json.stdout)
+    assert (walk["breaks"], walk["first_broken_id"], walk["rows"]) == (2, ids[0], 0)
+    assert as_text.stdout.strip() == (
+        f"audit chain broken at row {ids[0]} (row_hash_mismatch), 2 breaks in all:"
+        " 0 rows whole before it, head -"
+    )
 
 
 # --- migrate ------------------------------------------------------------------------------------

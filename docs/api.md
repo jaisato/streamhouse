@@ -419,22 +419,26 @@ docker compose exec api streamhouse api audit verify          # o make api-audit
 docker compose exec api streamhouse api audit verify --json   # lo mismo, en un objeto JSON
 ```
 
-`verify` recorre la cadena por orden de `id`, en lotes de 10 000 filas, hasta la primera rotura. Sale con 0 si está
-entera y con 1 si no. `POST /admin/audit/verify` devuelve lo mismo en JSON, pero en lotes de 1 000 filas y de una en
+`verify` recorre la cadena entera por orden de `id`, en lotes de 10 000 filas, y cuenta todas las roturas: tras una
+fila rota sigue, tomando como eslabón anterior el `row_hash` que guarda esa fila. Sale con 0 si está entera y con 1 si
+no. `POST /admin/audit/verify` devuelve lo mismo en JSON, pero en lotes de 1 000 filas y de una en
 una: con lotes de 10 000, cada verificación llegaba a unos 33 MB de pico (3 MB con lotes de 1 000), y quince a la vez
 (lo que admite el pool) podían tumbar el contenedor, entonces de 512 MiB. Una segunda petición mientras corre otra
 recibe 503 `busy` con `Retry-After: 5`. Un hueco en los `id` (una inserción que se revirtió) no es una rotura: cuenta
 el orden, no la numeración.
 
-- **`ok: true`**: `rows` es el total de filas y `head_hash` el `row_hash` de la última.
-- **`ok: false`**: `first_broken_id` es la primera fila que no encaja, y `reason` dice por qué. `row_hash_mismatch`
-  significa que esa fila se editó. `prev_hash_mismatch` significa que no sigue a la fila anterior: se borró una fila
-  de antes, o alguien cambió los hashes guardados. En este caso, `rows` cuenta las filas intactas antes de la rotura
-  y `head_hash` es el hash de la última de ellas (`null` si la rota es la primera).
+- **`ok: true`**: `breaks` es 0, `rows` es el total de filas y `head_hash` el `row_hash` de la última.
+- **`ok: false`**: `breaks` cuenta las filas de toda la cadena que no encajan con la anterior. `first_broken_id` es la
+  primera de ellas, y `reason` dice por qué. `row_hash_mismatch` significa que esa fila se editó.
+  `prev_hash_mismatch` significa que no sigue a la fila anterior: se borró una fila de antes, o alguien cambió los
+  hashes guardados. `rows` sigue contando las filas intactas antes de la primera rotura, y `head_hash` es el hash de la
+  última de ellas (`null` si la rota es la primera).
+- **Cada edición cuenta una vez**: una fila editada o una borrada son una rotura cada una. La excepción es cambiar el
+  `row_hash` guardado de una fila: se nota en ella y en la siguiente, que enlaza con el hash de antes, así que son dos.
 
 ```text
-audit chain broken at row 20 (row_hash_mismatch): 19 rows whole before it, head b65f0102…458d
-{"first_broken_id": 20, "head_hash": "b65f0102…458d", "ok": false, "reason": "row_hash_mismatch", "rows": 19}
+audit chain broken at row 20 (row_hash_mismatch), 2 breaks in all: 19 rows whole before it, head b65f0102…458d
+{"breaks": 2, "first_broken_id": 20, "head_hash": "b65f0102…458d", "ok": false, "reason": "row_hash_mismatch", "rows": 19}
 ```
 
 ### Lo que la cadena no detecta
@@ -713,9 +717,10 @@ que la copia que guardaste. Trátalo como un incidente:
 
 1. **No toques la tabla**: las filas son la prueba. Haz una copia:
    `docker compose exec -T postgres pg_dump -U streamhouse -d streamhouse -t audit_log > audit_log-$(date -u +%F).sql`.
-2. **Mira la rotura.** `row_hash_mismatch` en la fila N: esa fila se editó. `prev_hash_mismatch`: se borró una fila de
-   antes de N, o alguien cambió los hashes guardados. Las `rows` filas de antes de la rotura están intactas. Para ver
-   las de alrededor:
+2. **Mira las roturas.** `breaks` dice cuántas hay en toda la cadena, y la salida describe la primera, la fila N.
+   `row_hash_mismatch` en la fila N: esa fila se editó. `prev_hash_mismatch`: se borró una fila de antes de N, o
+   alguien cambió los hashes guardados. Las `rows` filas de antes de la primera rotura están intactas. Para ver las de
+   alrededor:
    `docker compose exec postgres psql -U streamhouse -d streamhouse -c "SELECT * FROM audit_log WHERE id BETWEEN N-2 AND N+1"`.
 3. **Comprueba los disparadores**:
    `SELECT tgname, tgenabled, tgfoid::regproc FROM pg_trigger WHERE tgrelid = 'audit_log'::regclass AND NOT tgisinternal`
@@ -727,8 +732,10 @@ que la copia que guardaste. Trátalo como un incidente:
 4. **Busca quién tenía acceso.** Con `STREAMHOUSE_DB_PASSWORD` o con `POSTGRES_PASSWORD` se pueden quitar los
    disparadores y tocar la tabla.
 
-El servicio sigue funcionando: las filas nuevas se encadenan con la última que haya. Pero `verify` seguirá parando en
-la fila N, porque no hay orden para «reparar» la cadena: reescribirla es justo lo que la cadena existe para delatar.
+El servicio sigue funcionando: las filas nuevas se encadenan con la última que haya. Pero `verify` seguirá dando la
+fila N como primera rotura, porque no hay orden para «reparar» la cadena: reescribirla es justo lo que la cadena existe
+para delatar. Como `verify` recorre la cadena entera, una rotura posterior a N no queda oculta tras ella: sube
+`breaks`. Anota el número de cada verificación y compáralo con el de la anterior.
 
 ### La API no arranca o no está lista
 

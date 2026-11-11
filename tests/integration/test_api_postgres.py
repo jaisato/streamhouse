@@ -273,6 +273,46 @@ def test_an_append_rolled_back_leaves_a_gap_in_the_ids_but_not_in_the_chain(
     assert (result.ok, result.rows) == (True, 2)
 
 
+def tamper_behind_the_triggers(engine: Engine, statement: str, **params: Any) -> None:
+    """Change the audit log as its owner can: with the append-only triggers off for a moment."""
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE audit_log DISABLE TRIGGER USER"))
+        conn.execute(text(statement), params)
+        conn.execute(text("ALTER TABLE audit_log ENABLE TRIGGER USER"))
+
+
+def test_verify_counts_every_break_of_a_chain_edited_behind_the_triggers(
+    pg_engine: Engine,
+) -> None:
+    """Two rows far apart: both count, the first one is described, and the walk read the rest
+    of the chain in batches past it (JSONB gives the details back reordered: no break)."""
+    ids = [append(pg_engine, n) for n in range(6)]
+    tamper_behind_the_triggers(
+        pg_engine,
+        "UPDATE audit_log SET outcome = 'denied' WHERE id IN (:a, :b)",
+        a=ids[1],
+        b=ids[4],
+    )
+
+    result = AuditLog(CLOCK).verify(pg_engine, batch=2)
+
+    assert (result.ok, result.breaks) == (False, 2)
+    assert (result.first_broken_id, result.reason, result.rows) == (ids[1], "row_hash_mismatch", 1)
+
+
+def test_verify_counts_a_deleted_row_and_a_later_edited_one(pg_engine: Engine) -> None:
+    ids = [append(pg_engine, n) for n in range(6)]
+    tamper_behind_the_triggers(pg_engine, "DELETE FROM audit_log WHERE id = :id", id=ids[1])
+    tamper_behind_the_triggers(
+        pg_engine, "UPDATE audit_log SET details = '{}'::jsonb WHERE id = :id", id=ids[4]
+    )
+
+    result = AuditLog(CLOCK).verify(pg_engine)
+
+    assert (result.ok, result.breaks) == (False, 2)
+    assert (result.first_broken_id, result.reason, result.rows) == (ids[2], "prev_hash_mismatch", 1)
+
+
 def test_a_key_lives_and_dies_in_postgres_with_its_audit_trail(pg_engine: Engine) -> None:
     store = KeyStore(pg_engine, secrets.token_bytes(32), CLOCK)
     key, record = store.create("holder", secrets.token_hex(32), "phone")

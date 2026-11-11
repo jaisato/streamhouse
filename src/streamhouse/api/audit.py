@@ -3,9 +3,10 @@
 Each row stores ``row_hash = SHA-256(prev_hash || canonical_json(entry))``, where ``prev_hash``
 is the ``row_hash`` of the row before it, or :data:`GENESIS` for the first. Editing a row breaks
 the chain at that row and removing one breaks it at the next, and :meth:`AuditLog.verify` reports
-where. An append runs in the transaction of the change it audits, after taking the chain's lock
-(:func:`streamhouse.api.migrate.chain_lock_sql`): concurrent writers read the head of the chain
-one at a time, and a change that rolls back takes its row with it.
+where the first break is and how many there are. An append runs in the transaction of the change
+it audits, after taking the chain's lock (:func:`streamhouse.api.migrate.chain_lock_sql`):
+concurrent writers read the head of the chain one at a time, and a change that rolls back takes
+its row with it.
 
 Reading the right head needs ``READ COMMITTED``, which :func:`streamhouse.api.db.make_engine`
 sets on every transaction: a transaction that kept one snapshot (``REPEATABLE READ``) would have
@@ -90,10 +91,11 @@ class VerifyResult:
     """What :meth:`AuditLog.verify` found.
 
     ``rows`` counts the rows found intact from the start of the chain and ``head_hash`` is the
-    ``row_hash`` (hex) of the last of them, ``None`` if there is none. On a break,
-    ``first_broken_id`` is the first row that does not follow and ``reason`` says why:
-    ``prev_hash_mismatch`` (a row before it was removed or edited) or ``row_hash_mismatch`` (the
-    row itself was edited).
+    ``row_hash`` (hex) of the last of them, ``None`` if there is none. ``breaks`` counts the rows
+    of the whole chain that do not follow the row before them. On a break, ``first_broken_id`` is
+    the first of those rows and ``reason`` says why: ``prev_hash_mismatch`` (a row before it was
+    removed or edited) or ``row_hash_mismatch`` (the row itself was edited). ``ok`` is ``breaks``
+    being 0.
     """
 
     ok: bool
@@ -101,6 +103,7 @@ class VerifyResult:
     head_hash: str | None
     first_broken_id: int | None
     reason: BreakReason | None
+    breaks: int
 
 
 def canonical_json(entry: AuditEntry) -> bytes:
@@ -206,14 +209,18 @@ class AuditLog:
         return row_id
 
     def verify(self, engine: Engine, *, batch: int = 10_000) -> VerifyResult:
-        """Walk the chain from its first row, ``batch`` rows per query, up to the first break.
+        """Walk the whole chain from its first row, ``batch`` rows per query, counting its breaks.
 
-        The order is that of the ids, never their count: a gap that a rolled back append left
-        in the identity is not a break.
+        Past a broken row the walk takes the ``row_hash`` that row keeps as the link to the next,
+        so each break counts once and the rest of the chain is still checked. The order is that
+        of the ids, never their count: a gap that a rolled back append left in the identity is
+        not a break.
         """
         if batch < 1:
             raise ValueError(f"batch must be at least 1, not {batch}")
-        expected, rows, last_id = GENESIS, 0, 0
+        expected, last_id = GENESIS, 0
+        rows, head, breaks = 0, GENESIS, 0
+        first: tuple[int, BreakReason] | None = None
         with engine.connect() as conn:
             while True:
                 page = conn.execute(
@@ -225,11 +232,22 @@ class AuditLog:
                 for row in page:
                     reason = _break_in(row, expected)
                     if reason is not None:
-                        return _verified(expected, rows, broken_id=row.id, reason=reason)
-                    expected, rows = row.row_hash, rows + 1
+                        breaks += 1
+                        first = first or (row.id, reason)
+                    elif first is None:
+                        rows, head = rows + 1, row.row_hash
+                    expected = row.row_hash
                 if len(page) < batch:
-                    return _verified(expected, rows)
+                    break
                 last_id = page[-1].id
+        return VerifyResult(
+            ok=breaks == 0,
+            rows=rows,
+            head_hash=head.hex() if rows else None,
+            first_broken_id=None if first is None else first[0],
+            reason=None if first is None else first[1],
+            breaks=breaks,
+        )
 
     def recent(self, engine: Engine, limit: int) -> list[dict[str, Any]]:
         """Return the newest ``limit`` rows, newest first, with JSON values only.
@@ -281,19 +299,6 @@ def _break_in(row: Row[Any], expected_prev: bytes) -> BreakReason | None:
     except TypeError:  # a float in the details: append refuses those, so someone edited the row
         intact = False
     return None if intact else "row_hash_mismatch"
-
-
-def _verified(
-    head: bytes, rows: int, *, broken_id: int | None = None, reason: BreakReason | None = None
-) -> VerifyResult:
-    """The result of a walk that found ``rows`` intact rows ending at ``head``, then stopped."""
-    return VerifyResult(
-        ok=reason is None,
-        rows=rows,
-        head_hash=head.hex() if rows else None,
-        first_broken_id=broken_id,
-        reason=reason,
-    )
 
 
 def _timestamp(value: datetime) -> str:

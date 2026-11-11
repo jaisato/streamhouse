@@ -364,12 +364,13 @@ def test_an_intact_chain_verifies_and_reports_its_head(
         head_hash=stored_hashes(engine)[ids[-1]].hex(),
         first_broken_id=None,
         reason=None,
+        breaks=0,
     )
 
 
 def test_an_empty_log_verifies_with_no_head(engine: Engine, clock: FakeClock) -> None:
     assert AuditLog(clock).verify(engine) == VerifyResult(
-        ok=True, rows=0, head_hash=None, first_broken_id=None, reason=None
+        ok=True, rows=0, head_hash=None, first_broken_id=None, reason=None, breaks=0
     )
 
 
@@ -388,6 +389,7 @@ def test_an_edited_row_breaks_the_chain_at_that_row(
         head_hash=stored_hashes(engine)[12].hex(),
         first_broken_id=13,
         reason="row_hash_mismatch",
+        breaks=1,
     )
 
 
@@ -401,27 +403,65 @@ def test_a_deleted_row_breaks_the_chain_at_the_next_one(
     result = AuditLog(clock).verify(engine, batch=batch)
 
     assert (result.ok, result.first_broken_id, result.reason) == (False, 11, "prev_hash_mismatch")
-    assert (result.rows, result.head_hash) == (9, stored_hashes(engine)[9].hex())
+    assert (result.rows, result.head_hash, result.breaks) == (9, stored_hashes(engine)[9].hex(), 1)
+
+
+@pytest.mark.parametrize("batch", [1, 7, 10_000])
+def test_verify_goes_on_past_a_break_and_counts_every_one(
+    engine: Engine, clock: FakeClock, batch: int
+) -> None:
+    """Two edited rows far apart: both count, the first one is described, and the rows whole
+    before it are those reported, as when the walk stopped there."""
+    fill(engine, clock, 25)
+    tamper(engine, "UPDATE audit_log SET outcome = 'denied' WHERE id IN (8, 20)")
+
+    result = AuditLog(clock).verify(engine, batch=batch)
+
+    assert result == VerifyResult(
+        ok=False,
+        rows=7,
+        head_hash=stored_hashes(engine)[7].hex(),
+        first_broken_id=8,
+        reason="row_hash_mismatch",
+        breaks=2,
+    )
+
+
+@pytest.mark.parametrize("batch", [7, 10_000])
+def test_a_deleted_row_and_a_later_edited_one_both_count(
+    engine: Engine, clock: FakeClock, batch: int
+) -> None:
+    """Past a break the walk follows the row_hash the broken row keeps, so the rows after it
+    that are whole do not count, and the next real break does."""
+    fill(engine, clock, 25)
+    tamper(engine, "DELETE FROM audit_log WHERE id = 10")
+    tamper(engine, "UPDATE audit_log SET request_id = 'req-other' WHERE id = 18")
+
+    result = AuditLog(clock).verify(engine, batch=batch)
+
+    assert (result.ok, result.breaks) == (False, 2)
+    assert (result.first_broken_id, result.reason, result.rows) == (11, "prev_hash_mismatch", 9)
 
 
 @pytest.mark.parametrize(
-    ("column", "value", "reason"),
+    ("column", "value", "reason", "breaks"),
     [
-        ("occurred_at", "2030-01-01 00:00:00.000000", "row_hash_mismatch"),
-        ("request_id", "req-other", "row_hash_mismatch"),
-        ("actor_key_id", "fedcba9876543210", "row_hash_mismatch"),
-        ("actor_role", "operator", "row_hash_mismatch"),
-        ("action", "sessions.read", "row_hash_mismatch"),
-        ("holder", "cd" * 32, "row_hash_mismatch"),
-        ("grant_id", uuid.uuid4().hex, "row_hash_mismatch"),
-        ("outcome", "denied", "row_hash_mismatch"),
-        ("details", '{"n": 1.5}', "row_hash_mismatch"),  # a float append would have refused
-        ("row_hash", b"\x01" * 32, "row_hash_mismatch"),
-        ("prev_hash", b"\x01" * 32, "prev_hash_mismatch"),
+        ("occurred_at", "2030-01-01 00:00:00.000000", "row_hash_mismatch", 1),
+        ("request_id", "req-other", "row_hash_mismatch", 1),
+        ("actor_key_id", "fedcba9876543210", "row_hash_mismatch", 1),
+        ("actor_role", "operator", "row_hash_mismatch", 1),
+        ("action", "sessions.read", "row_hash_mismatch", 1),
+        ("holder", "cd" * 32, "row_hash_mismatch", 1),
+        ("grant_id", uuid.uuid4().hex, "row_hash_mismatch", 1),
+        ("outcome", "denied", "row_hash_mismatch", 1),
+        ("details", '{"n": 1.5}', "row_hash_mismatch", 1),  # a float append would have refused
+        # The next row links to the hash the row had: the edit shows at both.
+        ("row_hash", b"\x01" * 32, "row_hash_mismatch", 2),
+        ("prev_hash", b"\x01" * 32, "prev_hash_mismatch", 1),
     ],
 )
 def test_a_change_to_any_column_of_a_row_is_found(
-    engine: Engine, clock: FakeClock, column: str, value: object, reason: str
+    engine: Engine, clock: FakeClock, column: str, value: object, reason: str, breaks: int
 ) -> None:
     fill(engine, clock, 3)
     statement = f"UPDATE audit_log SET {column} = :value WHERE id = 2"  # noqa: S608 (a test constant)
@@ -430,6 +470,7 @@ def test_a_change_to_any_column_of_a_row_is_found(
     result = AuditLog(clock).verify(engine)
 
     assert (result.ok, result.rows, result.first_broken_id, result.reason) == (False, 1, 2, reason)
+    assert result.breaks == breaks
 
 
 def test_an_edited_first_row_leaves_no_intact_head(engine: Engine, clock: FakeClock) -> None:
@@ -438,7 +479,7 @@ def test_an_edited_first_row_leaves_no_intact_head(engine: Engine, clock: FakeCl
 
     result = AuditLog(clock).verify(engine)
 
-    assert (result.rows, result.head_hash, result.first_broken_id) == (0, None, 1)
+    assert (result.rows, result.head_hash, result.first_broken_id, result.breaks) == (0, None, 1, 1)
 
 
 @pytest.mark.parametrize("batch", [0, -1])

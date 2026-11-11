@@ -14,6 +14,11 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   código, `streamhouse api migrate` avisa, no la toca y termina con 0, y `/ready` la da por buena (`revision X ahead
   of code Y`). Una revisión que no son cuatro cifras, o que el código no tiene, termina `api migrate` con una línea y
   salida 1, sin traza.
+- **`audit verify` cuenta todas las roturas** ([Verificar la cadena](docs/api.md#verificar-la-cadena)). Ya no se
+  detiene en la primera fila rota: sigue hasta el final, enlazando con el `row_hash` guardado de cada fila rota, y el
+  resultado gana `breaks`. `first_broken_id` y `reason` siguen describiendo la primera rotura, y `rows` las filas
+  intactas antes de ella. La CLI (`… 2 breaks in all: …` y `--json`) y `POST /admin/audit/verify` muestran
+  `breaks`; `docs/openapi.json` cambia con el modelo de la respuesta.
 - **Lo que ejecuta cada revisión publicada, congelado** ([Migraciones](docs/api.md#migraciones)). El DDL solo de
   Postgres de la `0001` pasa a su propia función (`postgres_ddl_0001`, las mismas sentencias), y un test compara lo
   que cada revisión ejecuta en Postgres, tablas incluidas, con su instantánea en `tests/unit/api/revision_snapshots/`.

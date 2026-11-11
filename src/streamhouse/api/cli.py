@@ -486,10 +486,11 @@ def audit_verify(
         bool, typer.Option("--json", help="Print the result as one JSON object.")
     ] = False,
 ) -> None:
-    """Walk the audit chain from its first row: exit 0 if it is whole, 1 at its first break.
+    """Walk the whole audit chain: exit 0 if it is whole, 1 if it breaks, with every break counted.
 
-    The rows found whole and the hash of the last are printed either way: kept somewhere else,
-    they reveal what the chain cannot, rows cut from its end.
+    The rows found whole from its start and the hash of the last are printed either way: kept
+    somewhere else, they reveal what the chain cannot, rows cut from its end. A broken chain names
+    its first break and how many there are in all.
     """
     database = _database_settings()
 
@@ -503,8 +504,9 @@ def audit_verify(
     elif result.ok:
         typer.echo(f"audit chain whole: {result.rows} rows, head {head}")
     else:
+        breaks = f"{result.breaks} break{'' if result.breaks == 1 else 's'} in all"
         typer.echo(
-            f"audit chain broken at row {result.first_broken_id} ({result.reason}):"
+            f"audit chain broken at row {result.first_broken_id} ({result.reason}), {breaks}:"
             f" {result.rows} rows whole before it, head {head}"
         )
     if not result.ok:

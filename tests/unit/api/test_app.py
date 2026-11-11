@@ -17,7 +17,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, select, update
 from sqlalchemy.exc import (
     IntegrityError,
     InterfaceError,
@@ -34,6 +34,7 @@ from streamhouse.api import health
 from streamhouse.api.app import create_app
 from streamhouse.api.audit import AuditLog, VerifyResult
 from streamhouse.api.context import ApiContext, build_context, duckdb_factory
+from streamhouse.api.db import audit_log
 from streamhouse.api.errors import ApiError
 from streamhouse.api.health import PROBE_TIMEOUT_S, ProbeResult
 from streamhouse.api.keys import KeyStore
@@ -309,7 +310,34 @@ def test_the_operator_verifies_the_chain(client: TestClient, ctx: ApiContext) ->
 
     assert response.status_code == 200
     assert response.json() == asdict(ctx.audit.verify(ctx.engine))
-    assert (response.json()["ok"], response.json()["rows"]) == (True, 2)
+    assert (response.json()["ok"], response.json()["rows"], response.json()["breaks"]) == (
+        True,
+        2,
+        0,
+    )
+
+
+def test_the_operator_sees_every_break_of_the_chain(client: TestClient, ctx: ApiContext) -> None:
+    holder_key(ctx)
+    third_party_key(ctx)
+    key = operator_key(ctx)
+    with ctx.engine.begin() as conn:
+        first, _, third = conn.execute(select(audit_log.c.id).order_by(audit_log.c.id)).scalars()
+        conn.execute(
+            update(audit_log).where(audit_log.c.id.in_([first, third])).values(outcome="error")
+        )
+
+    response = client.post("/admin/audit/verify", headers=bearer(key))
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "ok": False,
+        "rows": 0,
+        "head_hash": None,
+        "first_broken_id": first,
+        "reason": "row_hash_mismatch",
+        "breaks": 2,
+    }
 
 
 @pytest.mark.parametrize("tampered", ["[1, 2]", '"edited"', "7", "null"])

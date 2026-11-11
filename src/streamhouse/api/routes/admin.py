@@ -84,9 +84,10 @@ class AuditVerification(BaseModel):
         json_schema_extra={"description": "Lo que ha encontrado la verificación de la cadena."}
     )
 
-    ok: bool = Field(description="Si la cadena está entera.")
+    ok: bool = Field(description="Si la cadena está entera: `breaks` es 0.")
     rows: int = Field(
-        description="Las filas intactas desde el principio de la cadena: todas, si está entera."
+        description="Las filas intactas desde el principio de la cadena hasta la primera rotura:"
+        " todas, si está entera."
     )
     head_hash: str | None = Field(
         description="El `row_hash` de la última fila intacta, en hexadecimal; `null` si no hay"
@@ -100,6 +101,11 @@ class AuditVerification(BaseModel):
         description="Por qué se rompe ahí: `prev_hash_mismatch` (se quitó o se editó una fila"
         " anterior) o `row_hash_mismatch` (se editó esa misma fila); `null` si la cadena está"
         " entera."
+    )
+    breaks: int = Field(
+        description="Cuántas filas de toda la cadena no siguen a la anterior: la verificación"
+        " sigue tras cada rotura, enlazando con el `row_hash` que guarda la fila rota. 0 si la"
+        " cadena está entera."
     )
 
 
@@ -129,13 +135,14 @@ def audit(
     operation_id="verify_audit_chain",
     summary="Verificar la cadena de auditoría",
     description="Recorre la cadena entera desde la primera fila y dice cuántas filas siguen"
-    " intactas desde el principio y, si se rompe, dónde y por qué. Va una verificación a la vez:"
-    " otra pedida mientras tanto recibe 503 `busy`. Solo para el rol `operator`.",
+    " intactas desde el principio y, si se rompe, dónde se rompe por primera vez, por qué y"
+    " cuántas roturas hay en total. Va una verificación a la vez: otra pedida mientras tanto"
+    " recibe 503 `busy`. Solo para el rol `operator`.",
     response_description="Lo que ha encontrado la verificación, esté la cadena entera o rota.",
     responses=error_responses(*ROLE_ERRORS, "busy"),
 )
 def verify(ctx: Ctx, operator: Operator) -> AuditVerification:
-    """Walk the whole chain: the rows intact from its start, and where it breaks if it does.
+    """Walk the whole chain: the rows intact from its start, its first break and how many.
 
     One verification runs at a time: one asked for while another runs is refused (503 `busy`).
     """

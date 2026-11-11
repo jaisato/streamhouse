@@ -142,6 +142,11 @@
       "AuditVerification": {
         "description": "Lo que ha encontrado la verificación de la cadena.",
         "properties": {
+          "breaks": {
+            "description": "Cuántas filas de toda la cadena no siguen a la anterior: la verificación sigue tras cada rotura, enlazando con el `row_hash` que guarda la fila rota. 0 si la cadena está entera.",
+            "title": "Breaks",
+            "type": "integer"
+          },
           "first_broken_id": {
             "anyOf": [
               {
@@ -167,7 +172,7 @@
             "title": "Head Hash"
           },
           "ok": {
-            "description": "Si la cadena está entera.",
+            "description": "Si la cadena está entera: `breaks` es 0.",
             "title": "Ok",
             "type": "boolean"
           },
@@ -188,7 +193,7 @@
             "title": "Reason"
           },
           "rows": {
-            "description": "Las filas intactas desde el principio de la cadena: todas, si está entera.",
+            "description": "Las filas intactas desde el principio de la cadena hasta la primera rotura: todas, si está entera.",
             "title": "Rows",
             "type": "integer"
           }
@@ -198,7 +203,8 @@
           "rows",
           "head_hash",
           "first_broken_id",
-          "reason"
+          "reason",
+          "breaks"
         ],
         "title": "AuditVerification",
         "type": "object"
@@ -622,7 +628,7 @@
     },
     "/admin/audit/verify": {
       "post": {
-        "description": "Recorre la cadena entera desde la primera fila y dice cuántas filas siguen intactas desde el principio y, si se rompe, dónde y por qué. Va una verificación a la vez: otra pedida mientras tanto recibe 503 `busy`. Solo para el rol `operator`.",
+        "description": "Recorre la cadena entera desde la primera fila y dice cuántas filas siguen intactas desde el principio y, si se rompe, dónde se rompe por primera vez, por qué y cuántas roturas hay en total. Va una verificación a la vez: otra pedida mientras tanto recibe 503 `busy`. Solo para el rol `operator`.",
         "operationId": "verify_audit_chain",
         "responses": {
           "200": {
