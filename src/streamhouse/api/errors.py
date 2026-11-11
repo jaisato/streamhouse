@@ -123,7 +123,7 @@ _ERRORS: dict[str, _ErrorDoc] = {
         404,
         "no hay ninguna concesión ni exportación tuya con ese identificador; para el tercero,"
         " ninguna concesión vigente hecha a él. La respuesta es la misma si es de otro, si no"
-        " existe o, una concesión, si se revocó o caducó: no dice cuál.",
+        " existe o, si es una concesión, si se revocó o caducó: no dice cuál.",
     ),
     "not_acceptable": _ErrorDoc(
         406,

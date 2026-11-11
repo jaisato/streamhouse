@@ -454,8 +454,10 @@ services:
     deploy:
       resources:
         limits:
-          # Las páginas se leen y se escriben dentro de los huecos del semáforo de DuckDB:
-          # 4 a la vez con memory_limit 256MB, más el proceso. Medido en docs/api.md.
+          # Dos DuckDB: el de las consultas (sus 4 huecos son cursores de una sola instancia, con
+          # un único memory_limit de 256MB, en el que las páginas se leen y se escriben) y el del
+          # trabajador de exportaciones (otros 256MB). Fuera de los dos, los búferes de Arrow, de
+          # las subidas al almacén y el proceso de Python. Medido en docs/api.md.
           memory: 1024M
     healthcheck:
       # /health no pregunta a la base ni al almacén: dice que el proceso responde (/ready dice el resto).

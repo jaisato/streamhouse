@@ -1709,7 +1709,7 @@
                 }
               }
             },
-            "description": "- `not_found`: no hay ninguna concesión ni exportación tuya con ese identificador; para el tercero, ninguna concesión vigente hecha a él. La respuesta es la misma si es de otro, si no existe o, una concesión, si se revocó o caducó: no dice cuál.",
+            "description": "- `not_found`: no hay ninguna concesión ni exportación tuya con ese identificador; para el tercero, ninguna concesión vigente hecha a él. La respuesta es la misma si es de otro, si no existe o, si es una concesión, si se revocó o caducó: no dice cuál.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/X-Request-ID"
@@ -2072,7 +2072,7 @@
                 }
               }
             },
-            "description": "- `not_found`: no hay ninguna concesión ni exportación tuya con ese identificador; para el tercero, ninguna concesión vigente hecha a él. La respuesta es la misma si es de otro, si no existe o, una concesión, si se revocó o caducó: no dice cuál.",
+            "description": "- `not_found`: no hay ninguna concesión ni exportación tuya con ese identificador; para el tercero, ninguna concesión vigente hecha a él. La respuesta es la misma si es de otro, si no existe o, si es una concesión, si se revocó o caducó: no dice cuál.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/X-Request-ID"
@@ -3186,7 +3186,7 @@
                 }
               }
             },
-            "description": "- `not_found`: no hay ninguna concesión ni exportación tuya con ese identificador; para el tercero, ninguna concesión vigente hecha a él. La respuesta es la misma si es de otro, si no existe o, una concesión, si se revocó o caducó: no dice cuál.",
+            "description": "- `not_found`: no hay ninguna concesión ni exportación tuya con ese identificador; para el tercero, ninguna concesión vigente hecha a él. La respuesta es la misma si es de otro, si no existe o, si es una concesión, si se revocó o caducó: no dice cuál.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/X-Request-ID"
@@ -3633,7 +3633,7 @@
                 }
               }
             },
-            "description": "- `not_found`: no hay ninguna concesión ni exportación tuya con ese identificador; para el tercero, ninguna concesión vigente hecha a él. La respuesta es la misma si es de otro, si no existe o, una concesión, si se revocó o caducó: no dice cuál.",
+            "description": "- `not_found`: no hay ninguna concesión ni exportación tuya con ese identificador; para el tercero, ninguna concesión vigente hecha a él. La respuesta es la misma si es de otro, si no existe o, si es una concesión, si se revocó o caducó: no dice cuál.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/X-Request-ID"
