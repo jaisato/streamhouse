@@ -31,6 +31,7 @@ from streamhouse.api.auth import Principal
 from streamhouse.api.context import ApiContext
 from streamhouse.api.portability.records import GRANT_SCOPES, SESSIONS, RecordType
 from streamhouse.api.portability.sources import DataSources
+from streamhouse.api.routes import data as data_module
 from streamhouse.api.security import ApiKey
 from streamhouse.api.sharing.grants import Grant, GrantRequest
 from tests.unit.api.support import (
@@ -571,6 +572,85 @@ def test_a_grant_serves_until_a_microsecond_before_it_expires_and_not_at_its_exp
     at = statuses()
 
     assert (before, at) == ([200, 200, 1], [404, 404, 0])
+
+
+# --- the grant read again before a page goes out ---------------------------------------------
+
+
+def _around_the_page(monkeypatch: pytest.MonkeyPatch, after: Callable[[], None]) -> None:
+    """Run ``after`` once each page has been read and written, before anything else happens."""
+    render = data_module.render
+
+    def rendered(page: Any, fmt: str) -> Any:
+        response = render(page, fmt)
+        after()
+        return response
+
+    monkeypatch.setattr(data_module, "render", rendered)
+
+
+@pytest.mark.parametrize("what", ["data", "sessions"])
+@pytest.mark.parametrize("ending", ["revoked", "expired"])
+def test_a_grant_that_ends_while_its_page_is_read_gives_no_page_and_leaves_no_row(
+    client: TestClient,
+    ctx: ApiContext,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    ending: str,
+    what: str,
+) -> None:
+    """The grant is looked for again once the page is written and before it is audited: one that
+    was revoked, or expired, while the page was read gives the 404 of a grant not in force, with no
+    data and no ``grant.data.read`` row."""
+    key = organisation_key(ctx)
+    made = grant(ctx)
+
+    def end() -> None:
+        if ending == "revoked":
+            ctx.grants.revoke(made.id, HOLDER_A, Principal("0123456789abcdef", "holder", HOLDER_A))
+        else:
+            clock.set(made.expires_at)
+
+    _around_the_page(monkeypatch, end)
+    url = data_of(made.id) if what == "data" else sessions_of(made.id)
+    params = {"type": "meter_values"} if what == "data" else {}
+
+    response = client.get(url, params=params, headers=bearer(key))
+
+    assert response.status_code == 404
+    assert response.json() == {
+        "error": "not_found",
+        "detail": "no grant to you in force has that id",
+    }
+    assert audit_rows(ctx, "grant.data.read") == []
+
+
+def test_a_grant_still_in_force_after_its_page_is_read_serves_the_page_audited_once(
+    client: TestClient, ctx: ApiContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Looked for before reading and again after writing the page; the holder's own routes, which
+    read under no grant, look for none."""
+    key, holder = organisation_key(ctx), holder_key(ctx)
+    made = grant(ctx)
+    events: list[str] = []
+    get_active = ctx.grants.get_active
+
+    def looked_for(grant_id: UUID, grantee: str, now: datetime) -> Grant | None:
+        events.append("grant")
+        return get_active(grant_id, grantee, now)
+
+    monkeypatch.setattr(ctx.grants, "get_active", looked_for)
+    _around_the_page(monkeypatch, lambda: events.append("page"))
+
+    granted = client.get(data_of(made.id), params={"type": "meter_values"}, headers=bearer(key))
+    under_grant, events[:] = [*events], []
+    own = client.get("/me/data", params={"type": "meter_values"}, headers=bearer(holder))
+
+    assert (granted.status_code, own.status_code) == (200, 200)
+    assert len(granted.json()["data"]) == ROWS[HOLDER_A]["meter_values"]
+    assert under_grant == ["grant", "page", "grant"]
+    assert events == ["page"]
+    assert len(audit_rows(ctx, "grant.data.read")) == 1
 
 
 # --- data_since -------------------------------------------------------------------------------

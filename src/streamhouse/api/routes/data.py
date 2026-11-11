@@ -34,6 +34,7 @@ party's under a grant (:mod:`.grants`), whose pages start no earlier than the gr
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Annotated, Literal, get_args
@@ -136,6 +137,7 @@ def serve_records(
     actor: Principal,
     grant_id: UUID | None = None,
     data_since: date | None = None,
+    recheck: Callable[[], None] | None = None,
 ) -> Response:
     """The page ``params`` ask for of ``principal_holder``'s ``record_type``, once audited.
 
@@ -151,7 +153,10 @@ def serve_records(
     ``busy`` if no slot of DuckDB frees up within the pool's wait, 503 ``lakehouse_unavailable``
     if DuckDB fails or its connection cannot be set up
     (:class:`~streamhouse.lakehouse.duck.DuckDBSetupError`), and 503 ``audit_unavailable`` if the
-    page cannot be audited.
+    page cannot be audited. ``recheck``, if given, runs once the page is written and its slot
+    given back, right before the audit: it refuses the page by raising (an :class:`ApiError`), and
+    then nothing is audited or sent. A route under a grant passes the grant's lookup again, so a
+    grant revoked or expired while its page was read serves no page.
 
     It waits up to the pool's wait (2 s) for a slot, and reads and writes the page on it, in the
     calling thread, giving it back before the audit: call
@@ -230,6 +235,8 @@ def serve_records(
             "the lakehouse did not answer; try again later",
             headers={"Retry-After": str(LAKEHOUSE_RETRY_AFTER_S)},
         ) from None
+    if recheck is not None:
+        recheck()
     entry = ctx.audit.entry(
         _action(kind, grant_id),
         "allowed",

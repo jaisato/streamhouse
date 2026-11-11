@@ -10,7 +10,8 @@ The organisation (the subject of its ``third_party`` keys) lists the grants in f
 and reads, under one, the holder's records and sessions with the parameters, formats and cut of
 the holder's own routes, down the same path (:func:`.data.serve_records`). Every request reads the
 grant again, with the store's lookup that only finds it if it was made to that organisation and
-is in force: a grant revoked or expired serves no request after, a walk under way included, and
+is in force, and looks for it once more after the page is written and before it is audited: a
+grant revoked or expired serves no page after, a walk under way or a page being read included, and
 one that is another's, revoked, expired or unknown is a 404, the four alike and unaudited, so the
 organisation learns nothing of a grant that is not its own. The holder of the page is the grant's.
 A type the grant does not cover is a 403 ``out_of_scope``, audited as a refusal with the grant,
@@ -264,6 +265,8 @@ def _serve_granted(
 
     404 unless the grant is the organisation's and in force now, read afresh; 403 ``out_of_scope``,
     audited, if it does not cover ``record_type``; then the holder's page, as the grant bounds it.
+    The grant is looked for once more after the page is written and before it is audited: if it
+    ended meanwhile (revoked, or expired by then), the same 404, with no page and no audit row.
     """
     grant = _in_force(ctx, third_party, grant_id)
     if record_type not in grant.scope:
@@ -286,6 +289,10 @@ def _serve_granted(
         since=since,
         until=until,
     )
+
+    def still_in_force() -> None:
+        _in_force(ctx, third_party, grant.id)
+
     return serve_records(
         ctx,
         grant.holder,
@@ -294,6 +301,7 @@ def _serve_granted(
         actor=third_party,
         grant_id=grant.id,
         data_since=grant.data_since,
+        recheck=still_in_force,
     )
 
 
