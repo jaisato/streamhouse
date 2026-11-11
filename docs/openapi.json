@@ -31,9 +31,7 @@
             "title": "Actor Role"
           },
           "details": {
-            "additionalProperties": true,
-            "title": "Details",
-            "type": "object"
+            "title": "Details"
           },
           "grant_id": {
             "anyOf": [
@@ -443,7 +441,7 @@
     },
     "/admin/audit/verify": {
       "post": {
-        "description": "Walk the whole chain: the rows intact from its start, and where it breaks if it does.",
+        "description": "Walk the whole chain: the rows intact from its start, and where it breaks if it does.\n\nOne verification runs at a time: one asked for while another runs is refused (503 `busy`).",
         "operationId": "verify_admin_audit_verify_post",
         "responses": {
           "200": {
@@ -516,7 +514,7 @@
                 }
               }
             },
-            "description": "- `database_unavailable`: the database did not answer; try again after `Retry-After`.\n- `audit_unavailable`: the access could not be audited, so it was not made; try again after `Retry-After`.",
+            "description": "- `database_unavailable`: the database did not answer; try again after `Retry-After`.\n- `audit_unavailable`: the access could not be audited, so it was not made; try again after `Retry-After`.\n- `busy`: another verification of the audit chain is running, and one runs at a time; try again after `Retry-After`.",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before trying again.",
@@ -540,8 +538,28 @@
     },
     "/health": {
       "get": {
-        "description": "The process is up. It asks nothing of the database or the store.",
+        "description": "The process is up. It asks nothing of the database or the store; HEAD answers too.",
         "operationId": "health_health_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Health",
+        "tags": [
+          "health"
+        ]
+      },
+      "head": {
+        "description": "The process is up. It asks nothing of the database or the store; HEAD answers too.",
+        "operationId": "health_health_head",
         "responses": {
           "200": {
             "content": {

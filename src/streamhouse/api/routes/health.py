@@ -32,9 +32,14 @@ class Ready(BaseModel):
     checks: dict[str, Check]
 
 
+# Two routes, so each method has an operation id of its own; the GET one registered first, so a
+# 405 at /health answers with its methods. Asynchronous, as it blocks on nothing: it runs on the
+# event loop, not in the pool of threads of the synchronous routes, so it still answers while
+# /ready and the routes of data hold every thread of the pool.
+@router.head("/health")
 @router.get("/health")
-def health() -> Health:
-    """The process is up. It asks nothing of the database or the store."""
+async def health() -> Health:
+    """The process is up. It asks nothing of the database or the store; HEAD answers too."""
     return Health(status="ok", version=streamhouse.__version__)
 
 

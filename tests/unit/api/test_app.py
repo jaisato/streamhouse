@@ -1,17 +1,20 @@
 """The app: its assembly, its errors as JSON, /health, /me, the operator's audit and the context."""
 
+import json
 import secrets
 import sqlite3
+import threading
 from collections.abc import Callable, Iterator
 from dataclasses import asdict
 from typing import Any
 
+import anyio.to_thread
 import duckdb
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from sqlalchemy import create_engine
+from sqlalchemy import Engine, create_engine
 from sqlalchemy.exc import (
     IntegrityError,
     InterfaceError,
@@ -26,7 +29,7 @@ import streamhouse
 from streamhouse.api import context as context_module
 from streamhouse.api import health
 from streamhouse.api.app import create_app
-from streamhouse.api.audit import AuditLog
+from streamhouse.api.audit import AuditLog, VerifyResult
 from streamhouse.api.context import ApiContext, build_context
 from streamhouse.api.errors import ApiError
 from streamhouse.api.health import PROBE_TIMEOUT_S, ProbeResult
@@ -123,6 +126,51 @@ def test_health_answers_without_asking_the_database_or_the_probes(clock: FakeClo
     assert probe.calls == []
 
 
+def test_health_answers_head_with_its_status_and_no_body(client: TestClient) -> None:
+    """``curl -I`` and many monitors ask with HEAD."""
+    response = client.head("/health")
+
+    assert response.status_code == 200
+    assert response.content == b""
+
+
+def _one_thread_in_the_pool() -> None:
+    """Leave the pool of threads that runs the synchronous routes and dependencies one thread."""
+    anyio.to_thread.current_default_thread_limiter().total_tokens = 1
+
+
+def test_health_answers_while_the_pool_of_threads_is_busy(clock: FakeClock) -> None:
+    """/ready waits for its probes in a thread of the pool, as every synchronous route does;
+    /health takes none, so slow probes cannot make the healthcheck of compose time out."""
+    release = threading.Event()
+    held = FakeProbe("postgres", release=release)
+    answered: list[int] = []
+    with (
+        capture_logs(),
+        api_context(clock, probes=[held], probe_timeout_s=30) as ctx,
+        TestClient(create_app(ctx)) as client,
+    ):
+        assert client.portal is not None
+        client.portal.call(_one_thread_in_the_pool)
+        busy = threading.Thread(target=client.get, args=("/ready",))
+        busy.start()
+        try:
+            assert held.entered.wait(5)  # /ready holds the only thread of the pool
+            health = threading.Thread(
+                target=lambda: answered.append(client.get("/health").status_code)
+            )
+            health.start()
+            health.join(2)
+            waiting = health.is_alive()
+        finally:
+            release.set()
+            busy.join(10)
+            health.join(10)
+
+    assert waiting is False
+    assert answered == [200]
+
+
 # --- /me --------------------------------------------------------------------------------------
 
 
@@ -200,6 +248,104 @@ def test_the_operator_verifies_the_chain(client: TestClient, ctx: ApiContext) ->
     assert (response.json()["ok"], response.json()["rows"]) == (True, 2)
 
 
+@pytest.mark.parametrize("tampered", ["[1, 2]", '"edited"', "7", "null"])
+def test_a_row_edited_so_that_its_details_are_no_object_is_still_shown(
+    client: TestClient, ctx: ApiContext, tampered: str
+) -> None:
+    """The operator reads the log when something is wrong with it: a row edited by hand must not
+    turn the read into a 500."""
+    key = operator_key(ctx)
+    with ctx.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE audit_log SET details = ?", (tampered,))
+
+    response = client.get("/admin/audit", headers=bearer(key))
+
+    assert response.status_code == 200
+    assert response.json()[0]["details"] == json.loads(tampered)
+
+
+def _spy_on_verify(ctx: ApiContext, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Record the batch of each verification of ``ctx``'s log, which still walks the chain."""
+    batches: list[int] = []
+    verify = ctx.audit.verify
+
+    def spy(engine: Engine, *, batch: int = 10_000) -> VerifyResult:
+        batches.append(batch)
+        return verify(engine, batch=batch)
+
+    monkeypatch.setattr(ctx.audit, "verify", spy)
+    return batches
+
+
+def test_the_verification_over_http_reads_a_thousand_rows_at_a_time(
+    client: TestClient, ctx: ApiContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tenth of the CLI's batch: about 3 MB at the peak instead of 33, in a 512M container."""
+    batches = _spy_on_verify(ctx, monkeypatch)
+
+    response = client.post("/admin/audit/verify", headers=bearer(operator_key(ctx)))
+
+    assert response.status_code == 200
+    assert batches == [1_000]
+
+
+def test_a_verification_while_another_runs_is_refused_as_busy(
+    client: TestClient, ctx: ApiContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One at a time: each holds a connection and memory for as long as the chain is long."""
+    headers = bearer(operator_key(ctx))
+    entered, release = threading.Event(), threading.Event()
+    verify = ctx.audit.verify
+
+    def slow_verify(engine: Engine, *, batch: int = 10_000) -> VerifyResult:
+        entered.set()
+        release.wait(5)
+        return verify(engine, batch=batch)
+
+    monkeypatch.setattr(ctx.audit, "verify", slow_verify)
+    first: list[int] = []
+    running = threading.Thread(
+        target=lambda: first.append(client.post("/admin/audit/verify", headers=headers).status_code)
+    )
+    running.start()
+    try:
+        assert entered.wait(5)
+        second = client.post("/admin/audit/verify", headers=headers)
+    finally:
+        release.set()
+        running.join(10)
+    after = client.post("/admin/audit/verify", headers=headers)
+
+    assert second.status_code == 503
+    assert second.headers["retry-after"] == "5"
+    assert second.json()["error"] == "busy"
+    assert first == [200]
+    assert after.status_code == 200  # the first let go of its turn
+
+
+def test_a_verification_that_fails_lets_go_of_its_turn(
+    client: TestClient, ctx: ApiContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = bearer(operator_key(ctx))
+    verify = ctx.audit.verify
+    calls: list[None] = []
+
+    def failing_once(engine: Engine, *, batch: int = 10_000) -> VerifyResult:
+        calls.append(None)
+        if len(calls) == 1:
+            raise PoolTimeoutError("QueuePool limit of size 5 overflow 10 reached")
+        return verify(engine, batch=batch)
+
+    monkeypatch.setattr(ctx.audit, "verify", failing_once)
+
+    with capture_logs():
+        failed = client.post("/admin/audit/verify", headers=headers)
+    again = client.post("/admin/audit/verify", headers=headers)
+
+    assert (failed.status_code, failed.json()["error"]) == (503, "database_unavailable")
+    assert again.status_code == 200
+
+
 # --- errors -----------------------------------------------------------------------------------
 
 
@@ -208,6 +354,18 @@ def test_a_route_that_does_not_exist_is_not_found(client: TestClient) -> None:
 
     assert response.status_code == 404
     assert response.json() == {"error": "not_found", "detail": None}
+
+
+def test_a_path_with_a_trailing_slash_is_not_found_rather_than_redirected(
+    client: TestClient, ctx: ApiContext
+) -> None:
+    """A redirect would come before authentication, without the API's error body, and behind a
+    misconfigured proxy would send the client to repeat its key over plain HTTP."""
+    response = client.get("/me/", headers=bearer(holder_key(ctx)), follow_redirects=False)
+
+    assert response.status_code == 404
+    assert response.json() == {"error": "not_found", "detail": None}
+    assert "location" not in response.headers
 
 
 def test_a_method_the_route_lacks_is_not_allowed(client: TestClient) -> None:

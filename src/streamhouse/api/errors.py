@@ -116,6 +116,12 @@ _ERRORS: dict[str, _ErrorDoc] = {
     "not_ready": _ErrorDoc(
         503, "a dependency is not ready: `detail.checks` says which.", ("Retry-After",)
     ),
+    "busy": _ErrorDoc(
+        503,
+        "another verification of the audit chain is running, and one runs at a time; try again"
+        " after `Retry-After`.",
+        ("Retry-After",),
+    ),
 }
 
 _HEADERS: dict[str, dict[str, Any]] = {

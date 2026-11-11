@@ -9,6 +9,7 @@ the bucket of the streaming job (``STREAMHOUSE_STREAMING_BUCKET``), not in the l
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Annotated
@@ -41,7 +42,9 @@ class ApiContext:
 
     ``probes`` are the checks of ``/ready``, each waited for ``probe_timeout_s`` from the start of
     its execution; ``readiness`` runs them for every call of ``/ready``, with at most one
-    execution of each in flight (:class:`~streamhouse.api.health.ProbeRunner`).
+    execution of each in flight (:class:`~streamhouse.api.health.ProbeRunner`). ``verifying`` is
+    held by the verification of the audit chain that ``POST /admin/audit/verify`` runs, one at a
+    time for the process.
     """
 
     settings: ApiSettings
@@ -53,6 +56,9 @@ class ApiContext:
     probes: Sequence[Probe]
     probe_timeout_s: float = PROBE_TIMEOUT_S
     readiness: ProbeRunner = field(init=False, repr=False, compare=False)
+    verifying: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         # Frozen: the field made from the others is set past the dataclass's own __setattr__.

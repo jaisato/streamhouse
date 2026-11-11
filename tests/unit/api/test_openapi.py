@@ -29,6 +29,7 @@ ERROR_SCHEMA = "#/components/schemas/ErrorResponse"
 #: The error codes of each operation, by status: exactly what its handlers and dependencies raise.
 ERRORS: dict[tuple[str, str], dict[str, set[str]]] = {
     ("get", "/health"): {},
+    ("head", "/health"): {},
     ("get", "/ready"): {"503": {"not_ready"}},
     ("get", "/me"): {
         "401": {"unauthorized"},
@@ -46,7 +47,7 @@ ERRORS: dict[tuple[str, str], dict[str, set[str]]] = {
         "401": {"unauthorized"},
         "403": {"forbidden"},
         "429": {"rate_limited"},
-        "503": {"database_unavailable", "audit_unavailable"},
+        "503": {"database_unavailable", "audit_unavailable", "busy"},
     },
 }
 #: The headers each error status comes with (global constraints: 401 tells the scheme, 429 and
