@@ -14,17 +14,19 @@ FastAPI, uvicorn, SQLAlchemy and Alembic (the serving extra) are imported inside
   quality bucket (without the store's settings, the chain alone); never the pepper.
 - ``exports run``: the database, the object store and the streaming bucket, never the pepper: it
   runs the queue of exports by hand, as the worker of ``serve`` does on its own.
+- ``sweep``: the database and the object store (the exports and the quality buckets), never the
+  pepper, which the task of Airflow that runs it does not get.
 - ``openapi``: nothing: the document depends on the routes alone.
 
 Exit codes: 0 done (``migrate`` on a database at a later revision too, which it leaves as it is,
 and ``exports run`` with some job failed, which the queue keeps as failed); 1 a setting is missing
 or not valid, the database did not answer or refused a statement, the database was never
 migrated (every command but ``migrate`` and ``openapi``), the object store did not answer
-``exports run``, ``migrate`` found a revision it cannot place, ``audit verify`` found a break or
-a chain that does not hold its anchor, ``keys revoke`` found no active key with that id, ``keys
-demo`` could not read the sessions or found none, or ``openapi --check`` found a difference; 2 a
-usage error (Click's own, a subject that does not fit the role and a ``keys revoke`` id that is
-not 16 hex digits).
+``exports run``, a step of ``sweep`` failed, ``migrate`` found a revision it cannot place,
+``audit verify`` found a break or a chain that does not hold its anchor, ``keys revoke`` found no
+active key with that id, ``keys demo`` could not read the sessions or found none, or ``openapi
+--check`` found a difference; 2 a usage error (Click's own, a subject that does not fit the role
+and a ``keys revoke`` id that is not 16 hex digits).
 """
 
 from __future__ import annotations
@@ -58,6 +60,7 @@ if TYPE_CHECKING:
     from streamhouse.api.audit import VerifyResult
     from streamhouse.api.keys import KeyRecord, KeyStore
     from streamhouse.api.security import ApiKey
+    from streamhouse.api.sharing.sweep import SweepSummary
 
 api_app = typer.Typer(
     help="Serve the data portability API and look after its database, keys and audit log.",
@@ -304,6 +307,98 @@ def run_exports(
     )
     if not summary.store_answered:
         _fail(["the object store did not answer: the other exports wait in the queue"])
+
+
+@api_app.command("sweep")
+def sweep(
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Print the summary as one JSON object.")
+    ] = False,
+) -> None:
+    """Run the sweep once and print what it did; exit 1 if a step failed.
+
+    It audits the grants expired, takes back the exports abandoned, expires the exports past their
+    time, deletes the files of the expired and failed ones from the exports bucket and anchors the
+    audit chain in the quality bucket. A step that fails stops none of the others and is taken
+    again by the next sweep, which Airflow runs every hour.
+    """
+    errors: list[str] = []
+    database = load_settings(DatabaseSettings, errors)
+    s3 = load_settings(S3Settings, errors)
+    if database is None or s3 is None:
+        _fail(errors)
+
+    from functools import partial
+
+    from streamhouse.api import audit_anchors
+    from streamhouse.api.audit import AuditLog
+    from streamhouse.api.sharing import sweep as sweeping
+    from streamhouse.api.sharing.export_objects import S3ExportObjects
+    from streamhouse.api.sharing.exports import ExportJobStore
+    from streamhouse.api.sharing.grants import GrantStore
+
+    clock = SystemClock()
+    audit = AuditLog(clock)
+    objects = S3ExportObjects(s3)
+    anchors = audit_anchors.S3AuditAnchors(s3)
+    with _engine(database) as engine:
+        _check_schema(engine)  # every step goes on whatever fails: a database down ends it here
+        summary = sweeping.run_sweep(
+            GrantStore(engine, audit, clock),
+            ExportJobStore(engine, audit, clock),
+            objects.delete_under,
+            clock.now(),
+            exports_bucket=objects.bucket,
+            write_anchor=partial(audit_anchors.write_anchor, audit, engine, anchors),
+        )
+    if as_json:
+        typer.echo(json.dumps(_sweep_document(summary), sort_keys=True))
+    else:
+        typer.echo(_sweep_line(summary))
+    if not summary.ok:
+        _fail(
+            [f"the sweep did not finish {', '.join(summary.failed)}: the next one tries them again"]
+        )
+
+
+def _check_schema(engine: Engine) -> None:
+    """Read the audit log once: an error of the database (down, never migrated) is raised."""
+    from sqlalchemy import select
+
+    from streamhouse.api.db import audit_log
+
+    with engine.connect() as conn:
+        conn.execute(select(audit_log.c.id).limit(1))
+
+
+def _sweep_line(summary: SweepSummary) -> str:
+    """The line that ``sweep`` prints of ``summary``."""
+    anchor = summary.anchor
+    anchored = "no anchor" if anchor is None else f"anchor {anchor.date} ({anchor.rows} rows)"
+    return (
+        f"sweep: grants expired {summary.grants_expired}, exports taken back {summary.requeued},"
+        f" exports expired {summary.exports_expired}, exports cleaned {summary.exports_cleaned}"
+        f" ({summary.objects_deleted} objects), cleanups failed {summary.cleanups_failed};"
+        f" {anchored}"
+    )
+
+
+def _sweep_document(summary: SweepSummary) -> dict[str, object]:
+    """The JSON object that ``sweep --json`` prints of ``summary``."""
+    from streamhouse.api.audit_anchors import anchor_body
+
+    anchor = summary.anchor
+    return {
+        "ok": summary.ok,
+        "failed": list(summary.failed),
+        "grants_expired": summary.grants_expired,
+        "requeued": summary.requeued,
+        "exports_expired": summary.exports_expired,
+        "exports_cleaned": summary.exports_cleaned,
+        "objects_deleted": summary.objects_deleted,
+        "cleanups_failed": summary.cleanups_failed,
+        "anchor": None if anchor is None else json.loads(anchor_body(anchor)),
+    }
 
 
 @api_app.command("migrate")

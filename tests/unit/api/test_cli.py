@@ -7,6 +7,7 @@ the containers.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
@@ -52,10 +53,13 @@ from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.security import LABEL_API_KEY, derive_subkey, parse_key
 from streamhouse.api.sharing import export_worker
+from streamhouse.api.sharing import sweep as sweep_module
 from streamhouse.api.sharing.export_objects import S3ExportObjects
 from streamhouse.api.sharing.export_worker import RunSummary
 from streamhouse.api.sharing.export_worker import run_pending as real_run_pending
 from streamhouse.api.sharing.exports import ExportJobStore, ExportRequest
+from streamhouse.api.sharing.grants import GrantStore
+from streamhouse.api.sharing.sweep import SweepSummary
 from streamhouse.cli import app
 from streamhouse.clock import SystemClock
 from streamhouse.config import DatabaseSettings, S3Settings, StreamingLocationSettings
@@ -133,11 +137,19 @@ def _store(database: Database, pepper: SecretStr | None = None) -> KeyStore:
     return KeyStore(database.engine, derive_subkey(key_pepper, LABEL_API_KEY), SystemClock())
 
 
-def test_the_api_group_holds_serve_migrate_openapi_keys_audit_and_exports() -> None:
+def test_the_api_group_holds_serve_migrate_openapi_keys_audit_exports_and_sweep() -> None:
     # Read from the command objects: the rendered help is colour-dependent.
     group = typer.main.get_command(app).commands["api"]  # type: ignore[attr-defined]
 
-    assert set(group.commands) == {"serve", "migrate", "openapi", "keys", "audit", "exports"}
+    assert set(group.commands) == {
+        "serve",
+        "migrate",
+        "openapi",
+        "keys",
+        "audit",
+        "exports",
+        "sweep",
+    }
     assert set(group.commands["keys"].commands) == {"create", "revoke", "list", "demo"}
     assert set(group.commands["audit"].commands) == {"verify"}
 
@@ -1318,6 +1330,217 @@ def test_exports_run_on_a_database_never_migrated_asks_to_migrate_it(
 
     assert result.exit_code == 1
     assert "run `streamhouse api migrate`" in _message(result.output)
+
+
+# --- sweep --------------------------------------------------------------------------------------
+
+
+@dataclass
+class Sweep:
+    """What a fake :func:`~streamhouse.api.sharing.sweep.run_sweep` was given."""
+
+    grants: GrantStore
+    exports: ExportJobStore
+    delete_prefix: Any
+    now: datetime
+    options: dict[str, Any]
+
+
+#: What the fake sweep answers unless a test says otherwise.
+SWEPT = SweepSummary(
+    grants_expired=2,
+    requeued=1,
+    exports_expired=3,
+    exports_cleaned=4,
+    objects_deleted=9,
+    cleanups_failed=0,
+    anchor=Anchor(
+        date=datetime(2026, 11, 18, tzinfo=UTC).date(),
+        written_at=datetime(2026, 11, 18, 10, 15, tzinfo=UTC),
+        rows=56,
+        head_id=58,
+        head_hash="ab" * 32,
+    ),
+    failed=(),
+)
+
+
+@dataclass
+class Sweeps:
+    """Every sweep the command ran, and what each answers."""
+
+    made: list[Sweep] = field(default_factory=list)
+    answer: SweepSummary = SWEPT
+
+
+@pytest.fixture
+def sweeps(anchors: Anchors, monkeypatch: pytest.MonkeyPatch) -> Sweeps:
+    """The sweeps the command runs, faked: each answers what ``answer`` holds."""
+    monkeypatch.setenv("STREAMHOUSE_S3_EXPORTS_BUCKET", "descargas")
+    sweeps = Sweeps()
+
+    def run_sweep(
+        grants: GrantStore,
+        exports: ExportJobStore,
+        delete_prefix: Any,
+        now: datetime,
+        **options: Any,
+    ) -> SweepSummary:
+        sweeps.made.append(Sweep(grants, exports, delete_prefix, now, options))
+        return sweeps.answer
+
+    monkeypatch.setattr(sweep_module, "run_sweep", run_sweep)
+    return sweeps
+
+
+def test_sweep_runs_once_on_the_database_and_the_store_without_the_pepper(
+    migrated: Database, sweeps: Sweeps, anchors: Anchors
+) -> None:
+    assert PEPPER not in os.environ
+    before = datetime.now(UTC)
+
+    result = runner.invoke(app, ["api", "sweep"])
+
+    assert result.exit_code == 0, result.output
+    assert result.output == (
+        "sweep: grants expired 2, exports taken back 1, exports expired 3, exports cleaned 4"
+        " (9 objects), cleanups failed 0; anchor 2026-11-18 (56 rows)\n"
+    )
+    [sweep] = sweeps.made
+    assert before <= sweep.now <= datetime.now(UTC)
+    # The stores of the database, the exports bucket of the settings and the anchors of the
+    # quality bucket, written with the chain of that database.
+    assert sweep.options.pop("exports_bucket") == "descargas"
+    write = sweep.options.pop("write_anchor")
+    assert sweep.options == {}
+    assert sweep.delete_prefix.__self__.bucket == "descargas"
+    assert sweep.delete_prefix.__func__ is S3ExportObjects.delete_under
+    actor = Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER)
+    queued = sweep.exports.request(HOLDER, ExportRequest(types=["sessions"]), actor)
+    assert sweep.grants.for_holder(HOLDER) == []
+    anchor = write(sweep.now)
+    assert anchor is not None
+    assert anchors.kept.written == [anchor]
+    assert (anchor.rows, [s3.quality_bucket for s3 in anchors.made_with]) == (1, ["calidad"])
+    with migrated.engine.connect() as conn:
+        assert conn.execute(select(export_jobs.c.id)).scalars().all() == [queued.id]
+
+
+def test_sweep_json_is_the_summary_in_one_object(migrated: Database, sweeps: Sweeps) -> None:
+    result = runner.invoke(app, ["api", "sweep", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "ok": True,
+        "failed": [],
+        "grants_expired": 2,
+        "requeued": 1,
+        "exports_expired": 3,
+        "exports_cleaned": 4,
+        "objects_deleted": 9,
+        "cleanups_failed": 0,
+        "anchor": {
+            "date": "2026-11-18",
+            "written_at": "2026-11-18T10:15:00.000000Z",
+            "rows": 56,
+            "head_id": 58,
+            "head_hash": "ab" * 32,
+        },
+    }
+
+
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+def test_sweep_with_a_step_failed_says_which_and_exits_1(
+    migrated: Database, sweeps: Sweeps, as_json: bool
+) -> None:
+    sweeps.answer = dataclasses.replace(
+        SWEPT, cleanups_failed=1, anchor=None, failed=("file_cleanup", "audit_anchor")
+    )
+
+    result = runner.invoke(app, ["api", "sweep", *(["--json"] if as_json else [])])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)  # an exit of its own, not a traceback
+    said = result.stdout.strip()
+    if as_json:
+        assert (json.loads(said)["ok"], json.loads(said)["failed"]) == (
+            False,
+            ["file_cleanup", "audit_anchor"],
+        )
+    else:
+        assert said.endswith("cleanups failed 1; no anchor")
+    assert result.stderr.strip().splitlines() == [
+        "the sweep did not finish file_cleanup, audit_anchor: the next one tries them again"
+    ]
+
+
+def test_sweep_cleans_the_files_of_an_ended_export_and_anchors_the_chain(
+    migrated: Database, anchors: Anchors, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real sweep on the command's parts: the files in the exports bucket of the settings."""
+    monkeypatch.setenv("STREAMHOUSE_S3_EXPORTS_BUCKET", "descargas")
+    asked: list[str] = []
+    monkeypatch.setattr(
+        S3ExportObjects, "delete_under", lambda objects, prefix: asked.append(prefix) or 3
+    )
+    clock = SystemClock()
+    store = ExportJobStore(migrated.engine, AuditLog(clock), clock)
+    actor = Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER)
+    store.request(HOLDER, ExportRequest(types=["sessions"]), actor)
+    claimed = store.claim_next()
+    assert claimed is not None
+    store.fail(claimed, RuntimeError("the store went away"))
+
+    result = runner.invoke(app, ["api", "sweep", "--json"])
+
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.stdout)
+    assert (summary["exports_cleaned"], summary["objects_deleted"], summary["ok"]) == (1, 3, True)
+    assert asked == [f"s3://descargas/holders/{HOLDER}/{claimed.id}/"]
+    done = store.get(claimed.id, HOLDER)
+    assert done is not None
+    assert done.files_deleted_at is not None
+    [anchor] = anchors.kept.written
+    assert summary["anchor"]["head_id"] == anchor.head_id
+    assert AuditLog(clock).verify(migrated.engine, anchors=anchors.kept).anchor_ok is True
+
+
+def test_sweep_without_the_store_s_settings_exits_1_naming_them_before_the_database(
+    migrated: Database,
+) -> None:
+    result = runner.invoke(app, ["api", "sweep"])
+
+    assert result.exit_code == 1
+    assert "Falta la variable STREAMHOUSE_S3_ACCESS_KEY" in result.output
+    assert migrated.opened_with == []
+
+
+def test_sweep_that_cannot_reach_the_database_exits_1_with_one_line(
+    anchors: Anchors, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", secrets.token_hex(12))
+    unreachable = f"sqlite:///{tmp_path / 'no-such-directory' / 'api.db'}"
+    monkeypatch.setattr(db_module, "make_engine", lambda settings: create_engine(unreachable))
+
+    result = runner.invoke(app, ["api", "sweep"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert _said(result.output) == [
+        "the API database did not answer: OperationalError: unable to open database file"
+    ]
+    assert anchors.kept.written == []
+
+
+def test_sweep_on_a_database_never_migrated_asks_to_migrate_it(
+    database: Database, anchors: Anchors
+) -> None:
+    result = runner.invoke(app, ["api", "sweep"])
+
+    assert result.exit_code == 1
+    assert _said(result.output) == [
+        "the API database has no tables yet: run `streamhouse api migrate` first"
+    ]
 
 
 # --- openapi ------------------------------------------------------------------------------------

@@ -29,7 +29,7 @@ PERF_RATES ?= 500,1000,2000
 SOAK ?= 0
 PERF_ARGS = --rates=$(PERF_RATES) --minutes $(MINUTES) --soak $(SOAK) --env-file $(ENV_FILE)
 
-.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf audit repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize vacuum retention backfill streaming-health chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run openapi
+.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf audit repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize vacuum retention backfill streaming-health chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -210,7 +210,7 @@ api-serve: ## Sirve la API en 127.0.0.1:8000 desde el host, un solo proceso (lee
 api-migrate: ## Lleva la base de la API a la última revisión de sus migraciones (lee .env; requiere make up)
 	$(UV) run streamhouse api migrate
 
-api-audit-verify: ## Recorre la cadena de auditoría de la API; sale con 1 en la primera fila rota (lee .env; requiere make up)
+api-audit-verify: ## Recorre la cadena de auditoría de la API y la compara con su ancla; sale con 1 si se rompe o no cuadra (lee .env; requiere make up)
 	$(UV) run streamhouse api audit verify
 
 api-keys: ## Crea las claves de demostración (holder del conductor con más sesiones, third_party y operator) y las imprime una vez (lee .env; requiere make up)
@@ -218,6 +218,9 @@ api-keys: ## Crea las claves de demostración (holder del conductor con más ses
 
 export-run: ## Escribe a mano hasta 10 exportaciones pendientes, sin esperar al trabajador de la API (lee .env; requiere make up)
 	$(UV) run streamhouse api exports run
+
+api-sweep: ## Barre una vez: caducidades, exportaciones abandonadas, ficheros de las caducadas y fallidas y ancla de la auditoría (lee .env; requiere make up)
+	$(UV) run streamhouse api sweep
 
 # PySpark, delta-spark y DuckDB vienen con el extra `streaming` (fase 2); `--with` los fija a las versiones
 # con las que se midió esta prueba (DuckDB 1.5.5; el extra pide 1.5.6 o posterior). La primera ejecución

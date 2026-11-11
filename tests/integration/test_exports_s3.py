@@ -6,7 +6,9 @@ store. ``streamhouse api exports run`` writes an export of holder A to
 is downloaded with urllib, signature checked by the store, and the SHA-256 of what comes is the
 manifest's. The worker inside the API process does the same on its own for an export asked for
 over HTTP, and the CSV it writes is the text of the route's. A table that is not in the store
-fails its export with a line that names no place of it.
+fails its export with a line that names no place of it. Eight days on, ``streamhouse api sweep``
+expires an export, deletes its objects and anchors the audit chain, which ``audit verify`` holds
+until the tail of the chain is cut.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import time
 import urllib.request
 import uuid
 from collections.abc import Iterator
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +33,7 @@ from pydantic import SecretStr
 from sqlalchemy import Engine
 from typer.testing import CliRunner
 
+from streamhouse.api import cli as api_cli
 from streamhouse.api.app import create_app
 from streamhouse.api.audit import AuditLog
 from streamhouse.api.auth import Principal
@@ -49,7 +53,11 @@ from streamhouse.clock import SystemClock
 from streamhouse.config import ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings
 from streamhouse.storage.s3 import make_s3_client
 from tests.integration.containers import SeaweedFSContainer
-from tests.integration.test_api_postgres import new_database, pg_engine  # noqa: F401 - fixtures
+from tests.integration.test_api_postgres import (  # noqa: F401 - fixtures
+    new_database,
+    pg_engine,
+    tamper_behind_the_triggers,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -319,3 +327,87 @@ def test_the_worker_of_the_api_writes_an_export_asked_for_whose_csv_is_the_route
     assert data == route.content
     assert hashlib.sha256(data).hexdigest() == answer["manifest"]["types"]["sessions"]["sha256"]
     assert AuditLog(CLOCK).verify(pg_engine).ok
+
+
+class AheadClock(SystemClock):
+    """The real clock, ``ahead`` of it."""
+
+    def __init__(self, ahead: timedelta) -> None:
+        self.ahead = ahead
+
+    def now(self) -> datetime:
+        return super().now() + self.ahead
+
+
+def test_the_sweep_deletes_an_expired_export_from_the_store_and_anchors_what_verify_checks(
+    pg_engine: Engine,  # noqa: F811 - the fixture imported above
+    new_database: DatabaseSettings,  # noqa: F811 - the fixture imported above
+    s3_settings: S3Settings,
+    seaweedfs_container: SeaweedFSContainer,
+    streaming_bucket: str,
+    store: ExportJobStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Eight days on, ``api sweep`` marks a written export expired, deletes its objects from the
+    bucket and records it, then anchors the chain in a quality bucket of the test's own. ``audit
+    verify`` holds that anchor, until the chain loses its tail behind the triggers."""
+    quality = f"quality-it-{uuid.uuid4().hex[:8]}"
+    seaweedfs_container.create_buckets([quality])
+    job = store.request(HOLDER_A, ExportRequest(types=["sessions"]), ACTOR)
+    point_the_cli_at(new_database, s3_settings, streaming_bucket, monkeypatch)
+    monkeypatch.setenv("STREAMHOUSE_S3_QUALITY_BUCKET", quality)
+    written = CliRunner().invoke(app, ["api", "exports", "run"])
+    assert written.exit_code == 0, written.output
+    assert len(objects_of(s3_settings, job)) == 2  # the sessions and the manifest
+    ahead = AheadClock(timedelta(days=8))
+    monkeypatch.setattr(api_cli, "SystemClock", lambda: ahead)
+
+    swept = CliRunner().invoke(app, ["api", "sweep", "--json"])
+
+    assert swept.exit_code == 0, swept.output
+    *logged, said = swept.stdout.splitlines()
+    assert logged == []
+    summary = json.loads(said)
+    assert (summary["ok"], summary["exports_expired"], summary["exports_cleaned"]) == (True, 1, 1)
+    assert (summary["objects_deleted"], summary["cleanups_failed"]) == (2, 0)
+    assert objects_of(s3_settings, job) == []
+    done = store.get(job.id, HOLDER_A)
+    assert done is not None
+    assert done.status == "expired"
+    assert done.files_deleted_at is not None
+    # The anchor: the day of the sweep in UTC, the chain up to the row the sweep itself wrote.
+    day = ahead.now().date().isoformat()
+    kept = make_s3_client(s3_settings).get_object(Bucket=quality, Key=f"audit/anchors/{day}.json")
+    anchor = json.loads(kept["Body"].read())
+    assert anchor == summary["anchor"]
+    [newest] = AuditLog(CLOCK).recent(pg_engine, 1)
+    assert newest["action"] == "export.expired"
+    assert (anchor["date"], anchor["rows"], anchor["head_id"], anchor["head_hash"]) == (
+        day,
+        3,  # requested, succeeded, expired
+        newest["id"],
+        newest["row_hash"],
+    )
+
+    verified = CliRunner().invoke(app, ["api", "audit", "verify", "--json"])
+
+    assert verified.exit_code == 0, verified.output
+    result = json.loads(verified.stdout)
+    assert (result["ok"], result["rows"], result["anchor_date"], result["anchor_ok"]) == (
+        True,
+        3,
+        day,
+        True,
+    )
+
+    tamper_behind_the_triggers(pg_engine, "DELETE FROM audit_log WHERE id = :id", id=newest["id"])
+    cut = CliRunner().invoke(app, ["api", "audit", "verify", "--json"])
+
+    assert cut.exit_code == 1
+    result = json.loads(cut.stdout)
+    assert (result["ok"], result["rows"], result["breaks"]) == (False, 2, 0)  # whole, shorter
+    assert (result["reason"], result["first_broken_id"], result["anchor_ok"]) == (
+        "anchor_mismatch",
+        None,
+        False,
+    )
