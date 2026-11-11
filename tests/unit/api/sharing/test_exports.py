@@ -1,5 +1,6 @@
 """The queue of exports: three open per holder, claimed once, taken back when stale, expired."""
 
+import hashlib
 import re
 import secrets
 from dataclasses import replace
@@ -207,7 +208,8 @@ def test_the_requests_of_a_holder_wait_for_a_lock_of_their_own_in_postgres_only(
 
 
 def test_each_holder_gets_the_same_lock_key_every_time_and_a_32_bit_one() -> None:
-    holders = [secrets.token_hex(32) for _ in range(200)]
+    """Fixed holders: random ones would share a 32-bit key now and then, as birthdays do."""
+    holders = [hashlib.sha256(f"holder-{n}".encode()).hexdigest() for n in range(200)]
 
     keys = [lock_key(holder) for holder in holders]
 

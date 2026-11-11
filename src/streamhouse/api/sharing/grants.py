@@ -249,8 +249,11 @@ class GrantStore:
         A grant is due once it is past its expiry (at ``expires_at`` itself too) without having
         been revoked, until a ``grant.expired`` row names it, so a second call does not see it
         again. They come by their expiry, each audited in a transaction of its own that first
-        locks the grant's row and looks for that row of the audit log again, so two calls at
-        once audit each grant once. The rows of the grants are left as they are.
+        locks the grant's row, still unrevoked, and looks for that row of the audit log again: two
+        calls at once audit each grant once, and a grant revoked meanwhile is not audited. A grant
+        whose row another transaction holds (another sweep auditing it, a revocation, an
+        operator's ``UPDATE``) is skipped without waiting and left out of the result: a later
+        call audits it. The rows of the grants are left as they are.
         """
         return [grant.id for grant in self._due(now) if self._audit_expiry(grant)]
 
@@ -269,10 +272,12 @@ class GrantStore:
         return [_grant(row) for row in rows]
 
     def _audit_expiry(self, grant: Grant) -> bool:
-        """Audit ``grant.expired`` for ``grant`` unless a row already does; whether it did.
+        """Audit ``grant.expired`` for ``grant`` unless it was revoked, its row is held elsewhere
+        or a row of the audit log already does; whether it did.
 
-        The lock on the grant's row makes a second sweep wait until the first one commits; in
-        ``READ COMMITTED`` the next statement then sees the row the first one wrote.
+        The grant's row is locked only if it is free (``SKIP LOCKED``) and still unrevoked. Once
+        another transaction that held it commits, ``READ COMMITTED`` lets the next statement see
+        what it wrote: its revocation, or the ``grant.expired`` row of another sweep.
         """
         entry = self._audit.entry(
             AuditAction.GRANT_EXPIRED,
@@ -282,8 +287,12 @@ class GrantStore:
             details={"grantee": grant.grantee, "expires_at": utc_text(grant.expires_at)},
         )
         with self._engine.begin() as conn:
-            conn.execute(select(grants.c.id).where(grants.c.id == grant.id).with_for_update())
-            if conn.execute(select(_expiry_audited(grant.id))).scalar_one():
+            locked = conn.execute(
+                select(grants.c.id)
+                .where(grants.c.id == grant.id, grants.c.revoked_at.is_(None))
+                .with_for_update(skip_locked=True)
+            ).first()
+            if locked is None or conn.execute(select(_expiry_audited(grant.id))).scalar_one():
                 return False
             self._audit.append(conn, entry)
         return True

@@ -570,6 +570,36 @@ def test_two_sweeps_at_once_audit_the_expiry_of_each_grant_once(pg_engine: Engin
     assert log.verify(pg_engine).ok
 
 
+def test_a_sweep_skips_a_grant_whose_row_another_transaction_holds_and_a_later_one_audits_it(
+    pg_engine: Engine, db_settings: DatabaseSettings
+) -> None:
+    """An operator's UPDATE left open in a psql must not stop the sweep: it audits the others at
+    once and leaves that one to the next. A sweep that waited would fail after the database's
+    lock_timeout here (in production, the default has none: it would wait for ever)."""
+    set_database_default(db_settings, pg_engine, "lock_timeout", "2s")
+    log = AuditLog(CLOCK)
+    store = GrantStore(pg_engine, log, CLOCK)
+    holder, actor = a_holder()
+    request = GrantRequest(
+        grantee="acme-fleet",
+        scope=["sessions"],
+        purpose="Gestión de la flota",
+        expires_at=CLOCK.now() + timedelta(days=1),
+    )
+    held, free = store.create(holder, request, actor), store.create(holder, request, actor)
+    later = CLOCK.now() + timedelta(days=2)
+
+    with pg_engine.connect() as other, other.begin():
+        other.execute(select(grants.c.id).where(grants.c.id == held.id).with_for_update())
+        started = time.monotonic()
+        assert store.expire_due(later) == [free.id]
+        assert time.monotonic() - started < 2
+
+    assert store.expire_due(later) == [held.id]
+    expiries = [row["grant_id"] for row in log.recent(pg_engine, 10, action="grant.expired")]
+    assert expiries == [str(held.id), str(free.id)]
+
+
 def test_a_burst_of_requests_never_leaves_a_holder_more_than_three_open_exports(
     pg_engine: Engine,
 ) -> None:

@@ -148,7 +148,10 @@ class ExportJobStore:
         :class:`TooManyExports`, and nothing written, if ``holder`` already has
         :data:`MAX_OPEN_EXPORTS` open. In Postgres the requests of one holder count and write one
         after another (:func:`export_requests_lock_sql`, waited for as long as the audit chain's
-        lock), so a burst of them never leaves more than that open.
+        lock), so a burst of them never leaves more than that open. Each of the two locks, the
+        holder's and then the chain's, is waited for that long at most, so a request may wait up
+        to twice as long in all; past either deadline it raises an
+        :class:`~sqlalchemy.exc.OperationalError` (``LockNotAvailable``) and writes nothing.
         """
         job = ExportJob(
             id=uuid7(),

@@ -442,6 +442,21 @@ def test_a_grant_whose_expiry_another_sweep_audited_meanwhile_is_not_audited_aga
     assert actions(engine) == ["grant.created", "grant.expired"]
 
 
+def test_a_grant_revoked_after_the_sweep_listed_it_is_not_audited_as_expired(
+    store: GrantStore, engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A revocation that took its time before the expiry and committed after the listing: the
+    grant ends once, revoked, and the sweep checks again under the grant's lock."""
+    grant = store.create(HOLDER, a_request(expires_at=START + timedelta(days=1)), ACTOR)
+    later = START + timedelta(days=2)
+    listed_before = store._due(later)
+    store.revoke(grant.id, HOLDER, ACTOR)
+    monkeypatch.setattr(store, "_due", lambda _now: listed_before)
+
+    assert store.expire_due(later) == []
+    assert actions(engine) == ["grant.created", "grant.revoked"]
+
+
 def test_only_the_expiry_of_a_grant_marks_it_as_done(store: GrantStore, engine: Engine) -> None:
     """Another audit row about the grant (its creation) is no expiry."""
     grant = store.create(HOLDER, a_request(expires_at=START + timedelta(days=1)), ACTOR)
