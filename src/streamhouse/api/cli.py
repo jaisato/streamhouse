@@ -119,15 +119,16 @@ def _database_failure(error: SQLAlchemyError) -> str:
     """The line that ends a command on ``error``, without the statement or its parameters."""
     from sqlalchemy.exc import InterfaceError, OperationalError
 
+    from streamhouse.api.error_text import describe
+
     cause = getattr(error, "orig", None)
     if getattr(cause, "sqlstate", None) == _UNDEFINED_TABLE or str(cause).startswith(
         "no such table"  # SQLite's words for it
     ):
         return "the API database has no tables yet: run `streamhouse api migrate` first"
     source: BaseException = error if cause is None else cause
-    lines = str(source).strip().splitlines()
     what = "did not answer" if isinstance(error, OperationalError | InterfaceError) else "failed"
-    return f"the API database {what}: {type(source).__name__}: {lines[0] if lines else ''}"
+    return f"the API database {what}: {describe(source)}"
 
 
 @contextmanager
@@ -419,6 +420,7 @@ def _busiest_holder(
     import duckdb
 
     from streamhouse.api.context import duckdb_factory
+    from streamhouse.api.error_text import describe
     from streamhouse.api.portability.query import busiest_holder
     from streamhouse.api.portability.sources import DataSources, relation_sql
     from streamhouse.lakehouse.duck import DuckDBSetupError
@@ -431,9 +433,7 @@ def _busiest_holder(
         finally:
             con.close()
     except (duckdb.Error, DuckDBSetupError) as error:
-        lines = str(error).strip().splitlines()
-        first = lines[0] if lines else ""
-        _fail([f"the sessions could not be read: {type(error).__name__}: {first}"])
+        _fail([f"the sessions could not be read: {describe(error)}"])
     if holder is None:
         _fail([f"no sessions in {uri} to choose a holder from: name one with --holder"])
     return holder

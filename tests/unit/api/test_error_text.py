@@ -1,0 +1,70 @@
+"""One line about an error: what the CLI tells the operator, and what a server's log keeps."""
+
+import duckdb
+import pytest
+
+from streamhouse.api.error_text import MAX_ERROR_TEXT, describe, log_fields, without_locations
+from streamhouse.lakehouse.duck import DuckDBSetupError
+
+
+def test_describe_gives_the_type_and_the_first_line_keeping_the_places() -> None:
+    error = duckdb.IOException("IO Error: cannot open 's3://streaming/silver'\nLINE 1: SELECT ...")
+
+    assert describe(error) == "IOException: IO Error: cannot open 's3://streaming/silver'"
+
+
+def test_describe_gives_the_type_alone_for_an_error_without_text() -> None:
+    assert describe(RuntimeError()) == "RuntimeError"
+    assert describe(RuntimeError("  \n ")) == "RuntimeError"
+
+
+def test_describe_is_bounded() -> None:
+    assert len(describe(RuntimeError("x" * 1_000))) == MAX_ERROR_TEXT
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("cannot open \"/data/silver\" or 'bucket/key'", "cannot open <location> or <location>"),
+        ("HTTP GET to http://store:8333/bucket/key failed", "HTTP GET to <location> failed"),
+        ("No files match S3://bucket/aggregates/*", "No files match <location>"),
+        ("connection to db.internal:5432 refused", "connection to <location> refused"),
+        ("server at (172.18.0.3), port 5432", "server at (<location>), port 5432"),
+        ("IO Error: 404 at 2026-11-10T12:30:00Z", "IO Error: 404 at 2026-11-10T12:30:00Z"),
+    ],
+    ids=["quoted", "url", "upper-scheme", "host-port", "ipv4", "no-place"],
+)
+def test_without_locations_cuts_every_place_out(text: str, expected: str) -> None:
+    assert without_locations(text) == expected
+
+
+def test_without_locations_names_the_known_places_as_the_source() -> None:
+    text = "cannot read /srv/lake/sessions: gone"
+
+    assert without_locations(text, "/srv/lake/sessions") == "cannot read <source>: gone"
+
+
+def test_a_log_keeps_the_type_and_the_first_line_without_places() -> None:
+    error = duckdb.IOException("IO Error: GET 'http://store:8333/bucket/key'\nmore")
+
+    assert log_fields(error) == {
+        "error": "IOException",
+        "message": "IO Error: GET <location>",
+    }
+
+
+def test_a_log_is_bounded_only_once_the_places_are_out() -> None:
+    """A quoted path across the bound would leave half of it, without its closing quote."""
+    path = "/" + "p" * 400
+    error = RuntimeError("x" * (MAX_ERROR_TEXT - 10) + f" '{path}' tail")
+
+    message = log_fields(error)["message"]
+
+    assert len(message) == MAX_ERROR_TEXT
+    assert "ppp" not in message
+
+
+def test_a_log_of_a_connection_not_set_up_has_its_cause_and_never_its_text() -> None:
+    error = DuckDBSetupError("store.internal.example:8333", "IOException")
+
+    assert log_fields(error) == {"error": "DuckDBSetupError", "cause": "IOException"}

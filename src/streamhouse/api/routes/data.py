@@ -33,7 +33,6 @@ party's under a grant.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Annotated, Literal, get_args
@@ -55,6 +54,7 @@ from streamhouse.api.auth import (
     require_role,
 )
 from streamhouse.api.context import ApiContext, Ctx
+from streamhouse.api.error_text import log_fields
 from streamhouse.api.errors import ApiError, error_responses
 from streamhouse.api.middleware import request_id_of
 from streamhouse.api.personal import personal_data
@@ -91,11 +91,6 @@ RecordTypeName = Literal["meter_values", "session_started", "session_ended", "pa
 #: What ``/me/data/schema`` describes: each record type and the sessions.
 SchemaTypeName = Literal[RecordTypeName, "sessions"]
 SCHEMA_TYPES: tuple[str, ...] = get_args(SchemaTypeName)
-#: The longest error text a failed read logs, and what in it may say where it was reading: a
-#: quoted path or a URL. DuckDB quotes the files and tables it could not open.
-_MAX_LOGGED_ERROR = 300
-_LOCATION = re.compile(r"\"[^\"]*\"|'[^']*'|\b[a-z][a-z0-9+.-]*://\S+")
-
 router = APIRouter(prefix="/me", tags=["data"])
 
 Holder = Annotated[Principal, Depends(require_role("holder"))]
@@ -204,7 +199,7 @@ def serve_records(
             "api_lakehouse_unavailable",
             request_id=params.request_id,
             record_type=record_type,
-            **_error_fields(error, uri),
+            **log_fields(error, uri),
         )
         raise ApiError(
             503,
@@ -316,23 +311,6 @@ def _read(
         since=params.since,
         until=params.until,
     )
-
-
-def _error_fields(error: duckdb.Error | DuckDBSetupError, uri: str) -> dict[str, str]:
-    """What tells ``error`` apart in the log, without where it was reading.
-
-    A connection that could not be set up gives its type and that of DuckDB's error under it:
-    its text names the store. Any other gives its type and first line, with the URI, any quoted
-    path and any URL cut out: they name buckets and files.
-    """
-    if isinstance(error, DuckDBSetupError):
-        return {"error": type(error).__name__, "cause": error.duckdb_error}
-    lines = str(error).strip().splitlines()
-    first = (lines[0] if lines else "").replace(uri, "<source>")
-    return {
-        "error": type(error).__name__,
-        "message": _LOCATION.sub("<location>", first)[:_MAX_LOGGED_ERROR],
-    }
 
 
 def _action(kind: RecordType | None, grant_id: UUID | None) -> AuditAction:

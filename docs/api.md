@@ -432,11 +432,13 @@ Cada petición deja una sola línea JSON, `api_request`, con `method`, `path`, `
   acción y el tipo del error, nunca su texto. Las dos últimas añaden el tipo del error del driver (`cause`) y su
   SQLSTATE (`sqlstate`), si los hay, porque al cliente le llega el mismo 503 por causas distintas: una contraseña
   errónea, un fallo de DNS, un `ConnectionTimeout` o un bloqueo de la cadena retenido (`LockNotAvailable`, `55P03`).
-  `api_probe_timed_out` y `api_probe_failed` llevan la sonda y, la segunda, la primera línea del error, recortada a 300
-  caracteres.
-- `api_lakehouse_unavailable` (PR 14) lleva el `request_id`, el tipo de registro, el tipo del error y su primera línea
-  sin la URI, sin rutas entre comillas y sin URL. Si la conexión no llegó a prepararse, solo los tipos (`error`,
-  `cause`), porque su texto nombra el almacén.
+  `api_probe_timed_out` y `api_probe_failed` llevan la sonda y, la segunda, el error como `api_lakehouse_unavailable`
+  (abajo).
+- `api_lakehouse_unavailable` (PR 14) lleva el `request_id`, el tipo de registro, el tipo del error (`error`) y su
+  primera línea (`message`) sin ninguna ubicación (ni la URI, ni lo que va entre comillas, ni URL, ni `host:puerto`,
+  ni direcciones IP) y recortada a 300 caracteres. Si la conexión no llegó a prepararse, solo los tipos (`error`,
+  `cause`), porque su texto nombra el almacén. Los logs del servidor nunca nombran ubicaciones; los mensajes de error
+  de la CLI (`streamhouse api …`), que lee el operador en su terminal, sí las conservan.
 - `api_arrow_memory_pool` (PR 14), al arrancar, dice qué pool de memoria usa Arrow: `jemalloc` en compose. Si dice
   `mimalloc`, el pyarrow instalado no trae jemalloc, y la memoria medida deja de valer.
 - Un error de SQL nunca muestra los parámetros de su sentencia (`hide_parameters` en el motor): una traza que llegue

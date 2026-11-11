@@ -74,7 +74,7 @@ def test_the_probes_run_at_the_same_time() -> None:
 
 
 def test_a_probe_that_raises_is_down_with_the_type_of_its_error_only() -> None:
-    """The text of an error may name hosts and users, and /ready answers anyone: it is logged."""
+    """/ready answers anyone: the type of the error is the detail, and its text goes to the log."""
     error = RuntimeError("connection to db.internal:5432 refused for user streamhouse")
 
     with capture_logs() as logs:
@@ -84,7 +84,42 @@ def test_a_probe_that_raises_is_down_with_the_type_of_its_error_only() -> None:
     assert [(log["event"], log["probe"], log["log_level"]) for log in logs] == [
         ("api_probe_failed", "postgres", "warning")
     ]
-    assert "db.internal" in logs[0]["error"]
+    assert (logs[0]["error"], logs[0]["message"]) == (
+        "RuntimeError",
+        "connection to <location> refused for user streamhouse",
+    )
+
+
+STORE = "store.internal.example"
+BUCKET = "streaming-bucket"
+TABLE = "aggregates/charging_sessions"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        duckdb.IOException(
+            "IO Error: Could not establish connection error for HTTP HEAD to"
+            f" 'http://{STORE}:8333/{BUCKET}/{TABLE}/_delta_log/_last_checkpoint'"
+        ),
+        duckdb.IOException(
+            f"IO Error: No files found that match the pattern s3://{BUCKET}/{TABLE}"
+        ),
+        duck.DuckDBSetupError(f"{STORE}:8333", "IOException"),
+        RuntimeError(f'connection to server at "{STORE}" (172.18.0.3), port 5432 failed'),
+    ],
+    ids=["http-url", "s3-url", "setup", "server-address"],
+)
+def test_a_failed_probe_never_logs_where_it_was_reading_or_connecting(error: Exception) -> None:
+    """The log of a failed page leaves out the host, the bucket and the path: so does the
+    probe's, with the same error."""
+    with capture_logs() as logs:
+        run_probes([Failing("lakehouse", error)])
+
+    (line,) = logs
+    for place in (STORE, BUCKET, TABLE, "172.18.0.3"):
+        assert place not in str(line), place
+    assert (line["event"], line["error"]) == ("api_probe_failed", type(error).__name__)
 
 
 class StartedLongAgo:

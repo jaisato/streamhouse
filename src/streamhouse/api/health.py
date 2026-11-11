@@ -6,7 +6,8 @@ dependency that hangs costs ``/ready`` the deadline and one thread per probe, ne
 asking ``/ready`` in a loop runs each probe once every two seconds at most. The lakehouse probe is
 one more query of the API's DuckDB pool, so it never competes for more than one of its slots. A
 probe that raises is down with the type of its error as the detail: ``/ready`` answers anyone, and
-the text of an error can name hosts, users or buckets, so that text only goes to the log.
+the text of an error can name hosts, users or buckets, so that text only goes to the log, and
+without the places it names (:func:`~streamhouse.api.error_text.log_fields`), as a failed page's.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from typing import Protocol
 
 from sqlalchemy import Engine, text
 
+from streamhouse.api.error_text import log_fields
 from streamhouse.api.migrate import HEAD, current_revision
 from streamhouse.api.portability.duckpool import DuckPool, PoolBusy
 from streamhouse.lakehouse.duck import read_log
@@ -28,8 +30,6 @@ from streamhouse.logging import get_logger
 PROBE_TIMEOUT_S = 3.0
 #: How long the result of an execution is kept, from its end: calls within it get that result.
 PROBE_CACHE_S = 2.0
-#: The longest error text a failed probe logs: the first line of some errors is a whole query.
-_MAX_LOGGED_ERROR = 300
 
 _log = get_logger(__name__)
 
@@ -243,7 +243,5 @@ def _outcome(probe: Probe) -> ProbeResult:
     try:
         return probe()
     except Exception as error:  # any failure of a dependency means it is not ready
-        lines = str(error).strip().splitlines()
-        message = f"{type(error).__name__}: {lines[0] if lines else ''}"
-        _log.warning("api_probe_failed", probe=probe.name, error=message[:_MAX_LOGGED_ERROR])
+        _log.warning("api_probe_failed", probe=probe.name, **log_fields(error))
         return ProbeResult(probe.name, False, type(error).__name__)

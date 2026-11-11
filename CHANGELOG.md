@@ -11,6 +11,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 - Los workflows ya no se ejecutan al fusionar en `main`: el CI (`ci.yml`) corre solo en cada PR y la integración
   (`integration.yml`), solo a mano, para gastar menos minutos de Actions. La protección de `main` pasa a exigir la
   rama al día (`strict: true`), para que lo que se fusiona sea siempre lo que probó el CI de la PR.
+- `api_probe_failed` lleva el tipo del error en `error` y su primera línea en `message`, sin host, bucket ni ruta,
+  como `api_lakehouse_unavailable`: los logs del servidor nunca nombran ubicaciones (la salida de la CLI sí).
 
 ### Añadido
 
