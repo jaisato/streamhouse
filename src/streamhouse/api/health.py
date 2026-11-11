@@ -157,7 +157,11 @@ class ProbeRunner:
             }
 
     def _board(self, index: int, probe: Probe) -> _Flight:
-        """Join the execution of ``probe`` in flight, or start one."""
+        """Join the execution of ``probe`` in flight, or start one.
+
+        A thread that cannot start (the process has no room for one more) raises here, and the
+        execution it was for is dropped: no later call waits for an execution nobody runs.
+        """
         with self._lock:
             flight = self._in_flight.get(index)
             if flight is not None:
@@ -165,20 +169,33 @@ class ProbeRunner:
                 return flight
             flight = _Flight(started=self._monotonic())
             self._in_flight[index] = flight
-            threading.Thread(
-                target=self._fly,
-                args=(index, probe, flight),
-                name=f"probe-{probe.name}",
-                daemon=True,
-            ).start()
+            try:
+                threading.Thread(
+                    target=self._fly,
+                    args=(index, probe, flight),
+                    name=f"probe-{probe.name}",
+                    daemon=True,
+                ).start()
+            except BaseException:
+                del self._in_flight[index]
+                raise
             return flight
 
     def _fly(self, index: int, probe: Probe, flight: _Flight) -> None:
-        result = _outcome(probe)
-        with self._lock:
-            flight.result = result
-            del self._in_flight[index]  # the next call runs the probe again
-        flight.done.set()
+        """Run ``probe`` for ``flight``, and end the flight whatever happens.
+
+        Should anything escape :func:`_outcome`, the riders get a failed result (``error``) and
+        the error goes on to the thread's excepthook; either way the next call runs the probe
+        again.
+        """
+        result = ProbeResult(probe.name, False, "error")
+        try:
+            result = _outcome(probe)
+        finally:
+            with self._lock:
+                flight.result = result
+                del self._in_flight[index]  # the next call runs the probe again
+            flight.done.set()
 
     def _wait(self, probe: Probe, flight: _Flight) -> ProbeResult:
         remaining = flight.started + self.timeout_s - self._monotonic()

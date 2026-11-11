@@ -85,12 +85,29 @@ def test_a_probe_that_raises_is_down_with_the_type_of_its_error_only() -> None:
     assert "db.internal" in logs[0]["error"]
 
 
+class StartedLongAgo:
+    """A monotonic clock whose first reading is long past and whose others are real.
+
+    The first reading is the start of the execution boarded first, that of the first probe: it
+    is past its deadline at once, so a test need not wait for it, while the others get theirs.
+    """
+
+    def __init__(self) -> None:
+        self.readings = 0
+
+    def __call__(self) -> float:
+        self.readings += 1
+        return -1_000.0 if self.readings == 1 else time.monotonic()
+
+
 def test_a_probe_still_running_at_the_deadline_is_a_timeout() -> None:
+    """Half a second for the fast probe: room enough on a loaded runner, and no wait for it."""
     release = threading.Event()
     slow, fast = FakeProbe("lakehouse", release=release), FakeProbe("postgres")
+    runner = ProbeRunner([slow, fast], timeout_s=0.5, monotonic=StartedLongAgo())
     try:
         with capture_logs() as logs:
-            results = run_probes([slow, fast], timeout_s=0.05)
+            results = runner.run()
     finally:
         release.set()
 
@@ -133,19 +150,28 @@ def eventually(condition: Callable[[], bool], timeout_s: float = 5.0) -> None:
 def test_a_call_while_a_probe_hangs_past_its_deadline_is_a_timeout_at_once_running_nothing() -> (
     None
 ):
-    """Each reading of the clock jumps past any deadline: a call that waited would hang here."""
+    """Each reading of the clock jumps past any deadline: a call that waited would hang here.
+
+    The deadline is long (30 s) and the probe holds for 5 s: a call that waited for either one,
+    rather than for what is left of it, would take seconds and land on the probe's result.
+    """
     release = threading.Event()
     held = FakeProbe("lakehouse", release=release)
-    runner = ProbeRunner([held], timeout_s=1.0, monotonic=Ticking(step=10.0))
+    runner = ProbeRunner([held], timeout_s=30.0, monotonic=Ticking(step=100.0))
     try:
         with capture_logs() as logs:
+            started = time.monotonic()
             first = runner.run()
+            first_s = time.monotonic() - started
             assert held.entered.wait(5)
+            started = time.monotonic()
             second = runner.run()
+            second_s = time.monotonic() - started
         calls_while_hung, in_flight = len(held.calls), runner.in_flight()
     finally:
         release.set()
 
+    assert (first_s < 1, second_s < 1) == (True, True)  # each call came past its deadline
     assert first == second == [ProbeResult("lakehouse", False, "timeout")]
     assert calls_while_hung == 1
     assert in_flight == {"lakehouse": 2}  # the second call joined the first execution
@@ -207,6 +233,58 @@ def test_each_probe_has_its_execution_of_its_own() -> None:
         == [[ProbeResult("lakehouse", False, "timeout"), ProbeResult("postgres", True, "fine")]] * 3
     )
     assert (len(held.calls), len(fine.calls)) == (1, 3)
+
+
+class Unstartable(threading.Thread):
+    """A thread that cannot start, as when the process has no room for one more."""
+
+    def start(self) -> None:
+        raise RuntimeError("can't start new thread")
+
+
+def test_a_probe_whose_thread_did_not_start_runs_again_on_the_next_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The call that could not start it fails; the next one is not left waiting for nothing."""
+    probe = FakeProbe("postgres")
+    runner = ProbeRunner([probe], timeout_s=1.0)
+    with monkeypatch.context() as patched:
+        patched.setattr(health.threading, "Thread", Unstartable)
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            runner.run()
+    in_flight = runner.in_flight()
+
+    again = runner.run()
+
+    assert in_flight == {}
+    assert again == [ProbeResult("postgres", True, "fine")]
+    assert len(probe.calls) == 1
+
+
+class Unspeakable(Exception):
+    """An error that cannot even be told: its text raises too."""
+
+    def __str__(self) -> str:
+        raise RuntimeError("no words for it")
+
+
+def test_a_probe_whose_failure_escapes_is_down_and_runs_again_on_the_next_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Whatever escapes an execution, it ends: a failed result now, a new execution next time.
+
+    The error still escapes its thread, to the thread's excepthook (stderr), as a bug should.
+    """
+    escaped: list[type[BaseException] | None] = []
+    monkeypatch.setattr(threading, "excepthook", lambda args: escaped.append(args.exc_type))
+    runner = ProbeRunner([Failing("lakehouse", Unspeakable())], timeout_s=1.0)
+
+    first = runner.run()
+    second = runner.run()
+
+    assert first == second == [ProbeResult("lakehouse", False, "error")]
+    eventually(lambda: len(escaped) == 2)  # one execution per call, each ended
+    assert escaped == [RuntimeError, RuntimeError]
 
 
 # --- postgres_probe ---------------------------------------------------------------------------
