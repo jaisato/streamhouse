@@ -238,7 +238,7 @@ imagen) y `quality` (dbt, Great Expectations, pandas y PyArrow), más el proyect
 `httpfs` y `delta` de DuckDB horneadas en `/app/duckdb-extensions`, para que las tareas de Airflow no necesiten red ni
 `$HOME`. Ocupa 1,70 GB: el extra `quality` añade cerca de 1 GB (las extensiones, 107 MB). El contexto de construcción
 lo cierra `.dockerignore`: ni `.env` ni `.git` entran en una capa. `make hadolint` comprueba el `Dockerfile`, y el CI lo
-hace en cada PR; la imagen solo se construye en `integration.yml`, al fusionar en `main`.
+hace en cada PR; la imagen solo se construye en `integration.yml`, que se lanza a mano.
 
 ## Calidad de datos y Art. 10
 

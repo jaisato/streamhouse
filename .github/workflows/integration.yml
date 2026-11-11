@@ -1,25 +1,11 @@
-# Tests de integración contra Kafka, SeaweedFS y Postgres reales (Testcontainers). Solo corre en
-# main, cuando cambia algo que puede afectarles (también este fichero), y a mano: en un repositorio
-# privado cada minuto de Actions se paga, así que las PR no lo ejecutan (ADR-0002). Ejecuta lo mismo
-# que `make test-integration` y construye las imágenes de la aplicación y de Spark (lo que
-# `make docker-build` y `make docker-build-spark`).
+# Tests de integración contra Kafka, SeaweedFS y Postgres reales (Testcontainers). Solo corre a mano
+# (`gh workflow run integration.yml --ref <rama>`): en un repositorio privado cada minuto de Actions se paga,
+# así que ni las PR ni la fusión en main lo ejecutan (ADR-0002); se ejecuta en local con
+# `make test-integration` antes de subir. Ejecuta lo mismo que `make test-integration` y construye las
+# imágenes de la aplicación y de Spark (lo que `make docker-build` y `make docker-build-spark`).
 name: Integración
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "src/**"
-      - "tests/integration/**"
-      - "tests/conftest.py"
-      - "uv.lock"
-      - "compose*.yaml"
-      - "deploy/**"
-      - "docker/**"
-      - "Dockerfile"
-      - ".dockerignore"
-      - "config/**"
-      - ".github/workflows/integration.yml"
   workflow_dispatch:
 
 permissions: {}

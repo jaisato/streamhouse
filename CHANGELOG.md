@@ -6,6 +6,11 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+### Cambiado
+
+- Los workflows ya no se ejecutan al fusionar en `main`: el CI (`ci.yml`) corre solo en cada PR y la integración
+  (`integration.yml`), solo a mano, para gastar menos minutos de Actions.
+
 ### Añadido
 
 - Fase 4, acceso del titular a sus datos (PR 14;

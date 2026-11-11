@@ -257,7 +257,7 @@ con algo de ruido); el módulo entero tarda unos 40 s.
   Delta exigiría Spark en el benchmark, y con un cursor de un pool con los límites de la API.
 - **Generarlo cuesta 2,8–4,5 s** por sesión, y el fichero entero suma unos 5–6 s en local.
 - **Las medias en local** son del portátil de la tabla de condiciones, en la Task 14.2.
-- **Las del runner** salen de la referencia: el artefacto `benchmark` del CI de `main` sobre `c34f86c`, un Intel Xeon
+- **Las del runner** salen de la referencia: el artefacto `benchmark` del CI de la PR sobre `c34f86c`, un Intel Xeon
   Platinum 8573C (la anterior era de un AMD EPYC 7763), sin las muestras de cada ronda (`stats.data`, 1,4 MB que
   `bench_compare.py` no lee y que el gancho `check-added-large-files`, a 512 KB, no admite).
 - **Esa referencia trae los dos benchmarks de la PR 13**; los del millón de filas no están en ella, así que

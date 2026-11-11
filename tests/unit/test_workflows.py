@@ -65,27 +65,23 @@ def test_a_newer_run_cancels_the_one_in_progress(path: Path) -> None:
     assert _load(path.name)["concurrency"]["cancel-in-progress"] is True
 
 
-def test_integration_runs_only_on_main_when_something_it_covers_changes_and_by_hand() -> None:
-    # Not on pull requests: the integration job is the costly one (ADR-0002).
-    triggers = _load("integration.yml")["on"]
+def test_ci_runs_only_on_pull_requests() -> None:
+    # A run on main would repeat the test of the tree the pull request's run already tested.
+    assert set(_load("ci.yml")["on"]) == {"pull_request"}
 
-    assert set(triggers) == {"push", "workflow_dispatch"}
-    assert triggers["push"] == {
-        "branches": ["main"],
-        "paths": [
-            "src/**",
-            "tests/integration/**",
-            "tests/conftest.py",
-            "uv.lock",
-            "compose*.yaml",
-            "deploy/**",
-            "docker/**",
-            "Dockerfile",
-            ".dockerignore",
-            "config/**",
-            ".github/workflows/integration.yml",
-        ],
-    }
+
+def test_integration_runs_only_by_hand() -> None:
+    # Not on pull requests, nor on main: it is run locally before pushing (ADR-0002).
+    assert set(_load("integration.yml")["on"]) == {"workflow_dispatch"}
+
+
+@all_workflows
+def test_no_workflow_runs_on_a_branch_push_or_on_a_schedule(path: Path) -> None:
+    triggers = _load(path.name)["on"]
+
+    assert "schedule" not in triggers
+    # A release workflow may start on a tag; nothing may start on a branch.
+    assert "branches" not in (triggers.get("push") or {})
 
 
 def test_integration_has_a_single_job_that_runs_the_integration_tests() -> None:

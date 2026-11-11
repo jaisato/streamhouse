@@ -1,11 +1,11 @@
-# CI de PR y de main. Un solo job instala PySpark y el resto de dependencias una vez
+# CI de cada PR. Un solo job instala PySpark y el resto de dependencias una vez
 # (ADR-0002); las comprobaciones de ficheros del repo van en un job ligero aparte.
 name: CI
 
+# El CI de la PR es la puerta: las PR se fusionan en serie, con squash y sobre una rama al día con main,
+# así que una ejecución en main repetiría la misma prueba sobre el mismo árbol y se pagaría dos veces.
 on:
   pull_request:
-  push:
-    branches: [main]
 
 permissions: {}
 
