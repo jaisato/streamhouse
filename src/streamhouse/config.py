@@ -341,6 +341,11 @@ class ApiSettings(BaseSettings):
     is the lifetime of a presigned export link, at most the 7 days SigV4 allows.
     ``public_s3_endpoint`` is the address of the store those links point at (the signature
     covers the host): it follows the rule of ``STREAMHOUSE_S3_ENDPOINT``, and empty means none.
+    The settings of the holder's queries are checked here, so a bad value stops the service at
+    start instead of failing every request: at least one query at a time and one DuckDB thread,
+    a DuckDB memory limit of a positive whole number of ``KB``, ``MB`` or ``GB``, pages of at
+    least one row and a largest page no smaller than the default one, and a settling time that
+    is not negative.
     """
 
     model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_API_")
@@ -350,13 +355,12 @@ class ApiSettings(BaseSettings):
     port: int = 8000
     rate_limit_per_minute: int = Field(default=120, gt=0)
     rate_limit_burst: int = Field(default=30, gt=0)
-    default_page_size: int = 1000
-    max_page_size: int = 10_000
-    settle_seconds: int = 7200
-    max_concurrent_queries: int = 4
-    duckdb_memory_limit: str = "256MB"
-    duckdb_threads: int = 2
-    gold_prefix: str = "gold"
+    default_page_size: int = Field(default=1000, ge=1)
+    max_page_size: int = Field(default=10_000, ge=1)
+    settle_seconds: int = Field(default=7200, ge=0)
+    max_concurrent_queries: int = Field(default=4, ge=1)
+    duckdb_memory_limit: str = Field(default="256MB", pattern=r"^[1-9][0-9]*(KB|MB|GB)$")
+    duckdb_threads: int = Field(default=2, ge=1)
     export_url_ttl_seconds: int = Field(default=900, gt=0, le=604_800)
     export_retention_days: int = 7
     max_open_exports: int = 3
@@ -366,6 +370,15 @@ class ApiSettings(BaseSettings):
     @classmethod
     def _key_pepper_is_long_enough(cls, value: SecretStr) -> SecretStr:
         return _require_a_long_pepper(value)
+
+    @field_validator("max_page_size")
+    @classmethod
+    def _largest_page_holds_the_default_one(cls, value: int, info: ValidationInfo) -> int:
+        """Checked on this field so the error names its variable (a model check would not)."""
+        default = info.data.get("default_page_size")
+        if default is not None and value < default:
+            raise ValueError(f"must be at least STREAMHOUSE_API_DEFAULT_PAGE_SIZE ({default})")
+        return value
 
     @field_validator("public_s3_endpoint", mode="before")
     @classmethod

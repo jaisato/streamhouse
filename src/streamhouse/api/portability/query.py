@@ -1,0 +1,210 @@
+"""A page of a holder's records or sessions: keyset pagination over DuckDB (PR 14 decisions).
+
+A page is at most ``limit`` rows of one holder, in key order (records ``event_time, event_id``;
+sessions ``started_at NULLS LAST, session_id``), strictly before ``as_of`` and within ``[since,
+until)``, starting after the key ``after``. The query reads one row more than the page: that
+probe row says whether a next page exists, and the page's last key, signed into a
+:class:`~.cursor.Cursor` with the same ``as_of``, is where the next one starts. So a page never
+holds more than ``limit + 1`` rows in memory, whatever the holder has.
+
+The holder is the ``holder`` argument, which the route takes from the key: never a cursor. Every
+value (the holder, the times, the bounds, the source's URI, the limit) is a prepared parameter;
+the SQL text is made only of this module's column names, the caller's ``columns`` (from
+:mod:`.records`, quoted) and ``source_sql``, the ``FROM`` item of :func:`.sources.relation_sql`.
+``event_date`` (``start_date`` for sessions) is bounded too, so DuckDB skips the partitions out of
+range. Times come back as ``timestamp[us, tz=UTC]``: the query sets the zone of its own
+connection, because a cursor of the API's connection does not inherit it.
+
+A session whose start is not known yet (a receipt that came first, ruling R9) has a NULL
+``started_at``: it is in every page's cut, sorts after the dated ones and leaves a cursor with a
+NULL time; a ``since`` or ``until`` bound, which is about the start, leaves it out.
+"""
+
+# The SQL below interpolates only this module's column names, the quoted ``columns`` of
+# ``records`` and the ``FROM`` item of ``relation_sql``; every value is a prepared parameter.
+# ruff: noqa: S608
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+
+import duckdb
+import pyarrow as pa
+
+from streamhouse.api.portability.cursor import Cursor, Freshness, encode
+from streamhouse.api.portability.records import SESSION_SELECT
+
+#: The record type the cursors of a holder's sessions name (the scope of a grant of them).
+SESSIONS = "sessions"
+_EVENT_KEY = ("event_time", "event_id")
+
+
+@dataclass(frozen=True)
+class Page:
+    """A page of rows, the cursor of the next one (``None`` at the end) and its cut.
+
+    Rows are complete up to ``complete_until``; ``as_of`` is the cut. A live page cuts at the
+    present and is complete only up to ``as_of`` minus the settling time (ruling R2).
+    """
+
+    rows: pa.Table
+    next_cursor: str | None
+    as_of: datetime
+    complete_until: datetime
+
+    @property
+    def partial(self) -> bool:
+        """Whether rows between ``complete_until`` and ``as_of`` may still arrive."""
+        return self.as_of > self.complete_until
+
+
+def fetch_page(
+    con: duckdb.DuckDBPyConnection,
+    source_sql: str,
+    params: Sequence[object],
+    *,
+    columns: Sequence[str],
+    holder: str,
+    as_of: datetime,
+    complete_until: datetime,
+    after: tuple[datetime, str] | None,
+    limit: int,
+    cursor_key: bytes,
+    record_type: str,
+    freshness: Freshness,
+    since: datetime | None = None,
+    until: datetime | None = None,
+) -> Page:
+    """The page of ``holder``'s records of ``source_sql`` (with ``params``) after ``after``.
+
+    ``columns`` are the record's (they must include ``event_time`` and ``event_id``, the key).
+    :class:`ValueError` for a ``limit`` below 1 or a time without a zone.
+    """
+    _check(limit, as_of, complete_until, since, until, None if after is None else after[0])
+    if not set(_EVENT_KEY) <= set(columns):
+        raise ValueError("the columns of a page must include event_time and event_id: its key")
+    where = ["driver_pseudo_id = ?", "event_time < ?"]
+    args: list[object] = [*params, holder, as_of]
+    if after is not None:
+        where.append("(event_time > ? OR (event_time = ? AND event_id > ?))")
+        args += [after[0], after[0], after[1]]
+    if since is not None:
+        where.append("event_time >= ?")
+        args.append(since)
+    if until is not None:
+        where.append("event_time < ?")
+        args.append(until)
+    # event_date is the UTC date of event_time, so the bounds of event_time (since and after
+    # below, as_of and until above) bound it too and DuckDB skips the other days' partitions.
+    lower = [t for t in (since, None if after is None else after[0]) if t is not None]
+    if lower:
+        where.append("event_date >= ?")
+        args.append(_utc_date(max(lower)))
+    where.append("event_date <= ?")
+    args.append(_utc_date(as_of if until is None else min(as_of, until)))
+    select = ", ".join(_quoted(column) for column in columns)
+    sql = (
+        f"SELECT {select} FROM {source_sql} WHERE {' AND '.join(where)} "
+        "ORDER BY event_time, event_id LIMIT ? + 1"
+    )
+    rows, last = _run(con, sql, [*args, limit], limit, *_EVENT_KEY)
+    return _page(rows, last, record_type, freshness, as_of, complete_until, cursor_key)
+
+
+def fetch_sessions_page(
+    con: duckdb.DuckDBPyConnection,
+    source_sql: str,
+    params: Sequence[object],
+    *,
+    holder: str,
+    as_of: datetime,
+    complete_until: datetime,
+    after: tuple[datetime | None, str] | None,
+    limit: int,
+    cursor_key: bytes,
+    freshness: Freshness,
+    since: datetime | None = None,
+    until: datetime | None = None,
+) -> Page:
+    """The page of ``holder``'s sessions of ``source_sql`` (``charging_sessions``) after ``after``.
+
+    Its columns are :data:`~.records.SESSION_COLUMNS`: the stored ones and ``is_complete``,
+    derived by the one definition of :mod:`.records`. Its cursors name :data:`SESSIONS`.
+    :class:`ValueError` for a ``limit`` below 1 or a time without a zone.
+    """
+    _check(limit, as_of, complete_until, since, until, None if after is None else after[0])
+    where = ["driver_pseudo_id = ?", "(started_at < ? OR started_at IS NULL)"]
+    args: list[object] = [*params, holder, as_of]
+    if after is not None and after[0] is None:
+        where.append("started_at IS NULL AND session_id > ?")
+        args.append(after[1])
+    elif after is not None:
+        where.append(
+            "(started_at > ? OR (started_at = ? AND session_id > ?) OR started_at IS NULL)"
+        )
+        args += [after[0], after[0], after[1]]
+    if since is not None:
+        where += ["started_at >= ?", "start_date >= ?"]
+        args += [since, _utc_date(since)]
+    if until is not None:
+        where.append("started_at < ?")
+        args.append(until)
+    # start_date is the UTC date of started_at, NULL while that is unknown: the bounds of
+    # started_at bound it too, and the partition of the sessions without a start stays in.
+    where.append("(start_date <= ? OR start_date IS NULL)")
+    args.append(_utc_date(as_of if until is None else min(as_of, until)))
+    sql = (
+        f"SELECT {', '.join(SESSION_SELECT)} FROM {source_sql} WHERE {' AND '.join(where)} "
+        "ORDER BY started_at NULLS LAST, session_id LIMIT ? + 1"
+    )
+    rows, last = _run(con, sql, [*args, limit], limit, "started_at", "session_id")
+    return _page(rows, last, SESSIONS, freshness, as_of, complete_until, cursor_key)
+
+
+def _check(limit: int, *times: datetime | None) -> None:
+    if limit < 1:
+        raise ValueError("the limit of a page must be at least 1")
+    if any(t is not None and t.tzinfo is None for t in times):
+        raise ValueError("the times of a page need a time zone: a naive datetime is no instant")
+
+
+def _utc_date(value: datetime) -> date:
+    return value.astimezone(UTC).date()
+
+
+def _quoted(column: str) -> str:
+    return '"' + column.replace('"', '""') + '"'
+
+
+def _run(
+    con: duckdb.DuckDBPyConnection,
+    sql: str,
+    args: list[object],
+    limit: int,
+    time_column: str,
+    id_column: str,
+) -> tuple[pa.Table, tuple[datetime | None, str] | None]:
+    """The first ``limit`` rows of ``sql`` and, if it had one more, the key of the last of them."""
+    con.execute("SET TimeZone = 'UTC'")
+    table = con.execute(sql, args).to_arrow_table()
+    if table.num_rows <= limit:
+        return table, None
+    rows = table.slice(0, limit)
+    return rows, (rows[time_column][limit - 1].as_py(), rows[id_column][limit - 1].as_py())
+
+
+def _page(
+    rows: pa.Table,
+    last: tuple[datetime | None, str] | None,
+    record_type: str,
+    freshness: Freshness,
+    as_of: datetime,
+    complete_until: datetime,
+    cursor_key: bytes,
+) -> Page:
+    next_cursor = (
+        None if last is None else encode(Cursor(record_type, freshness, as_of, last), cursor_key)
+    )
+    return Page(rows, next_cursor, as_of, complete_until)

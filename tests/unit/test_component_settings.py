@@ -658,7 +658,6 @@ def test_api_settings_defaults_and_a_pepper_kept_out_of_the_repr(
         "max_concurrent_queries": 4,
         "duckdb_memory_limit": "256MB",
         "duckdb_threads": 2,
-        "gold_prefix": "gold",
         "export_url_ttl_seconds": 900,
         "export_retention_days": 7,
         "max_open_exports": 3,
@@ -674,15 +673,22 @@ def test_api_settings_read_the_prefixed_variables(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("STREAMHOUSE_API_PORT", "9000")
     monkeypatch.setenv("STREAMHOUSE_API_RATE_LIMIT_PER_MINUTE", "60")
     monkeypatch.setenv("STREAMHOUSE_API_RATE_LIMIT_BURST", "5")
-    monkeypatch.setenv("STREAMHOUSE_API_GOLD_PREFIX", "oro")
     monkeypatch.setenv("STREAMHOUSE_API_PUBLIC_S3_ENDPOINT", "https://s3.example.com")
 
     settings = ApiSettings()
 
     assert (settings.bind_host, settings.port) == ("10.0.0.5", 9000)
     assert (settings.rate_limit_per_minute, settings.rate_limit_burst) == (60, 5)
-    assert settings.gold_prefix == "oro"
     assert settings.public_s3_endpoint == "https://s3.example.com"
+
+
+def test_the_api_reads_no_gold_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The holder's data come from Silver and the sessions aggregate (ruling R26): nothing in the API
+    # reads Gold, so a leftover variable is ignored like any unknown one.
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+    monkeypatch.setenv("STREAMHOUSE_API_GOLD_PREFIX", "oro")
+
+    assert "gold_prefix" not in ApiSettings().model_dump()
 
 
 @pytest.mark.parametrize("length", [0, 15], ids=["empty", "fifteen"])
@@ -795,3 +801,77 @@ def test_an_export_link_lives_at_most_the_seven_days_sigv4_allows(
     else:
         with pytest.raises(ValidationError, match="export_url_ttl_seconds"):
             ApiSettings()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("max_concurrent_queries", "0"),
+        ("duckdb_threads", "0"),
+        ("default_page_size", "0"),
+        ("max_page_size", "0"),
+        ("settle_seconds", "-1"),
+        ("duckdb_memory_limit", "256"),
+        ("duckdb_memory_limit", "256 MB"),
+        ("duckdb_memory_limit", "256mb"),
+        ("duckdb_memory_limit", "1.5GB"),
+        ("duckdb_memory_limit", "0MB"),
+        ("duckdb_memory_limit", "-1GB"),
+        ("duckdb_memory_limit", "2TB"),
+        ("duckdb_memory_limit", "256MB "),
+    ],
+)
+def test_the_query_settings_fail_at_start_not_in_every_request(
+    monkeypatch: pytest.MonkeyPatch, field: str, value: str
+) -> None:
+    variable = f"STREAMHOUSE_API_{field.upper()}"
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+    monkeypatch.setenv(variable, value)
+
+    with pytest.raises(ValidationError) as excinfo:
+        ApiSettings()
+
+    [line] = describe_settings_error(excinfo.value, ApiSettings)
+    assert line.startswith(f"Valor no válido en {variable}: ")
+
+
+def test_the_largest_page_is_at_least_the_default_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+    monkeypatch.setenv("STREAMHOUSE_API_DEFAULT_PAGE_SIZE", "500")
+    monkeypatch.setenv("STREAMHOUSE_API_MAX_PAGE_SIZE", "499")
+
+    with pytest.raises(ValidationError) as excinfo:
+        ApiSettings()
+
+    [line] = describe_settings_error(excinfo.value, ApiSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_API_MAX_PAGE_SIZE: ")
+    assert "STREAMHOUSE_API_DEFAULT_PAGE_SIZE (500)" in line
+
+
+def test_the_query_settings_accept_their_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+    for variable, value in {
+        "MAX_CONCURRENT_QUERIES": "1",
+        "DUCKDB_THREADS": "1",
+        "DUCKDB_MEMORY_LIMIT": "1KB",
+        "DEFAULT_PAGE_SIZE": "1",
+        "MAX_PAGE_SIZE": "1",
+        "SETTLE_SECONDS": "0",
+    }.items():
+        monkeypatch.setenv(f"STREAMHOUSE_API_{variable}", value)
+
+    settings = ApiSettings()
+
+    assert (settings.max_concurrent_queries, settings.duckdb_threads) == (1, 1)
+    assert (settings.default_page_size, settings.max_page_size) == (1, 1)
+    assert (settings.duckdb_memory_limit, settings.settle_seconds) == ("1KB", 0)
+
+
+@pytest.mark.parametrize("value", ["512KB", "256MB", "16GB"])
+def test_the_duckdb_memory_limit_takes_kb_mb_or_gb(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+    monkeypatch.setenv("STREAMHOUSE_API_DUCKDB_MEMORY_LIMIT", value)
+
+    assert ApiSettings().duckdb_memory_limit == value

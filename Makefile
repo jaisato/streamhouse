@@ -71,7 +71,7 @@ test-dags: ## Tests de los DAG de Airflow: integridad, horarios, pools y tareas 
 test-integration: ## Tests de integración con Kafka, SeaweedFS y Postgres reales en contenedores (requiere Docker)
 	$(UV) run pytest -m integration tests/integration
 
-bench: ## Micro-benchmarks (pytest-benchmark): decodificador, typed_payload, escritura de Silver y hash de la auditoría
+bench: ## Micro-benchmarks (pytest-benchmark): decodificador, typed_payload, escritura de Silver, hash de la auditoría y página de un titular en 1 M de filas
 	$(UV) run pytest tests/perf --benchmark-only
 
 # El CI compara su resultado con esta referencia (scripts/bench_compare.py); se regenera en el runner.
