@@ -4,6 +4,7 @@ A workflow cannot be tried before it is pushed and, in a private repository, eve
 minutes: the rules the CI relies on are asserted here, where checking them is free.
 """
 
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -73,6 +74,17 @@ def test_ci_runs_only_on_pull_requests() -> None:
 def test_integration_runs_only_by_hand() -> None:
     # Not on pull requests, nor on main: it is run locally before pushing (ADR-0002).
     assert set(_load("integration.yml")["on"]) == {"workflow_dispatch"}
+
+
+def test_main_requires_both_ci_jobs_on_a_branch_up_to_date_with_main() -> None:
+    # With no run on main, only GitHub can stop a pull request that went green against an older
+    # main from being merged untested on top of the newer one.
+    protection = json.loads((ROOT / ".github" / "branch-protection.json").read_text())
+    checks = protection["required_status_checks"]
+    ci_job_names = {job["name"] for job in _load("ci.yml")["jobs"].values()}
+
+    assert set(checks["contexts"]) == {"Calidad", "Repositorio"} == ci_job_names
+    assert checks["strict"] is True
 
 
 def _pushes_only_on_tags_if_at_all(triggers: dict[str, Any]) -> bool:

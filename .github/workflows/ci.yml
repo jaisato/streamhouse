@@ -2,8 +2,12 @@
 # (ADR-0002); las comprobaciones de ficheros del repo van en un job ligero aparte.
 name: CI
 
-# El CI de la PR es la puerta: las PR se fusionan en serie, con squash y sobre una rama al día con main,
-# así que una ejecución en main repetiría la misma prueba sobre el mismo árbol y se pagaría dos veces.
+# El CI de la PR es la puerta: la protección de main (`strict` en .github/branch-protection.json) hace que
+# GitHub solo deje fusionar una PR con Calidad y Repositorio en verde sobre una rama al día con main, así
+# que una ejecución en main repetiría la misma prueba sobre el mismo árbol y se pagaría dos veces. Lo que
+# cuesta: una ejecución más solo cuando una PR se queda atrás y hay que actualizarla. Tras fusionar una PR
+# de dependencias que toque las de ejecución o las imágenes, la integración se lanza a mano
+# (`gh workflow run integration.yml`).
 on:
   pull_request:
 

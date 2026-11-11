@@ -46,10 +46,15 @@ make ci                      # lo mismo que el CI: lint, tipos, tests (también 
   reales en contenedores de Testcontainers) solo a mano (`gh workflow run integration.yml --ref <rama>`). No corre
   en las PR ni al fusionar, y no es un check obligatorio, para no gastar minutos de pago (ADR-0002).
   La plataforma local y sus comandos están en [docs/local-dev.md](docs/local-dev.md).
-- Ningún workflow se ejecuta al fusionar en `main`: la fusión no repite el CI. Quien fusiona se asegura antes de que
-  `make ci` y `make test-integration` han pasado en local con lo que sube y de que la rama está al día con `main`.
-- `main` exige PR (sin aprobaciones obligatorias), los dos checks en verde, historial lineal y conversaciones
-  resueltas, y no admite force-push. Los administradores pueden saltarse la protección (`enforce_admins: false`)
+- Ningún workflow se ejecuta al fusionar en `main`: la fusión no repite el CI porque GitHub solo deja fusionar una PR
+  cuyos dos checks pasaron sobre una rama al día con `main` (`strict: true` en la protección), y el árbol que llega a
+  `main` es el que probó el CI. Lo que cuesta: cuando `main` avanza, las PR abiertas se quedan atrás y actualizarlas
+  (`gh pr update-branch`) lanza una ejecución más del CI, solo en ese caso. Quien fusiona se asegura antes de que
+  `make ci` y `make test-integration` han pasado en local con lo que sube. Las PR de dependencias (Dependabot) no
+  pasan por la integración ni construyen imagen: tras fusionar una que toque las dependencias de ejecución o las
+  imágenes, la integración se lanza a mano (`gh workflow run integration.yml`).
+- `main` exige PR (sin aprobaciones obligatorias), los dos checks en verde sobre una rama al día con `main`, historial
+  lineal y conversaciones resueltas, y no admite force-push. Los administradores pueden saltarse la protección (`enforce_admins: false`)
   para fusionar PR cuyo CI no llega a ejecutarse, como las que llevan `[skip ci]` o las que se quedan sin presupuesto
   de Actions. Para aplicarla desde la CLI:
 

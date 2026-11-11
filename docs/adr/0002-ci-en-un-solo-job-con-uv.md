@@ -45,8 +45,16 @@ construye a partir del sdist.
 
 Los minutos de Actions incluidos del mes se agotaron y cada minuto pasó a facturarse. En noviembre, el CI de la PR
 sumó el 44 % de los 481 minutos del mes; el CI en cada push a `main`, el 32 %, y la integración en `main`, el 17 %. Cada
-fusión costaba unos 28 minutos para probar otra vez un árbol que el CI de la PR ya había probado, porque las PR se
-fusionan en serie, con squash y sobre una rama al día con `main`. Por eso `ci.yml` corre solo en las PR e
-`integration.yml` solo a mano (`gh workflow run integration.yml --ref <rama>`); ninguno se ejecuta al fusionar. La
-integración se ejecuta en local antes de subir (`make test-integration`). Los checks obligatorios de `main` (`Calidad` y
-`Repositorio`) dependen ahora solo del CI de la PR. Lo decidido arriba sobre el reparto en jobs no cambia.
+fusión costaba unos 28 minutos para probar otra vez un árbol que el CI de la PR ya había probado. Por eso `ci.yml`
+corre solo en las PR e `integration.yml` solo a mano (`gh workflow run integration.yml --ref <rama>`); ninguno se
+ejecuta al fusionar. La integración se ejecuta en local antes de subir (`make test-integration`). Los checks
+obligatorios de `main` (`Calidad` y `Repositorio`) dependen ahora solo del CI de la PR. Lo decidido arriba sobre el
+reparto en jobs no cambia.
+
+Que el CI de la PR baste no es una convención: lo exige GitHub. La protección de `main` lleva `strict: true`
+(`.github/branch-protection.json`), así que solo deja fusionar una PR cuyos dos checks pasaron sobre una rama al día con
+`main`, y el squash deja en `main` el árbol que se probó. Sin esa condición, una PR en verde contra un `main` anterior
+se podría fusionar después de que `main` avanzara, y nada probaría la combinación hasta la PR siguiente. Lo que cuesta:
+cuando `main` avanza, cada PR abierta se queda atrás y actualizarla lanza una ejecución más del CI; solo entonces. Las PR
+de dependencias (Dependabot) no pasan por la integración ni construyen imagen: tras fusionar una que toque las
+dependencias de ejecución o las imágenes, la integración se lanza a mano (`gh workflow run integration.yml`).
