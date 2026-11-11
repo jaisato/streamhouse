@@ -327,6 +327,24 @@ def test_a_key_lives_and_dies_in_postgres_with_its_audit_trail(pg_engine: Engine
     assert AuditLog(CLOCK).verify(pg_engine).ok
 
 
+def test_the_newest_audit_rows_page_backwards_and_filter_on_postgres(pg_engine: Engine) -> None:
+    """An action given as an AuditAction matches the text it is stored as."""
+    store = KeyStore(pg_engine, secrets.token_bytes(32), CLOCK)
+    holder = secrets.token_hex(32)
+    _, first = store.create("holder", holder, "phone")
+    _, second = store.create("operator", None, "on call")
+    store.revoke(first.key_id)
+    log = AuditLog(CLOCK)
+
+    created = log.recent(pg_engine, 10, action=AuditAction.KEY_CREATED)
+    older = log.recent(pg_engine, 1, before_id=created[0]["id"], action="key.created")
+    about_the_holder = log.recent(pg_engine, 10, holder=holder)
+
+    assert [row["details"]["key_id"] for row in created] == [second.key_id, first.key_id]
+    assert [row["details"]["key_id"] for row in older] == [first.key_id]
+    assert [row["action"] for row in about_the_holder] == ["key.revoked", "key.created"]
+
+
 def _walk(client: TestClient, path: str, key: str, **params: Any) -> list[dict[str, Any]]:
     """The JSON pages of ``path`` for ``key``, from the first to the last by their cursors."""
     pages: list[dict[str, Any]] = []

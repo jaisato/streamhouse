@@ -19,6 +19,9 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   resultado gana `breaks`. `first_broken_id` y `reason` siguen describiendo la primera rotura, y `rows` las filas
   intactas antes de ella. La CLI (`… 2 breaks in all: …` y `--json`) y `POST /admin/audit/verify` muestran
   `breaks`; `docs/openapi.json` cambia con el modelo de la respuesta.
+- **`AuditLog.recent` pagina hacia atrás y filtra**: `before_id` da las filas anteriores a un `id` (la página siguiente,
+  con el `id` más antiguo de la anterior), y `actor_key_id`, `holder` y `action` filtran por igualdad, todos a la vez.
+  Sin ellos devuelve lo mismo que antes. `GET /admin/audit` todavía no los expone.
 - **Lo que ejecuta cada revisión publicada, congelado** ([Migraciones](docs/api.md#migraciones)). El DDL solo de
   Postgres de la `0001` pasa a su propia función (`postgres_ddl_0001`, las mismas sentencias), y un test compara lo
   que cada revisión ejecuta en Postgres, tablas incluidas, con su instantánea en `tests/unit/api/revision_snapshots/`.

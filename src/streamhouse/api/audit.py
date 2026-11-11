@@ -249,17 +249,37 @@ class AuditLog:
             breaks=breaks,
         )
 
-    def recent(self, engine: Engine, limit: int) -> list[dict[str, Any]]:
+    def recent(
+        self,
+        engine: Engine,
+        limit: int,
+        *,
+        before_id: int | None = None,
+        actor_key_id: str | None = None,
+        holder: str | None = None,
+        action: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Return the newest ``limit`` rows, newest first, with JSON values only.
 
-        Times come as ``YYYY-MM-DDTHH:MM:SS.ffffffZ``, hashes as hex and the grant id as text.
+        ``before_id`` keeps the rows older than that id: given the oldest id of a page, it gives
+        the next one. ``actor_key_id``, ``holder`` and ``action`` keep the rows equal to each one
+        given, all of them at once. Times come as ``YYYY-MM-DDTHH:MM:SS.ffffffZ``, hashes as hex
+        and the grant id as text.
         """
         if limit < 1:
             raise ValueError(f"limit must be at least 1, not {limit}")
+        query = select(audit_log).order_by(audit_log.c.id.desc()).limit(limit)
+        if before_id is not None:
+            query = query.where(audit_log.c.id < before_id)
+        for column, value in (
+            (audit_log.c.actor_key_id, actor_key_id),
+            (audit_log.c.holder, holder),
+            (audit_log.c.action, action),
+        ):
+            if value is not None:
+                query = query.where(column == str(value))  # an AuditAction as text, as stored
         with engine.connect() as conn:
-            rows = conn.execute(
-                select(audit_log).order_by(audit_log.c.id.desc()).limit(limit)
-            ).all()
+            rows = conn.execute(query).all()
         return [
             {
                 "id": row.id,

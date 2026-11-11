@@ -522,3 +522,90 @@ def test_recent_returns_the_newest_rows_first_ready_for_json(
 def test_recent_returns_at_least_one_row(engine: Engine, clock: FakeClock, limit: int) -> None:
     with pytest.raises(ValueError, match="limit"):
         AuditLog(clock).recent(engine, limit)
+
+
+def test_recent_pages_backwards_from_the_oldest_id_of_the_page_before(
+    engine: Engine, clock: FakeClock
+) -> None:
+    ids = fill(engine, clock, 7)
+    log = AuditLog(clock)
+
+    pages = [[row["id"] for row in log.recent(engine, 3)]]
+    while pages[-1]:
+        pages.append([row["id"] for row in log.recent(engine, 3, before_id=pages[-1][-1])])
+
+    assert pages == [ids[6:3:-1], ids[3:0:-1], ids[:1], []]
+
+
+def test_recent_without_its_filters_gives_what_it_gave_before_them(
+    engine: Engine, clock: FakeClock
+) -> None:
+    fill(engine, clock, 4)
+    log = AuditLog(clock)
+
+    assert log.recent(engine, 10) == log.recent(
+        engine, 10, before_id=None, actor_key_id=None, holder=None, action=None
+    )
+    assert [row["id"] for row in log.recent(engine, 10)] == [4, 3, 2, 1]
+
+
+def _append_varied(engine: Engine, clock: FakeClock) -> dict[str, int]:
+    """Six rows that tell the filters apart, by name: who acted, about whom and how."""
+    log = AuditLog(clock)
+    rows = {
+        "a_reads_h": ("aaaaaaaaaaaaaaaa", HOLDER, AuditAction.DATA_READ),
+        "b_reads_h": ("bbbbbbbbbbbbbbbb", HOLDER, AuditAction.DATA_READ),
+        "a_reads_other": ("aaaaaaaaaaaaaaaa", "cd" * 32, AuditAction.DATA_READ),
+        "a_sessions_h": ("aaaaaaaaaaaaaaaa", HOLDER, AuditAction.SESSIONS_READ),
+        "cli_creates_h": (None, HOLDER, AuditAction.KEY_CREATED),
+        "a_reads_h_again": ("aaaaaaaaaaaaaaaa", HOLDER, AuditAction.DATA_READ),
+    }
+    ids = {}
+    for n, (name, (actor, holder, action)) in enumerate(rows.items()):
+        entry = dataclasses.replace(
+            an_entry(clock, n), actor_key_id=actor, holder=holder, action=action
+        )
+        with engine.begin() as conn:
+            ids[name] = log.append(conn, entry)
+    return ids
+
+
+@pytest.mark.parametrize(
+    ("filters", "expected"),
+    [
+        (
+            {"actor_key_id": "aaaaaaaaaaaaaaaa"},
+            ["a_reads_h_again", "a_sessions_h", "a_reads_other", "a_reads_h"],
+        ),
+        ({"holder": "cd" * 32}, ["a_reads_other"]),
+        ({"action": "data.read"}, ["a_reads_h_again", "a_reads_other", "b_reads_h", "a_reads_h"]),
+        ({"action": AuditAction.KEY_CREATED}, ["cli_creates_h"]),
+        (
+            {"actor_key_id": "aaaaaaaaaaaaaaaa", "holder": HOLDER, "action": "data.read"},
+            ["a_reads_h_again", "a_reads_h"],
+        ),
+        ({"actor_key_id": "bbbbbbbbbbbbbbbb", "action": "sessions.read"}, []),
+        ({"actor_key_id": "cccccccccccccccc"}, []),
+    ],
+    ids=["actor", "holder", "action", "action-as-enum", "all-three", "none-match-both", "unknown"],
+)
+def test_recent_keeps_the_rows_that_match_every_filter_given(
+    engine: Engine, clock: FakeClock, filters: dict[str, str], expected: list[str]
+) -> None:
+    ids = _append_varied(engine, clock)
+
+    rows = AuditLog(clock).recent(engine, 100, **filters)
+
+    assert [row["id"] for row in rows] == [ids[name] for name in expected]
+
+
+def test_recent_pages_backwards_within_its_filters(engine: Engine, clock: FakeClock) -> None:
+    ids = _append_varied(engine, clock)
+    log = AuditLog(clock)
+    mine = {"actor_key_id": "aaaaaaaaaaaaaaaa", "action": "data.read"}
+
+    first = log.recent(engine, 2, **mine)
+    second = log.recent(engine, 2, before_id=first[-1]["id"], **mine)
+
+    assert [row["id"] for row in first] == [ids["a_reads_h_again"], ids["a_reads_other"]]
+    assert [row["id"] for row in second] == [ids["a_reads_h"]]
