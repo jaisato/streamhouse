@@ -436,15 +436,35 @@ def test_postgres_refuses_a_grant_that_does_not_end_within_ninety_days_of_being_
         assert conn.execute(select(func.count()).select_from(grants)).scalar_one() == 0
 
 
-def test_ninety_days_are_ninety_times_24_hours_whatever_the_server_time_zone(
+_GRANT_ROW = (
+    "INSERT INTO grants (id, holder, grantee, scope, purpose, created_at, expires_at)"
+    " VALUES (%s, %s, 'acme-fleet', '[\"sessions\"]', 'Gestión de la flota', %s, %s)"
+)
+
+
+def plain_session(db_settings: DatabaseSettings, engine: Engine) -> psycopg.Connection[Any]:
+    """A session of the engine's database without the engine's options, as an operator's psql."""
+    dsn = db_settings.model_copy(update={"name": engine.url.database}).dsn()
+    return psycopg.connect(dsn, autocommit=True)
+
+
+def test_ninety_days_cross_a_change_of_the_clocks_in_any_session(
     pg_engine: Engine, db_settings: DatabaseSettings
 ) -> None:
-    """Madrid moves its clocks on 29 March: 90 days of its calendar from 1 March are an hour
-    fewer than the store's 90 days of 24 hours. Each session runs in UTC, so both agree."""
-    set_database_default(db_settings, pg_engine, "timezone", "Europe/Madrid")
+    """Madrid moves its clocks on 29 March: 90 days of its calendar from 1 March are 90 times 24
+    hours less one. A session in Madrid without the engine's options (a psql, a restore, an
+    UPDATE in an incident, after which Postgres checks the row again) still counts 90 x 24 h, as
+    the store does."""
     made = datetime(2026, 3, 1, 12, 0, tzinfo=UTC)
+    with plain_session(db_settings, pg_engine) as session:
+        session.execute("SET TimeZone = 'Europe/Madrid'")
 
-    insert_grant(pg_engine, made, made + timedelta(days=90))
+        session.execute(_GRANT_ROW, [uuid.uuid4(), "ab" * 32, made, made + timedelta(days=90)])
+        session.execute("UPDATE grants SET revoked_at = now()")
+        with pytest.raises(psycopg.errors.CheckViolation, match="grants_expires_at_check"):
+            session.execute(
+                _GRANT_ROW, [uuid.uuid4(), "cd" * 32, made, made + timedelta(days=90, seconds=1)]
+            )
 
     with pg_engine.connect() as conn:
         assert conn.execute(select(func.count()).select_from(grants)).scalar_one() == 1

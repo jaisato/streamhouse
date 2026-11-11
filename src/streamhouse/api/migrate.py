@@ -176,7 +176,7 @@ def postgres_ddl_0001(dialect: str) -> list[str]:
 
 _GRANT_EXPIRY_CHECK = """
 ALTER TABLE grants ADD CONSTRAINT grants_expires_at_check
-CHECK (expires_at > created_at AND expires_at <= created_at + interval '90 days')
+CHECK (expires_at > created_at AND expires_at <= created_at + interval '2160 hours')
 """
 
 
@@ -184,9 +184,10 @@ def postgres_ddl_0002(dialect: str) -> list[str]:
     """Return the statements of revision 0002 that only Postgres runs; none for another dialect.
 
     A grant ends after it was made and 90 days after it at most, in ``interval`` arithmetic that
-    SQLite does not have, so the grant store checks the same before it writes. A day of the
-    interval lasts 24 hours because every session of the API runs in UTC
-    (:func:`streamhouse.api.db.make_engine`).
+    SQLite does not have, so the grant store checks the same before it writes. The 90 days are
+    written as 2160 hours: hours of an ``interval`` are elapsed time, while its days are days of
+    the calendar of the session's time zone, one hour short or long across a change of the
+    clocks. Postgres checks the row again on every ``UPDATE``, in whatever zone that session is.
     """
     if dialect != "postgresql":
         return []

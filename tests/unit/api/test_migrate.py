@@ -265,14 +265,15 @@ def test_on_postgres_revision_0001_makes_the_audit_log_append_only_with_triggers
 
 
 def test_on_postgres_revision_0002_bounds_a_grant_to_ninety_days_after_it_was_made() -> None:
-    """The interval is written out in the revision, frozen with it, and is the store's limit."""
+    """The interval is written out in the revision, frozen with it, and is the store's limit, in
+    hours: elapsed time, unlike days of the calendar of the session's time zone."""
     [statement] = postgres_ddl_0002("postgresql")
 
     assert " ".join(statement.split()) == (
         "ALTER TABLE grants ADD CONSTRAINT grants_expires_at_check"
-        f" CHECK (expires_at > created_at AND expires_at <= created_at + interval '{MAX_GRANT_DAYS}"
-        " days')"
+        " CHECK (expires_at > created_at AND expires_at <= created_at + interval '2160 hours')"
     )
+    assert timedelta(hours=2160) == timedelta(days=MAX_GRANT_DAYS)
     assert MAX_GRANT_DAYS == 90
 
 

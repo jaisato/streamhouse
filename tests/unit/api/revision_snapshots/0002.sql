@@ -46,4 +46,4 @@ CREATE INDEX export_jobs_holder_idx ON export_jobs (holder);
 CREATE INDEX export_jobs_pending_idx ON export_jobs (created_at) WHERE status = 'pending';
 
 ALTER TABLE grants ADD CONSTRAINT grants_expires_at_check
-CHECK (expires_at > created_at AND expires_at <= created_at + interval '90 days');
+CHECK (expires_at > created_at AND expires_at <= created_at + interval '2160 hours');
