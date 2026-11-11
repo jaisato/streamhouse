@@ -20,11 +20,17 @@ from typing import Any, cast
 
 import duckdb
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from streamhouse.api.portability.cursor import Cursor, Freshness, decode
 from streamhouse.api.portability.duckpool import DuckPool
-from streamhouse.api.portability.query import Page, fetch_page, fetch_sessions_page
+from streamhouse.api.portability.query import (
+    Page,
+    busiest_holder,
+    fetch_page,
+    fetch_sessions_page,
+)
 from streamhouse.api.portability.records import (
     RECORD_SPECS,
     SESSION_COLUMNS,
@@ -497,3 +503,27 @@ def test_since_or_until_leave_out_a_session_without_a_start(
 
     assert _sessions(con, holder=holder, since=day).rows.num_rows == 0
     assert _sessions(con, holder=holder, until=LATER).rows.num_rows == 0
+
+
+# --- the busiest holder -----------------------------------------------------------------------
+
+
+def test_the_busiest_holder_is_the_driver_with_most_sessions(
+    con: duckdb.DuckDBPyConnection,
+) -> None:
+    """A has three sessions in the fixtures; B two; every other driver one."""
+    uri = SOURCES.sessions
+
+    assert busiest_holder(con, relation_sql(uri), [uri]) == HOLDER_A
+
+
+def test_a_tie_of_sessions_goes_to_the_lowest_pseudonym_and_no_driver_never_counts(
+    con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    tied, empty = tmp_path / "tied.parquet", tmp_path / "empty.parquet"
+    drivers = ["c" * 64, "b" * 64, None, None, None, "c" * 64, "b" * 64]
+    pq.write_table(pa.table({"driver_pseudo_id": pa.array(drivers, pa.string())}), tied)
+    pq.write_table(pa.table({"driver_pseudo_id": pa.array([], pa.string())}), empty)
+
+    assert busiest_holder(con, relation_sql(str(tied)), [str(tied)]) == "b" * 64
+    assert busiest_holder(con, relation_sql(str(empty)), [str(empty)]) is None

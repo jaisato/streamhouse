@@ -99,6 +99,11 @@ class _ErrorDoc:
 
 
 _ERRORS: dict[str, _ErrorDoc] = {
+    "invalid_cursor": _ErrorDoc(
+        400,
+        "el cursor no es uno que la API haya dado para esta misma consulta: es de otro tipo de"
+        " registro o de otra frescura, está alterado o mal formado. Vuelve a empezar sin cursor.",
+    ),
     "unauthorized": _ErrorDoc(
         401,
         "no hay una clave de API válida. La respuesta es la misma sea cual sea el problema: sin"
@@ -107,6 +112,11 @@ _ERRORS: dict[str, _ErrorDoc] = {
     ),
     "forbidden": _ErrorDoc(
         403, "el rol de la clave no puede usar esta ruta; la negativa queda en la auditoría."
+    ),
+    "not_acceptable": _ErrorDoc(
+        406,
+        "ninguno de los cuatro formatos cabe en la cabecera `Accept`; `detail.available` da cada"
+        " formato con su tipo de medio. El parámetro `format` elige uno sin negociar.",
     ),
     "invalid_request": _ErrorDoc(
         422, "un parámetro no vale; `detail` es la lista de problemas, sin los valores recibidos."
@@ -132,8 +142,9 @@ _ERRORS: dict[str, _ErrorDoc] = {
     ),
     "busy": _ErrorDoc(
         503,
-        "ya hay otra verificación de la cadena en marcha, y va una a la vez; vuelve a intentarlo"
-        " pasado `Retry-After`.",
+        "la API ya está haciendo todo lo que admite a la vez de esta operación (una verificación"
+        " de la cadena, o el máximo de consultas de datos simultáneas); vuelve a intentarlo pasado"
+        " `Retry-After`.",
         ("Retry-After",),
     ),
 }

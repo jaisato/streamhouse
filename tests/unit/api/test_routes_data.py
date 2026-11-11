@@ -1,0 +1,682 @@
+"""``/me/data``, ``/me/sessions`` and ``/me/data/schema`` over the fixtures of the lakehouse.
+
+The fixtures hold two holders, A and B (``holders.json``), whose sessions of 2026-11-02 10:00 tie
+in ``event_time`` on every event, and a session of A that starts at 23:50 that day. A holder's key
+reads that holder's rows and nobody else's, whatever cursor it sends; any other role is refused.
+Every page is audited with its exact number of rows before its body is sent, and a page that
+cannot be audited is refused with no data. More queries at once than DuckDB has slots are refused
+as busy rather than queued.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import secrets
+import sqlite3
+import uuid
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from typing import Any, get_args
+
+import pyarrow.parquet as pq
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import Engine, event
+
+from streamhouse.api.app import create_app
+from streamhouse.api.auth import Principal
+from streamhouse.api.context import ApiContext
+from streamhouse.api.portability.cursor import Cursor, encode
+from streamhouse.api.portability.duckpool import DuckPool
+from streamhouse.api.portability.records import SESSIONS, RecordType
+from streamhouse.api.portability.schema import record_schema, sessions_schema
+from streamhouse.api.routes import data as data_module
+from streamhouse.api.routes.data import PageParams, serve_records
+from streamhouse.api.security import ApiKey
+from streamhouse.lakehouse import duck
+from tests.unit.api.support import (
+    LAKEHOUSE_FIXTURES,
+    ORGANISATION,
+    FakeClock,
+    api_context,
+    bearer,
+    operator_key,
+    third_party_key,
+)
+
+HOLDERS = json.loads((LAKEHOUSE_FIXTURES / "holders.json").read_text(encoding="utf-8"))
+HOLDER_A: str = HOLDERS["HOLDER_A"]
+HOLDER_B: str = HOLDERS["HOLDER_B"]
+#: The rows of each holder in each Silver table, by the API's name of its record type.
+ROWS: dict[str, dict[str, int]] = HOLDERS["rows"]
+#: The session_id of each holder's sessions, by start.
+SESSIONS_OF: dict[str, list[str]] = HOLDERS["sessions"]
+RECORD_TYPES = [str(record_type) for record_type in RecordType]
+#: Midnight of 2026-11-03: A's session of 23:50 has started, but less than its settling time ago.
+MIDNIGHT = datetime(2026, 11, 3, tzinfo=UTC)
+#: The cut of a settled page asked for at the clock's start: two hours (the settling time) before.
+SETTLED_AS_OF = "2026-11-10T10:00:00.000000Z"
+ALL = 10_000
+DATA_READS = ("data.read", "sessions.read", "grant.data.read")
+
+
+def key_of(ctx: ApiContext, holder: str) -> ApiKey:
+    key, _ = ctx.keys.create("holder", holder, "phone")
+    return key
+
+
+def reads(ctx: ApiContext) -> list[dict[str, Any]]:
+    """The audit rows of the pages read so far, oldest first."""
+    return [
+        row for row in reversed(ctx.audit.recent(ctx.engine, 500)) if row["action"] in DATA_READS
+    ]
+
+
+def walk(client: TestClient, path: str, key: ApiKey, **params: Any) -> list[dict[str, Any]]:
+    """The JSON pages of ``path`` for ``key``, from the first to the last by their cursors."""
+    pages: list[dict[str, Any]] = []
+    cursor = None
+    while True:
+        query = params if cursor is None else {**params, "cursor": cursor}
+        response = client.get(path, params=query, headers=bearer(key))
+        assert response.status_code == 200, response.text
+        pages.append(response.json())
+        cursor = pages[-1]["next_cursor"]
+        if cursor is None:
+            return pages
+
+
+def fail_audit_inserts(engine: Engine) -> None:
+    """Make every append to the audit log fail as a database that went away would."""
+
+    @event.listens_for(engine, "do_execute")
+    def _fail(cursor: Any, statement: str, parameters: Any, context: Any) -> None:
+        if statement.startswith("INSERT INTO audit_log"):
+            raise sqlite3.OperationalError("disk I/O error")
+
+
+# --- a holder reads their own data and nobody else's ----------------------------------------------
+
+
+@pytest.mark.parametrize("record_type", RECORD_TYPES)
+@pytest.mark.parametrize("holder", [HOLDER_A, HOLDER_B], ids=["A", "B"])
+def test_a_holder_reads_every_record_of_theirs_of_each_type_and_no_other(
+    client: TestClient, ctx: ApiContext, holder: str, record_type: str
+) -> None:
+    response = client.get(
+        "/me/data", params={"type": record_type, "limit": ALL}, headers=bearer(key_of(ctx, holder))
+    )
+
+    assert response.status_code == 200, response.text
+    page = response.json()
+    assert len(page["data"]) == ROWS[holder][record_type]
+    assert {row["driver_pseudo_id"] for row in page["data"]} == {holder}
+    assert page["next_cursor"] is None
+
+
+@pytest.mark.parametrize("holder", [HOLDER_A, HOLDER_B], ids=["A", "B"])
+def test_a_holder_reads_their_sessions_and_no_other(
+    client: TestClient, ctx: ApiContext, holder: str
+) -> None:
+    response = client.get(
+        "/me/sessions", params={"limit": ALL}, headers=bearer(key_of(ctx, holder))
+    )
+
+    assert response.status_code == 200, response.text
+    sessions = response.json()["data"]
+    assert [session["session_id"] for session in sessions] == SESSIONS_OF[holder]
+    assert {session["driver_pseudo_id"] for session in sessions} == {holder}
+    assert [session["is_complete"] for session in sessions] == [True] * len(sessions)
+
+
+@pytest.mark.parametrize(
+    "make_key", [third_party_key, operator_key], ids=["third_party", "operator"]
+)
+@pytest.mark.parametrize(
+    ("path", "params"),
+    [("/me/data", {"type": "meter_values"}), ("/me/sessions", {})],
+    ids=["data", "sessions"],
+)
+def test_a_key_of_another_role_is_refused_and_the_refusal_audited(
+    client: TestClient,
+    ctx: ApiContext,
+    make_key: Any,
+    path: str,
+    params: dict[str, str],
+) -> None:
+    key = make_key(ctx)
+
+    response = client.get(path, params=params, headers=bearer(key))
+
+    assert response.status_code == 403
+    assert response.json()["error"] == "forbidden"
+    denial = ctx.audit.recent(ctx.engine, 1)[0]
+    assert (denial["action"], denial["actor_key_id"]) == ("access.denied", key.key_id)
+    assert denial["details"] == {"method": "GET", "path": path, "required_roles": ["holder"]}
+    assert reads(ctx) == []
+
+
+def test_without_a_key_the_data_are_unauthorized(client: TestClient) -> None:
+    for path in ("/me/data?type=meter_values", "/me/sessions", "/me/data/schema"):
+        response = client.get(path)
+        assert (response.status_code, response.json()["error"]) == (401, "unauthorized"), path
+
+
+# --- parameters -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {},
+        {"type": "heartbeats"},
+        {"type": "status_notifications"},
+        {"type": "sessions"},
+        {"type": "meter_values", "limit": "0"},
+        {"type": "meter_values", "limit": "10001"},
+        {"type": "meter_values", "format": "xml"},
+        {"type": "meter_values", "format": "JSON"},
+        {"type": "meter_values", "freshness": "fresh"},
+        {"type": "meter_values", "since": "2026-11-02T00:00:00"},
+        {"type": "meter_values", "until": "yesterday"},
+    ],
+    ids=[
+        "no-type",
+        "heartbeats",
+        "status-notifications",
+        "sessions-are-no-record-type",
+        "limit-0",
+        "limit-above-the-largest",
+        "unknown-format",
+        "format-in-capitals",
+        "unknown-freshness",
+        "time-without-a-zone",
+        "no-time",
+    ],
+)
+def test_a_parameter_out_of_its_values_is_an_invalid_request_that_reads_nothing(
+    client: TestClient, ctx: ApiContext, params: dict[str, str]
+) -> None:
+    response = client.get("/me/data", params=params, headers=bearer(key_of(ctx, HOLDER_A)))
+
+    assert response.status_code == 422
+    body = response.json()
+    assert body["error"] == "invalid_request"
+    assert all("input" not in problem for problem in body["detail"])
+    assert reads(ctx) == []
+
+
+def test_the_largest_page_is_the_setting_and_a_page_without_a_limit_has_the_default_size(
+    clock: FakeClock,
+) -> None:
+    with (
+        api_context(clock, default_page_size=5, max_page_size=50) as ctx,
+        TestClient(create_app(ctx)) as client,
+    ):
+        headers = bearer(key_of(ctx, HOLDER_A))
+        default = client.get("/me/data", params={"type": "meter_values"}, headers=headers)
+        largest = client.get(
+            "/me/data", params={"type": "meter_values", "limit": 50}, headers=headers
+        )
+        beyond = client.get(
+            "/me/data", params={"type": "meter_values", "limit": 51}, headers=headers
+        )
+        sessions = client.get("/me/sessions", params={"limit": 51}, headers=headers)
+
+    assert (len(default.json()["data"]), len(largest.json()["data"])) == (5, 50)
+    assert default.json()["next_cursor"] is not None
+    for refused in (beyond, sessions):
+        assert refused.status_code == 422
+        assert refused.json() == {
+            "error": "invalid_request",
+            "detail": [
+                {
+                    "type": "less_than_equal",
+                    "loc": ["query", "limit"],
+                    "msg": "Input should be less than or equal to 50",
+                    "ctx": {"le": 50},
+                }
+            ],
+        }
+
+
+def test_a_time_bound_keeps_the_records_and_sessions_that_start_within_it(
+    client: TestClient, ctx: ApiContext
+) -> None:
+    key = key_of(ctx, HOLDER_A)
+    day = "2026-11-02T00:00:00Z"
+
+    def started(path: str, **params: str) -> list[str]:
+        if path == "/me/data":
+            params["type"] = "session_started"
+        page = client.get(path, params=params, headers=bearer(key))
+        assert page.status_code == 200, page.text
+        return [row["session_id"] for row in page.json()["data"]]
+
+    assert started("/me/data", since=day) == SESSIONS_OF[HOLDER_A][1:]
+    assert started("/me/data", until=day) == SESSIONS_OF[HOLDER_A][:1]
+    assert started("/me/data", since="2026-11-02T01:00:00+01:00") == SESSIONS_OF[HOLDER_A][1:]
+    assert started("/me/sessions", since=day) == SESSIONS_OF[HOLDER_A][1:]
+    assert started("/me/sessions", until=day) == SESSIONS_OF[HOLDER_A][:1]
+
+
+def test_a_session_without_a_start_is_the_holder_s_but_falls_outside_any_time_bound(
+    client: TestClient, ctx: ApiContext
+) -> None:
+    """The receipt that came before its start (ruling R9): a bound is on the start, unknown."""
+    con = duck.connect()
+    try:
+        con.execute("SET TimeZone = 'UTC'")
+        ((driver, session_id),) = con.execute(
+            "SELECT driver_pseudo_id, session_id FROM delta_scan(?) WHERE started_at IS NULL",
+            [ctx.sources.sessions],
+        ).fetchall()
+    finally:
+        con.close()
+    headers = bearer(key_of(ctx, driver))
+
+    def sessions(**params: str) -> list[str]:
+        page = client.get("/me/sessions", params=params, headers=headers)
+        assert page.status_code == 200, page.text
+        return [row["session_id"] for row in page.json()["data"]]
+
+    assert sessions() == [session_id]
+    assert sessions(since="2026-11-01T00:00:00Z") == []
+    assert sessions(until="2026-12-01T00:00:00Z") == []
+
+
+# --- the cursor -------------------------------------------------------------------------------
+
+
+def test_a_walk_with_the_cursor_reads_every_record_once_in_order_at_one_cut(
+    client: TestClient, ctx: ApiContext, clock: FakeClock
+) -> None:
+    """The clock moves an hour between pages: every page still cuts at the first one's as_of."""
+    key = key_of(ctx, HOLDER_A)
+    pages: list[dict[str, Any]] = []
+    cursor = None
+    while not pages or cursor is not None:
+        params = {
+            "type": "meter_values",
+            "limit": 10,
+            **({} if cursor is None else {"cursor": cursor}),
+        }
+        response = client.get("/me/data", params=params, headers=bearer(key))
+        assert response.status_code == 200, response.text
+        pages.append(response.json())
+        cursor = pages[-1]["next_cursor"]
+        clock.advance(timedelta(hours=1))
+
+    rows = [row for page in pages for row in page["data"]]
+    keys = [(row["event_time"], row["event_id"]) for row in rows]
+    assert len(rows) == ROWS[HOLDER_A]["meter_values"] == 87
+    assert keys == sorted(set(keys))  # each once, in key order
+    assert {page["as_of"] for page in pages} == {SETTLED_AS_OF}
+    assert [len(page["data"]) for page in pages] == [10] * 8 + [7]
+    assert [row["details"]["rows"] for row in reads(ctx)] == [10] * 8 + [7]
+
+
+def test_the_cursor_of_one_holder_never_brings_their_rows_to_another(
+    client: TestClient, ctx: ApiContext
+) -> None:
+    """A's cursor only says where to start: B's key reads B's rows after that key, never A's."""
+    key_a, key_b = key_of(ctx, HOLDER_A), key_of(ctx, HOLDER_B)
+    params = {"type": "meter_values", "limit": 10}
+    first = client.get("/me/data", params=params, headers=bearer(key_a)).json()
+    last = (first["data"][-1]["event_time"], first["data"][-1]["event_id"])
+    (everything,) = walk(client, "/me/data", key_b, type="meter_values", limit=ALL)
+
+    taken = client.get(
+        "/me/data", params={**params, "cursor": first["next_cursor"]}, headers=bearer(key_b)
+    )
+    sessions = client.get("/me/sessions", params={"limit": 1}, headers=bearer(key_a)).json()
+    taken_sessions = client.get(
+        "/me/sessions", params={"cursor": sessions["next_cursor"]}, headers=bearer(key_b)
+    )
+
+    assert taken.status_code == 200
+    rows = taken.json()["data"]
+    assert {row["driver_pseudo_id"] for row in rows} == {HOLDER_B}
+    after = [row for row in everything["data"] if (row["event_time"], row["event_id"]) > last]
+    assert rows == after[:10]
+    assert [row["session_id"] for row in taken_sessions.json()["data"]] == SESSIONS_OF[HOLDER_B]
+
+
+def cursor_cases(client: TestClient, key: ApiKey) -> list[tuple[str, dict[str, str], str]]:
+    """Requests whose cursor is not one the service gave for that very query."""
+    issued = client.get(
+        "/me/data", params={"type": "meter_values", "limit": 1}, headers=bearer(key)
+    ).json()["next_cursor"]
+    foreign = encode(
+        Cursor("meter_values", "settled", datetime(2026, 11, 10, tzinfo=UTC), (MIDNIGHT, "e")),
+        secrets.token_bytes(32),
+    )
+    tampered = issued[:-2] + ("AA" if issued[-2:] != "AA" else "BB")
+    return [
+        ("/me/data", {"type": "session_started"}, issued),
+        ("/me/data", {"type": "meter_values", "freshness": "live"}, issued),
+        ("/me/sessions", {}, issued),
+        ("/me/data", {"type": "meter_values"}, tampered),
+        ("/me/data", {"type": "meter_values"}, foreign),
+        ("/me/data", {"type": "meter_values"}, "not-a-cursor!"),
+        ("/me/data", {"type": "meter_values"}, "A" * 600),
+    ]
+
+
+def test_a_cursor_for_another_query_or_altered_is_an_invalid_cursor_that_reads_nothing(
+    client: TestClient, ctx: ApiContext
+) -> None:
+    key = key_of(ctx, HOLDER_A)
+    cases = cursor_cases(client, key)
+    read_before = len(reads(ctx))
+
+    for path, params, cursor in cases:
+        response = client.get(path, params={**params, "cursor": cursor}, headers=bearer(key))
+        assert response.status_code == 400, (path, params)
+        assert response.json()["error"] == "invalid_cursor"
+        assert cursor not in response.text  # never echoed
+    assert len(reads(ctx)) == read_before
+
+
+def test_a_value_error_other_than_a_bad_cursor_is_a_bug_not_a_bad_request(
+    ctx: ApiContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*args: Any, **kwargs: Any) -> None:
+        raise ValueError("the columns of a page must include event_time and event_id")
+
+    monkeypatch.setattr(data_module, "fetch_page", broken)
+    with TestClient(create_app(ctx), raise_server_exceptions=False) as client:
+        response = client.get(
+            "/me/data", params={"type": "meter_values"}, headers=bearer(key_of(ctx, HOLDER_A))
+        )
+
+    assert (response.status_code, response.json()["error"]) == (500, "internal_error")
+    assert reads(ctx) == []
+
+
+# --- freshness --------------------------------------------------------------------------------
+
+
+def test_live_brings_at_midnight_the_session_that_settled_does_not_have_yet(
+    client: TestClient, ctx: ApiContext, clock: FakeClock
+) -> None:
+    """At 00:00 of 2026-11-03, A's session of 23:50 is ten minutes old: settled cuts at 22:00."""
+    clock.set(MIDNIGHT)
+    headers = bearer(key_of(ctx, HOLDER_A))
+
+    def page(path: str, freshness: str) -> dict[str, Any]:
+        params = {"freshness": freshness}
+        if path == "/me/data":
+            params["type"] = "session_started"
+        response = client.get(path, params=params, headers=headers)
+        assert response.status_code == 200, response.text
+        body: dict[str, Any] = response.json()
+        return body
+
+    for path in ("/me/data", "/me/sessions"):
+        settled, live = page(path, "settled"), page(path, "live")
+        assert [row["session_id"] for row in settled["data"]] == SESSIONS_OF[HOLDER_A][:2], path
+        assert [row["session_id"] for row in live["data"]] == SESSIONS_OF[HOLDER_A], path
+        assert (settled["as_of"], settled["complete_until"], settled["partial"]) == (
+            "2026-11-02T22:00:00.000000Z",
+            "2026-11-02T22:00:00.000000Z",
+            False,
+        )
+        assert (live["as_of"], live["complete_until"], live["partial"]) == (
+            "2026-11-03T00:00:00.000000Z",
+            "2026-11-02T22:00:00.000000Z",
+            True,
+        )
+
+
+def test_settled_and_live_sessions_differ_only_by_their_cut(
+    client: TestClient, ctx: ApiContext
+) -> None:
+    """Both read the sessions aggregate, with is_complete (ruling R26): long after the last row,
+    the two hold the same sessions and differ in as_of, and so in partial, alone."""
+    headers = bearer(key_of(ctx, HOLDER_A))
+
+    settled = client.get("/me/sessions", headers=headers).json()
+    live = client.get("/me/sessions", params={"freshness": "live"}, headers=headers).json()
+
+    assert (settled["as_of"], live["as_of"]) == (SETTLED_AS_OF, "2026-11-10T12:00:00.000000Z")
+    assert (settled["partial"], live["partial"]) == (False, True)
+    assert {k: v for k, v in settled.items() if k not in {"as_of", "partial"}} == {
+        k: v for k, v in live.items() if k not in {"as_of", "partial"}
+    }
+    assert all(isinstance(session["is_complete"], bool) for session in settled["data"])
+
+
+# --- formats ----------------------------------------------------------------------------------
+
+
+def _rows_in(response: Any, fmt: str) -> int:
+    if fmt == "json":
+        return len(response.json()["data"])
+    if fmt == "parquet":
+        return int(pq.read_table(io.BytesIO(response.content)).num_rows)
+    lines = response.text.splitlines()
+    return len(lines) - 1 if fmt == "csv" else len(lines)
+
+
+@pytest.mark.parametrize("fmt", ["json", "ndjson", "csv", "parquet"])
+def test_each_page_is_audited_with_its_exact_rows_and_never_stored_by_a_cache(
+    client: TestClient, ctx: ApiContext, fmt: str
+) -> None:
+    key = key_of(ctx, HOLDER_A)
+
+    records = client.get(
+        "/me/data",
+        params={"type": "payment_receipts", "format": fmt, "limit": 2},
+        headers=bearer(key),
+    )
+    sessions = client.get("/me/sessions", params={"format": fmt}, headers=bearer(key))
+
+    assert (records.status_code, sessions.status_code) == (200, 200)
+    assert (_rows_in(records, fmt), _rows_in(sessions, fmt)) == (2, 3)
+    for response in (records, sessions):
+        assert response.headers["cache-control"] == "no-store"
+    expected = [
+        ("data.read", records, {"type": "payment_receipts", "rows": 2}),
+        ("sessions.read", sessions, {"type": "sessions", "rows": 3}),
+    ]
+    for row, (action, response, details) in zip(reads(ctx), expected, strict=True):
+        assert row["action"] == action
+        assert row["request_id"] == response.headers["x-request-id"]
+        assert (row["actor_key_id"], row["actor_role"]) == (key.key_id, "holder")
+        assert (row["holder"], row["grant_id"], row["outcome"]) == (HOLDER_A, None, "allowed")
+        assert row["details"] == {
+            **details,
+            "format": fmt,
+            "freshness": "settled",
+            "as_of": SETTLED_AS_OF,
+        }
+    assert ctx.audit.verify(ctx.engine).ok
+
+
+@pytest.mark.parametrize(
+    ("params", "accept", "media_type"),
+    [
+        ({}, None, "application/json"),
+        ({}, "text/csv", "text/csv; charset=utf-8"),
+        ({}, "application/vnd.apache.parquet, */*;q=0.1", "application/vnd.apache.parquet"),
+        ({"format": "ndjson"}, "text/csv", "application/x-ndjson"),
+    ],
+    ids=["no-accept", "accept-csv", "accept-parquet", "format-over-accept"],
+)
+def test_the_format_is_the_parameter_or_else_the_best_of_accept(
+    client: TestClient,
+    ctx: ApiContext,
+    params: dict[str, str],
+    accept: str | None,
+    media_type: str,
+) -> None:
+    headers = bearer(key_of(ctx, HOLDER_A)) | ({} if accept is None else {"Accept": accept})
+
+    response = client.get("/me/sessions", params=params, headers=headers)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == media_type
+
+
+def test_an_accept_that_no_format_matches_is_not_acceptable_and_reads_nothing(
+    client: TestClient, ctx: ApiContext
+) -> None:
+    headers = bearer(key_of(ctx, HOLDER_A)) | {"Accept": "image/png"}
+
+    response = client.get("/me/data", params={"type": "meter_values"}, headers=headers)
+
+    assert response.status_code == 406
+    assert response.json()["error"] == "not_acceptable"
+    assert response.json()["detail"]["available"]["parquet"] == "application/vnd.apache.parquet"
+    assert reads(ctx) == []
+
+
+# --- the audit and the semaphore --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("path", "params"),
+    [("/me/data", {"type": "meter_values"}), ("/me/sessions", {})],
+    ids=["data", "sessions"],
+)
+def test_a_page_that_cannot_be_audited_is_refused_with_no_data(
+    client: TestClient, ctx: ApiContext, path: str, params: dict[str, str]
+) -> None:
+    headers = bearer(key_of(ctx, HOLDER_A))
+    fail_audit_inserts(ctx.engine)
+
+    response = client.get(path, params=params, headers=headers)
+
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "5"
+    assert response.json() == {
+        "error": "audit_unavailable",
+        "detail": "the request could not be audited, so it was refused; try again later",
+    }
+    assert reads(ctx) == []
+
+
+@pytest.fixture
+def narrow_pool() -> Iterator[DuckPool]:
+    """Two slots, each waited for a twentieth of a second: a test need not wait the 2 s."""
+    pool = DuckPool(duck.connect, max_concurrent=2, wait_s=0.05)
+    yield pool
+    pool.close()
+
+
+def test_more_queries_at_once_than_slots_are_refused_as_busy_not_queued(
+    clock: FakeClock, narrow_pool: DuckPool
+) -> None:
+    with api_context(clock, pool=narrow_pool) as ctx, TestClient(create_app(ctx)) as client:
+        headers = bearer(key_of(ctx, HOLDER_A))
+        with narrow_pool.cursor(), narrow_pool.cursor():  # two queries in flight
+            refused = [
+                client.get("/me/data", params={"type": "meter_values"}, headers=headers),
+                client.get("/me/sessions", headers=headers),
+            ]
+        served = client.get("/me/data", params={"type": "meter_values"}, headers=headers)
+        audited = reads(ctx)
+
+    for response in refused:
+        assert response.status_code == 503
+        assert response.headers["retry-after"] == "2"
+        assert response.json()["error"] == "busy"
+        assert HOLDER_A not in response.text
+    assert served.status_code == 200
+    assert [row["details"]["rows"] for row in audited] == [ROWS[HOLDER_A]["meter_values"]]
+
+
+# --- the schema -------------------------------------------------------------------------------
+
+
+def test_the_types_of_the_routes_are_the_record_types_and_the_sessions() -> None:
+    assert get_args(data_module.RecordTypeName) == tuple(RECORD_TYPES)
+    assert (*RECORD_TYPES, SESSIONS) == data_module.SCHEMA_TYPES
+
+
+@pytest.mark.parametrize(
+    "make_key",
+    [lambda ctx: key_of(ctx, HOLDER_A), third_party_key, operator_key],
+    ids=["holder", "third_party", "operator"],
+)
+def test_the_schema_of_each_type_is_open_to_every_role_and_not_audited(
+    client: TestClient, ctx: ApiContext, make_key: Any
+) -> None:
+    headers = bearer(make_key(ctx))
+    rows_before = len(ctx.audit.recent(ctx.engine, 500))
+    expected = {name: record_schema(RecordType(name)) for name in RECORD_TYPES}
+    expected[SESSIONS] = sessions_schema()
+
+    for name, schema in expected.items():
+        response = client.get("/me/data/schema", params={"type": name}, headers=headers)
+        assert response.status_code == 200, name
+        assert response.headers["content-type"] == "application/schema+json"
+        assert response.json() == schema
+    assert len(ctx.audit.recent(ctx.engine, 500)) == rows_before
+
+
+def test_without_a_type_the_schema_lists_each_type_with_the_id_of_its_schema(
+    client: TestClient, ctx: ApiContext
+) -> None:
+    response = client.get("/me/data/schema", headers=bearer(operator_key(ctx)))
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/json"
+    assert response.json() == {
+        "types": [
+            *(
+                {"type": name, "$id": record_schema(RecordType(name))["$id"]}
+                for name in RECORD_TYPES
+            ),
+            {"type": "sessions", "$id": sessions_schema()["$id"]},
+        ]
+    }
+
+
+def test_the_schema_of_an_unknown_type_is_an_invalid_request(
+    client: TestClient, ctx: ApiContext
+) -> None:
+    response = client.get(
+        "/me/data/schema", params={"type": "heartbeats"}, headers=bearer(operator_key(ctx))
+    )
+
+    assert (response.status_code, response.json()["error"]) == (422, "invalid_request")
+
+
+# --- serve_records, for the routes of a third party -------------------------------------------
+
+
+def test_a_page_read_under_a_grant_is_audited_as_a_read_under_that_grant(ctx: ApiContext) -> None:
+    grant = uuid.uuid4()
+    actor = Principal(key_id="0123456789abcdef", role="third_party", subject=ORGANISATION)
+
+    records = serve_records(
+        ctx, HOLDER_A, RecordType.session_ended, PageParams(), actor=actor, grant_id=grant
+    )
+    sessions = serve_records(ctx, HOLDER_A, SESSIONS, PageParams(), actor=actor, grant_id=grant)
+
+    assert len(json.loads(bytes(records.body))["data"]) == ROWS[HOLDER_A]["session_ended"]
+    assert records.headers["cache-control"] == sessions.headers["cache-control"] == "no-store"
+    assert [
+        (row["action"], row["grant_id"], row["actor_role"], row["holder"], row["details"]["type"])
+        for row in reads(ctx)
+    ] == [
+        ("grant.data.read", str(grant), "third_party", HOLDER_A, "session_ended"),
+        ("grant.data.read", str(grant), "third_party", HOLDER_A, "sessions"),
+    ]
+
+
+def test_serve_records_of_what_is_no_record_type_is_a_bug_of_its_caller(ctx: ApiContext) -> None:
+    actor = Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER_A)
+
+    with pytest.raises(ValueError, match="heartbeats"):
+        serve_records(ctx, HOLDER_A, "heartbeats", PageParams(), actor=actor)
+    assert reads(ctx) == []
+
+
+def test_a_holder_key_without_a_subject_is_a_bug_never_a_page_of_nobody() -> None:
+    """The CHECK of api_keys rules such a key out: should one appear, nothing is read."""
+    with pytest.raises(RuntimeError, match="subject"):
+        data_module._pseudonym_of(Principal(key_id="0123456789abcdef", role="holder", subject=None))

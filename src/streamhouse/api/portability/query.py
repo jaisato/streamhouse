@@ -18,6 +18,9 @@ come back as ``timestamp[us, tz=UTC]``.
 A session whose start is not known yet (a receipt that came first, ruling R9) has a NULL
 ``started_at``: it is in every page's cut, sorts after the dated ones and leaves a cursor with a
 NULL time; a ``since`` or ``until`` bound, which is about the start, leaves it out.
+
+:func:`busiest_holder` is the one query about no single holder: the driver with most sessions,
+the holder of the demo keys.
 """
 
 from __future__ import annotations
@@ -162,6 +165,24 @@ def fetch_sessions_page(
     )
     rows, last = _run(con, sql, [*args, limit], limit, "started_at", "session_id")
     return _page(rows, last, SESSIONS, freshness, as_of, complete_until, cursor_key)
+
+
+def busiest_holder(
+    con: duckdb.DuckDBPyConnection, source_sql: str, params: Sequence[object]
+) -> str | None:
+    """The ``driver_pseudo_id`` with most sessions in ``source_sql``; ``None`` if none has one.
+
+    A tie goes to the lowest pseudonym, so the same sessions always give the same holder. A
+    session without a driver counts for nobody. ``streamhouse api keys demo`` picks its holder
+    with it.
+    """
+    # Only relation_sql's FROM item goes into the text; the URI is a parameter.
+    sql = (
+        f"SELECT driver_pseudo_id FROM {source_sql} WHERE driver_pseudo_id IS NOT NULL "  # noqa: S608
+        "GROUP BY driver_pseudo_id ORDER BY count(*) DESC, driver_pseudo_id LIMIT 1"
+    )
+    row = con.execute(sql, list(params)).fetchone()
+    return None if row is None else str(row[0])
 
 
 def _check(limit: int, *times: datetime | None) -> None:

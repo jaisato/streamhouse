@@ -17,6 +17,7 @@ from structlog.testing import capture_logs
 from streamhouse.api import health
 from streamhouse.api.app import create_app
 from streamhouse.api.health import (
+    PROBE_CACHE_S,
     ProbeResult,
     ProbeRunner,
     lakehouse_probe,
@@ -24,12 +25,13 @@ from streamhouse.api.health import (
     run_probes,
 )
 from streamhouse.api.migrate import HEAD
+from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.lakehouse import duck
 from streamhouse.lakehouse.specs import CHARGING_SESSIONS
 from tests.unit.api.conftest import memory_engine
-from tests.unit.api.support import FakeClock, FakeProbe, api_context
+from tests.unit.api.support import LAKEHOUSE_FIXTURES, FakeClock, FakeProbe, api_context
 
-LAKEHOUSE_FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "lakehouse"
+SESSIONS = str(LAKEHOUSE_FIXTURES / CHARGING_SESSIONS.path)
 
 
 @dataclass
@@ -200,7 +202,9 @@ def test_calls_at_the_same_time_share_one_execution_and_all_get_its_result() -> 
     assert len(slow.calls) == 1
 
 
-def test_once_the_hung_execution_ends_the_next_call_runs_the_probe_again() -> None:
+def test_once_the_hung_execution_ends_and_its_result_ages_the_next_call_runs_the_probe_again() -> (
+    None
+):
     release = threading.Event()
     held = FakeProbe("lakehouse", release=release)
     clock = Ticking(step=10.0)
@@ -209,6 +213,7 @@ def test_once_the_hung_execution_ends_the_next_call_runs_the_probe_again() -> No
         assert runner.run() == [ProbeResult("lakehouse", False, "timeout")]
     release.set()
     eventually(lambda: not runner.in_flight())
+    clock.now += PROBE_CACHE_S  # the result of the execution that hung is as old as it is kept
     clock.frozen = True  # from now on the deadline of an execution is a second away
 
     again = runner.run()
@@ -217,11 +222,40 @@ def test_once_the_hung_execution_ends_the_next_call_runs_the_probe_again() -> No
     assert len(held.calls) == 2
 
 
+class Manual:
+    """A monotonic clock that stands still until a test moves it."""
+
+    def __init__(self) -> None:
+        self.now = 1_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.mark.parametrize("ok", [True, False], ids=["ready", "down"])
+def test_a_result_is_kept_two_seconds_from_its_end_and_then_the_probe_runs_again(ok: bool) -> None:
+    """So /ready, which anyone may ask, runs each probe at most once every two seconds."""
+    probe = FakeProbe("lakehouse", ok=ok, detail="version 7")
+    clock = Manual()
+    runner = ProbeRunner([probe], timeout_s=1.0, monotonic=clock)
+
+    first = runner.run()
+    clock.now += PROBE_CACHE_S - 0.001
+    kept = runner.run()
+    calls_while_kept = len(probe.calls)
+    clock.now += 0.001
+    again = runner.run()
+
+    assert first == kept == again == [ProbeResult("lakehouse", ok, "version 7")]
+    assert (calls_while_kept, len(probe.calls)) == (1, 2)
+
+
 def test_each_probe_has_its_execution_of_its_own() -> None:
-    """A hung probe holds back nobody else: the others run and land on every call."""
+    """A hung probe holds back nobody else: the others run and land on every call (with no
+    result kept, so that each call runs them)."""
     release = threading.Event()
     held, fine = FakeProbe("lakehouse", release=release), FakeProbe("postgres")
-    runner = ProbeRunner([held, fine], timeout_s=0.5)
+    runner = ProbeRunner([held, fine], timeout_s=0.5, cache_s=0.0)
     try:
         with capture_logs():
             results = [runner.run() for _ in range(3)]
@@ -271,13 +305,14 @@ class Unspeakable(Exception):
 def test_a_probe_whose_failure_escapes_is_down_and_runs_again_on_the_next_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Whatever escapes an execution, it ends: a failed result now, a new execution next time.
+    """Whatever escapes an execution, it ends: a failed result now, a new execution next time
+    (here at once: no result is kept).
 
     The error still escapes its thread, to the thread's excepthook (stderr), as a bug should.
     """
     escaped: list[type[BaseException] | None] = []
     monkeypatch.setattr(threading, "excepthook", lambda args: escaped.append(args.exc_type))
-    runner = ProbeRunner([Failing("lakehouse", Unspeakable())], timeout_s=1.0)
+    runner = ProbeRunner([Failing("lakehouse", Unspeakable())], timeout_s=1.0, cache_s=0.0)
 
     first = runner.run()
     second = runner.run()
@@ -320,83 +355,81 @@ def test_postgres_that_does_not_answer_is_down() -> None:
 # --- lakehouse_probe --------------------------------------------------------------------------
 
 
-def test_the_lakehouse_is_ready_when_the_sessions_table_has_a_log() -> None:
-    uri = str(LAKEHOUSE_FIXTURES / CHARGING_SESSIONS.path)
+@pytest.fixture
+def pool() -> Iterator[DuckPool]:
+    """One slot of local DuckDB, waited for a twentieth of a second: a busy probe waits no 2 s."""
+    made = DuckPool(duck.connect, max_concurrent=1, wait_s=0.05)
+    yield made
+    made.close()
+
+
+def test_the_lakehouse_is_ready_when_the_sessions_table_has_a_log(pool: DuckPool) -> None:
     con = duck.connect()
     try:
-        log = duck.read_log(con, uri)
+        log = duck.read_log(con, SESSIONS)
     finally:
         con.close()
     assert log is not None
 
-    probe = lakehouse_probe(duck.connect, uri)
+    probe = lakehouse_probe(pool, SESSIONS)
 
     assert probe.name == "lakehouse"
     assert probe() == ProbeResult("lakehouse", True, f"version {log.version}")
 
 
-def test_the_lakehouse_is_not_ready_without_the_table(tmp_path: Path) -> None:
-    probe = lakehouse_probe(duck.connect, str(tmp_path / CHARGING_SESSIONS.path))
+def test_the_lakehouse_is_not_ready_without_the_table(pool: DuckPool, tmp_path: Path) -> None:
+    probe = lakehouse_probe(pool, str(tmp_path / CHARGING_SESSIONS.path))
 
     assert probe() == ProbeResult("lakehouse", False, "no Delta table")
 
 
-@pytest.fixture
-def opened() -> Iterator[list[duckdb.DuckDBPyConnection]]:
-    """The connections a probe opened through :func:`connecting`, closed at the end if left open."""
-    connections: list[duckdb.DuckDBPyConnection] = []
-    yield connections
-    for con in connections:
-        con.close()
-
-
-def connecting(
-    opened: list[duckdb.DuckDBPyConnection],
-) -> Callable[[], duckdb.DuckDBPyConnection]:
-    """A ``connect`` for the probe that keeps every connection it opens in ``opened``."""
+def test_the_lakehouse_probe_reads_on_the_one_connection_of_the_pool_and_frees_its_slot() -> None:
+    """The probe is one more query of the pool: no connection of its own, no slot kept."""
+    opened: list[duckdb.DuckDBPyConnection] = []
 
     def connect() -> duckdb.DuckDBPyConnection:
-        con = duck.connect()
-        opened.append(con)
-        return con
+        opened.append(duck.connect())
+        return opened[-1]
 
-    return connect
-
-
-def is_closed(con: duckdb.DuckDBPyConnection) -> bool:
+    pool = DuckPool(connect, max_concurrent=1, wait_s=0.05)
+    probe = lakehouse_probe(pool, SESSIONS)
     try:
-        con.execute("SELECT 1")
-    except duckdb.ConnectionException:
-        return True
-    return False
+        results = [probe(), probe()]
+        with pool.cursor() as con:  # the one slot is free again
+            con.execute("SELECT 1")
+    finally:
+        pool.close()
+
+    assert [result.ok for result in results] == [True, True]
+    assert len(opened) == 1
 
 
-def test_the_lakehouse_probe_opens_a_connection_per_call_and_closes_it(
-    opened: list[duckdb.DuckDBPyConnection],
-) -> None:
-    probe = lakehouse_probe(connecting(opened), str(LAKEHOUSE_FIXTURES / CHARGING_SESSIONS.path))
-
-    probe()
-    probe()
-
-    assert len(opened) == 2
-    assert all(is_closed(con) for con in opened)
-
-
-def test_the_lakehouse_probe_closes_its_connection_when_the_read_fails(
-    opened: list[duckdb.DuckDBPyConnection], monkeypatch: pytest.MonkeyPatch
+def test_the_lakehouse_probe_frees_its_slot_when_the_read_fails(
+    pool: DuckPool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def broken_read(con: duckdb.DuckDBPyConnection, uri: str) -> None:
         raise duckdb.IOException("HTTP 403 on the bucket")
 
     monkeypatch.setattr(health, "read_log", broken_read)
-    probe = lakehouse_probe(connecting(opened), "s3://streaming/aggregates/charging_sessions")
+    probe = lakehouse_probe(pool, "s3://streaming/aggregates/charging_sessions")
 
     with pytest.raises(duckdb.IOException):
         probe()
+    with pool.cursor() as con:
+        assert con.execute("SELECT 1").fetchone() == (1,)
 
-    assert len(opened) == 1
-    assert is_closed(opened[0])
+
+def test_the_lakehouse_is_not_ready_but_busy_while_every_slot_of_the_pool_is_taken(
+    pool: DuckPool,
+) -> None:
+    probe = lakehouse_probe(pool, SESSIONS)
+
+    with pool.cursor():  # a query holds the only slot past the wait
+        busy = probe()
+    free = probe()
+
+    assert busy == ProbeResult("lakehouse", False, "busy")
+    assert free.ok
 
 
 # --- /ready -----------------------------------------------------------------------------------
@@ -491,5 +524,23 @@ def test_ready_runs_a_hung_probe_once_however_often_it_is_asked(clock: FakeClock
         assert response.status_code == 503
         assert response.json()["detail"]["checks"]["lakehouse"]["detail"] == "timeout"
     assert calls_while_hung == 1
+    # The execution that hung ended well: its result, or that of a new one once it aged.
     assert after.status_code == 200
-    assert len(held.calls) == 2
+
+
+def test_ready_asked_again_within_two_seconds_answers_without_running_the_probes(
+    clock: FakeClock,
+) -> None:
+    """Asking /ready in a loop costs one execution of each probe every two seconds at most."""
+    probes = [FakeProbe("postgres"), FakeProbe("lakehouse", ok=False, detail="busy")]
+    with (
+        api_context(clock, probes=probes) as ctx,
+        TestClient(create_app(ctx)) as client,
+    ):
+        answers = [client.get("/ready") for _ in range(3)]
+
+    assert {response.status_code for response in answers} == {503}
+    assert {response.json()["detail"]["checks"]["lakehouse"]["detail"] for response in answers} == {
+        "busy"
+    }
+    assert [len(probe.calls) for probe in probes] == [1, 1]

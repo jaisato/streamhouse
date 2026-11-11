@@ -32,8 +32,9 @@ class Check(BaseModel):
     ok: bool = Field(description="Si la comprobación ha pasado dentro de su plazo.")
     detail: str = Field(
         description="Lo que ha visto: la revisión de la base de datos (`revision 0001`) o la"
-        " versión de la tabla de sesiones (`version 3`); `timeout` si no acabó a tiempo, o el tipo"
-        " del error si falló."
+        " versión de la tabla de sesiones (`version 3`); `timeout` si no acabó a tiempo, `busy` si"
+        " ya había en marcha tantas consultas de datos como admite la API, o el tipo del error si"
+        " falló."
     )
 
 
@@ -73,15 +74,16 @@ async def health() -> Health:
     description="200 si todas las comprobaciones han pasado dentro de su plazo: `postgres` (la base"
     " de datos responde y está en su revisión) y `lakehouse` (la tabla de sesiones se puede leer)."
     " Si no, 503 `not_ready` con el resultado de cada una en `detail.checks`. Las llamadas que"
-    " llegan a la vez comparten una misma ejecución de cada comprobación. No pide clave ni gasta"
-    " límite.",
+    " llegan a la vez comparten una misma ejecución de cada comprobación, y su resultado vale"
+    " 2 s: mientras tanto, otra llamada lo recibe sin repetirla. No pide clave ni gasta límite.",
     response_description="Todas las dependencias están listas.",
     responses=error_responses("not_ready"),
 )
 def ready(ctx: Ctx) -> Ready:
     """Every probe passed within the deadline; otherwise 503 ``not_ready`` with each check.
 
-    Calls at the same time share one execution of each probe (``ctx.readiness``).
+    Calls at the same time share one execution of each probe, whose result is kept two seconds
+    (``ctx.readiness``).
     """
     results = ctx.readiness.run()
     checks = {result.name: Check(ok=result.ok, detail=result.detail) for result in results}

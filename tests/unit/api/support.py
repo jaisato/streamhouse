@@ -9,6 +9,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from pydantic import SecretStr
 from sqlalchemy import Engine, create_engine
@@ -17,11 +18,17 @@ from sqlalchemy.pool import StaticPool
 from streamhouse.api.context import ApiContext, assemble_context
 from streamhouse.api.health import PROBE_TIMEOUT_S, Probe, ProbeResult
 from streamhouse.api.migrate import upgrade
+from streamhouse.api.portability.duckpool import DuckPool
+from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.security import ApiKey
 from streamhouse.config import ApiSettings
+from streamhouse.lakehouse import duck
 
-#: Where a :class:`FakeClock` stands unless told otherwise.
+#: Where a :class:`FakeClock` stands unless told otherwise: after every row of the fixtures of the
+#: lakehouse, and more than their settling time after it.
 START = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
+#: The lakehouse of the tests (``tests/fixtures/lakehouse``): two holders and their sessions.
+LAKEHOUSE_FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "lakehouse"
 #: A driver_pseudo_id, as the producer derives it: 64 lowercase hex digits.
 HOLDER = secrets.token_hex(32)
 #: The slug of the organisation of the third-party keys.
@@ -78,21 +85,38 @@ def api_context(
     probe_timeout_s: float = PROBE_TIMEOUT_S,
     per_minute: int = 120,
     burst: int = 30,
+    default_page_size: int = 1_000,
+    max_page_size: int = 10_000,
+    pool: DuckPool | None = None,
 ) -> Iterator[ApiContext]:
-    """A context assembled as the service's is, on test doubles; its engine is disposed after.
+    """A context assembled as the service's is, on test doubles; its engine and pool closed after.
 
     The database is a new :func:`thread_safe_engine` unless ``engine`` is given; the pepper is
-    made now, for this context only.
+    made now, for this context only. The data are the fixtures of the lakehouse, read through
+    ``pool`` or else a pool of the settings' size over local DuckDB connections, which opens its
+    connection on its first query only.
     """
     settings = ApiSettings(
         key_pepper=SecretStr(secrets.token_hex(24)),
         rate_limit_per_minute=per_minute,
         rate_limit_burst=burst,
+        default_page_size=default_page_size,
+        max_page_size=max_page_size,
     )
     database = engine if engine is not None else thread_safe_engine()
+    queries = pool if pool is not None else DuckPool(duck.connect, settings.max_concurrent_queries)
     try:
-        yield assemble_context(settings, database, clock, probes, probe_timeout_s=probe_timeout_s)
+        yield assemble_context(
+            settings,
+            database,
+            clock,
+            probes,
+            duck=queries,
+            sources=DataSources.from_root(LAKEHOUSE_FIXTURES),
+            probe_timeout_s=probe_timeout_s,
+        )
     finally:
+        queries.close()
         database.dispose()
 
 

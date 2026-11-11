@@ -11,12 +11,15 @@ from __future__ import annotations
 import json
 import secrets
 
+import duckdb
 from fastapi import FastAPI
 from pydantic import SecretStr
 from sqlalchemy import create_engine
 
 from streamhouse.api.app import create_app
 from streamhouse.api.context import assemble_context
+from streamhouse.api.portability.duckpool import DuckPool
+from streamhouse.api.portability.sources import DataSources
 from streamhouse.clock import SystemClock
 from streamhouse.config import ApiSettings
 
@@ -38,10 +41,18 @@ def offline_app() -> FastAPI:
     """The app over a context that never serves a request, to render its document alone.
 
     The settings are the defaults whatever the environment says, the pepper is made now and
-    dropped with the app, and the database is an in-memory SQLite engine that never connects: the
+    dropped with the app, the database is an in-memory SQLite engine and DuckDB a pool of an
+    in-memory database, neither of which ever connects, and there are no data to read: the
     document depends on the routes, not on a setting, a secret or a service that answers.
     """
     settings = ApiSettings.model_construct(key_pepper=SecretStr(secrets.token_hex(24)))
     return create_app(
-        assemble_context(settings, create_engine("sqlite://"), SystemClock(), probes=())
+        assemble_context(
+            settings,
+            create_engine("sqlite://"),
+            SystemClock(),
+            probes=(),
+            duck=DuckPool(duckdb.connect, settings.max_concurrent_queries),
+            sources=DataSources(silver={}, sessions=""),
+        )
     )

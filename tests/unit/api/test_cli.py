@@ -21,6 +21,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import typer.main
 import uvicorn
@@ -30,6 +33,7 @@ from sqlalchemy import Engine, create_engine, event, select, update
 from typer.testing import CliRunner
 
 from streamhouse.api import cli as api_cli
+from streamhouse.api import context as context_module
 from streamhouse.api import db as db_module
 from streamhouse.api import keys as keys_module
 from streamhouse.api.audit import AuditLog
@@ -37,11 +41,16 @@ from streamhouse.api.db import audit_log
 from streamhouse.api.keys import KeyStore
 from streamhouse.api.migrate import HEAD, current_revision, upgrade
 from streamhouse.api.openapi import offline_app, render
+from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.security import LABEL_API_KEY, derive_subkey, parse_key
 from streamhouse.cli import app
 from streamhouse.clock import SystemClock
-from streamhouse.config import DatabaseSettings
-from tests.unit.api.support import HOLDER, ORGANISATION
+from streamhouse.config import DatabaseSettings, S3Settings
+from streamhouse.lakehouse import duck
+from tests.unit.api.support import HOLDER, LAKEHOUSE_FIXTURES, ORGANISATION
+
+#: The driver with most sessions in the fixtures of the lakehouse (three; B has two, others one).
+HOLDER_A = json.loads((LAKEHOUSE_FIXTURES / "holders.json").read_text(encoding="utf-8"))["HOLDER_A"]
 
 ROOT = Path(__file__).resolve().parents[3]
 PEPPER = "STREAMHOUSE_API_KEY_PEPPER"
@@ -108,7 +117,7 @@ def test_the_api_group_holds_serve_migrate_openapi_keys_and_audit() -> None:
     group = typer.main.get_command(app).commands["api"]  # type: ignore[attr-defined]
 
     assert set(group.commands) == {"serve", "migrate", "openapi", "keys", "audit"}
-    assert set(group.commands["keys"].commands) == {"create", "revoke", "list"}
+    assert set(group.commands["keys"].commands) == {"create", "revoke", "list", "demo"}
     assert set(group.commands["audit"].commands) == {"verify"}
 
 
@@ -276,6 +285,146 @@ def test_keys_revoke_refuses_what_is_not_a_key_id_without_echoing_it(
     assert migrated.opened_with == []
 
 
+# --- keys demo ----------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def lakehouse(monkeypatch: pytest.MonkeyPatch) -> list[S3Settings | None]:
+    """The sessions of the fixtures of the lakehouse where the settings put the streaming bucket.
+
+    The store's settings are there, as in the containers; the connections are local ones, and
+    the list keeps the store settings each was asked for.
+    """
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", secrets.token_hex(16))
+    connected: list[S3Settings | None] = []
+
+    def connect(s3: S3Settings | None = None) -> duckdb.DuckDBPyConnection:
+        connected.append(s3)
+        return duck.connect()
+
+    monkeypatch.setattr(context_module, "connect", connect)
+    monkeypatch.setattr(
+        DataSources,
+        "from_settings",
+        classmethod(lambda cls, location: cls.from_root(LAKEHOUSE_FIXTURES)),
+    )
+    return connected
+
+
+def _printed_keys(stdout: str) -> dict[str, str]:
+    """The keys ``keys demo`` printed, by role: one ``<role> <key>`` per line."""
+    return dict(line.split() for line in stdout.splitlines())
+
+
+def test_keys_demo_picks_the_driver_with_most_sessions_and_prints_three_keys_once(
+    migrated: Database, pepper: SecretStr, lakehouse: list[S3Settings | None]
+) -> None:
+    result = runner.invoke(app, ["api", "keys", "demo"])
+
+    assert result.exit_code == 0, result.output
+    keys = _printed_keys(result.stdout)
+    assert keys.keys() == {"holder", "third_party", "operator"}
+    store = _store(migrated, pepper)
+    records = {role: store.authenticate(key) for role, key in keys.items()}
+    assert {
+        role: (record.role, record.subject, record.label)
+        for role, record in records.items()
+        if record is not None
+    } == {
+        "holder": ("holder", HOLDER_A, "demo"),
+        "third_party": ("third_party", "demo-partner", "demo"),
+        "operator": ("operator", None, "demo"),
+    }
+    assert len(lakehouse) == 1  # one connection, with the store's settings
+    assert "not shown again" in _message(result.stderr)
+    for key in keys.values():
+        assert key not in result.stderr
+        assert parse_key(key).secret.encode() not in migrated.path.read_bytes()
+
+
+def test_keys_demo_without_a_holder_needs_the_store_before_opening_anything(
+    migrated: Database, pepper: SecretStr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("STREAMHOUSE_S3_ACCESS_KEY", raising=False)
+
+    result = runner.invoke(app, ["api", "keys", "demo"])
+
+    assert result.exit_code == 1
+    assert "Falta la variable STREAMHOUSE_S3_ACCESS_KEY" in result.output
+    assert migrated.opened_with == []
+
+
+def test_keys_demo_for_a_given_holder_reads_no_lakehouse(
+    migrated: Database, pepper: SecretStr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No store settings in the environment: with --holder, the lakehouse is never asked."""
+
+    def connect(s3: S3Settings | None = None) -> duckdb.DuckDBPyConnection:
+        raise AssertionError("the lakehouse was read")
+
+    monkeypatch.setattr(context_module, "connect", connect)
+
+    result = runner.invoke(app, ["api", "keys", "demo", "--holder", HOLDER])
+
+    assert result.exit_code == 0, result.output
+    holder = _store(migrated, pepper).authenticate(_printed_keys(result.stdout)["holder"])
+    assert holder is not None
+    assert (holder.subject, holder.label) == (HOLDER, "demo")
+
+
+def test_keys_demo_with_a_holder_that_is_no_pseudonym_is_a_usage_error_and_creates_nothing(
+    migrated: Database, pepper: SecretStr
+) -> None:
+    result = runner.invoke(app, ["api", "keys", "demo", "--holder", ORGANISATION])
+
+    assert result.exit_code == 2
+    assert "driver_pseudo_id" in _message(result.output)
+    assert ORGANISATION not in result.output  # never quoted
+    assert _store(migrated, pepper).list() == []
+
+
+def test_keys_demo_without_sessions_to_choose_from_exits_1_and_creates_nothing(
+    migrated: Database,
+    pepper: SecretStr,
+    lakehouse: list[S3Settings | None],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    empty = tmp_path / "sessions.parquet"
+    pq.write_table(pa.table({"driver_pseudo_id": pa.array([], pa.string())}), empty)
+    monkeypatch.setattr(
+        DataSources, "from_settings", classmethod(lambda cls, location: cls({}, str(empty)))
+    )
+
+    result = runner.invoke(app, ["api", "keys", "demo"])
+
+    assert result.exit_code == 1
+    assert "no sessions" in _message(result.output)
+    assert "--holder" in _message(result.output)
+    assert _store(migrated, pepper).list() == []
+
+
+def test_keys_demo_that_cannot_read_the_sessions_exits_1_with_one_line(
+    migrated: Database,
+    pepper: SecretStr,
+    lakehouse: list[S3Settings | None],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(
+        DataSources, "from_settings", classmethod(lambda cls, location: cls.from_root(tmp_path))
+    )
+
+    result = runner.invoke(app, ["api", "keys", "demo"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)  # an exit of its own, not a traceback
+    (line,) = result.output.strip().splitlines()
+    assert line.startswith("the sessions could not be read: IOException: ")
+    assert _store(migrated, pepper).list() == []
+
+
 # --- audit verify -------------------------------------------------------------------------------
 
 
@@ -369,6 +518,7 @@ def test_migrate_and_audit_verify_need_the_database_but_not_the_pepper(
         pytest.param(["keys", "create", "--role", "operator"], id="keys-create"),
         pytest.param(["keys", "list"], id="keys-list"),
         pytest.param(["keys", "revoke", "0123456789abcdef"], id="keys-revoke"),
+        pytest.param(["keys", "demo", "--holder", HOLDER], id="keys-demo"),
     ],
 )
 def test_the_commands_that_hash_keys_exit_1_naming_the_pepper_without_it(
@@ -405,6 +555,7 @@ _COMMANDS_ON_THE_SCHEMA = [
     ),
     pytest.param(["keys", "list"], id="keys-list"),
     pytest.param(["keys", "revoke", "0123456789abcdef"], id="keys-revoke"),
+    pytest.param(["keys", "demo", "--holder", HOLDER], id="keys-demo"),
     pytest.param(["audit", "verify"], id="audit-verify"),
 ]
 

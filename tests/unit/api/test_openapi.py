@@ -3,10 +3,11 @@
 The drift test fails when a route changes without regenerating the document (``make openapi``).
 The rest pin what the document promises: an ``operationId`` of its own for each operation,
 descriptions written for the clients, precise types, the ``X-Request-ID`` of every response,
-``/health`` as one operation that also answers ``HEAD``, and the errors as they are: one response
-per status that a route can really answer with, always in the API's own format
-(``ErrorResponse``), with the codes of that status and the headers they come with, and never
-FastAPI's default validation error, which the API never sends.
+``/health`` as one operation that also answers ``HEAD``, the legal basis of every operation on a
+holder's data and, for those that answer with it, their four formats and a cache that never keeps
+them, and the errors as they are: one response per status that a route can really answer with,
+always in the API's own format (``ErrorResponse``), with the codes of that status and the headers
+they come with, and never FastAPI's default validation error, which the API never sends.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from streamhouse.api.audit import Outcome
 from streamhouse.api.context import ApiContext
 from streamhouse.api.keys import Role
 from streamhouse.api.openapi import offline_app, render
+from streamhouse.api.portability.formats import MEDIA_TYPES
 
 ROOT = Path(__file__).resolve().parents[3]
 DOCUMENT = ROOT / "docs" / "openapi.json"
@@ -42,20 +44,53 @@ OPERATION_IDS = {
     ("get", "/health"): "get_health",
     ("get", "/ready"): "get_ready",
     ("get", "/me"): "get_me",
+    ("get", "/me/data"): "list_my_records",
+    ("get", "/me/data/schema"): "get_record_schema",
+    ("get", "/me/sessions"): "list_my_sessions",
     ("get", "/admin/audit"): "list_audit_entries",
     ("post", "/admin/audit/verify"): "verify_audit_chain",
 }
+#: The legal basis (``x-legal-basis``) of each operation on a holder's data: every one under
+#: ``/me/`` (``/me`` itself only describes the key).
+DATA_BASIS = ["Data Act Art. 4(1)", "GDPR Art. 15", "GDPR Art. 20(1)"]
+LEGAL_BASES = {
+    ("get", "/me/data"): DATA_BASIS,
+    ("get", "/me/sessions"): DATA_BASIS,
+    ("get", "/me/data/schema"): [
+        "Data Act Art. 4(1) (metadatos necesarios para interpretar los datos)"
+    ],
+}
+#: The operations that answer with a holder's personal data.
+PERSONAL_DATA = {("get", "/me/data"), ("get", "/me/sessions")}
 #: What a docstring would bring into a description: reST roles and literals, and the code's names.
 FOREIGN_TEXT = (":meth:", ":class:", ":func:", ":data:", ":mod:", "``", "streamhouse.api.", "ctx.")
 #: How every operationId of FastAPI's own ends: ``<function><path>_<method>``.
 _AUTOMATIC_SUFFIX = re.compile(r"_(get|head|post|put|patch|delete|options|trace)$")
 
+#: The error codes of a page of a holder's data, by status.
+PAGE_ERRORS = {
+    "400": {"invalid_cursor"},
+    "401": {"unauthorized"},
+    "403": {"forbidden"},
+    "406": {"not_acceptable"},
+    "422": {"invalid_request"},
+    "429": {"rate_limited"},
+    "503": {"database_unavailable", "audit_unavailable", "busy"},
+}
 #: The error codes of each operation, by status: exactly what its handlers and dependencies raise.
 ERRORS: dict[tuple[str, str], dict[str, set[str]]] = {
     ("get", "/health"): {},
     ("get", "/ready"): {"503": {"not_ready"}},
     ("get", "/me"): {
         "401": {"unauthorized"},
+        "429": {"rate_limited"},
+        "503": {"database_unavailable"},
+    },
+    ("get", "/me/data"): PAGE_ERRORS,
+    ("get", "/me/sessions"): PAGE_ERRORS,
+    ("get", "/me/data/schema"): {
+        "401": {"unauthorized"},
+        "422": {"invalid_request"},
         "429": {"rate_limited"},
         "503": {"database_unavailable"},
     },
@@ -76,8 +111,10 @@ ERRORS: dict[tuple[str, str], dict[str, set[str]]] = {
 #: The headers each error status comes with besides the request id of every response (global
 #: constraints: 401 tells the scheme, 429 and 503 say when to come back).
 HEADERS = {
+    "400": set(),
     "401": {"WWW-Authenticate"},
     "403": set(),
+    "406": set(),
     "422": set(),
     "429": {"Retry-After", "X-RateLimit-Remaining"},
     "503": {"Retry-After"},
@@ -213,6 +250,53 @@ def test_each_operation_id_names_what_the_operation_does(document: dict[str, Any
     operation_ids = {key: op["operationId"] for key, op in _operations(document).items()}
 
     assert operation_ids == OPERATION_IDS
+
+
+def test_every_operation_on_a_holder_s_data_states_its_legal_basis(
+    document: dict[str, Any],
+) -> None:
+    operations = _operations(document)
+    stated = {key: op["x-legal-basis"] for key, op in operations.items() if "x-legal-basis" in op}
+
+    assert stated == LEGAL_BASES
+    assert {key for key in operations if key[1].startswith("/me/")} == LEGAL_BASES.keys()
+    assert stated.keys() >= PERSONAL_DATA
+
+
+def test_the_personal_data_come_in_four_formats_that_no_cache_may_keep(
+    document: dict[str, Any],
+) -> None:
+    """Only the operations that answer with personal data say so: a cache must not store them."""
+    operations = _operations(document)
+    uncached = {
+        key
+        for key, operation in operations.items()
+        if "Cache-Control" in operation["responses"].get("200", {}).get("headers", {})
+    }
+
+    assert uncached == PERSONAL_DATA
+    for key in PERSONAL_DATA:
+        answer = operations[key]["responses"]["200"]
+        assert set(answer["content"]) == set(MEDIA_TYPES.values()), key
+        assert "`no-store`" in answer["headers"]["Cache-Control"]["description"], key
+        cut = {"X-Next-Cursor", "X-As-Of", "X-Complete-Until", "X-Partial"}
+        assert cut <= answer["headers"].keys(), key
+        for name in cut:
+            assert answer["headers"][name]["description"], (key, name)
+
+
+def test_the_time_bounds_of_the_sessions_say_they_leave_out_a_session_without_a_start(
+    document: dict[str, Any],
+) -> None:
+    """A bound is on the start (ruling R9): the sessions whose start has not arrived fall out."""
+    parameters = {
+        parameter["name"]: parameter
+        for parameter in _operations(document)[("get", "/me/sessions")]["parameters"]
+    }
+
+    for name in ("since", "until"):
+        assert "sesiones sin inicio" in parameters[name]["description"], name
+        assert parameters[name]["schema"]["anyOf"][0] == {"type": "string", "format": "date-time"}
 
 
 def test_health_is_documented_by_its_get_alone(document: dict[str, Any]) -> None:

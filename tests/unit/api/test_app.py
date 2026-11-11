@@ -35,6 +35,8 @@ from streamhouse.api.errors import ApiError
 from streamhouse.api.health import PROBE_TIMEOUT_S, ProbeResult
 from streamhouse.api.keys import KeyStore
 from streamhouse.api.migrate import HEAD
+from streamhouse.api.portability.duckpool import DuckPool
+from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.security import LABEL_API_KEY, derive_subkey, generate_key
 from streamhouse.clock import SystemClock
 from streamhouse.config import ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings
@@ -85,7 +87,14 @@ def test_the_schema_declares_bearer_keys_on_the_routes_that_need_one(client: Tes
         for method, operation in operations.items()
         if operation.get("security")
     }
-    assert secured == {("/me", "get"), ("/admin/audit", "get"), ("/admin/audit/verify", "post")}
+    assert secured == {
+        ("/me", "get"),
+        ("/me/data", "get"),
+        ("/me/data/schema", "get"),
+        ("/me/sessions", "get"),
+        ("/admin/audit", "get"),
+        ("/admin/audit/verify", "post"),
+    }
     assert {"/health", "/ready"} <= schema["paths"].keys()
 
 
@@ -607,10 +616,19 @@ def test_the_context_is_built_from_the_settings(
 
     monkeypatch.setattr(context_module, "connect", connect)
     monkeypatch.setattr(health, "read_log", read_log)
+    pools: list[int] = []
+
+    def pool(factory: Callable[[], duckdb.DuckDBPyConnection], max_concurrent: int) -> DuckPool:
+        pools.append(max_concurrent)
+        return DuckPool(factory, max_concurrent)
+
+    monkeypatch.setattr(context_module, "DuckPool", pool)
 
     ctx = build_context(api, db, s3, location)
 
     assert ctx.settings is api
+    assert pools == [api.max_concurrent_queries]
+    assert ctx.sources == DataSources.from_settings(location)
     assert ctx.engine is engine
     assert isinstance(ctx.clock, SystemClock)
     assert isinstance(ctx.audit, AuditLog)
@@ -623,12 +641,20 @@ def test_the_context_is_built_from_the_settings(
     assert same_pepper.authenticate(str(key)) == record
     # The limiter follows the settings: a burst of 2.
     assert [ctx.limiter.check("k").allowed for _ in range(3)] == [True, True, False]
-    # The probes: the database at the head revision, then the sessions in the streaming bucket.
-    assert [probe() for probe in ctx.probes] == [
+    # The probes: the database at the head revision, then the sessions in the streaming bucket,
+    # read on the connection of the pool of the queries, made once.
+    assert [probe() for probe in [*ctx.probes, ctx.probes[1]]] == [
         ProbeResult("postgres", True, f"revision {HEAD}"),
         ProbeResult("lakehouse", False, "no Delta table"),
+        ProbeResult("lakehouse", False, "no Delta table"),
     ]
+    with ctx.duck.cursor():
+        pass
     assert connected == [s3]
     # In UTC and within the API's limits of DuckDB: 128MB is 122.0 MiB to DuckDB.
-    assert read == [("s3://streaming-bucket/aggregates/charging_sessions", ["UTC", "122.0 MiB", 1])]
+    assert (
+        read
+        == [("s3://streaming-bucket/aggregates/charging_sessions", ["UTC", "122.0 MiB", 1])] * 2
+    )
+    ctx.duck.close()
     engine.dispose()

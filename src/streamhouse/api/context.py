@@ -1,10 +1,11 @@
-"""What the routes of the API share: settings, database, keys, audit log, rate limit and probes.
+"""What the routes of the API share: settings, database, keys, audit log, rate limit, probes, data.
 
 :func:`build_context` makes it from the settings once per process, and :func:`assemble_context`
 is how anything makes one from its parts; :func:`~streamhouse.api.app.create_app` keeps it in
 ``app.state.ctx`` and the routes reach it through :data:`Ctx`. Silver and the aggregates live in
 the bucket of the streaming job (``STREAMHOUSE_STREAMING_BUCKET``), not in the lakehouse bucket of
-:class:`~streamhouse.config.S3Settings`, so the lakehouse probe reads the sessions there.
+:class:`~streamhouse.config.S3Settings`: the holders' data are read there, and so are the
+sessions the lakehouse probe reads.
 """
 
 from __future__ import annotations
@@ -28,12 +29,13 @@ from streamhouse.api.health import (
     postgres_probe,
 )
 from streamhouse.api.keys import KeyStore
+from streamhouse.api.portability.duckpool import DuckPool
+from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.ratelimit import TokenBucketLimiter
 from streamhouse.api.security import LABEL_API_KEY, derive_subkey
 from streamhouse.clock import Clock, SystemClock
 from streamhouse.config import ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings
 from streamhouse.lakehouse.duck import connect
-from streamhouse.lakehouse.specs import CHARGING_SESSIONS
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,9 +44,12 @@ class ApiContext:
 
     ``probes`` are the checks of ``/ready``, each waited for ``probe_timeout_s`` from the start of
     its execution; ``readiness`` runs them for every call of ``/ready``, with at most one
-    execution of each in flight (:class:`~streamhouse.api.health.ProbeRunner`). ``verifying`` is
-    held by the verification of the audit chain that ``POST /admin/audit/verify`` runs, one at a
-    time for the process.
+    execution of each in flight and each result kept two seconds
+    (:class:`~streamhouse.api.health.ProbeRunner`). ``duck`` is the one DuckDB connection of the
+    process and the bound on the queries in flight on it, the lakehouse probe's included;
+    ``sources`` says where each holder's data are read from. ``verifying`` is held by the
+    verification of the audit chain that ``POST /admin/audit/verify`` runs, one at a time for the
+    process.
     """
 
     settings: ApiSettings
@@ -54,6 +59,8 @@ class ApiContext:
     limiter: TokenBucketLimiter
     clock: Clock
     probes: Sequence[Probe]
+    duck: DuckPool
+    sources: DataSources
     probe_timeout_s: float = PROBE_TIMEOUT_S
     readiness: ProbeRunner = field(init=False, repr=False, compare=False)
     verifying: threading.Lock = field(
@@ -71,6 +78,8 @@ def assemble_context(
     clock: Clock,
     probes: Sequence[Probe],
     *,
+    duck: DuckPool,
+    sources: DataSources,
     probe_timeout_s: float = PROBE_TIMEOUT_S,
 ) -> ApiContext:
     """The context over its parts: the one place that wires them together.
@@ -78,8 +87,8 @@ def assemble_context(
     Keys are hashed with the subkey of ``settings.key_pepper`` for API keys and looked up in
     ``engine``, the limiter holds ``rate_limit_burst`` requests per key and earns
     ``rate_limit_per_minute``, and the keys, the audit log and the limiter all read ``clock``.
-    :func:`build_context` gives it the service's parts; the offline app of the OpenAPI document
-    and the tests give it theirs.
+    The holders' data are read from ``sources`` through ``duck``. :func:`build_context` gives it
+    the service's parts; the offline app of the OpenAPI document and the tests give it theirs.
     """
     return ApiContext(
         settings=settings,
@@ -91,6 +100,8 @@ def assemble_context(
         ),
         clock=clock,
         probes=tuple(probes),
+        duck=duck,
+        sources=sources,
         probe_timeout_s=probe_timeout_s,
     )
 
@@ -101,22 +112,27 @@ def build_context(
     s3: S3Settings,
     location: StreamingLocationSettings,
 ) -> ApiContext:
-    """The context of the service: Postgres of ``db``, the system clock and real probes.
+    """The context of the service: Postgres of ``db``, the system clock, the store and probes.
 
-    The lakehouse probe reads ``charging_sessions`` in the streaming bucket of ``location``.
-    Nothing connects yet: the engine opens its connections when first used.
+    The data are read from the streaming bucket of ``location`` in the store of ``s3``, through a
+    pool of ``max_concurrent_queries`` slots on one DuckDB connection, which the lakehouse probe
+    uses too to read ``charging_sessions``. Nothing connects yet: the engine and the pool open
+    their connections when first used.
     """
     engine = make_engine(db)
-    sessions = f"s3://{location.bucket}/{CHARGING_SESSIONS.path}"
+    pool = DuckPool(duckdb_factory(settings, s3), settings.max_concurrent_queries)
+    sources = DataSources.from_settings(location)
     return assemble_context(
         settings,
         engine,
         SystemClock(),
-        (postgres_probe(engine), lakehouse_probe(_duckdb_connect(settings, s3), sessions)),
+        (postgres_probe(engine), lakehouse_probe(pool, sources.sessions)),
+        duck=pool,
+        sources=sources,
     )
 
 
-def _duckdb_connect(
+def duckdb_factory(
     settings: ApiSettings, s3: S3Settings
 ) -> Callable[[], duckdb.DuckDBPyConnection]:
     """DuckDB connections to the store of ``s3``, in UTC and within the API's memory and threads."""

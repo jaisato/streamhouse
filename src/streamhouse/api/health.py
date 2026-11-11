@@ -1,10 +1,12 @@
 """The readiness probes of ``/ready``: Postgres at the head revision and the lakehouse readable.
 
-Each probe runs in a thread of its own, at most one execution of it at a time, under a deadline
-(:class:`ProbeRunner`), so a dependency that hangs costs ``/ready`` the deadline and one thread
-per probe, never more. A probe that raises is down
-with the type of its error as the detail: ``/ready`` answers anyone, and the text of an error can
-name hosts, users or buckets, so that text only goes to the log.
+Each probe runs in a thread of its own, at most one execution of it at a time, under a deadline,
+and the result of an execution is kept for :data:`PROBE_CACHE_S` (:class:`ProbeRunner`): a
+dependency that hangs costs ``/ready`` the deadline and one thread per probe, never more, and
+asking ``/ready`` in a loop runs each probe once every two seconds at most. The lakehouse probe is
+one more query of the API's DuckDB pool, so it never competes for more than one of its slots. A
+probe that raises is down with the type of its error as the detail: ``/ready`` answers anyone, and
+the text of an error can name hosts, users or buckets, so that text only goes to the log.
 """
 
 from __future__ import annotations
@@ -15,15 +17,17 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
 
-import duckdb
 from sqlalchemy import Engine, text
 
 from streamhouse.api.migrate import HEAD, current_revision
+from streamhouse.api.portability.duckpool import DuckPool, PoolBusy
 from streamhouse.lakehouse.duck import read_log
 from streamhouse.logging import get_logger
 
 #: How long ``/ready`` waits for an execution of its probes, from the start of that execution.
 PROBE_TIMEOUT_S = 3.0
+#: How long the result of an execution is kept, from its end: calls within it get that result.
+PROBE_CACHE_S = 2.0
 #: The longest error text a failed probe logs: the first line of some errors is a whole query.
 _MAX_LOGGED_ERROR = 300
 
@@ -82,19 +86,20 @@ def postgres_probe(engine: Engine) -> Probe:
     return _Check("postgres", check)
 
 
-def lakehouse_probe(connect: Callable[[], duckdb.DuckDBPyConnection], uri: str) -> Probe:
-    """Ready when the Delta table at ``uri`` has a transaction log.
+def lakehouse_probe(pool: DuckPool, uri: str) -> Probe:
+    """Ready when the Delta table at ``uri`` has a transaction log, read on a cursor of ``pool``.
 
-    Each call opens a connection with ``connect`` and closes it before returning, whatever
-    happens.
+    The probe takes a slot of the pool as a query of the API does and gives it back whatever
+    happens. While every slot stays taken for the pool's wait, the lakehouse is not ready, with
+    ``busy`` as the detail.
     """
 
     def check() -> tuple[bool, str]:
-        con = connect()
         try:
-            log = read_log(con, uri)
-        finally:
-            con.close()
+            with pool.cursor() as con:
+                log = read_log(con, uri)
+        except PoolBusy:
+            return False, "busy"
         if log is None:
             return False, "no Delta table"
         return True, f"version {log.version}"
@@ -104,25 +109,28 @@ def lakehouse_probe(connect: Callable[[], duckdb.DuckDBPyConnection], uri: str) 
 
 @dataclass(slots=True, eq=False)
 class _Flight:
-    """One execution of a probe, which every call that joins it waits for."""
+    """One execution of a probe, which every call that joins it waits for; ``ended`` once done."""
 
     started: float
     done: threading.Event = field(default_factory=threading.Event)
     result: ProbeResult | None = None
     riders: int = 1
+    ended: float = 0.0
 
 
 class ProbeRunner:
     """Runs ``probes`` for ``/ready`` with at most one execution of each in flight.
 
-    A call starts an execution, in a thread of its own, of each probe that has none in flight,
-    joins the execution of each that has one, and waits for each until that execution's deadline:
-    its start plus ``timeout_s``. Every call that joined an execution gets its result, so calls at
-    the same time cost one execution. A probe whose execution is past its deadline is a
-    ``timeout`` at once, and is not run again until that execution ends: however many calls come,
-    at once or one after another, a dependency that hangs holds one thread (and one connection)
-    per probe, never more. The threads are daemons, so a hung one never holds the process up.
-    ``monotonic`` is the clock of the deadlines; tests replace it.
+    A call gets the result of each probe whose last execution ended less than ``cache_s`` ago;
+    for any other, it starts an execution, in a thread of its own, if the probe has none in
+    flight, or joins the one in flight, and waits for it until that execution's deadline: its
+    start plus ``timeout_s``. Every call that joined an execution gets its result, so calls at the
+    same time cost one execution, and calls one after another cost one every ``cache_s``. A probe
+    whose execution is past its deadline is a ``timeout`` at once, and is not run again until that
+    execution ends: however many calls come, at once or one after another, a dependency that
+    hangs holds one thread (and one connection) per probe, never more. The threads are daemons,
+    so a hung one never holds the process up. ``monotonic`` is the clock of the deadlines and of
+    the results kept; tests replace it.
     """
 
     def __init__(
@@ -130,16 +138,19 @@ class ProbeRunner:
         probes: Sequence[Probe],
         timeout_s: float = PROBE_TIMEOUT_S,
         *,
+        cache_s: float = PROBE_CACHE_S,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.probes = tuple(probes)
         self.timeout_s = timeout_s
+        self.cache_s = cache_s
         self._monotonic = monotonic
         self._lock = threading.Lock()
         self._in_flight: dict[int, _Flight] = {}
+        self._last: dict[int, _Flight] = {}
 
     def run(self) -> list[ProbeResult]:
-        """The result of each probe, in the order of ``probes``.
+        """The result of each probe, in the order of ``probes``: kept, or of an execution now.
 
         One still running at its deadline is not ready, with ``timeout`` as the detail; one that
         raised is not ready either, with the type of its error as the detail.
@@ -157,12 +168,15 @@ class ProbeRunner:
             }
 
     def _board(self, index: int, probe: Probe) -> _Flight:
-        """Join the execution of ``probe`` in flight, or start one.
+        """The last execution of ``probe`` if recent, else the one in flight, else a new one.
 
         A thread that cannot start (the process has no room for one more) raises here, and the
         execution it was for is dropped: no later call waits for an execution nobody runs.
         """
         with self._lock:
+            last = self._last.get(index)
+            if last is not None and self._monotonic() - last.ended < self.cache_s:
+                return last
             flight = self._in_flight.get(index)
             if flight is not None:
                 flight.riders += 1
@@ -185,8 +199,8 @@ class ProbeRunner:
         """Run ``probe`` for ``flight``, and end the flight whatever happens.
 
         Should anything escape :func:`_outcome`, the riders get a failed result (``error``) and
-        the error goes on to the thread's excepthook; either way the next call runs the probe
-        again.
+        the error goes on to the thread's excepthook; either way the result is kept, and once it
+        is ``cache_s`` old the next call runs the probe again.
         """
         result = ProbeResult(probe.name, False, "error")
         try:
@@ -194,7 +208,9 @@ class ProbeRunner:
         finally:
             with self._lock:
                 flight.result = result
-                del self._in_flight[index]  # the next call runs the probe again
+                flight.ended = self._monotonic()
+                del self._in_flight[index]
+                self._last[index] = flight
             flight.done.set()
 
     def _wait(self, probe: Probe, flight: _Flight) -> ProbeResult:

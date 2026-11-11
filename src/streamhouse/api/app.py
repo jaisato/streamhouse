@@ -28,7 +28,7 @@ import streamhouse
 from streamhouse.api.context import ApiContext
 from streamhouse.api.errors import install_error_handlers
 from streamhouse.api.middleware import REQUEST_ID_DOC, REQUEST_ID_HEADER, RequestContextMiddleware
-from streamhouse.api.routes import admin, health, me
+from streamhouse.api.routes import admin, data, health, me
 
 
 class _Api(FastAPI):
@@ -101,5 +101,6 @@ def create_app(ctx: ApiContext) -> FastAPI:
     app.add_middleware(RequestContextMiddleware)
     app.include_router(health.router)
     app.include_router(me.router)
+    app.include_router(data.router)
     app.include_router(admin.router)
     return app
