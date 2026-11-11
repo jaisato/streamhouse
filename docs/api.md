@@ -188,10 +188,13 @@ docker compose exec api streamhouse api keys revoke <key_id>
   (`keys list`, `keys revoke`).
 - **Un error de la base acaba el comando con una línea y salida 1**, nunca con una traza. En una base sin migrar,
   `keys create|list|revoke` y `audit verify` dicen
-  ``the API database has no tables yet: run `streamhouse api migrate` first``. Cualquier otro error da su tipo y la
-  primera línea del error del driver (`the API database did not answer: OperationalError: …`), nunca la sentencia ni
-  sus valores, que en `keys create` serían el HMAC del secreto, el sujeto y la etiqueta. El motor oculta además los
-  parámetros en el texto de todo error de SQL (`hide_parameters`), así que tampoco llegan a los logs del servidor.
+  ``the API database has no tables yet: run `streamhouse api migrate` first``; `migrate` no da ese consejo, porque
+  es él quien migra. Si otra transacción retiene el bloqueo de la cadena de auditoría más de 5 s, `keys
+  create|revoke|demo` dicen `the audit chain is busy, try again in a moment: LockNotAvailable: …`: la base respondió,
+  y basta con repetir el comando ([runbook](#la-api-no-arranca-o-no-está-lista)). Cualquier otro error da su tipo y
+  la primera línea del error del driver (`the API database did not answer: OperationalError: …`), nunca la sentencia
+  ni sus valores, que en `keys create` serían el HMAC del secreto, el sujeto y la etiqueta. El motor oculta además
+  los parámetros en el texto de todo error de SQL (`hide_parameters`), así que tampoco llegan a los logs del servidor.
 - **Un comando lanzado con `docker compose exec api` corre dentro del contenedor y cuenta en su límite de memoria.**
   Con siete comandos así, uno detrás de otro (crear claves, `audit verify` y `keys list`), el pico del cgroup de `api`
   pasó de 146 a 194 MiB mientras el servidor ocupaba 127–131 MiB: cada uno suma unos 60 MiB mientras corre. Para
@@ -384,7 +387,8 @@ row_hash = SHA-256(prev_hash ‖ canonical_json(fila))       prev_hash de la pri
 - **La espera del bloqueo tiene plazo**: 5 s como mucho (`SET LOCAL lock_timeout = '5000ms'` justo antes de tomarlo y
   `DEFAULT` justo después, así que el resto de la transacción no lo hereda). Si otra transacción lo retiene más,
   Postgres cancela la espera con `LockNotAvailable` (SQLSTATE `55P03`): la inserción falla, el cambio se revierte con
-  ella y la API responde 503 `audit_unavailable`, o la CLI sale con 1. Sin plazo, una transacción que tomara el
+  ella y la API responde 503 `audit_unavailable`, o la CLI sale con 1 diciendo `the audit chain is busy, try again
+  in a moment`. Sin plazo, una transacción que tomara el
   bloqueo y no terminara colgaría cada petición auditada hasta agotar los hilos, `/ready` incluida.
 - **La cadena falla cerrada.** La sesión de Postgres va siempre en `READ COMMITTED` (lo fija el motor, sea cual sea el
   valor del servidor), que es lo que necesita el bloqueo. Si aun así una transacción leyera una cabeza vieja,
@@ -757,7 +761,8 @@ para delatar. Como `verify` recorre la cadena entera, una rotura posterior a N n
 - **503 `database_unavailable`**: la base no respondió en 5 s. Mira `make ps` y `make logs SERVICE=postgres`; la API se
   recupera sola cuando vuelve, porque el pool sustituye las conexiones muertas. La línea `api_database_unavailable`
   del log dice la causa (`cause`, `sqlstate`).
-- **503 `audit_unavailable` con `cause: LockNotAvailable`** en la línea `audit_append_failed`: otra transacción retiene
+- **503 `audit_unavailable` con `cause: LockNotAvailable`** en la línea `audit_append_failed`, o `keys create|revoke`
+  dicen `the audit chain is busy, try again in a moment`: otra transacción retiene
   el bloqueo de la cadena más de 5 s. Para verla:
   `SELECT a.pid, a.state, a.xact_start, a.query FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE l.locktype = 'advisory' AND l.objid = 7243 AND l.granted`.
   Si no termina sola, `SELECT pg_terminate_backend(<pid>)` cierra su sesión y revierte su transacción (cancelar solo la

@@ -19,6 +19,10 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   resultado gana `breaks`. `first_broken_id` y `reason` siguen describiendo la primera rotura, y `rows` las filas
   intactas antes de ella. La CLI (`… 2 breaks in all: …` y `--json`) y `POST /admin/audit/verify` muestran
   `breaks`; `docs/openapi.json` cambia con el modelo de la respuesta.
+- **Mensajes de la CLI de la API**: si el bloqueo de la cadena de auditoría no llega en su plazo (`LockNotAvailable`),
+  `keys create|revoke|demo` dicen `the audit chain is busy, try again in a moment: …` en vez de `the API database did
+  not answer`. Durante `api migrate`, una tabla que no existe ya no recibe el consejo de ejecutar
+  `streamhouse api migrate`.
 - **`AuditLog.recent` pagina hacia atrás y filtra**: `before_id` da las filas anteriores a un `id` (la página siguiente,
   con el `id` más antiguo de la anterior), y `actor_key_id`, `holder` y `action` filtran por igualdad, todos a la vez.
   Sin ellos devuelve lo mismo que antes. `GET /admin/audit` todavía no los expone.

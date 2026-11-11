@@ -77,6 +77,9 @@ _KEY_ID = re.compile(r"[0-9a-f]{16}")
 _TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 #: The SQLSTATE of a table that does not exist (psycopg's ``UndefinedTable``): never migrated.
 _UNDEFINED_TABLE = "42P01"
+#: The SQLSTATE of a lock not granted within its ``lock_timeout`` (psycopg's ``LockNotAvailable``):
+#: in the commands that audit, the lock of the audit chain, held by another transaction too long.
+_LOCK_NOT_AVAILABLE = "55P03"
 
 
 def _fail(lines: Sequence[str]) -> NoReturn:
@@ -94,14 +97,16 @@ def _database_settings() -> DatabaseSettings:
 
 
 @contextmanager
-def _engine(settings: DatabaseSettings) -> Iterator[Engine]:
+def _engine(settings: DatabaseSettings, *, migrating: bool = False) -> Iterator[Engine]:
     """An engine on the API database, disposed of on the way out.
 
     Any error of the database ends the command with exit 1 and one line, never a traceback: a
-    database never migrated asks for ``streamhouse api migrate``; one that does not answer (down,
-    unreachable, refusing the login) or refuses a statement gives the type and the first line of
-    the driver's error, which may name the server and the user but never the password, the
-    statement or its values (those of the key store carry a secret's HMAC and a subject).
+    database never migrated asks for ``streamhouse api migrate``, unless ``migrating`` (that
+    command itself); the lock of the audit chain not granted in time says that the chain is busy;
+    a database that does not answer (down, unreachable, refusing the login) or refuses a
+    statement gives the type and the first line of the driver's error, which may name the server
+    and the user but never the password, the statement or its values (those of the key store
+    carry a secret's HMAC and a subject).
     """
     from sqlalchemy.exc import SQLAlchemyError
 
@@ -111,24 +116,34 @@ def _engine(settings: DatabaseSettings) -> Iterator[Engine]:
     try:
         yield engine
     except SQLAlchemyError as error:
-        _fail([_database_failure(error)])
+        _fail([_database_failure(error, migrating=migrating)])
     finally:
         engine.dispose()
 
 
-def _database_failure(error: SQLAlchemyError) -> str:
-    """The line that ends a command on ``error``, without the statement or its parameters."""
+def _database_failure(error: SQLAlchemyError, *, migrating: bool = False) -> str:
+    """The line that ends a command on ``error``, without the statement or its parameters.
+
+    While ``migrating`` a missing table is no database never migrated, and no lock not granted
+    is the audit chain's: migrating takes none of it. A lock not granted in time is no database
+    that did not answer either way.
+    """
     from sqlalchemy.exc import InterfaceError, OperationalError
 
     from streamhouse.api.error_text import describe
 
     cause = getattr(error, "orig", None)
-    if getattr(cause, "sqlstate", None) == _UNDEFINED_TABLE or str(cause).startswith(
-        "no such table"  # SQLite's words for it
-    ):
-        return "the API database has no tables yet: run `streamhouse api migrate` first"
+    sqlstate = getattr(cause, "sqlstate", None)
     source: BaseException = error if cause is None else cause
-    what = "did not answer" if isinstance(error, OperationalError | InterfaceError) else "failed"
+    if not migrating:
+        if sqlstate == _UNDEFINED_TABLE or str(cause).startswith(
+            "no such table"  # SQLite's words for it
+        ):
+            return "the API database has no tables yet: run `streamhouse api migrate` first"
+        if sqlstate == _LOCK_NOT_AVAILABLE:
+            return f"the audit chain is busy, try again in a moment: {describe(source)}"
+    unanswered = isinstance(error, OperationalError | InterfaceError)
+    what = "did not answer" if unanswered and sqlstate != _LOCK_NOT_AVAILABLE else "failed"
     return f"the API database {what}: {describe(source)}"
 
 
@@ -204,7 +219,7 @@ def migrate() -> None:
     from streamhouse.api import migrate as migrations
     from streamhouse.api.error_text import describe
 
-    with _engine(database) as engine:
+    with _engine(database, migrating=True) as engine:
         try:
             migrations.upgrade(engine)
         except (CommandError, migrations.UnknownRevision) as error:

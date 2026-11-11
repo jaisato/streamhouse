@@ -478,6 +478,30 @@ def test_an_older_image_runs_on_a_database_that_a_newer_one_migrated(
     assert (result.ok, result.rows) == (True, 1 + 2 + len(sessions))
 
 
+def test_the_cli_says_the_audit_chain_is_busy_while_another_transaction_holds_its_lock(
+    pg_engine: Engine,
+    new_database: DatabaseSettings,
+    db_settings: DatabaseSettings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`keys create` waits the five seconds of the chain lock, then ends with one line that says
+    what happened, and creates nothing."""
+    point_the_cli_at(new_database, monkeypatch)
+    dsn = db_settings.model_copy(update={"name": pg_engine.url.database}).dsn()
+    with psycopg.connect(dsn) as holder:
+        holder.execute("SELECT pg_advisory_xact_lock(%s)", [AUDIT_CHAIN_LOCK])
+        result = CliRunner().invoke(app, ["api", "keys", "create", "--role", "operator"])
+        holder.rollback()
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert result.output.strip().splitlines() == [
+        "the audit chain is busy, try again in a moment:"
+        " LockNotAvailable: canceling statement due to lock timeout"
+    ]
+    assert KeyStore(pg_engine, secrets.token_bytes(32), CLOCK).list() == []
+
+
 SUBJECT = secrets.token_hex(32)
 
 

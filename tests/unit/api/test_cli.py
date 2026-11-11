@@ -53,6 +53,7 @@ from tests.unit.api.support import (
     HOLDERS,
     LAKEHOUSE_FIXTURES,
     ORGANISATION,
+    LockNotAvailable,
     WithoutHttpfs,
 )
 
@@ -768,6 +769,65 @@ def test_a_postgres_never_migrated_ends_the_command_asking_to_migrate_it(
     assert isinstance(result.exception, SystemExit)
     assert "run `streamhouse api migrate`" in _message(result.output)
     assert "LINE 1" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("error", "line"),
+    [
+        pytest.param(
+            UndefinedTable('relation "alembic_version" does not exist\nLINE 1: SELECT'),
+            'the API database failed: UndefinedTable: relation "alembic_version" does not exist',
+            id="undefined-table",
+        ),
+        pytest.param(
+            LockNotAvailable("canceling statement due to lock timeout"),
+            "the API database failed: LockNotAvailable: canceling statement due to lock timeout",
+            id="lock-not-available",
+        ),
+    ],
+)
+def test_migrate_never_asks_to_run_itself_nor_blames_the_audit_chain(
+    migrated: Database, monkeypatch: pytest.MonkeyPatch, error: Exception, line: str
+) -> None:
+    """A missing table while migrating is no database never migrated, and migrating takes no lock
+    of the chain: each is the plain line of the error."""
+    _failing_engine(monkeypatch, migrated, error)
+
+    result = runner.invoke(app, ["api", "migrate"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert _said(result.output) == [line]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(
+            ["keys", "create", "--role", "holder", "--subject", HOLDER, "--label", "phone"],
+            id="keys-create",
+        ),
+        pytest.param(["keys", "revoke", "0123456789abcdef"], id="keys-revoke"),
+        pytest.param(["keys", "demo", "--holder", HOLDER], id="keys-demo"),
+    ],
+)
+def test_a_chain_lock_not_granted_in_time_says_the_audit_chain_is_busy(
+    migrated: Database, pepper: SecretStr, monkeypatch: pytest.MonkeyPatch, command: list[str]
+) -> None:
+    """Another transaction held the lock of the audit chain past its deadline: the database did
+    answer, and trying again in a moment is what to do."""
+    _failing_engine(
+        monkeypatch, migrated, LockNotAvailable("canceling statement due to lock timeout")
+    )
+
+    result = runner.invoke(app, ["api", *command])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert result.output.strip().splitlines() == [
+        "the audit chain is busy, try again in a moment:"
+        " LockNotAvailable: canceling statement due to lock timeout"
+    ]
 
 
 def test_any_other_error_of_the_database_ends_the_command_with_its_first_line_only(
