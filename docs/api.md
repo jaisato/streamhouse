@@ -39,7 +39,7 @@ El perfil `serving` levanta dos servicios con la imagen `streamhouse-app:local`:
 
 | Servicio | Qué hace | Límite de memoria |
 |---|---|---|
-| `api-migrate` | Trabajo de un solo uso: `streamhouse api migrate` lleva la base `streamhouse` a la última revisión de Alembic (`0001`), imprime `API database at revision 0001` y termina con 0. Repetirlo no cambia nada. Con la base en una revisión posterior a la de su código (una imagen anterior sobre una base que ya migró otra más nueva), no la toca: avisa en stderr y termina con 0 ([Volver a una imagen anterior](#volver-a-una-imagen-anterior)). Solo recibe la base: nunca ve el pepper. | 256 MiB |
+| `api-migrate` | Trabajo de un solo uso: `streamhouse api migrate` lleva la base `streamhouse` a la última revisión de Alembic de su código (`migrate.HEAD`), imprime `API database at revision <NNNN>` con ella y termina con 0. Repetirlo no cambia nada. Con la base en una revisión posterior a la de su código (una imagen anterior sobre una base que ya migró otra más nueva), no la toca: avisa en stderr y termina con 0 ([Volver a una imagen anterior](#volver-a-una-imagen-anterior)). Solo recibe la base: nunca ve el pepper. | 256 MiB |
 | `api` | `streamhouse api serve`: FastAPI en un único proceso de uvicorn, en el puerto 8000 (en local, `127.0.0.1:8000`, `compose.override.yaml`). Arranca cuando `api-migrate` y `objectstore-init` han terminado bien. Su healthcheck pide `/health`. De solo lectura salvo `/tmp`. Lleva además `ARROW_DEFAULT_MEMORY_POOL=jemalloc`, sus `sysctls` de red y un intento de 1 s para resolver nombres ([por qué](#memoria-y-rendimiento)). | 1 024 MiB (512 en la PR 13) |
 
 - **Desde el host**, sin contenedores: `make api-migrate`, `make api-serve` (en `127.0.0.1:8000`, así que con el perfil
@@ -48,7 +48,7 @@ El perfil `serving` levanta dos servicios con la imagen `streamhouse-app:local`:
   `healthy` a los 26,9 s de `docker compose up`. Casi todo es la espera de `objectstore-init` (14 s, el calentamiento
   de SeaweedFS). `api-migrate` tarda 0,9 s, y uvicorn escucha 0,9 s después de que arranque su contenedor. El primer
   healthcheck llega a los 5 s; un `docker compose restart api` vuelve a `healthy` en 5,9 s.
-- **`/ready` responde 503 en un stack recién creado**, y es lo esperado. Postgres está bien (`revision 0001`), pero el
+- **`/ready` responde 503 en un stack recién creado**, y es lo esperado. Postgres está bien (`revision <NNNN>`), pero el
   lakehouse sale en rojo (`no Delta table`) hasta que el driver de streaming escribe `aggregates/charging_sessions`: con
   el perfil `streaming`, las primeras sesiones aparecen en el primer minuto. Por eso el healthcheck de compose usa
   `/health` y no `/ready`.
@@ -64,19 +64,20 @@ Las revisiones de Alembic viven en el paquete (`src/streamhouse/api/migrations/v
   ([Volver a una imagen anterior](#volver-a-una-imagen-anterior)). No hay bajadas.
 - **Una revisión publicada no se cambia.** Las bases que migró guardan lo que ejecutó entonces: si cambiara, las bases
   nuevas y las antiguas serían distintas sin nada que lo dijera. Las tablas de cada revisión van escritas en su script,
-  no sacadas de los metadatos. Lo que solo entiende Postgres (los disparadores de la `0001`) va en una función propia
-  de la revisión, en `streamhouse.api.migrate` (`postgres_ddl_0001`), que no se vuelve a tocar. Un test renderiza con
-  Alembic, sin base, lo que cada revisión ejecuta en Postgres, y lo compara con su instantánea
-  (`tests/unit/api/revision_snapshots/0001.sql`). Si cambias lo que ejecuta una revisión publicada, el test falla
-  diciendo que se añade otra.
+  no sacadas de los metadatos. Lo que solo entiende Postgres (los disparadores de la `0001`, el `CHECK` de 90 días de
+  la `0002`) va en una función propia de cada revisión, en `streamhouse.api.migrate` (`postgres_ddl_<NNNN>`), que no
+  se vuelve a tocar. Un test renderiza con Alembic, sin base, lo que cada revisión ejecuta en Postgres, y lo compara
+  con su instantánea (`tests/unit/api/revision_snapshots/<NNNN>.sql`). Si cambias lo que ejecuta una revisión
+  publicada, el test falla diciendo que se añade otra.
 - **Entre revisiones contiguas no cambia lo que la cadena de auditoría hashea** (`canonical_json`). Si una revisión
   añadiera a `audit_log` una columna que entrara en el hash, la imagen anterior, que no la conoce, vería cada fila
   nueva como `row_hash_mismatch`, y la nueva vería así las antiguas: la cadena fallaría cerrada, pero con un falso
   incidente en cada vuelta atrás. Una columna nueva de `audit_log` puede añadirse; cambiar lo que se hashea no cabe
   en una revisión más y pide su propia decisión.
 
-Una revisión nueva lleva su script (`0002_….py`, con `down_revision = "0001"`), su función de DDL solo de Postgres si
-la necesita, su instantánea (el test que falla imprime lo que hay que escribir en ella) y la subida de `HEAD`.
+Una revisión nueva lleva su script (`<NNNN>_….py`, con la anterior en `down_revision`), su función de DDL solo de
+Postgres si la necesita, su instantánea (el test que falla imprime lo que hay que escribir en ella) y la subida de
+`HEAD`.
 
 ### Variables
 
@@ -130,14 +131,15 @@ imagen con versión fija, o apagar `/docs` fuera de local.
 
 Las sondas de `/ready` son dos:
 
-- **`postgres`**: `SELECT 1` y la base en la revisión `0001` o en una posterior. Las revisiones son cuatro cifras y se
-  comparan como números. El detalle es uno de estos:
-  - `revision 0001`: la base está en la revisión del código;
-  - `revision 0002 ahead of code 0001`: la base va por delante, y la sonda la da por buena
+- **`postgres`**: `SELECT 1` y la base en la revisión del código (`migrate.HEAD`) o en una posterior. Las revisiones
+  son cuatro cifras y se comparan como números. El detalle es uno de estos, con `<base>` la revisión de la base y
+  `<código>` la del código:
+  - `revision <base>`: la base está en la revisión del código;
+  - `revision <base> ahead of code <código>`: la base va por delante, y la sonda la da por buena
     ([Volver a una imagen anterior](#volver-a-una-imagen-anterior));
-  - `revision none, expected 0001` en una base sin migrar (y, cuando el código esté en la `0002`, `revision 0001,
-    expected 0002` en una por detrás): en rojo hasta que `api migrate` la lleva a la revisión del código;
-  - `revision x1 not recognised`: la revisión no es ninguna, porque no son cuatro cifras o es `0000`; en rojo, y
+  - `revision none, expected <código>` en una base sin migrar, y `revision <base>, expected <código>` en una por
+    detrás: en rojo hasta que `api migrate` la lleva a la revisión del código;
+  - `revision <base> not recognised`: la revisión no es ninguna, porque no son cuatro cifras o es `0000`; en rojo, y
     `api migrate` sale con 1 por lo mismo.
 - **`lakehouse`**: DuckDB lee el log de Delta de `s3://<bucket de streaming>/aggregates/charging_sessions`. El detalle
   es `version N` o `no Delta table`. Desde la PR 14 lee con la conexión compartida de las consultas, en un hueco del
@@ -779,10 +781,11 @@ cadena no suma nada: solo lo delata comparar con una copia de la cabeza guardada
   es anterior a la PR 13 ([Variables](#variables)).
 - **`api` no arranca porque `api-migrate` falló**: `make logs SERVICE=api-migrate`. Suele ser la base: Postgres no
   está sano o la contraseña de `.env` no es la del volumen.
-- **`/ready` da `postgres: revision none, expected 0001`**: la base no está migrada. Ejecuta
-  `docker compose up api-migrate` o `make api-migrate`.
-- **`/ready` da `postgres: revision 0002 ahead of code 0001`** (en verde): corre una imagen anterior sobre una base que
-  migró una más nueva. Es lo esperado tras [volver a una imagen anterior](#volver-a-una-imagen-anterior).
+- **`/ready` da `postgres: revision none, expected <NNNN>`**: la base no está migrada. Ejecuta
+  `docker compose up api-migrate` o `make api-migrate`. Con `revision <base>, expected <NNNN>`, la base está por
+  detrás del código: lo mismo.
+- **`/ready` da `postgres: revision <base> ahead of code <NNNN>`** (en verde): corre una imagen anterior sobre una base
+  que migró una más nueva. Es lo esperado tras [volver a una imagen anterior](#volver-a-una-imagen-anterior).
 - **`api-migrate` falla con `the API database could not be migrated: UnknownRevision: …`, y `/ready` da `postgres:
   revision … not recognised`**: la base está en una revisión que no tiene ningún código, porque no son cuatro cifras
   o es `0000` (las revisiones van seguidas desde `0001`). Alguien escribió a mano en `alembic_version`, o la base es
@@ -816,7 +819,7 @@ API no exige bajar la base. Las revisiones son cuatro cifras y se comparan como 
    `COMPOSE_PROFILES=core,serving make up`.
 2. **`api-migrate` ve la base por delante, no la toca y termina con 0.** Escribe en stderr una línea como
    `the API database is at revision 0002, later than this code's 0001: left as it is`, y `api` arranca.
-3. **`/ready` da la base por buena**, con el detalle `revision 0002 ahead of code 0001`. Las tablas y columnas nuevas
+3. **`/ready` da la base por buena**, con un detalle como `revision 0002 ahead of code 0001`. Las tablas y columnas nuevas
    siguen ahí, y el código anterior no las usa. Al volver a la imagen nueva, las encuentra como las dejó.
 
 No hay bajada de revisión: nada se borra, tampoco lo que añadió la revisión más nueva. La compatibilidad solo se
