@@ -16,15 +16,15 @@ from the store, so it describes what a download gets.
 
 :func:`run_pending` runs the queue: it claims a job, writes it and completes it, or fails it, one
 job after another, and a job that fails stops none of the rest; a completion refused while the
-database is not available is tried again, and left running if it never goes through. Before each
+database is not available is tried again, and left running if it never goes through, and the
+files an attempt wrote are deleted only with the proof that it committed nothing. Before each
 claim it asks the database whether a job waits at all, and then the store whether it answers, as
 the routes ask it before they read: with the queue empty it reaches nothing else, and with the
 store down it claims nothing, so the jobs wait instead of failing one after another. An attempt
 that finds, on its first try, its job taken by a later one (completing or failing it changes
 nothing) deletes what it wrote, and so does one that failed, as best it can: the sweep deletes
-whatever is left once the job has ended. Each
-outcome is logged with the export's id and attempt, never its holder, a URL or a place in the
-store. :class:`ExportWorker` runs it, a job at a time, in a thread of the API process.
+whatever is left once the job has ended. Each outcome is logged with the export's id and attempt,
+never its holder, a URL or a place in the store. :class:`ExportWorker` runs it, a job at a time, in a thread of the API process.
 """
 
 from __future__ import annotations
@@ -37,12 +37,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import duckdb
-from sqlalchemy.exc import (
-    IntegrityError,
-    InterfaceError,
-    OperationalError,
-    SQLAlchemyError,
-)
+from sqlalchemy.exc import InterfaceError, OperationalError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from streamhouse.api.error_text import log_fields
@@ -69,15 +64,16 @@ TOO_LARGE = (
 #: available (the lock of the audit chain held a while, a database back within seconds): four
 #: tries in 7 s.
 COMPLETE_RETRY_WAITS: tuple[float, ...] = (1.0, 2.0, 4.0)
-#: The errors of the database that say it, or the audit chain, is not available right now, so
-#: that a completion is worth trying again: it does not answer (the driver's operational and
-#: interface errors), the pool had no connection in time, or the chain refused a row that raced
-#: another (an integrity error). Any other would only repeat.
+#: The errors of the database that say it is not available right now, so that a completion is
+#: worth trying again: it does not answer, or the lock of the audit chain was held too long (the
+#: driver's operational and interface errors), or the pool had no connection in time. The chain
+#: is written under its lock, so two appends wait for each other rather than race: one that
+#: breaks its ``UNIQUE`` says the isolation is wrong, which trying again would hide. Any other
+#: would only repeat.
 _UNAVAILABLE: tuple[type[SQLAlchemyError], ...] = (
     OperationalError,
     InterfaceError,
     PoolTimeoutError,
-    IntegrityError,
 )
 #: Seconds a stopping worker waits for the job under way: well within the 10 s that Docker gives
 #: a container to stop before it kills it.
@@ -179,13 +175,16 @@ def run_pending(
     expires ``retention_days`` after it is completed. A job whose files cannot be written is failed
     with the error (the store keeps a line of it without places, which its holder reads; for one
     that did not fit in the memory of ``pool``, :data:`TOO_LARGE`, while the log keeps DuckDB's
-    error) and the files of its attempt are deleted. A completion refused while the database or
-    the audit chain is not available is tried again after each of ``complete_waits`` (the waits
-    through ``clock``); if it is never recorded, the job is left running with its files, never
-    failed: the completion may have been committed with its answer lost, and if not, the job is
-    taken back later as stale. A try after the first that finds the job no longer running reads
-    it: if it is this attempt's, succeeded (an earlier try was committed), it is a success; if
-    not, its files are left to the sweep. Any other error of the completion fails the job. An
+    error) and the files of its attempt are deleted. A completion refused while the database is
+    not available is tried again after each of ``complete_waits`` (the waits through ``clock``);
+    if it is never recorded, the job is left running with its files, never failed, and taken back
+    later as stale. Once a call has raised so, its answer may have been lost with the completion
+    committed: from then on the files are deleted only with the proof that this attempt committed
+    nothing. A later call that finds the job no longer running, or that raises an error that
+    would only repeat and whose failure does not find the job running this attempt either, reads
+    the job: if it is this attempt's, succeeded, it is a success; if not, or if it cannot be read,
+    the files stay for the sweep. An error that would only repeat on the first call, or whose
+    failure finds the job still running this attempt, fails the job and deletes its files. An
     error of the database while claiming ends the run: it is raised, and the jobs already run keep
     their outcome. Before each claim, the run ends if no job waits, without opening ``pool``, or
     if the store does not answer the question the routes ask before they read
@@ -211,37 +210,42 @@ def run_pending(
         except Exception as error:
             failed += 1
             _log.error("export_failed", **_about(job), **log_fields(error, *known))
-            _record_failure(store, job, _for_the_holder(error))
+            if _record_failure(store, job, _for_the_holder(error)) is None:
+                _log.warning("export_overtaken", **_about(job))
             _discard(objects, job, prefix)  # nothing was completed: the files are no one's
             continue
         expires_at = clock.now() + timedelta(days=retention_days)
         try:
-            done, retried = _complete(
-                store, job, prefix, manifest, expires_at, clock, complete_waits
-            )
+            completion = _complete(store, job, prefix, manifest, expires_at, clock, complete_waits)
         except _UNAVAILABLE as error:
             # Never failed: the completion may have been committed and its answer lost, and if
             # not, the job is taken back as stale and written again. Its files stay meanwhile.
             failed += 1
             _log.error("export_left_running", **_about(job), **database_error_fields(error))
             continue
-        except Exception as error:  # raised before anything was written: the job failed
-            failed += 1
-            _log.error("export_not_completed", **_about(job), **_error_fields(error, *known))
-            _record_failure(store, job, error)
-            _discard(objects, job, prefix)
-            continue
-        if done is None and retried:
-            # An earlier try may have been committed with its answer lost: the job says whether
-            # it is this attempt's, succeeded. If not, whose the files are is unknown: they stay,
-            # and the sweep deletes the job's directory once it ends.
-            done = _completed_before(store, job, prefix)
-            if done is None:
+        # The files are deleted only with the proof that this attempt committed nothing.
+        done = completion.done
+        if completion.error is not None:
+            refusal = completion.error
+            _log.error("export_not_completed", **_about(job), **_error_fields(refusal, *known))
+            recorded = _record_failure(store, job, refusal)
+            if recorded is True or not completion.in_doubt:
+                # Failed while still running this attempt, or raised on the first call: nothing
+                # of this attempt was committed, and its files are no one's.
+                if recorded is None:
+                    _log.warning("export_overtaken", **_about(job))
+                failed += 1
+                _discard(objects, job, prefix)
                 continue
-        if done is None:
-            _log.warning("export_overtaken", **_about(job))
+            done = _completed_before(store, job, prefix)  # an earlier call may have committed
+        elif done is None and completion.in_doubt:
+            done = _completed_before(store, job, prefix)
+        elif done is None:
+            _log.warning("export_overtaken", **_about(job))  # on the first call: a later attempt's
             _discard(objects, job, prefix)
             continue
+        if done is None:
+            continue  # whose the files are is not known: the sweep deletes the job's directory
         succeeded += 1
         rows = sum(entry["rows"] for entry in manifest["types"].values())
         _log.info("export_succeeded", **_about(job), rows=rows)
@@ -315,6 +319,17 @@ class ExportWorker:
                 self._stopping.wait(self.poll_seconds)
 
 
+@dataclass(frozen=True, slots=True)
+class _Completion:
+    """How the completion of an attempt ended: the job as completed (``None``: it was no longer
+    running that attempt) or an error that trying again would repeat, and whether an earlier call
+    raised while the database was unavailable, so that this attempt may have committed already."""
+
+    done: ExportJob | None
+    error: Exception | None
+    in_doubt: bool
+
+
 def _complete(
     store: ExportJobStore,
     job: ExportJob,
@@ -323,13 +338,12 @@ def _complete(
     expires_at: datetime,
     clock: Clock,
     waits: Sequence[float],
-) -> tuple[ExportJob | None, bool]:
-    """:meth:`ExportJobStore.complete`, tried again after each of ``waits`` while the database or
-    the audit chain is not available (:data:`_UNAVAILABLE`), and whether its answer came on a try
-    after the first; the error of the last try, or any other error, is raised."""
+) -> _Completion:
+    """:meth:`ExportJobStore.complete`, tried again after each of ``waits`` while the database is
+    not available (:data:`_UNAVAILABLE`); the error of the last try is raised."""
     for tried, wait in enumerate(waits):
         try:
-            return store.complete(job, prefix, manifest, expires_at), tried > 0
+            return _complete_once(store, job, prefix, manifest, expires_at, in_doubt=tried > 0)
         except _UNAVAILABLE as error:
             _log.warning(
                 "export_completion_retried",
@@ -338,7 +352,26 @@ def _complete(
                 **database_error_fields(error),
             )
             clock.sleep(wait)
-    return store.complete(job, prefix, manifest, expires_at), bool(waits)
+    return _complete_once(store, job, prefix, manifest, expires_at, in_doubt=bool(waits))
+
+
+def _complete_once(
+    store: ExportJobStore,
+    job: ExportJob,
+    prefix: str,
+    manifest: dict[str, Any],
+    expires_at: datetime,
+    *,
+    in_doubt: bool,
+) -> _Completion:
+    """One call of :meth:`ExportJobStore.complete`: an error of a database not available is
+    raised, any other is the outcome."""
+    try:
+        return _Completion(store.complete(job, prefix, manifest, expires_at), None, in_doubt)
+    except _UNAVAILABLE:
+        raise
+    except Exception as error:
+        return _Completion(None, error, in_doubt)
 
 
 def _completed_before(store: ExportJobStore, job: ExportJob, prefix: str) -> ExportJob | None:
@@ -380,17 +413,15 @@ def _for_the_holder(error: Exception) -> Exception:
 
 
 def _record_failure(store: ExportJobStore, job: ExportJob, error: Exception) -> bool | None:
-    """Fail ``job`` with ``error``: ``True`` if recorded, ``None`` if a later attempt had taken
-    it, ``False`` if the database refused (the job stays running until it is taken back)."""
+    """Fail ``job`` with ``error``: ``True`` if recorded, ``None`` if it was no longer running
+    this attempt, ``False`` if the database refused (logged; the job stays running until it is
+    taken back)."""
     try:
         failed = store.fail(job, error)
     except Exception as refused:
         _log.error("export_failure_not_recorded", **_about(job), **_error_fields(refused))
         return False
-    if failed is None:
-        _log.warning("export_overtaken", **_about(job))
-        return None
-    return True
+    return None if failed is None else True
 
 
 def _discard(objects: ExportObjects, job: ExportJob, prefix: str) -> None:

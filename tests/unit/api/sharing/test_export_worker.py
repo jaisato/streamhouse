@@ -39,6 +39,7 @@ from sqlalchemy.exc import (
     DataError,
     IntegrityError,
     InterfaceError,
+    InternalError,
     OperationalError,
     ProgrammingError,
 )
@@ -833,14 +834,280 @@ def test_a_retried_completion_whose_job_cannot_be_read_back_leaves_the_files(
     assert line["error"] == "OperationalError"
 
 
+# --- every way a completion ends ---------------------------------------------------------------
+#
+# The worker deletes what it wrote only with the proof that this attempt committed nothing. Once
+# a call of the attempt raised while the database was unavailable, its answer may have been lost
+# with the completion already committed: from then on, only the job's row proves anything.
+
+#: A step of :class:`Scripted`: the store's own completion, then an error as if its answer were
+#: lost on the way back.
+COMMIT_LOST = "committed, its answer lost"
+#: A step of :class:`Scripted`: the store's own completion.
+CALL = "the store's own"
+
+
+def answer_lost() -> OperationalError:
+    return OperationalError("COMMIT", {}, sqlite3.OperationalError("server closed the connection"))
+
+
+def permanent(kind: str) -> Exception:
+    """An error of the database that trying again would repeat: a failover's read-only replica
+    (psycopg's ``ReadOnlySqlTransaction``, 25006) or a column that is not there."""
+    if kind == "internal":
+        return InternalError("UPDATE", {}, sqlite3.InternalError("read-only transaction"))
+    return ProgrammingError("UPDATE", {}, sqlite3.ProgrammingError("no such column: manifest"))
+
+
+class Scripted(ExportJobStore):
+    """A store whose completions follow ``steps``, one per call: :data:`COMMIT_LOST`,
+    :data:`CALL`, or an exception raised before anything is written. ``before(call)`` runs first,
+    to change the job meanwhile; ``fail_raises`` and ``get_raises`` make those refuse."""
+
+    def __init__(
+        self,
+        *args: Any,
+        steps: list[str | Exception],
+        before: Callable[[int], None] = lambda call: None,
+        fail_raises: bool = False,
+        get_raises: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._steps = steps
+        self._before = before
+        self._fail_raises = fail_raises
+        self._get_raises = get_raises
+        self.completions = 0
+
+    def complete(
+        self, claimed: ExportJob, prefix: str, manifest: Any, expires_at: datetime
+    ) -> ExportJob | None:
+        self.completions += 1
+        self._before(self.completions)
+        step = self._steps.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        done = super().complete(claimed, prefix, manifest, expires_at)
+        if step == COMMIT_LOST:
+            raise answer_lost()
+        return done
+
+    def fail(self, claimed: ExportJob, error: BaseException) -> ExportJob | None:
+        if self._fail_raises:
+            raise answer_lost()
+        return super().fail(claimed, error)
+
+    def get(self, job_id: UUID, holder: str) -> ExportJob | None:
+        if self._get_raises and self.completions:
+            raise answer_lost()
+        return super().get(job_id, holder)
+
+
+def scripted(engine: Engine, clock: FakeClock, **options: Any) -> Scripted:
+    return Scripted(engine, AuditLog(clock), clock, **options)
+
+
+def taken_by_another_attempt(
+    store: ExportJobStore,
+    clock: FakeClock,
+    objects: LocalExportObjects,
+    *,
+    completed: bool,
+    on_call: int = 2,
+) -> Callable[[int], None]:
+    """Before the call ``on_call``: the job taken back as stale and claimed again by another
+    worker, which completes it with its own files if ``completed``."""
+
+    def before(call: int) -> None:
+        if call != on_call:
+            return
+        clock.advance(timedelta(hours=1))
+        store.requeue_stale(clock.now(), timedelta(minutes=30))
+        other = ExportJobStore.claim_next(store)
+        assert other is not None
+        if completed:
+            other_prefix = objects.prefix(other.holder, other.id, other.attempts)
+            done = ExportJobStore.complete(
+                store, other, other_prefix, {"types": {}}, clock.now() + timedelta(days=7)
+            )
+            assert done is not None
+
+    return before
+
+
+def files_kept(objects: LocalExportObjects) -> bool:
+    return objects.deleted == [] and [Path(name).name for name in objects.files()] == [
+        "manifest.json",
+        "sessions.parquet",
+    ]
+
+
+@pytest.mark.parametrize("kind", ["programming", "internal"])
+@pytest.mark.parametrize("fail_raises", [False, True], ids=["fail-matches-nothing", "fail-refused"])
+def test_a_definite_error_after_a_lost_answer_keeps_the_files_of_what_was_committed(
+    engine: Engine,
+    pool: DuckPool,
+    objects: LocalExportObjects,
+    clock: FakeClock,
+    kind: str,
+    fail_raises: bool,
+) -> None:
+    """The first call committed and lost its answer; the second raises an error that would only
+    repeat. The failure matches nothing (or is refused), the row says the job is this attempt's,
+    succeeded: a success, its files where the holder downloads them."""
+    store = scripted(engine, clock, steps=[COMMIT_LOST, permanent(kind)], fail_raises=fail_raises)
+    job = requested(store, types=["sessions"])
+
+    with capture_logs() as logs:
+        summary = run(store, pool, objects, clock)
+
+    assert summary == RunSummary(claimed=1, succeeded=1, failed=0)
+    done = store.get(job.id, HOLDER_A)
+    assert done is not None
+    assert (done.status, done.object_prefix) == ("succeeded", objects.prefix(HOLDER_A, job.id, 1))
+    assert files_kept(objects)
+    events = [log["event"] for log in logs]
+    assert "export_succeeded" in events
+    assert "export_overtaken" not in events
+
+
+def test_a_definite_error_after_a_refusal_that_committed_nothing_fails_the_export(
+    engine: Engine, pool: DuckPool, objects: LocalExportObjects, clock: FakeClock
+) -> None:
+    """The failure matches the job still running this attempt: the proof that nothing was
+    committed. Failed with its cause, its files deleted."""
+    store = scripted(engine, clock, steps=[lock_timeout_error(), permanent("programming")])
+    job = requested(store, types=["sessions"])
+
+    summary = run(store, pool, objects, clock)
+
+    assert summary == RunSummary(claimed=1, succeeded=0, failed=1)
+    failed = store.get(job.id, HOLDER_A)
+    assert failed is not None
+    assert failed.status == "failed"
+    assert failed.error is not None
+    assert failed.error.startswith("ProgrammingError:")
+    assert objects.files() == {}
+
+
+def test_a_definite_error_on_the_first_call_of_an_overtaken_attempt_deletes_its_files(
+    engine: Engine, pool: DuckPool, objects: LocalExportObjects, clock: FakeClock
+) -> None:
+    """No call of this attempt raised before: it committed nothing, whatever the failure finds."""
+    store = scripted(engine, clock, steps=[permanent("programming")])
+    store._before = taken_by_another_attempt(store, clock, objects, completed=False, on_call=1)
+    job = requested(store, types=["sessions"])
+
+    with capture_logs() as logs:
+        summary = run(store, pool, objects, clock)
+
+    assert summary == RunSummary(claimed=1, succeeded=0, failed=1)
+    assert objects.deleted == [objects.prefix(HOLDER_A, job.id, 1)]
+    current = store.get(job.id, HOLDER_A)
+    assert current is not None
+    assert (current.status, current.attempts) == ("running", 2)  # the other attempt's
+    assert "export_overtaken" in [log["event"] for log in logs]
+
+
+@pytest.mark.parametrize("unreadable", [False, True], ids=["another-attempt-s", "unreadable"])
+def test_a_definite_error_in_doubt_whose_job_is_not_this_attempt_s_leaves_the_files(
+    engine: Engine,
+    pool: DuckPool,
+    objects: LocalExportObjects,
+    clock: FakeClock,
+    unreadable: bool,
+) -> None:
+    """In doubt, the failure matches nothing, and the row does not say the job is this attempt's,
+    succeeded (another attempt runs it), or cannot be read: whose the files are is not known."""
+    store = scripted(
+        engine, clock, steps=[lock_timeout_error(), permanent("internal")], get_raises=unreadable
+    )
+    store._before = taken_by_another_attempt(store, clock, objects, completed=False)
+    requested(store, types=["sessions"])
+
+    with capture_logs() as logs:
+        summary = run(store, pool, objects, clock)
+
+    assert summary == RunSummary(claimed=1, succeeded=0, failed=0)
+    assert files_kept(objects)
+    [line] = [log for log in logs if log["event"] == "export_outcome_unknown"]
+    assert line["attempt"] == 1
+
+
+def test_nothing_after_a_retry_while_another_attempt_succeeded_is_no_success_of_this_one(
+    engine: Engine, pool: DuckPool, objects: LocalExportObjects, clock: FakeClock
+) -> None:
+    """Succeeded, but with another attempt's files: the prefix tells them apart."""
+    store = scripted(engine, clock, steps=[lock_timeout_error(), CALL])
+    store._before = taken_by_another_attempt(store, clock, objects, completed=True)
+    job = requested(store, types=["sessions"])
+
+    summary = run(store, pool, objects, clock)
+
+    assert summary == RunSummary(claimed=1, succeeded=0, failed=0)
+    done = store.get(job.id, HOLDER_A)
+    assert done is not None
+    assert (done.status, done.object_prefix) == ("succeeded", objects.prefix(HOLDER_A, job.id, 2))
+    assert objects.deleted == []
+    assert sorted(Path(name).name for name in objects.files()) == [
+        "manifest.json",
+        "sessions.parquet",
+    ]
+
+
+def test_nothing_after_a_retry_for_a_job_of_this_attempt_no_longer_succeeded_is_no_success(
+    engine: Engine, pool: DuckPool, objects: LocalExportObjects, clock: FakeClock
+) -> None:
+    """This attempt's files, but expired by the time the row is read: the state tells."""
+
+    def expire(call: int) -> None:
+        if call == 2:
+            clock.advance(timedelta(days=8))
+            assert len(ExportJobStore.expire_due(store, clock.now())) == 1
+
+    store = scripted(engine, clock, steps=[COMMIT_LOST, CALL], before=expire)
+    job = requested(store, types=["sessions"])
+
+    with capture_logs() as logs:
+        summary = run(store, pool, objects, clock)
+
+    assert summary == RunSummary(claimed=1, succeeded=0, failed=0)
+    expired = store.get(job.id, HOLDER_A)
+    assert expired is not None
+    assert (expired.status, expired.object_prefix) == (
+        "expired",
+        objects.prefix(HOLDER_A, job.id, 1),
+    )
+    assert files_kept(objects)
+    assert "export_outcome_unknown" in [log["event"] for log in logs]
+
+
+def test_nothing_on_the_last_try_after_three_refusals_is_decided_by_the_row(
+    engine: Engine, pool: DuckPool, objects: LocalExportObjects, clock: FakeClock
+) -> None:
+    store = scripted(
+        engine, clock, steps=[COMMIT_LOST, lock_timeout_error(), lock_timeout_error(), CALL]
+    )
+    job = requested(store, types=["sessions"])
+
+    summary = run(store, pool, objects, clock)
+
+    assert store.completions == len(COMPLETE_RETRY_WAITS) + 1
+    assert summary == RunSummary(claimed=1, succeeded=1, failed=0)
+    done = store.get(job.id, HOLDER_A)
+    assert done is not None
+    assert done.status == "succeeded"
+    assert files_kept(objects)
+
+
 @pytest.mark.parametrize(
     "error",
     [
-        IntegrityError("INSERT", {}, sqlite3.IntegrityError("UNIQUE constraint failed")),
         InterfaceError("SELECT", {}, sqlite3.InterfaceError("connection closed")),
         PoolTimeoutError("QueuePool limit reached"),
     ],
-    ids=["chain-raced", "connection-gone", "no-connection-in-time"],
+    ids=["connection-gone", "no-connection-in-time"],
 )
 def test_a_completion_refused_while_the_database_or_the_chain_is_unavailable_is_retried(
     engine: Engine,
@@ -866,8 +1133,12 @@ def test_a_completion_refused_while_the_database_or_the_chain_is_unavailable_is_
     [
         DataError("UPDATE", {}, sqlite3.DataError("value too long")),
         ProgrammingError("UPDATE", {}, sqlite3.ProgrammingError("no such column: manifest")),
+        # The chain is written under its lock: two appends wait for each other, and one held too
+        # long is the lock's deadline, an operational error. A broken UNIQUE (prev_hash) says the
+        # isolation is wrong, which trying again would hide.
+        IntegrityError("INSERT", {}, sqlite3.IntegrityError("UNIQUE constraint failed")),
     ],
-    ids=["data", "programming"],
+    ids=["data", "programming", "chain-unique"],
 )
 def test_a_completion_refused_for_good_fails_the_export_at_once_with_its_cause(
     engine: Engine,
