@@ -139,7 +139,8 @@ def build_context(
 
 
 #: Seconds an operation of httpfs waits for the store (to connect, send or receive) before it
-#: fails, and the retries it gets: a store that does not answer costs at most about 6 s.
+#: fails, and the retries it gets. Resolving the store's name is not within them: with the
+#: resolver of compose (one try of 1 s), a page found its store gone in 2 to 4 s, measured.
 HTTP_TIMEOUT_S = 3
 HTTP_RETRIES = 1
 
@@ -152,8 +153,9 @@ def duckdb_factory(
     They keep their connections to the store open from one file to the next
     (``httpfs_connection_caching``, ruling R42): a query reads every file of its table that it
     cannot prune, a few hundred in a day of Silver before its compaction, and without it opened a
-    connection for each one (690 per query on 688 files, measured), which ran the container out
-    of ports within a minute of steady reads; with it, 3. It only reuses connections: no table's
+    connection for each one (690 per query on 688 files, 841 on 836, measured), which ran the
+    container out of ports within a minute of steady reads; with it, 3 to 7 (7 on 836 and on
+    1 020 files). It only reuses connections: no table's
     state is cached, so a new commit is in the next query. An operation of httpfs that the store
     does not answer within :data:`HTTP_TIMEOUT_S` fails after :data:`HTTP_RETRIES` retry (ruling
     R43; DuckDB's defaults, 30 s and 3, held a slot for up to two minutes).

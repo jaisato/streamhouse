@@ -9,13 +9,16 @@ says of them is in :mod:`.data_docs`.
 The holder is always the subject of the key that asks: no parameter and no cursor names one. A
 page cuts at ``as_of``: the clock minus the settling time when settled, the clock when live, and
 the cursor's on every page after the first, so a walk never moves its cut (ruling R2). Each page
-is read and written whole on a slot of the DuckDB pool, so what the pages being served take in
-memory is bounded by the slots (ruling R41); with every slot taken for the pool's wait, 503
-``busy``, never a queue, and with a lakehouse that does not answer (no table yet, a file gone, a
-connection that cannot be set up), 503 ``lakehouse_unavailable``, never an empty page (ruling
-R38): the store is asked first through httpfs, which gives up within seconds, so one that does
-not answer never reaches delta-kernel and its minute of retries (ruling R43). Any other error is
-a bug, a 500. Once the slot is given back, the read is audited
+is read and written whole on a slot of the DuckDB pool, and its rows are let go before the slot
+is (ruling R41): the rows being read and the bodies being written are never more than the slots;
+a body written stays until it is sent, in at most ``request_threads`` threads. With every slot
+taken for the pool's wait, 503 ``busy``, never a queue, and with a lakehouse that does not answer
+(no table yet, a file gone, a connection that cannot be set up), 503 ``lakehouse_unavailable``,
+never an empty page (ruling R38). The store is asked first through httpfs, which gives up within
+seconds (ruling R43): a store already down when the page starts never reaches delta-kernel and its
+minute of retries. One that goes down, or that lists but stops serving files, after that question
+still holds the slot for that minute. Any other error is a bug, a 500. Once the slot is given
+back, the read is audited
 (``data.read``, ``sessions.read`` or, under a grant, ``grant.data.read``) with its exact number
 of rows, and only then is the answer sent: a page that cannot be audited is refused with 503 and
 no data, and one that cannot be written leaves no row. Every route here is marked as one with
@@ -181,8 +184,11 @@ def serve_records(
                 cursor_key=cursor_key,
             )
             # Written whole within the slot (ruling R41), and before the audit: a row never
-            # tells of a page unsent, and the pages in memory are never more than the slots.
+            # tells of a page unsent. Only the body outlives the slot: the rows are let go here,
+            # before the audit, which may wait for the chain's lock.
             response = render(page, fmt)
+            rows, page_as_of = page.rows.num_rows, page.as_of
+            del page
     except PoolBusy:
         raise ApiError(
             503,
@@ -215,8 +221,8 @@ def serve_records(
             "type": record_type,
             "format": fmt,
             "freshness": params.freshness,
-            "rows": page.rows.num_rows,
-            "as_of": utc_text(page.as_of),
+            "rows": rows,
+            "as_of": utc_text(page_as_of),
         },
     )
     audit_or_refuse(ctx, entry)

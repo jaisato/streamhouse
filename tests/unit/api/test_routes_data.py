@@ -18,6 +18,7 @@ import secrets
 import shutil
 import sqlite3
 import uuid
+import weakref
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -604,6 +605,15 @@ def test_more_queries_at_once_than_slots_are_refused_as_busy_not_queued(
     assert [row["details"]["rows"] for row in audited] == [ROWS[HOLDER_A]["meter_values"]]
 
 
+def slot_taken(pool: DuckPool) -> bool:
+    """Whether the only slot of ``pool`` (a pool of one, with a short wait) is taken now."""
+    try:
+        with pool.cursor():
+            return False
+    except PoolBusy:
+        return True
+
+
 @pytest.mark.parametrize("fmt", ["json", "ndjson", "csv", "parquet"])
 @pytest.mark.parametrize(
     ("path", "params"),
@@ -617,36 +627,46 @@ def test_a_page_is_written_within_its_slot_and_audited_after_giving_it_back(
     params: dict[str, str],
     fmt: str,
 ) -> None:
-    """Ruling R41: what a page costs in memory (its rows and its body) is bounded by the slots."""
+    """Ruling R41: a page's rows are read and its body written within the slot, and by its audit
+    (which may wait for the chain's lock) only the body is left: the rows are let go."""
     pool = DuckPool(duck.connect, max_concurrent=1, wait_s=0.05)
-    slot_taken: dict[str, bool] = {}
+    seen: dict[str, bool] = {}
+    rows: list[weakref.ref[Any]] = []
 
-    def taken() -> bool:
-        try:
-            with pool.cursor():
-                return False
-        except PoolBusy:
-            return True
+    def watched_read(*args: Any, **kwargs: Any) -> Any:
+        page = read(*args, **kwargs)
+        rows.append(weakref.ref(page.rows))
+        return page
 
     def watched_render(page: Any, chosen: Any) -> Any:
-        slot_taken["render"] = taken()
+        seen["render in the slot"] = slot_taken(pool)
         return render(page, chosen)
 
     def watched_audit(ctx: ApiContext, entry: Any) -> None:
-        slot_taken["audit"] = taken()
+        seen["audit in the slot"] = slot_taken(pool)
+        seen["rows alive at the audit"] = rows[0]() is not None
         audit_or_refuse(ctx, entry)
 
+    read = data_module._read
+    monkeypatch.setattr(data_module, "_read", watched_read)
     monkeypatch.setattr(data_module, "render", watched_render)
     monkeypatch.setattr(data_module, "audit_or_refuse", watched_audit)
     with api_context(clock, pool=pool) as ctx, TestClient(create_app(ctx)) as client:
         response = client.get(
             path, params=params | {"format": fmt}, headers=bearer(key_of(ctx, HOLDER_A))
         )
+        audited = reads(ctx)
     pool.close()
 
     assert response.status_code == 200
-    assert slot_taken == {"render": True, "audit": False}
+    assert seen == {
+        "render in the slot": True,
+        "audit in the slot": False,
+        "rows alive at the audit": False,
+    }
     assert response.headers["content-length"] == str(len(response.content))
+    expected = ROWS[HOLDER_A]["meter_values"] if path == "/me/data" else len(SESSIONS_OF[HOLDER_A])
+    assert [row["details"]["rows"] for row in audited] == [expected]
 
 
 @pytest.mark.parametrize(
@@ -800,12 +820,7 @@ def test_a_page_asks_the_store_for_its_table_first_within_its_slot(
     asked: list[tuple[str, bool]] = []
 
     def watched(con: duckdb.DuckDBPyConnection, uri: str) -> None:
-        try:
-            with pool.cursor():
-                taken = False
-        except PoolBusy:
-            taken = True
-        asked.append((uri, taken))
+        asked.append((uri, slot_taken(pool)))
         check_reachable(con, uri)
 
     monkeypatch.setattr(data_module, "check_reachable", watched)

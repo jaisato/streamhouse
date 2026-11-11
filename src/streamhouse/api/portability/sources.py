@@ -62,8 +62,10 @@ def check_reachable(con: duckdb.DuckDBPyConnection, uri: str) -> None:
     :class:`duckdb.Error` if the store does not answer within the connection's ``http_timeout``
     and ``http_retries``. ``delta_scan`` reads the log with delta-kernel, which keeps to its own
     retries (ten, about a minute against a store that does not answer) and ignores both DuckDB's
-    settings and an interruption; httpfs keeps to them. Whether the table has a checkpoint, or
-    exists at all, does not matter here: a table not written yet is ``delta_scan``'s error. The
-    question is a listing (a path with a wildcard): a plain path is never sent to the store.
+    settings and an interruption; httpfs keeps to them. So a store already down is told within
+    seconds; one that goes down after this question, or that answers it but stops serving files,
+    still costs delta-kernel's minute. Whether the table has a checkpoint, or exists at all, does
+    not matter here: a table not written yet is ``delta_scan``'s error. The question is a listing
+    (a path with a wildcard): a plain path is never sent to the store.
     """
     con.execute("SELECT count(*) FROM glob(?)", [f"{uri.rstrip('/')}/_delta_log/_last_checkpoint*"])

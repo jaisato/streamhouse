@@ -25,6 +25,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import anyio.to_thread
+import pyarrow
 from fastapi import FastAPI
 from fastapi.openapi.utils import get_openapi
 from fastapi.routing import APIRoute
@@ -36,6 +37,9 @@ from streamhouse.api.errors import install_error_handlers
 from streamhouse.api.middleware import REQUEST_ID_DOC, REQUEST_ID_HEADER, RequestContextMiddleware
 from streamhouse.api.personal import NoStoreMiddleware, document_no_store
 from streamhouse.api.routes import admin, data, health, me
+from streamhouse.logging import get_logger
+
+_log = get_logger(__name__)
 
 
 class _Api(FastAPI):
@@ -102,6 +106,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     """
     ctx: ApiContext = app.state.ctx
     anyio.to_thread.current_default_thread_limiter().total_tokens = ctx.settings.request_threads
+    # compose asks Arrow for jemalloc (ruling R41); without it, Arrow warns on stderr and falls back
+    # to mimalloc, and the memory measured no longer holds: the log says which pool is in use.
+    _log.info("api_arrow_memory_pool", backend=pyarrow.default_memory_pool().backend_name)
     yield
 
 

@@ -22,10 +22,11 @@ The last three carry the cursor and the cut in headers: ``X-Next-Cursor`` (absen
 page), ``X-As-Of``, ``X-Complete-Until`` and ``X-Partial`` (``true`` or ``false``, ruling R2).
 
 Every format is written whole before it is answered, never streamed: the route writes the page
-within its slot of DuckDB, so the memory of the pages being written is bounded by the slots
-(ruling R41); a streamed answer would be written after the slot is given back, as many at once as
-there are threads. A page holds up to ``max_page_size`` rows, and it is never turned into Python
-objects whole: the text formats convert it :data:`BATCH_ROWS` rows at a time into one body. Every
+within its slot of DuckDB, so the pages being written are never more than the slots (ruling R41);
+a streamed answer would be written after the slot is given back, as many at once as there are
+threads. A written body stays until it is sent. A page holds up to ``max_page_size`` rows, and it
+is never turned into Python objects whole: the text formats convert it :data:`BATCH_ROWS` rows at
+a time, each batch written into one buffer as it comes. Every
 column is checked first: one of a type that not every format can write (a time of day, a list, a
 binary) is refused, and so is one of times without a zone, which are no instants.
 """
@@ -282,10 +283,17 @@ def _json(page: Page) -> Response:
 
 def _ndjson(page: Page) -> Response:
     return Response(
-        b"".join(_ndjson_chunks(page.rows)),
-        media_type=MEDIA_TYPES["ndjson"],
-        headers=_headers(page),
+        _joined(_ndjson_chunks(page.rows)), media_type=MEDIA_TYPES["ndjson"], headers=_headers(page)
     )
+
+
+def _joined(chunks: Iterable[bytes]) -> bytes:
+    """The ``chunks`` written one after another into one buffer, as they come: never a list of
+    them and their join at once, which would hold the body twice."""
+    body = io.BytesIO()
+    for chunk in chunks:
+        body.write(chunk)
+    return body.getvalue()
 
 
 def _ndjson_chunks(table: pa.Table) -> Iterator[bytes]:
@@ -295,7 +303,7 @@ def _ndjson_chunks(table: pa.Table) -> Iterator[bytes]:
 
 def _csv(page: Page) -> Response:
     return Response(
-        b"".join(_csv_chunks(page.rows)), media_type=MEDIA_TYPES["csv"], headers=_headers(page)
+        _joined(_csv_chunks(page.rows)), media_type=MEDIA_TYPES["csv"], headers=_headers(page)
     )
 
 

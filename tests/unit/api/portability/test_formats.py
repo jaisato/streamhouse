@@ -45,6 +45,8 @@ from streamhouse.api.portability.formats import (
     BATCH_ROWS,
     MEDIA_TYPES,
     Format,
+    _csv_chunks,
+    _ndjson_chunks,
     negotiate,
     render,
     to_json_value,
@@ -465,6 +467,20 @@ def test_every_format_is_written_whole_before_it_is_answered(
     assert not isinstance(response, StreamingResponse)
     assert response.headers["content-length"] == str(len(response.body))
     assert len(_rows(fmt, _served(response))) == 2 * BATCH_ROWS + 1
+
+
+def test_the_text_formats_turn_a_page_into_python_a_batch_of_rows_at_a_time(
+    session_schema: pa.Schema,
+) -> None:
+    """The whole page is never Python objects at once: the body is written batch by batch."""
+    table = _many(session_schema, 2 * BATCH_ROWS + 1)
+
+    ndjson = list(_ndjson_chunks(table))
+    text = list(_csv_chunks(table))
+
+    assert [chunk.count(b"\n") for chunk in ndjson] == [BATCH_ROWS, BATCH_ROWS, 1]
+    assert [chunk.count(b"\r\n") for chunk in text] == [1, BATCH_ROWS, BATCH_ROWS, 1]  # header
+    assert all(chunk.endswith(b"\n") for chunk in [*ndjson, *text])  # no row split in two
 
 
 # --- times in UTC whatever the page ------------------------------------------------------------

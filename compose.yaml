@@ -444,8 +444,9 @@ services:
       net.ipv4.tcp_tw_reuse: 1
       net.ipv4.ip_local_port_range: "1024 65535"
     # Con el almacén parado, resolver su nombre costaba unos 5 s por intento, dos por cada intento
-    # de httpfs: una página tardaba 10–12 s en dar el 503. Un intento de 2 s como mucho (R43).
-    dns_opt: ["timeout:2", "attempts:1"]
+    # de httpfs: una página tardaba 10–12 s en dar el 503. Un intento de 1 s como mucho (R43): el
+    # 503 llega en 2–4 s. Los nombres del stack se resuelven en milisegundos.
+    dns_opt: ["timeout:1", "attempts:1"]
     deploy:
       resources:
         limits:

@@ -12,6 +12,7 @@ from typing import Any
 
 import anyio.to_thread
 import duckdb
+import pyarrow
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -184,6 +185,21 @@ def test_the_synchronous_routes_run_in_as_many_threads_as_the_settings_say(
     with api_context(clock, request_threads=threads) as ctx, TestClient(create_app(ctx)) as client:
         assert client.portal is not None
         assert client.portal.call(_threads_of_the_pool) == threads
+
+
+def test_the_app_logs_at_start_the_memory_pool_arrow_writes_with(clock: FakeClock) -> None:
+    """compose asks for jemalloc (ruling R41); without it, Arrow would warn on stderr and fall back
+    to mimalloc, and the memory measured would no longer hold: the log says which one is in use."""
+    with capture_logs() as logs, api_context(clock) as ctx, TestClient(create_app(ctx)):
+        pass
+
+    (line,) = [log for log in logs if log["event"] == "api_arrow_memory_pool"]
+    assert line["backend"] == pyarrow.default_memory_pool().backend_name
+
+
+def test_the_installed_arrow_has_the_jemalloc_pool_compose_asks_for() -> None:
+    """ARROW_DEFAULT_MEMORY_POOL=jemalloc (compose.yaml) needs a pyarrow built with jemalloc."""
+    assert pyarrow.jemalloc_memory_pool().backend_name == "jemalloc"
 
 
 def test_health_answers_while_the_pool_of_threads_is_busy(clock: FakeClock) -> None:
@@ -657,7 +673,8 @@ def test_the_context_is_built_from_the_settings(
     def connect(given: S3Settings | None = None) -> duckdb.DuckDBPyConnection:
         connected.append(given)
         con = duckdb.connect()
-        con.execute("LOAD httpfs")  # as the real one does with a store: the settings below are its
+        con.execute("INSTALL httpfs")  # as the real one does with a store: the settings below are
+        con.execute("LOAD httpfs")  # its own, and INSTALL first, or a clean machine has none
         return con
 
     def read_log(con: duckdb.DuckDBPyConnection, uri: str) -> None:
@@ -715,9 +732,11 @@ def test_the_context_is_built_from_the_settings(
 
 
 def test_a_connection_of_the_pool_sees_a_new_commit_on_its_next_query(tmp_path: Path) -> None:
-    """Ruling R42: what the factory sets to spare connections caches no table's state. A table
-    copied without its last commit has no rows; once the commit is back, the next query on the
-    same connection of the pool reads them."""
+    """A table copied without its last commit has no rows; once the commit is back, the next query
+    on the same connection of the pool reads them. The table is local, so neither
+    ``httpfs_connection_caching`` (ruling R42) nor any cache of HTTP takes part: this only guards
+    against a cache of a table's snapshot in DuckDB or delta-kernel. That the store's new files are
+    read on the next query is shown by the measure in the stack (docs/api.md)."""
     source = LAKEHOUSE_FIXTURES / "silver" / "meter_values"
     table = tmp_path / "meter_values"
     shutil.copytree(source, table)
