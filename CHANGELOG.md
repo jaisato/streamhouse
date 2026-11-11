@@ -84,6 +84,20 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   los atascados; la limpieza de un intento aborta también sus subidas multiparte a medias. Se apaga con
   `STREAMHOUSE_API_EXPORT_WORKER_ENABLED=false`. `streamhouse api exports run` (`make export-run`) vacía la cola a
   mano.
+- **Barrido de lo que vence con el tiempo** ([El barrido](docs/api.md#el-barrido)). `streamhouse api sweep` (`make
+  api-sweep`), pensado para correr cada hora, audita `grant.expired` una vez por concesión caducada, devuelve a la cola
+  las exportaciones que llevan más de 30 minutos en curso (fallidas en su tercer intento), marca `expired` las que han
+  pasado su plazo, borra del bucket el directorio entero de cada exportación caducada o fallida (todos sus intentos) y
+  solo después anota el borrado, y escribe el ancla de la auditoría. Un paso que falla no impide los siguientes, y un
+  borrado que falla no se anota: el barrido siguiente lo repite. Lee la base y el almacén, nunca el pepper; imprime un
+  resumen en texto o en JSON (`--json`) y sale con 1 si falla un paso o la base no responde.
+- **Ancla diaria de la cadena de auditoría** ([El ancla diaria](docs/api.md#el-ancla-diaria)). El barrido guarda en el
+  bucket de calidad (`audit/anchors/<AAAA-MM-DD>.json`) las filas de la cadena y su última fila, con su `row_hash`.
+  `audit verify` y `POST /admin/audit/verify` comparan la cadena con el ancla más reciente: el resultado gana
+  `anchor_date` y `anchor_ok`, `ok` exige que el ancla cuadre, y una cadena entera a la que le falta el final da
+  `reason: anchor_mismatch` sin `first_broken_id`. Sin ancla, o sin acceso al bucket, se verifica la cadena sola, como
+  antes. La línea de `audit verify` termina en `; no anchor` o `; anchor of <día> holds` (o `does not hold`), y
+  `docs/openapi.json` cambia con el modelo de la respuesta. Entre dos anclas queda hasta una hora de cola sin anclar.
 - **Concesiones y cola de exportaciones en la base de la API** (revisión `0002`; las rutas llegan después). La tabla
   `grants` guarda a qué organización concede el titular qué tipos de registro, para qué (`purpose`, de 10 a 500
   caracteres, sin caracteres de control) y hasta cuándo: 30 días si no dice otra cosa y 90 como mucho. La base repite

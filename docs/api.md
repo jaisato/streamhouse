@@ -434,7 +434,7 @@ seudónimos, la salida es una acción `audit.read`.
 
 ```bash
 docker compose exec api streamhouse api audit verify          # o make api-audit-verify desde el host
-# audit chain whole: 56 rows, head 25049355022904581e4f7a570dd041e8b260e8e9da877a7775e18e154b40341f
+# audit chain whole: 56 rows, head 25049355022904581e4f7a570dd041e8b260e8e9da877a7775e18e154b40341f; no anchor
 docker compose exec api streamhouse api audit verify --json   # lo mismo, en un objeto JSON
 ```
 
@@ -475,23 +475,89 @@ Cuánto suma cada manipulación a `breaks`:
 la verificación anterior.
 
 ```text
-audit chain broken at row 20 (row_hash_mismatch), 2 breaks in all: 19 rows whole before it, head b65f0102…458d
-{"breaks": 2, "first_broken_id": 20, "head_hash": "b65f0102…458d", "ok": false, "reason": "row_hash_mismatch", "rows": 19}
+audit chain broken at row 20 (row_hash_mismatch), 2 breaks in all: 19 rows whole before it, head b65f0102…458d; no anchor
+{"anchor_date": null, "anchor_ok": null, "breaks": 2, "first_broken_id": 20, "head_hash": "b65f0102…458d", "ok": false, "reason": "row_hash_mismatch", "rows": 19}
 ```
+
+### El ancla diaria
+
+La cadena no ve un recorte del final, así que el [barrido](#el-barrido) guarda fuera de la base un ancla al día, en el
+bucket de calidad (`STREAMHOUSE_S3_QUALITY_BUCKET`, `quality`): `audit/anchors/<AAAA-MM-DD>.json`, con la fecha en
+UTC. Cada barrido de ese día la sobrescribe con la cadena tal como la deja; con la cadena vacía no escribe nada.
+
+```json
+{"date": "2026-11-18", "head_hash": "9c1e…77b0", "head_id": 58, "rows": 56, "written_at": "2026-11-18T10:15:02.123456Z"}
+```
+
+`rows` son las filas de la cadena hasta su última fila, `head_id`, cuyo `row_hash` es `head_hash`. `audit verify` y
+`POST /admin/audit/verify`, tras recorrer la cadena, leen el ancla más reciente y comprueban que la fila `head_id`
+sigue ahí con ese `row_hash` y que hasta ella hay `rows` filas. El resultado gana dos campos:
+
+- `anchor_date`: el día del ancla con la que se comparó, o `null` si no hay ninguna;
+- `anchor_ok`: si la cadena cuadra con ella, o `null` sin ancla.
+
+`ok` exige además que `anchor_ok` no sea `false`, y `audit verify` sale entonces con 1. Con la cadena entera y un ancla
+que no cuadra, `reason` es `anchor_mismatch` y `first_broken_id` es `null`. Si la cadena ya tiene roturas, `reason` y
+`first_broken_id` siguen describiendo la primera, y `anchor_ok` dice además si cuadra el ancla. Sin ancla, o sin
+acceso al bucket, no falla nada: la verificación es la de la cadena sola, y un error al leer el ancla va al log
+(`audit_anchor_unreadable`, sin el bucket ni la dirección del almacén). La CLI la lee con los ajustes del almacén
+(`STREAMHOUSE_S3_*`), nunca con el pepper; sin esos ajustes verifica la cadena sola y lo dice en stderr.
+
+```text
+audit chain whole: 58 rows, head 9c1e…77b0; anchor of 2026-11-18 holds
+audit chain whole but not as its anchor of 2026-11-18 says (anchor_mismatch): 55 rows, head 4a0d…e512
+```
+
+Lo que el ancla no ve: el recorte hecho por quien también puede reescribirla (quien escribe en el bucket de calidad), y
+el de las filas escritas desde la última, que no cubre ninguna: entre dos anclas hay hasta una hora de cola sin anclar,
+el intervalo del barrido.
 
 ### Lo que la cadena no detecta
 
 - **Borrar las últimas filas.** Una cadena más corta sigue entera. Comprobado: con los disparadores desactivados, borrar
-  la fila 56 deja `audit chain whole: 55 rows` con la cabeza que había antes de esa fila, y `verify` sale con 0. Solo
-  lo delata comparar `rows` y `head_hash` con una copia anterior guardada fuera de la base. Por eso `verify` los
-  imprime siempre. Un ancla diaria fuera de la base, que `verify` comparará sola, llega con el barrido de la PR 15.
+  la fila 56 deja `audit chain whole: 55 rows` con la cabeza que había antes de esa fila. Desde dentro de la cadena
+  solo lo delata comparar `rows` y `head_hash` con una copia anterior guardada fuera de la base: es lo que hace
+  [el ancla diaria](#el-ancla-diaria), salvo con la cola escrita desde la última.
 - **El dueño de la tabla puede quitar los disparadores.** `audit_log` es del rol `streamhouse`, el mismo que migra y
   que usa la API. Comprobado: `ALTER TABLE audit_log DISABLE TRIGGER USER` funciona con ese rol. Los disparadores
   paran un `UPDATE` o un `DELETE` por error, de una persona o del código, no a quien quiere saltárselos. Una fila
   editada a propósito la delata la cadena. Pero quien escribe en la tabla y quita los disparadores puede reescribir la
-  cadena desde una fila hasta el final, recalculando los hashes, y solo lo delata una cabeza guardada fuera. Separar
+  cadena desde una fila hasta el final, recalculando los hashes, y solo lo delata una cabeza guardada fuera (el ancla,
+  si lo reescrito llega hasta su cabeza). Separar
   el rol que migra (el dueño) del rol de la aplicación (con solo `INSERT` y `SELECT` sobre `audit_log`) lo
   endurecería; no está hecho.
+
+## El barrido
+
+`streamhouse api sweep` (`make api-sweep` desde el host) hace de una vez lo que vence con el tiempo, y está pensado
+para correr cada hora. Da cinco pasos, en este orden:
+
+1. **Concesiones caducadas**: audita `grant.expired` una vez por cada concesión que ha pasado su `expires_at` sin
+   revocarse. Una cuya fila tiene bloqueada otra transacción queda para el barrido siguiente.
+2. **Exportaciones abandonadas**: las que llevan más de 30 minutos en curso (su trabajador murió) vuelven a la cola, o
+   pasan a fallidas en su tercer intento (`export.failed`).
+3. **Exportaciones caducadas**: las terminadas que han pasado su plazo (`STREAMHOUSE_API_EXPORT_RETENTION_DAYS`, 7
+   días) pasan a `expired` (`export.expired`).
+4. **Ficheros**: borra el directorio entero de cada exportación caducada o fallida cuyos ficheros no consta que se
+   hayan borrado (`s3://<exports>/holders/<titular>/<trabajo>/`, con todos sus intentos y sus subidas multiparte a
+   medias), y solo después anota el borrado. Si el borrado o su anotación fallan, el trabajo vuelve a salir en el
+   barrido siguiente: son datos personales que deben desaparecer a su plazo.
+5. **Ancla de la auditoría**, al final, para que recoja las filas que acaba de escribir el propio barrido
+   ([El ancla diaria](#el-ancla-diaria)).
+
+Un paso que falla no impide los siguientes: queda en el log y el resumen lo nombra. El comando lee solo la base y el
+almacén, nunca el pepper. Imprime una línea, o un objeto JSON con `--json`, y sale con 0 si todos los pasos fueron
+bien, y con 1 si alguno falló (el barrido siguiente lo repite) o si la base no responde, siempre sin traza. Repetirlo
+no hace dos veces nada.
+
+```text
+sweep: grants expired 1, exports taken back 0, exports expired 2, exports cleaned 3 (7 objects), cleanups failed 0; anchor 2026-11-18 (56 rows)
+{"anchor": {"date": "2026-11-18", "head_hash": "9c1e…77b0", "head_id": 58, "rows": 56, "written_at": "2026-11-18T10:15:02.123456Z"}, "cleanups_failed": 0, "exports_cleaned": 3, "exports_expired": 2, "failed": [], "grants_expired": 1, "objects_deleted": 7, "ok": true, "requeued": 0}
+```
+
+`exports taken back` (`requeued`) cuenta las devueltas a la cola y las fallidas en su último intento;
+`exports cleaned`, las exportaciones cuyo directorio se borró y se anotó, y entre paréntesis los objetos borrados;
+`cleanups failed`, las que quedan para el barrido siguiente.
 
 ## Logs
 
@@ -519,6 +585,11 @@ Cada petición deja una sola línea JSON, `api_request`, con `method`, `path`, `
   terminal, conservan las ubicaciones.
 - `api_arrow_memory_pool` (PR 14), al arrancar, dice qué pool de memoria usa Arrow: `jemalloc` en compose. Si dice
   `mimalloc`, el pyarrow instalado no trae jemalloc, y la memoria medida deja de valer.
+- El barrido (PR 15): `sweep_step_failed` lleva el paso (`step`) y el error, y `sweep_cleanup_failed` el `export_id`
+  de la exportación cuyos ficheros no se pudieron borrar o anotar, nunca su titular ni su directorio.
+  `audit_anchor_unreadable` es un ancla que no se pudo leer. Un error de la base sale solo con sus tipos y su SQLSTATE,
+  como en `audit_append_failed`; cualquier otro, con su tipo y su primera línea sin el bucket, la dirección del almacén
+  ni lo que va entre comillas, como en `api_lakehouse_unavailable`.
 - Un error de SQL nunca muestra los parámetros de su sentencia (`hide_parameters` en el motor): una traza que llegue
   al log del servidor dice `[SQL parameters hidden due to hide_parameters=True]`.
 
