@@ -162,10 +162,10 @@ def run_pending(
     error) and the files of its attempt are deleted. A completion that the database refuses is
     tried again after each of ``complete_waits`` (the waits through ``clock``); if it is never
     recorded, the job is left running with its files, never failed: the completion may have been
-    committed with its answer lost, and if not, the job is taken back later as stale. An error of the database while
-    claiming ends the run: it is raised, and the jobs already run keep their outcome. Before each
-    claim, the run ends if no job waits, without opening ``pool``, or if the store does not answer
-    the question the routes ask before they read
+    committed with its answer lost, and if not, the job is taken back later as stale. An error of
+    the database while claiming ends the run: it is raised, and the jobs already run keep their
+    outcome. Before each claim, the run ends if no job waits, without opening ``pool``, or if the
+    store does not answer the question the routes ask before they read
     (:func:`~streamhouse.api.portability.sources.check_reachable` on the sessions, on a cursor of
     ``pool``), with ``store_answered`` false and the job left in the queue.
     """
