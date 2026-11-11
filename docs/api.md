@@ -239,8 +239,10 @@ agregado que un `MERGE` reescribe a medida que llegan el final y el recibo, y la
   días después. Así que la misma página, pedida otra vez, puede traer otra cosa: `partial` habla del inicio, y es
   `is_complete` quien dice si una sesión todavía puede cambiar.
 - Las sesiones sin inicio (el recibo llegó antes) salen siempre, al final y con cualquier corte, salvo con `since` o
-  `until`. Cuando reciben su inicio pasan a su sitio en el orden: si el recorrido ya va por detrás de ese sitio,
-  la sesión no sale en él.
+  `until`. Cuando reciben su inicio pasan a su sitio en el orden: si ese sitio queda en el cursor o detrás de él (en
+  lo ya leído), o si el inicio es posterior al `as_of`, la sesión no sale en ese recorrido. Lo segundo es lo habitual
+  en `settled`: el inicio llega casi en tiempo real, después del corte (ahora − 2 h), así que una sesión que salía sin
+  inicio deja de salir en las páginas `settled` y vuelve, ya en su sitio, cuando el corte alcanza su inicio.
 - **Un cliente que sincroniza** vuelve a leer las sesiones con `is_complete` falso: en el recorrido siguiente, con un
   `since` que no pase del inicio de la más antigua de ellas o, si alguna no tenía inicio, sin `since` (puede recibir
   cualquier inicio). Con `is_complete` verdadero ya llegaron las tres partes, y lo que ya tiene valor no cambia: solo
@@ -438,10 +440,12 @@ Cada petición deja una sola línea JSON, `api_request`, con `method`, `path`, `
   `api_probe_timed_out` y `api_probe_failed` llevan la sonda y, la segunda, el error como `api_lakehouse_unavailable`
   (abajo).
 - `api_lakehouse_unavailable` (PR 14) lleva el `request_id`, el tipo de registro, el tipo del error (`error`) y su
-  primera línea (`message`) sin ninguna ubicación (ni la URI, ni lo que va entre comillas, ni URL, ni `host:puerto`,
-  ni direcciones IP) y recortada a 300 caracteres. Si la conexión no llegó a prepararse, solo los tipos (`error`,
-  `cause`), porque su texto nombra el almacén. Los logs del servidor nunca nombran ubicaciones; los mensajes de error
-  de la CLI (`streamhouse api …`), que lee el operador en su terminal, sí las conservan.
+  primera línea (`message`), recortada a 300 caracteres y sin la URI, sin lo que va entre comillas, sin URL, sin
+  `host:puerto` y sin direcciones IPv4. Puede quedar una ruta o un nombre de host que no tenga ninguna de esas formas
+  (una ruta sin comillas, un host sin puerto). Si la conexión no llegó a prepararse, solo los tipos (`error`,
+  `cause`), porque su texto nombra el almacén. La traza de un error interno (500), que el servidor registra, lleva el
+  texto completo del error. Los mensajes de error de la CLI (`streamhouse api …`), que lee el operador en su
+  terminal, conservan las ubicaciones.
 - `api_arrow_memory_pool` (PR 14), al arrancar, dice qué pool de memoria usa Arrow: `jemalloc` en compose. Si dice
   `mimalloc`, el pyarrow instalado no trae jemalloc, y la memoria medida deja de valer.
 - Un error de SQL nunca muestra los parámetros de su sentencia (`hide_parameters` en el motor): una traza que llegue

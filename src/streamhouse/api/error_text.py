@@ -1,10 +1,12 @@
 """One line about an error: its type and the first line of its text, bounded.
 
 The first line of some errors is a whole query, so the text is cut at :data:`MAX_ERROR_TEXT`. It
-may also say where the error happened: a quoted path or host, a URL, a ``host:port`` or an IP
-address name a server, a bucket or a file. The server's logs (a page that could not be read, a
-readiness probe that failed) never name those places, so they take :func:`log_fields`; the CLI,
-whose output the operator reads in their own terminal, keeps them with :func:`describe`.
+may also say where the error happened, naming a server, a bucket or a file. The server's logs (a
+page that could not be read, a readiness probe that failed) take :func:`log_fields`, which cuts out
+what is quoted, URLs, ``host:port`` and IPv4 addresses; a place in none of those forms (a path
+without quotes, a host without a port) stays. The traceback of an internal error (a 500), which
+the server logs, carries the whole text. The CLI, whose output the operator reads in their own
+terminal, keeps every place with :func:`describe`.
 """
 
 from __future__ import annotations

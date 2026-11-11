@@ -72,9 +72,11 @@ personales) y Gold.
     reescribe con `MERGE` a medida que llegan el final y el recibo, y la API lee su última versión. Una sesión que
     empezó antes del corte puede traer un final, un recibo y un `updated_at` posteriores, así que la misma página,
     pedida otra vez, puede cambiar; `is_complete` dice si una sesión todavía puede cambiar. Una sesión sin inicio que
-    lo recibe pasa a su sitio en el orden: si un recorrido en curso ya va por detrás de él, no sale en ese recorrido.
-    Un cliente que sincroniza vuelve a leer las sesiones con `is_complete` falso: desde el inicio de la más antigua
-    o, si alguna no tenía inicio, sin `since`.
+    lo recibe pasa a su sitio en el orden: si ese sitio queda en el cursor o detrás de él (en lo ya leído), o si el
+    inicio es posterior al `as_of`, no sale en ese recorrido. Lo segundo es lo habitual en `settled`, porque el inicio
+    llega casi en tiempo real, después del corte: la sesión, que salía sin inicio, deja de salir en las páginas
+    `settled` y vuelve, ya en su sitio, cuando el corte alcanza su inicio. Un cliente que sincroniza vuelve a leer las
+    sesiones con `is_complete` falso: desde el inicio de la más antigua o, si alguna no tenía inicio, sin `since`.
   - `freshness=live`: `as_of = ahora` y `complete_until = as_of − settle_seconds`. Llega hasta el último micro-lote de
     Silver; lo que llegue tarde puede aparecer después, detrás del cursor.
   - `partial` es `as_of > complete_until`. Las páginas siguientes de un recorrido toman `as_of` del cursor, y
