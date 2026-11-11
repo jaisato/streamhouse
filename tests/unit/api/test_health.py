@@ -531,16 +531,22 @@ def test_ready_runs_a_hung_probe_once_however_often_it_is_asked(clock: FakeClock
 def test_ready_asked_again_within_two_seconds_answers_without_running_the_probes(
     clock: FakeClock,
 ) -> None:
-    """Asking /ready in a loop costs one execution of each probe every two seconds at most."""
+    """Asking /ready in a loop costs one execution of each probe every two seconds at most: the
+    context's runner keeps each result, by the monotonic clock it was assembled with."""
     probes = [FakeProbe("postgres"), FakeProbe("lakehouse", ok=False, detail="busy")]
+    monotonic = Manual()
     with (
-        api_context(clock, probes=probes) as ctx,
+        api_context(clock, probes=probes, monotonic=monotonic) as ctx,
         TestClient(create_app(ctx)) as client,
     ):
         answers = [client.get("/ready") for _ in range(3)]
+        calls_while_kept = [len(probe.calls) for probe in probes]
+        monotonic.now += PROBE_CACHE_S
+        client.get("/ready")
 
     assert {response.status_code for response in answers} == {503}
     assert {response.json()["detail"]["checks"]["lakehouse"]["detail"] for response in answers} == {
         "busy"
     }
-    assert [len(probe.calls) for probe in probes] == [1, 1]
+    assert calls_while_kept == [1, 1]
+    assert [len(probe.calls) for probe in probes] == [2, 2]

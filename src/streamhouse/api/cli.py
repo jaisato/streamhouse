@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from sqlalchemy.exc import SQLAlchemyError
 
     from streamhouse.api.keys import KeyRecord, KeyStore
+    from streamhouse.api.security import ApiKey
 
 api_app = typer.Typer(
     help="Serve the data portability API and look after its database, keys and audit log.",
@@ -346,7 +347,8 @@ def keys_demo(
     """Create a holder, a third-party (demo-partner) and an operator key, labelled demo.
 
     Each key is printed once, on stdout, as ``<role> <key>``, and never written to a file: only
-    its HMAC is kept, so nobody can show it again.
+    its HMAC is kept, so nobody can show it again. All three or none: if one cannot be made, the
+    ones made before it are revoked and no key is printed.
     """
     errors: list[str] = []
     settings = load_settings(ApiSettings, errors)
@@ -361,13 +363,10 @@ def keys_demo(
         _fail(errors)
     with _key_store_of(settings, database) as store:
         try:
-            holder_key, _ = store.create("holder", holder, DEMO_LABEL)
+            keys = _demo_keys(store, holder)
         except ValueError as error:
-            # Not a pseudonym; the store's message never quotes it.
+            # Not a pseudonym (the first key, so none was made); the message never quotes it.
             raise typer.BadParameter(str(error), param_hint="'--holder'") from None
-        partner_key, _ = store.create("third_party", DEMO_ORGANISATION, DEMO_LABEL)
-        operator_key, _ = store.create("operator", None, DEMO_LABEL)
-    keys = {"holder": holder_key, "third_party": partner_key, "operator": operator_key}
     for role, key in keys.items():
         typer.echo(f"{role} {key}")
     typer.echo(
@@ -375,6 +374,37 @@ def keys_demo(
         " operator. Keep them now: they are not shown again.",
         err=True,
     )
+
+
+def _demo_keys(store: KeyStore, holder: str) -> dict[str, ApiKey]:
+    """The three demo keys by role, or none: should one fail, the ones made before it are revoked.
+
+    A key that cannot be revoked either (the database went away) is named on stderr, with the
+    command that revokes it; the error goes on.
+    """
+    from sqlalchemy.exc import SQLAlchemyError
+
+    subjects: tuple[tuple[KeyRole, str | None], ...] = (
+        ("holder", holder),
+        ("third_party", DEMO_ORGANISATION),
+        ("operator", None),
+    )
+    made: dict[str, ApiKey] = {}
+    try:
+        for role, subject in subjects:
+            made[role], _ = store.create(role, subject, DEMO_LABEL)
+    except Exception:
+        for key in made.values():
+            try:
+                store.revoke(key.key_id)
+            except SQLAlchemyError:
+                typer.echo(
+                    f"key {key.key_id} was made but not revoked: run"
+                    f" `streamhouse api keys revoke {key.key_id}`",
+                    err=True,
+                )
+        raise
+    return made
 
 
 def _busiest_holder(

@@ -137,6 +137,13 @@ _ERRORS: dict[str, _ErrorDoc] = {
         " `Retry-After`.",
         ("Retry-After",),
     ),
+    "lakehouse_unavailable": _ErrorDoc(
+        503,
+        "el almacén de datos no ha respondido, o aún no tiene la tabla que hay que leer; vuelve"
+        " a intentarlo pasado `Retry-After`. Nunca es una página vacía: no dice que no tengas"
+        " datos.",
+        ("Retry-After",),
+    ),
     "not_ready": _ErrorDoc(
         503, "una dependencia no está lista: `detail.checks` dice cuál.", ("Retry-After",)
     ),

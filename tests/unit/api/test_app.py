@@ -35,6 +35,7 @@ from streamhouse.api.errors import ApiError
 from streamhouse.api.health import PROBE_TIMEOUT_S, ProbeResult
 from streamhouse.api.keys import KeyStore
 from streamhouse.api.migrate import HEAD
+from streamhouse.api.personal import legal_basis_of
 from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.security import LABEL_API_KEY, derive_subkey, generate_key
@@ -96,6 +97,38 @@ def test_the_schema_declares_bearer_keys_on_the_routes_that_need_one(client: Tes
         ("/admin/audit/verify", "post"),
     }
     assert {"/health", "/ready"} <= schema["paths"].keys()
+
+
+def test_every_route_with_personal_data_answers_no_store_and_no_other_route_does(
+    ctx: ApiContext,
+) -> None:
+    """The one mark of a route with personal data (its legal basis) sends ``no-store`` on each
+    successful answer; an error carries no data, and the other routes none either."""
+    app = create_app(ctx)
+    marked = {route.path for route in app.routes if legal_basis_of(route) is not None}
+    holder, operator = bearer(holder_key(ctx)), bearer(operator_key(ctx))
+    personal = {
+        "/me": holder,
+        "/me/data?type=meter_values": holder,
+        "/me/sessions": holder,
+        "/me/data/schema": holder,
+        "/admin/audit": operator,
+    }
+
+    with TestClient(app) as client:
+        answers = {path: client.get(path, headers=headers) for path, headers in personal.items()}
+        others = [
+            client.get("/health"),
+            client.get("/ready"),
+            client.post("/admin/audit/verify", headers=operator),
+            client.get("/me"),  # an error of a marked route
+        ]
+
+    assert {path.partition("?")[0] for path in personal} == marked
+    for path, answer in answers.items():
+        assert (answer.status_code, answer.headers.get("cache-control")) == (200, "no-store"), path
+    assert [answer.status_code for answer in others] == [200, 200, 200, 401]
+    assert [answer.headers.get("cache-control") for answer in others] == [None] * 4
 
 
 # --- /health ----------------------------------------------------------------------------------

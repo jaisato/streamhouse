@@ -30,6 +30,7 @@ import uvicorn
 from fastapi import FastAPI
 from pydantic import SecretStr
 from sqlalchemy import Engine, create_engine, event, select, update
+from sqlalchemy.exc import OperationalError
 from typer.testing import CliRunner
 
 from streamhouse.api import cli as api_cli
@@ -382,6 +383,55 @@ def test_keys_demo_with_a_holder_that_is_no_pseudonym_is_a_usage_error_and_creat
     assert "driver_pseudo_id" in _message(result.output)
     assert ORGANISATION not in result.output  # never quoted
     assert _store(migrated, pepper).list() == []
+
+
+def _failing_on_the_operator_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the third key of ``keys demo`` fail as a database that went away would."""
+    create = KeyStore.create
+
+    def failing(self: KeyStore, role: Any, subject: Any, label: str, **kwargs: Any) -> Any:
+        if role == "operator":
+            raise OperationalError("INSERT INTO api_keys", {}, sqlite3.OperationalError("disk I/O"))
+        return create(self, role, subject, label, **kwargs)
+
+    monkeypatch.setattr(KeyStore, "create", failing)
+
+
+def test_keys_demo_that_cannot_make_every_key_revokes_those_it_made_and_prints_none(
+    migrated: Database, pepper: SecretStr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _failing_on_the_operator_key(monkeypatch)
+
+    result = runner.invoke(app, ["api", "keys", "demo", "--holder", HOLDER])
+
+    assert result.exit_code == 1
+    assert result.stdout == ""  # no key is shown
+    assert "the API database did not answer: OperationalError: disk I/O" in result.stderr
+    records = _store(migrated, pepper).list()
+    assert [(record.role, record.revoked_at is not None) for record in records] == [
+        ("holder", True),
+        ("third_party", True),
+    ]
+
+
+def test_keys_demo_names_the_keys_it_made_but_could_not_revoke(
+    migrated: Database, pepper: SecretStr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _failing_on_the_operator_key(monkeypatch)
+
+    def revoke(self: KeyStore, key_id: str) -> bool:
+        raise OperationalError("UPDATE api_keys", {}, sqlite3.OperationalError("disk I/O"))
+
+    monkeypatch.setattr(KeyStore, "revoke", revoke)
+
+    result = runner.invoke(app, ["api", "keys", "demo", "--holder", HOLDER])
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    records = _store(migrated, pepper).list()
+    assert [record.revoked_at for record in records] == [None, None]
+    for record in records:
+        assert f"run `streamhouse api keys revoke {record.key_id}`" in _message(result.stderr)
 
 
 def test_keys_demo_without_sessions_to_choose_from_exits_1_and_creates_nothing(

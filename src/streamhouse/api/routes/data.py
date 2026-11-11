@@ -3,16 +3,20 @@
 The access of the EU Data Act (Art. 4(1)) and the GDPR (Art. 15 and 20(1)): the holder's records
 of each type and their sessions, a page at a time, as JSON, NDJSON, CSV or Parquet
 (:mod:`~streamhouse.api.portability.formats`), and the JSON Schema of each kind, which is what a
-client needs to read them (:mod:`~streamhouse.api.portability.schema`).
+client needs to read them (:mod:`~streamhouse.api.portability.schema`). What the OpenAPI document
+says of them is in :mod:`.data_docs`.
 
 The holder is always the subject of the key that asks: no parameter and no cursor names one. A
 page cuts at ``as_of``: the clock minus the settling time when settled, the clock when live, and
 the cursor's on every page after the first, so a walk never moves its cut (ruling R2). Each page
 is read on a slot of the DuckDB pool, given back before anything else is done; with every slot
-taken for the pool's wait, 503 ``busy`` with ``Retry-After``, never a queue. Then the read is
-audited (``data.read``, ``sessions.read`` or, under a grant, ``grant.data.read``) with the exact
-number of rows, and only then is the body made: a page that cannot be audited is refused with
-503 and no data. A page is personal data, so no cache may keep it (``Cache-Control: no-store``).
+taken for the pool's wait, 503 ``busy``, never a queue, and with a lakehouse that does not answer
+(no table yet, a file gone, no connection), 503 ``lakehouse_unavailable``, never an empty page
+(ruling R38). Then the page is written, then the read is audited (``data.read``,
+``sessions.read`` or, under a grant, ``grant.data.read``) with its exact number of rows, and only
+then is the answer sent: a page that cannot be audited is refused with 503 and no data, and one
+that cannot be written leaves no row. Every route here is marked as one with personal data
+(:mod:`streamhouse.api.personal`), so no cache keeps its answers.
 
 :func:`serve_records` is that whole path for any reader: the holder's routes here, and a third
 party's under a grant.
@@ -20,15 +24,16 @@ party's under a grant.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Annotated, Any, Literal, get_args
+from typing import Annotated, Literal, get_args
 from uuid import UUID
 
 import duckdb
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime
 from starlette.responses import Response
 
 from streamhouse.api.audit import AuditAction
@@ -43,24 +48,32 @@ from streamhouse.api.auth import (
 from streamhouse.api.context import ApiContext, Ctx
 from streamhouse.api.errors import ApiError, error_responses
 from streamhouse.api.middleware import request_id_of
+from streamhouse.api.personal import personal_data
 from streamhouse.api.portability.cursor import Freshness, InvalidCursor, decode
 from streamhouse.api.portability.duckpool import PoolBusy
-from streamhouse.api.portability.formats import MEDIA_TYPES, Format, negotiate, render
+from streamhouse.api.portability.formats import Format, negotiate, render
 from streamhouse.api.portability.query import Page, fetch_page, fetch_sessions_page
 from streamhouse.api.portability.records import RECORD_SPECS, SESSIONS, RecordType
 from streamhouse.api.portability.schema import record_schema, sessions_schema
-from streamhouse.api.portability.sources import DataSources, relation_sql
+from streamhouse.api.portability.sources import relation_sql
 from streamhouse.api.portability.utc import utc_text
+from streamhouse.api.routes import data_docs as docs
 from streamhouse.api.security import LABEL_CURSOR, derive_subkey
+from streamhouse.logging import get_logger
 
 #: Seconds a client is told to wait when every slot of DuckDB stayed taken.
 BUSY_RETRY_AFTER_S = 2
-#: The legal basis (``x-legal-basis``) of the access to a holder's data, and of the metadata a
-#: client needs to read them.
-DATA_LEGAL_BASIS = ("Data Act Art. 4(1)", "GDPR Art. 15", "GDPR Art. 20(1)")
-SCHEMA_LEGAL_BASIS = ("Data Act Art. 4(1) (metadatos necesarios para interpretar los datos)",)
+#: Seconds a client is told to wait when the lakehouse did not answer.
+LAKEHOUSE_RETRY_AFTER_S = 5
 #: The error codes of a route that answers with a page of a holder's data.
-PAGE_ERRORS = (*ROLE_ERRORS, "invalid_request", "invalid_cursor", "not_acceptable", "busy")
+PAGE_ERRORS = (
+    *ROLE_ERRORS,
+    "invalid_request",
+    "invalid_cursor",
+    "not_acceptable",
+    "busy",
+    "lakehouse_unavailable",
+)
 #: The values of :class:`~streamhouse.api.portability.records.RecordType`, spelt for the parameter
 #: ``type`` (a test keeps them equal): as a ``Literal`` the document shows them in the parameter,
 #: where an enumeration would add a schema of its own, described by its docstring.
@@ -68,10 +81,16 @@ RecordTypeName = Literal["meter_values", "session_started", "session_ended", "pa
 #: What ``/me/data/schema`` describes: each record type and the sessions.
 SchemaTypeName = Literal[RecordTypeName, "sessions"]
 SCHEMA_TYPES: tuple[str, ...] = get_args(SchemaTypeName)
+#: The longest error text a failed read logs, and what in it may say where it was reading: a
+#: quoted path or a URL. DuckDB quotes the files and tables it could not open.
+_MAX_LOGGED_ERROR = 300
+_LOCATION = re.compile(r"\"[^\"]*\"|'[^']*'|\b[a-z][a-z0-9+.-]*://\S+")
 
 router = APIRouter(prefix="/me", tags=["data"])
 
 Holder = Annotated[Principal, Depends(require_role("holder"))]
+
+_log = get_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,14 +128,20 @@ def serve_records(
     :data:`~streamhouse.api.portability.records.SESSIONS` (:class:`ValueError` otherwise: a bug of
     the caller). ``actor`` is the key that reads: the holder's own, or a third party's under
     ``grant_id``. Before reading anything: 406 ``not_acceptable``, 422 ``invalid_request`` for a
-    ``limit`` above ``max_page_size`` and 400 ``invalid_cursor`` for a cursor not issued for this
-    record type and freshness. Then 503 ``busy`` if no slot of DuckDB frees up within the pool's
-    wait, and 503 ``audit_unavailable`` if the read cannot be audited. The page is the response,
-    with ``Cache-Control: no-store``.
+    ``limit`` below 1 or above ``max_page_size`` or a ``since`` after ``until``, and 400
+    ``invalid_cursor`` for a cursor not issued for this record type and freshness. Then 503
+    ``busy`` if no slot of DuckDB frees up within the pool's wait, 503 ``lakehouse_unavailable``
+    if the read fails, and 503 ``audit_unavailable`` if the page cannot be audited.
+
+    It waits up to the pool's wait (2 s) for a slot and runs the query in the calling thread: call
+    it from a synchronous (``def``) route, which Starlette runs in its pool of threads, never from
+    an ``async def`` one, whose event loop it would stall. The route must be marked with
+    :func:`~streamhouse.api.personal.personal_data`, which keeps the answer out of every cache.
     """
     kind = None if record_type == SESSIONS else RecordType(record_type)
     fmt = negotiate(params.format, params.accept)
     limit = _page_size(ctx, params.limit)
+    _check_bounds(params.since, params.until)
     cursor_key = derive_subkey(ctx.settings.key_pepper, LABEL_CURSOR)
     settling = timedelta(seconds=ctx.settings.settle_seconds)
     after: tuple[datetime | None, str] | None = None
@@ -132,11 +157,12 @@ def serve_records(
             raise ApiError(400, "invalid_cursor", str(error)) from None
         as_of, after = cursor.as_of, cursor.last
     complete_until = as_of if params.freshness == "settled" else as_of - settling
+    uri = ctx.sources.sessions if kind is None else ctx.sources.silver[kind]
     try:
         with ctx.duck.cursor() as con:
             page = _read(
                 con,
-                ctx.sources,
+                uri,
                 kind,
                 params,
                 holder=principal_holder,
@@ -153,6 +179,20 @@ def serve_records(
             "every query slot of the lakehouse stayed taken; try again later",
             headers={"Retry-After": str(BUSY_RETRY_AFTER_S)},
         ) from None
+    except duckdb.Error as error:
+        _log.error(
+            "api_lakehouse_unavailable",
+            request_id=params.request_id,
+            record_type=record_type,
+            **_error_fields(error, uri),
+        )
+        raise ApiError(
+            503,
+            "lakehouse_unavailable",
+            "the lakehouse did not answer; try again later",
+            headers={"Retry-After": str(LAKEHOUSE_RETRY_AFTER_S)},
+        ) from None
+    response = render(page, fmt)  # written before the audit: a row never tells of a page unsent
     entry = ctx.audit.entry(
         _action(kind, grant_id),
         "allowed",
@@ -170,34 +210,51 @@ def serve_records(
         },
     )
     audit_or_refuse(ctx, entry)
-    response = render(page, fmt)
-    response.headers["Cache-Control"] = "no-store"
     return response
 
 
 def _page_size(ctx: ApiContext, limit: int | None) -> int:
-    """``limit``, or the default page size; 422 above the largest page of the settings.
+    """``limit``, or the default page size; 422 below 1 or above the largest page of the settings.
 
-    The largest page is a setting, so the route cannot declare it: the 422 says what FastAPI's
-    own would.
+    The largest page is a setting, so a route cannot declare it, and a caller other than a route
+    has no declaration at all: the 422 says what FastAPI's own would.
     """
     if limit is None:
         return ctx.settings.default_page_size
     largest = ctx.settings.max_page_size
-    if limit > largest:
+    if limit < 1:
+        problem = {
+            "type": "greater_than_equal",
+            "loc": ["query", "limit"],
+            "msg": "Input should be greater than or equal to 1",
+            "ctx": {"ge": 1},
+        }
+    elif limit > largest:
         problem = {
             "type": "less_than_equal",
             "loc": ["query", "limit"],
             "msg": f"Input should be less than or equal to {largest}",
             "ctx": {"le": largest},
         }
+    else:
+        return limit
+    raise ApiError(422, "invalid_request", [problem])
+
+
+def _check_bounds(since: datetime | None, until: datetime | None) -> None:
+    """422 if ``since`` is after ``until``: no time is in ``[since, until)``, nothing to read."""
+    if since is not None and until is not None and since > until:
+        problem = {
+            "type": "value_error",
+            "loc": ["query", "until"],
+            "msg": "until must not be before since",
+        }
         raise ApiError(422, "invalid_request", [problem])
-    return limit
 
 
 def _read(
     con: duckdb.DuckDBPyConnection,
-    sources: DataSources,
+    uri: str,
     kind: RecordType | None,
     params: PageParams,
     *,
@@ -208,9 +265,8 @@ def _read(
     limit: int,
     cursor_key: bytes,
 ) -> Page:
-    """The page of ``holder``'s records of ``kind``, or of their sessions if it is ``None``."""
+    """The page of ``holder``'s records of ``kind`` at ``uri``, or of their sessions if ``None``."""
     if kind is None:
-        uri = sources.sessions
         return fetch_sessions_page(
             con,
             relation_sql(uri),
@@ -225,7 +281,6 @@ def _read(
             since=params.since,
             until=params.until,
         )
-    uri = sources.silver[kind]
     return fetch_page(
         con,
         relation_sql(uri),
@@ -244,6 +299,19 @@ def _read(
     )
 
 
+def _error_fields(error: duckdb.Error, uri: str) -> dict[str, str]:
+    """The type and first line of ``error`` for the log, without where it was reading.
+
+    The URI, any quoted path and any URL in the line are cut out: they name buckets and files.
+    """
+    lines = str(error).strip().splitlines()
+    first = (lines[0] if lines else "").replace(uri, "<source>")
+    return {
+        "error": type(error).__name__,
+        "message": _LOCATION.sub("<location>", first)[:_MAX_LOGGED_ERROR],
+    }
+
+
 def _action(kind: RecordType | None, grant_id: UUID | None) -> AuditAction:
     if grant_id is not None:
         return AuditAction.GRANT_DATA_READ
@@ -257,206 +325,18 @@ def _pseudonym_of(holder: Principal) -> str:
     return holder.subject
 
 
-# --- the OpenAPI document ---------------------------------------------------------------------
-
-
-class DataPage(BaseModel):
-    """A page in JSON, as :func:`~streamhouse.api.portability.formats.render` writes it."""
-
-    model_config = ConfigDict(
-        json_schema_extra={"description": "Una página en JSON: sus datos y su corte."}
-    )
-
-    data: list[dict[str, Any]] = Field(
-        description="Los registros de la página en el orden de su clave, cada uno con todas sus"
-        " columnas; el esquema de cada tipo lo da `GET /me/data/schema`."
-    )
-    next_cursor: str | None = Field(
-        description="El `cursor` de la página siguiente; `null` en la última."
-    )
-    as_of: str = Field(
-        description="El corte de la página, en UTC: solo trae lo anterior a este instante. Es el"
-        " mismo en todas las páginas de un recorrido.",
-        json_schema_extra={"format": "date-time"},
-    )
-    complete_until: str = Field(
-        description="Hasta dónde está completa la página, en UTC: en `settled`, el propio `as_of`;"
-        " en `live`, `as_of` menos el tiempo de asentamiento.",
-        json_schema_extra={"format": "date-time"},
-    )
-    partial: bool = Field(
-        description="`true` si aún pueden llegar datos entre `complete_until` y `as_of`, como en"
-        " `live`."
-    )
-
-
-class SchemaEntry(BaseModel):
-    """A kind of record the API exports and the ``$id`` of its JSON Schema."""
-
-    model_config = ConfigDict(
-        json_schema_extra={"description": "Un tipo de dato y el `$id` de su esquema."}
-    )
-
-    type: str = Field(description="El tipo: un valor de `type` en `/me/data`, o `sessions`.")
-    id: str = Field(
-        alias="$id",
-        description="El `$id` de su JSON Schema (Draft 2020-12), que lleva la versión del formato.",
-    )
-
-
-class SchemaIndex(BaseModel):
-    """What ``/me/data/schema`` answers without a type."""
-
-    model_config = ConfigDict(
-        json_schema_extra={"description": "Los tipos de dato que exporta la API."}
-    )
-
-    types: list[SchemaEntry] = Field(
-        description="Cada tipo con el `$id` de su esquema: los cuatro de `/me/data` y `sessions`."
-    )
-
-
-#: Said of every page's ``X-*`` headers: JSON carries the same in its body.
-_IN_HEADERS = "Solo en NDJSON, CSV y Parquet (JSON lo lleva en el cuerpo):"
-
-
-def _page_response(what: str) -> dict[str, Any]:
-    """The documented 200 of a page of ``what``: its four formats and its headers (fresh dicts)."""
-    return {
-        "model": DataPage,
-        "description": f"Una página de {what}, en el formato pedido.",
-        "content": {
-            MEDIA_TYPES["ndjson"]: {
-                "schema": {
-                    "type": "string",
-                    "description": "Un objeto JSON por registro, cada uno en su línea.",
-                }
-            },
-            MEDIA_TYPES["csv"]: {
-                "schema": {
-                    "type": "string",
-                    "description": "RFC 4180 en UTF-8, con una cabecera con los nombres de las"
-                    " columnas; un nulo es un campo vacío.",
-                }
-            },
-            MEDIA_TYPES["parquet"]: {
-                "schema": {
-                    "type": "string",
-                    "format": "binary",
-                    "description": "Un fichero Parquet con zstd, con los tipos de las columnas.",
-                }
-            },
-        },
-        "headers": {
-            "Cache-Control": {
-                "description": "Siempre `no-store`: son datos personales y ninguna caché debe"
-                " guardarlos.",
-                "schema": {"type": "string"},
-            },
-            "X-Next-Cursor": {
-                "description": f"{_IN_HEADERS} el `cursor` de la página siguiente; no está en la"
-                " última.",
-                "schema": {"type": "string"},
-            },
-            "X-As-Of": {
-                "description": f"{_IN_HEADERS} el corte de la página (`as_of`), en UTC.",
-                "schema": {"type": "string", "format": "date-time"},
-            },
-            "X-Complete-Until": {
-                "description": f"{_IN_HEADERS} hasta dónde está completa (`complete_until`), en"
-                " UTC.",
-                "schema": {"type": "string", "format": "date-time"},
-            },
-            "X-Partial": {
-                "description": f"{_IN_HEADERS} `true` si aún pueden llegar datos entre"
-                " `complete_until` y `as_of` (`partial`); si no, `false`.",
-                "schema": {"type": "string", "enum": ["true", "false"]},
-            },
-        },
-    }
-
-
-_ABOUT_A_PAGE = (
-    " El titular es siempre el de la clave: ningún parámetro ni cursor lo cambia."
-    " `freshness=settled` (por defecto) solo trae lo anterior al momento de la primera página"
-    " menos el tiempo de asentamiento (2 h por defecto), así que las páginas no cambian;"
-    " `freshness=live` llega hasta ese momento, y lo último puede completarse después."
-    " Para seguir, repite la petición con el `cursor` que da cada página (`next_cursor` en JSON,"
-    " `X-Next-Cursor` en los demás formatos): todas las páginas de un recorrido cortan en el"
-    " mismo `as_of`. El formato lo da `format` o, sin él, la cabecera `Accept`: JSON, NDJSON, CSV"
-    " o Parquet. Cada página queda en la auditoría, con su número de registros, antes de"
-    " enviarse; si no puede auditarse, no se envía. Solo para el rol `holder`."
-)
-_FORMAT = Annotated[
-    Format | None,
-    Query(
-        alias="format",
-        description="El formato de la respuesta: `json`, `ndjson`, `csv` o `parquet`. Gana a la"
-        " cabecera `Accept`; sin él decide `Accept`, y sin `Accept`, JSON.",
-    ),
-]
-_FRESHNESS = Annotated[
-    Freshness,
-    Query(
-        description="`settled`: solo lo asentado, en páginas que no cambian. `live`: hasta ahora,"
-        " con lo último quizá incompleto (`partial`). Con `cursor`, la de la primera página."
-    ),
-]
-_CURSOR = Annotated[
-    str | None,
-    Query(
-        description="El cursor de la página anterior (`next_cursor` o `X-Next-Cursor`), tal cual;"
-        " sin él, la primera página. Vale para el mismo tipo y la misma frescura."
-    ),
-]
-_LIMIT = Annotated[
-    int | None,
-    Query(
-        ge=1,
-        description="Cuántos registros trae la página como mucho: al menos 1 y no más que la"
-        " página más grande del servicio (10 000 salvo otra configuración). Sin él, el tamaño por"
-        " defecto (1 000 salvo otra configuración).",
-    ),
-]
-
-
-@router.get(
-    "/data",
-    operation_id="list_my_records",
-    summary="Leer tus registros de un tipo",
-    description="Una página de tus registros del tipo `type`: las filas de las tablas de eventos"
-    " que llevan tu `driver_pseudo_id`, en el orden de `event_time` y `event_id`." + _ABOUT_A_PAGE,
-    responses={200: _page_response("tus registros"), **error_responses(*PAGE_ERRORS)},
-    openapi_extra={"x-legal-basis": list(DATA_LEGAL_BASIS)},
-)
-def my_records(
+def _page_params(
     request: Request,
-    ctx: Ctx,
-    holder: Holder,
-    record_type: Annotated[
-        RecordTypeName,
-        Query(
-            alias="type",
-            description="El tipo de registro: `meter_values` (las lecturas del contador),"
-            " `session_started`, `session_ended` o `payment_receipts`. Es obligatorio: cada tipo"
-            " tiene sus propias columnas.",
-        ),
-    ],
-    fmt: _FORMAT = None,
-    freshness: _FRESHNESS = "settled",
-    cursor: _CURSOR = None,
-    limit: _LIMIT = None,
-    since: Annotated[
-        AwareDatetime | None,
-        Query(description="Solo los registros con `event_time` igual o posterior; con su zona."),
-    ] = None,
-    until: Annotated[
-        AwareDatetime | None,
-        Query(description="Solo los registros con `event_time` anterior; con su zona."),
-    ] = None,
-) -> Response:
-    """A page of the records of ``type`` of the key's holder (:func:`serve_records`)."""
-    params = PageParams(
+    *,
+    fmt: Format | None,
+    freshness: Freshness,
+    cursor: str | None,
+    limit: int | None,
+    since: datetime | None,
+    until: datetime | None,
+) -> PageParams:
+    """What ``request`` asks of its page, with its ``Accept`` and its request id."""
+    return PageParams(
         format=fmt,
         accept=request.headers.get("accept"),
         freshness=freshness,
@@ -466,24 +346,56 @@ def my_records(
         until=until,
         request_id=request_id_of(request),
     )
-    return serve_records(ctx, _pseudonym_of(holder), record_type, params, actor=holder)
 
 
-_WITHOUT_A_START = (
-    " Las sesiones sin inicio (`started_at` nulo: el recibo llegó antes que el inicio) quedan"
-    " fuera, porque la cota es sobre el inicio; sin `since` ni `until`, salen al final."
+# --- the routes -------------------------------------------------------------------------------
+
+_FORMAT = Annotated[Format | None, Query(alias="format", description=docs.FORMAT)]
+_FRESHNESS = Annotated[Freshness, Query(description=docs.FRESHNESS)]
+_CURSOR = Annotated[str | None, Query(description=docs.CURSOR)]
+_LIMIT = Annotated[int | None, Query(ge=1, description=docs.LIMIT)]
+
+
+@router.get(
+    "/data",
+    operation_id="list_my_records",
+    summary=docs.RECORDS_SUMMARY,
+    description=docs.RECORDS_DESCRIPTION,
+    responses={200: docs.page_response("tus registros"), **error_responses(*PAGE_ERRORS)},
+    openapi_extra=personal_data(*docs.DATA_LEGAL_BASIS),
 )
+def my_records(
+    request: Request,
+    ctx: Ctx,
+    holder: Holder,
+    record_type: Annotated[RecordTypeName, Query(alias="type", description=docs.RECORD_TYPE)],
+    fmt: _FORMAT = None,
+    freshness: _FRESHNESS = "settled",
+    cursor: _CURSOR = None,
+    limit: _LIMIT = None,
+    since: Annotated[AwareDatetime | None, Query(description=docs.RECORDS_SINCE)] = None,
+    until: Annotated[AwareDatetime | None, Query(description=docs.RECORDS_UNTIL)] = None,
+) -> Response:
+    """A page of the records of ``type`` of the key's holder (:func:`serve_records`)."""
+    params = _page_params(
+        request,
+        fmt=fmt,
+        freshness=freshness,
+        cursor=cursor,
+        limit=limit,
+        since=since,
+        until=until,
+    )
+    return serve_records(ctx, _pseudonym_of(holder), record_type, params, actor=holder)
 
 
 @router.get(
     "/sessions",
     operation_id="list_my_sessions",
-    summary="Leer tus sesiones de carga",
-    description="Una página de tus sesiones de carga: el inicio, el final y el recibo de cada una"
-    " fusionados en una fila, con `is_complete` (si han llegado los tres), en el orden de"
-    " `started_at`, con las sesiones sin inicio al final, y `session_id`." + _ABOUT_A_PAGE,
-    responses={200: _page_response("tus sesiones"), **error_responses(*PAGE_ERRORS)},
-    openapi_extra={"x-legal-basis": list(DATA_LEGAL_BASIS)},
+    summary=docs.SESSIONS_SUMMARY,
+    description=docs.SESSIONS_DESCRIPTION,
+    responses={200: docs.page_response("tus sesiones"), **error_responses(*PAGE_ERRORS)},
+    openapi_extra=personal_data(*docs.DATA_LEGAL_BASIS),
 )
 def my_sessions(
     request: Request,
@@ -493,31 +405,18 @@ def my_sessions(
     freshness: _FRESHNESS = "settled",
     cursor: _CURSOR = None,
     limit: _LIMIT = None,
-    since: Annotated[
-        AwareDatetime | None,
-        Query(
-            description="Solo las sesiones con `started_at` igual o posterior; con su zona."
-            + _WITHOUT_A_START
-        ),
-    ] = None,
-    until: Annotated[
-        AwareDatetime | None,
-        Query(
-            description="Solo las sesiones con `started_at` anterior; con su zona."
-            + _WITHOUT_A_START
-        ),
-    ] = None,
+    since: Annotated[AwareDatetime | None, Query(description=docs.SESSIONS_SINCE)] = None,
+    until: Annotated[AwareDatetime | None, Query(description=docs.SESSIONS_UNTIL)] = None,
 ) -> Response:
     """A page of the sessions of the key's holder (:func:`serve_records`)."""
-    params = PageParams(
-        format=fmt,
-        accept=request.headers.get("accept"),
+    params = _page_params(
+        request,
+        fmt=fmt,
         freshness=freshness,
         cursor=cursor,
         limit=limit,
         since=since,
         until=until,
-        request_id=request_id_of(request),
     )
     return serve_records(ctx, _pseudonym_of(holder), SESSIONS, params, actor=holder)
 
@@ -525,44 +424,25 @@ def my_sessions(
 @router.get(
     "/data/schema",
     operation_id="get_record_schema",
-    summary="Describir el formato de tus datos",
-    description="El JSON Schema (Draft 2020-12) de un registro del tipo `type` tal como lo dan"
-    " `/me/data` y, con `type=sessions`, `/me/sessions`: cada columna, su tipo y si admite nulos."
-    " Sin `type`, la lista de los tipos con el `$id` de su esquema. No contiene datos personales:"
-    " la puede usar cualquier rol y no queda en la auditoría.",
+    summary=docs.SCHEMA_SUMMARY,
+    description=docs.SCHEMA_DESCRIPTION,
     dependencies=[Depends(authenticate)],
     responses={
-        200: {
-            "model": SchemaIndex,
-            "description": "El esquema del tipo pedido o, sin `type`, la lista de los tipos.",
-            "content": {
-                "application/schema+json": {
-                    "schema": {
-                        "type": "object",
-                        "description": "El JSON Schema (Draft 2020-12) de un registro del tipo.",
-                    }
-                }
-            },
-        },
+        200: docs.schema_response(),
         **error_responses(*KEY_ERRORS, "invalid_request"),
     },
-    openapi_extra={"x-legal-basis": list(SCHEMA_LEGAL_BASIS)},
+    openapi_extra=personal_data(*docs.SCHEMA_LEGAL_BASIS),
 )
 def record_type_schema(
     record_type: Annotated[
-        SchemaTypeName | None,
-        Query(
-            alias="type",
-            description="El tipo cuyo esquema quieres: uno de los de `/me/data` o `sessions`."
-            " Sin él, la lista de los tipos.",
-        ),
+        SchemaTypeName | None, Query(alias="type", description=docs.SCHEMA_TYPE)
     ] = None,
 ) -> Response:
     """The JSON Schema of ``type``, or the index of every type with the ``$id`` of its schema."""
     if record_type is None:
-        index = SchemaIndex(
+        index = docs.SchemaIndex(
             types=[
-                SchemaEntry.model_validate({"type": name, "$id": _schema_of(name)["$id"]})
+                docs.SchemaEntry.model_validate({"type": name, "$id": _schema_of(name)["$id"]})
                 for name in SCHEMA_TYPES
             ]
         )
@@ -570,5 +450,5 @@ def record_type_schema(
     return JSONResponse(_schema_of(record_type), media_type="application/schema+json")
 
 
-def _schema_of(name: str) -> dict[str, Any]:
+def _schema_of(name: str) -> dict[str, object]:
     return sessions_schema() if name == SESSIONS else record_schema(RecordType(name))

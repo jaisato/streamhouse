@@ -11,6 +11,7 @@ from streamhouse.api.audit import BreakReason, Outcome
 from streamhouse.api.auth import ROLE_ERRORS, Principal, require_role
 from streamhouse.api.context import Ctx
 from streamhouse.api.errors import ApiError, error_responses
+from streamhouse.api.personal import personal_data
 
 #: How many rows ``GET /admin/audit`` returns at most, and by default.
 MAX_AUDIT_ROWS = 500
@@ -110,6 +111,7 @@ class AuditVerification(BaseModel):
     " más antigua, con los hashes en hexadecimal. No filtra. Solo para el rol `operator`.",
     response_description="Las filas, de la más nueva a la más antigua.",
     responses=error_responses(*ROLE_ERRORS, "invalid_request"),
+    openapi_extra=personal_data("GDPR Art. 5(2)"),  # each row names the holder it concerns
 )
 def audit(
     ctx: Ctx,

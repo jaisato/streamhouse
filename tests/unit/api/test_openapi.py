@@ -50,18 +50,24 @@ OPERATION_IDS = {
     ("get", "/admin/audit"): "list_audit_entries",
     ("post", "/admin/audit/verify"): "verify_audit_chain",
 }
-#: The legal basis (``x-legal-basis``) of each operation on a holder's data: every one under
-#: ``/me/`` (``/me`` itself only describes the key).
+#: The legal basis (``x-legal-basis``) of every operation that answers with personal data: an
+#: identifier of a holder (``driver_pseudo_id``) or their data. ``/me/data/schema`` holds none,
+#: but states the basis of the metadata a holder needs to read theirs.
 DATA_BASIS = ["Data Act Art. 4(1)", "GDPR Art. 15", "GDPR Art. 20(1)"]
 LEGAL_BASES = {
+    ("get", "/me"): ["GDPR Art. 15(1)"],
     ("get", "/me/data"): DATA_BASIS,
     ("get", "/me/sessions"): DATA_BASIS,
     ("get", "/me/data/schema"): [
         "Data Act Art. 4(1) (metadatos necesarios para interpretar los datos)"
     ],
+    ("get", "/admin/audit"): ["GDPR Art. 5(2)"],
 }
-#: The operations that answer with a holder's personal data.
-PERSONAL_DATA = {("get", "/me/data"), ("get", "/me/sessions")}
+#: The operations that answer with no personal data at all. Every operation is in one of the two:
+#: a new one fails the tests until it is classified.
+WITHOUT_PERSONAL_DATA = {("get", "/health"), ("get", "/ready"), ("post", "/admin/audit/verify")}
+#: The operations that answer with a page of a holder's data.
+PAGES = {("get", "/me/data"), ("get", "/me/sessions")}
 #: What a docstring would bring into a description: reST roles and literals, and the code's names.
 FOREIGN_TEXT = (":meth:", ":class:", ":func:", ":data:", ":mod:", "``", "streamhouse.api.", "ctx.")
 #: How every operationId of FastAPI's own ends: ``<function><path>_<method>``.
@@ -75,7 +81,7 @@ PAGE_ERRORS = {
     "406": {"not_acceptable"},
     "422": {"invalid_request"},
     "429": {"rate_limited"},
-    "503": {"database_unavailable", "audit_unavailable", "busy"},
+    "503": {"database_unavailable", "audit_unavailable", "busy", "lakehouse_unavailable"},
 }
 #: The error codes of each operation, by status: exactly what its handlers and dependencies raise.
 ERRORS: dict[tuple[str, str], dict[str, set[str]]] = {
@@ -252,33 +258,36 @@ def test_each_operation_id_names_what_the_operation_does(document: dict[str, Any
     assert operation_ids == OPERATION_IDS
 
 
-def test_every_operation_on_a_holder_s_data_states_its_legal_basis(
+def test_every_operation_states_its_legal_basis_and_forbids_caching_or_has_no_personal_data(
     document: dict[str, Any],
 ) -> None:
+    """Each operation is classified: with personal data, its legal basis and ``no-store`` on every
+    successful answer (test_app.py checks the real answers); without, neither."""
     operations = _operations(document)
-    stated = {key: op["x-legal-basis"] for key, op in operations.items() if "x-legal-basis" in op}
 
-    assert stated == LEGAL_BASES
-    assert {key for key in operations if key[1].startswith("/me/")} == LEGAL_BASES.keys()
-    assert stated.keys() >= PERSONAL_DATA
+    assert operations.keys() == LEGAL_BASES.keys() | WITHOUT_PERSONAL_DATA, "classify it"
+    assert LEGAL_BASES.keys().isdisjoint(WITHOUT_PERSONAL_DATA)
+    for key, operation in operations.items():
+        successes = [r for status, r in operation["responses"].items() if status.startswith("2")]
+        cache = [
+            _resolved(document, response["headers"]["Cache-Control"])
+            for response in successes
+            if "Cache-Control" in response.get("headers", {})
+        ]
+        if key in WITHOUT_PERSONAL_DATA:
+            assert ("x-legal-basis" not in operation, cache) == (True, []), key
+        else:
+            assert operation["x-legal-basis"] == LEGAL_BASES[key], key
+            assert len(cache) == len(successes) >= 1, key
+            assert all("`no-store`" in header["description"] for header in cache), key
 
 
-def test_the_personal_data_come_in_four_formats_that_no_cache_may_keep(
+def test_a_page_of_data_comes_in_four_formats_with_the_headers_of_its_cut(
     document: dict[str, Any],
 ) -> None:
-    """Only the operations that answer with personal data say so: a cache must not store them."""
-    operations = _operations(document)
-    uncached = {
-        key
-        for key, operation in operations.items()
-        if "Cache-Control" in operation["responses"].get("200", {}).get("headers", {})
-    }
-
-    assert uncached == PERSONAL_DATA
-    for key in PERSONAL_DATA:
-        answer = operations[key]["responses"]["200"]
+    for key in PAGES:
+        answer = _operations(document)[key]["responses"]["200"]
         assert set(answer["content"]) == set(MEDIA_TYPES.values()), key
-        assert "`no-store`" in answer["headers"]["Cache-Control"]["description"], key
         cut = {"X-Next-Cursor", "X-As-Of", "X-Complete-Until", "X-Partial"}
         assert cut <= answer["headers"].keys(), key
         for name in cut:

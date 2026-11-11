@@ -9,9 +9,11 @@ redirected to the one without (``redirect_slashes=False``): it is a 404 like any
 a redirect would come before authentication and, behind a misconfigured proxy, send the client to
 repeat its key over plain HTTP.
 
-The OpenAPI document is FastAPI's with two changes made once for every route: a route that
-answers ``HEAD`` is documented by its ``GET`` alone, as ``HEAD`` is ``GET`` without the body, and
-every response documents the ``X-Request-ID`` it carries (:mod:`streamhouse.api.middleware`).
+The OpenAPI document is FastAPI's with three changes made once for every route: a route that
+answers ``HEAD`` is documented by its ``GET`` alone, as ``HEAD`` is ``GET`` without the body,
+every response documents the ``X-Request-ID`` it carries (:mod:`streamhouse.api.middleware`), and
+every successful response of a route with personal data its ``Cache-Control: no-store``
+(:mod:`streamhouse.api.personal`).
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ import streamhouse
 from streamhouse.api.context import ApiContext
 from streamhouse.api.errors import install_error_handlers
 from streamhouse.api.middleware import REQUEST_ID_DOC, REQUEST_ID_HEADER, RequestContextMiddleware
+from streamhouse.api.personal import NoStoreMiddleware, document_no_store
 from streamhouse.api.routes import admin, data, health, me
 
 
@@ -57,7 +60,7 @@ class _Api(FastAPI):
                 separate_input_output_schemas=self.separate_input_output_schemas,
                 external_docs=self.openapi_external_docs,
             )
-            self.openapi_schema = _with_request_id(document)
+            self.openapi_schema = _with_request_id(document_no_store(document))
         return self.openapi_schema
 
 
@@ -98,6 +101,7 @@ def create_app(ctx: ApiContext) -> FastAPI:
     )
     app.state.ctx = ctx
     install_error_handlers(app)
+    app.add_middleware(NoStoreMiddleware)
     app.add_middleware(RequestContextMiddleware)
     app.include_router(health.router)
     app.include_router(me.router)

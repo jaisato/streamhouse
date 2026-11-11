@@ -1,6 +1,15 @@
 {
   "components": {
     "headers": {
+      "Cache-Control": {
+        "description": "Siempre `no-store`: la operación trata datos personales (su base legal está en `x-legal-basis`) y ninguna caché debe guardar su respuesta.",
+        "schema": {
+          "enum": [
+            "no-store"
+          ],
+          "type": "string"
+        }
+      },
       "X-Request-ID": {
         "description": "Identificador de la petición: el `X-Request-ID` que mandaste si casa entero con `^[A-Za-z0-9-]{8,64}$`; si no, uno nuevo (UUIDv7). Es el mismo que llevan los logs y la auditoría de la petición.",
         "schema": {
@@ -488,6 +497,9 @@
             },
             "description": "Las filas, de la más nueva a la más antigua.",
             "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
               "X-Request-ID": {
                 "$ref": "#/components/headers/X-Request-ID"
               }
@@ -601,6 +613,9 @@
         "summary": "Leer las filas más recientes de la auditoría",
         "tags": [
           "admin"
+        ],
+        "x-legal-basis": [
+          "GDPR Art. 5(2)"
         ]
       }
     },
@@ -762,6 +777,9 @@
             },
             "description": "La clave con la que llamas.",
             "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
               "X-Request-ID": {
                 "$ref": "#/components/headers/X-Request-ID"
               }
@@ -845,6 +863,9 @@
         "summary": "Describir la clave con la que llamas",
         "tags": [
           "me"
+        ],
+        "x-legal-basis": [
+          "GDPR Art. 15(1)"
         ]
       }
     },
@@ -948,7 +969,7 @@
             }
           },
           {
-            "description": "Solo los registros con `event_time` igual o posterior; con su zona.",
+            "description": "Solo los registros con `event_time` igual o posterior; con su zona. No puede ser posterior a `until`.",
             "in": "query",
             "name": "since",
             "required": false,
@@ -962,7 +983,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Solo los registros con `event_time` igual o posterior; con su zona.",
+              "description": "Solo los registros con `event_time` igual o posterior; con su zona. No puede ser posterior a `until`.",
               "title": "Since"
             }
           },
@@ -1017,10 +1038,7 @@
             "description": "Una página de tus registros, en el formato pedido.",
             "headers": {
               "Cache-Control": {
-                "description": "Siempre `no-store`: son datos personales y ninguna caché debe guardarlos.",
-                "schema": {
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Cache-Control"
               },
               "X-As-Of": {
                 "description": "Solo en NDJSON, CSV y Parquet (JSON lo lleva en el cuerpo): el corte de la página (`as_of`), en UTC.",
@@ -1173,7 +1191,7 @@
                 }
               }
             },
-            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.\n- `audit_unavailable`: no se ha podido auditar el acceso, así que no se ha hecho; vuelve a intentarlo pasado `Retry-After`.\n- `busy`: la API ya está haciendo todo lo que admite a la vez de esta operación (una verificación de la cadena, o el máximo de consultas de datos simultáneas); vuelve a intentarlo pasado `Retry-After`.",
+            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.\n- `audit_unavailable`: no se ha podido auditar el acceso, así que no se ha hecho; vuelve a intentarlo pasado `Retry-After`.\n- `busy`: la API ya está haciendo todo lo que admite a la vez de esta operación (una verificación de la cadena, o el máximo de consultas de datos simultáneas); vuelve a intentarlo pasado `Retry-After`.\n- `lakehouse_unavailable`: el almacén de datos no ha respondido, o aún no tiene la tabla que hay que leer; vuelve a intentarlo pasado `Retry-After`. Nunca es una página vacía: no dice que no tengas datos.",
             "headers": {
               "Retry-After": {
                 "description": "Segundos que esperar antes de volver a intentarlo.",
@@ -1251,6 +1269,9 @@
             },
             "description": "El esquema del tipo pedido o, sin `type`, la lista de los tipos.",
             "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
               "X-Request-ID": {
                 "$ref": "#/components/headers/X-Request-ID"
               }
@@ -1438,7 +1459,7 @@
             }
           },
           {
-            "description": "Solo las sesiones con `started_at` igual o posterior; con su zona. Las sesiones sin inicio (`started_at` nulo: el recibo llegó antes que el inicio) quedan fuera, porque la cota es sobre el inicio; sin `since` ni `until`, salen al final.",
+            "description": "Solo las sesiones con `started_at` igual o posterior; con su zona. No puede ser posterior a `until`. Las sesiones sin inicio (`started_at` nulo: el recibo llegó antes que el inicio) quedan fuera, porque la cota es sobre el inicio; sin `since` ni `until`, salen al final.",
             "in": "query",
             "name": "since",
             "required": false,
@@ -1452,7 +1473,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Solo las sesiones con `started_at` igual o posterior; con su zona. Las sesiones sin inicio (`started_at` nulo: el recibo llegó antes que el inicio) quedan fuera, porque la cota es sobre el inicio; sin `since` ni `until`, salen al final.",
+              "description": "Solo las sesiones con `started_at` igual o posterior; con su zona. No puede ser posterior a `until`. Las sesiones sin inicio (`started_at` nulo: el recibo llegó antes que el inicio) quedan fuera, porque la cota es sobre el inicio; sin `since` ni `until`, salen al final.",
               "title": "Since"
             }
           },
@@ -1507,10 +1528,7 @@
             "description": "Una página de tus sesiones, en el formato pedido.",
             "headers": {
               "Cache-Control": {
-                "description": "Siempre `no-store`: son datos personales y ninguna caché debe guardarlos.",
-                "schema": {
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Cache-Control"
               },
               "X-As-Of": {
                 "description": "Solo en NDJSON, CSV y Parquet (JSON lo lleva en el cuerpo): el corte de la página (`as_of`), en UTC.",
@@ -1663,7 +1681,7 @@
                 }
               }
             },
-            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.\n- `audit_unavailable`: no se ha podido auditar el acceso, así que no se ha hecho; vuelve a intentarlo pasado `Retry-After`.\n- `busy`: la API ya está haciendo todo lo que admite a la vez de esta operación (una verificación de la cadena, o el máximo de consultas de datos simultáneas); vuelve a intentarlo pasado `Retry-After`.",
+            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.\n- `audit_unavailable`: no se ha podido auditar el acceso, así que no se ha hecho; vuelve a intentarlo pasado `Retry-After`.\n- `busy`: la API ya está haciendo todo lo que admite a la vez de esta operación (una verificación de la cadena, o el máximo de consultas de datos simultáneas); vuelve a intentarlo pasado `Retry-After`.\n- `lakehouse_unavailable`: el almacén de datos no ha respondido, o aún no tiene la tabla que hay que leer; vuelve a intentarlo pasado `Retry-After`. Nunca es una página vacía: no dice que no tengas datos.",
             "headers": {
               "Retry-After": {
                 "description": "Segundos que esperar antes de volver a intentarlo.",

@@ -3,9 +3,11 @@
 The fixtures hold two holders, A and B (``holders.json``), whose sessions of 2026-11-02 10:00 tie
 in ``event_time`` on every event, and a session of A that starts at 23:50 that day. A holder's key
 reads that holder's rows and nobody else's, whatever cursor it sends; any other role is refused.
-Every page is audited with its exact number of rows before its body is sent, and a page that
-cannot be audited is refused with no data. More queries at once than DuckDB has slots are refused
-as busy rather than queued.
+Every page is written, then audited with its exact number of rows, and only then sent: a page
+that cannot be audited is refused with no data, and one that cannot be written leaves no row.
+More queries at once than DuckDB has slots are refused as busy rather than queued, and a lakehouse
+that does not answer (no table, data files gone, no connection) is unavailable, never an empty
+page.
 """
 
 from __future__ import annotations
@@ -13,28 +15,35 @@ from __future__ import annotations
 import io
 import json
 import secrets
+import shutil
 import sqlite3
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, get_args
 
+import duckdb
 import pyarrow.parquet as pq
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, event
+from structlog.testing import capture_logs
 
 from streamhouse.api.app import create_app
 from streamhouse.api.auth import Principal
 from streamhouse.api.context import ApiContext
+from streamhouse.api.errors import ApiError
 from streamhouse.api.portability.cursor import Cursor, encode
 from streamhouse.api.portability.duckpool import DuckPool
-from streamhouse.api.portability.records import SESSIONS, RecordType
+from streamhouse.api.portability.records import RECORD_SPECS, SESSIONS, RecordType
 from streamhouse.api.portability.schema import record_schema, sessions_schema
+from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.routes import data as data_module
 from streamhouse.api.routes.data import PageParams, serve_records
 from streamhouse.api.security import ApiKey
 from streamhouse.lakehouse import duck
+from streamhouse.lakehouse.specs import CHARGING_SESSIONS
 from tests.unit.api.support import (
     LAKEHOUSE_FIXTURES,
     ORGANISATION,
@@ -180,6 +189,7 @@ def test_without_a_key_the_data_are_unauthorized(client: TestClient) -> None:
         {"type": "meter_values", "freshness": "fresh"},
         {"type": "meter_values", "since": "2026-11-02T00:00:00"},
         {"type": "meter_values", "until": "yesterday"},
+        {"type": "meter_values", "since": "2026-11-03T00:00:00Z", "until": "2026-11-02T00:00:00Z"},
     ],
     ids=[
         "no-type",
@@ -193,6 +203,7 @@ def test_without_a_key_the_data_are_unauthorized(client: TestClient) -> None:
         "unknown-freshness",
         "time-without-a-zone",
         "no-time",
+        "since-after-until",
     ],
 )
 def test_a_parameter_out_of_its_values_is_an_invalid_request_that_reads_nothing(
@@ -588,6 +599,147 @@ def test_more_queries_at_once_than_slots_are_refused_as_busy_not_queued(
     assert [row["details"]["rows"] for row in audited] == [ROWS[HOLDER_A]["meter_values"]]
 
 
+@pytest.mark.parametrize(
+    ("path", "params"),
+    [("/me/data", {"type": "meter_values"}), ("/me/sessions", {})],
+    ids=["data", "sessions"],
+)
+def test_a_since_after_until_is_an_invalid_request_that_reads_nothing(
+    client: TestClient, ctx: ApiContext, path: str, params: dict[str, str]
+) -> None:
+    bounds = {"since": "2026-11-03T00:00:00Z", "until": "2026-11-02T23:00:00+01:00"}
+
+    response = client.get(path, params=params | bounds, headers=bearer(key_of(ctx, HOLDER_A)))
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "error": "invalid_request",
+        "detail": [
+            {
+                "type": "value_error",
+                "loc": ["query", "until"],
+                "msg": "until must not be before since",
+            }
+        ],
+    }
+    assert reads(ctx) == []
+
+
+@pytest.mark.parametrize(
+    ("limit", "problem"),
+    [
+        (
+            0,
+            {
+                "type": "greater_than_equal",
+                "loc": ["query", "limit"],
+                "msg": "Input should be greater than or equal to 1",
+                "ctx": {"ge": 1},
+            },
+        ),
+        (
+            10_001,
+            {
+                "type": "less_than_equal",
+                "loc": ["query", "limit"],
+                "msg": "Input should be less than or equal to 10000",
+                "ctx": {"le": 10_000},
+            },
+        ),
+    ],
+    ids=["below-one", "above-the-largest"],
+)
+def test_serve_records_refuses_a_page_size_out_of_either_bound_before_reading(
+    ctx: ApiContext, limit: int, problem: dict[str, Any]
+) -> None:
+    """The routes of a third party call it with their own parameters: it checks both bounds."""
+    actor = Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER_A)
+
+    with pytest.raises(ApiError) as refused:
+        serve_records(ctx, HOLDER_A, SESSIONS, PageParams(limit=limit), actor=actor)
+
+    assert (refused.value.status, refused.value.code) == (422, "invalid_request")
+    assert refused.value.detail == [problem]
+    assert reads(ctx) == []
+
+
+def test_a_page_that_cannot_be_written_leaves_no_audit_row(
+    ctx: ApiContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The page is written first, then audited: the row never says what was not delivered."""
+
+    def unwritable(page: Any, fmt: str) -> None:
+        raise TypeError("the column of times of day is time64[us], which no format writes")
+
+    monkeypatch.setattr(data_module, "render", unwritable)
+    with TestClient(create_app(ctx), raise_server_exceptions=False) as client:
+        response = client.get("/me/sessions", headers=bearer(key_of(ctx, HOLDER_A)))
+
+    assert (response.status_code, response.json()["error"]) == (500, "internal_error")
+    assert reads(ctx) == []
+
+
+# --- a lakehouse that does not answer ---------------------------------------------------------
+
+
+def _without_data_files(root: Path) -> DataSources:
+    """The fixtures' tables, under ``root``, whose transaction logs name data files now gone."""
+    for table in (RECORD_SPECS[RecordType.meter_values].table.path, CHARGING_SESSIONS.path):
+        shutil.copytree(LAKEHOUSE_FIXTURES / table, root / table)
+    for data_file in root.rglob("*.parquet"):
+        data_file.unlink()
+    return DataSources.from_root(root)
+
+
+#: Where the first connection of the pool could not load an extension: its text names a URL.
+_NO_EXTENSION = 'Failed to download extension "httpfs" from "http://extensions.duckdb.org/x.gz"'
+
+
+def _no_connection() -> duckdb.DuckDBPyConnection:
+    raise duckdb.IOException(_NO_EXTENSION)
+
+
+@pytest.mark.parametrize(
+    ("path", "params"),
+    [("/me/data", {"type": "meter_values"}), ("/me/sessions", {})],
+    ids=["data", "sessions"],
+)
+@pytest.mark.parametrize("failure", ["no-table", "data-files-gone", "no-connection"])
+def test_a_lakehouse_that_does_not_answer_is_unavailable_never_an_empty_page(
+    clock: FakeClock, tmp_path: Path, failure: str, path: str, params: dict[str, str]
+) -> None:
+    """A deployment half made (no table yet), a read that fails half way (the files the log names
+    are gone) or a connection that cannot be made: 503 with Retry-After, nothing audited, and a
+    log line with the type and the first line of the error, without where it was reading."""
+    sources = None
+    if failure == "no-table":
+        sources = DataSources.from_root(tmp_path)
+    elif failure == "data-files-gone":
+        sources = _without_data_files(tmp_path)
+    pool = DuckPool(_no_connection, max_concurrent=1) if failure == "no-connection" else None
+    with (
+        capture_logs() as logs,
+        api_context(clock, sources=sources, pool=pool) as ctx,
+        TestClient(create_app(ctx)) as client,
+    ):
+        response = client.get(path, params=params, headers=bearer(key_of(ctx, HOLDER_A)))
+        audited = reads(ctx)
+
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "5"
+    assert response.json() == {
+        "error": "lakehouse_unavailable",
+        "detail": "the lakehouse did not answer; try again later",
+    }
+    assert audited == []
+    (line,) = [log for log in logs if log["event"] == "api_lakehouse_unavailable"]
+    assert (line["error"], line["log_level"]) == ("IOException", "error")
+    assert line["request_id"] == response.headers["x-request-id"]
+    assert line["message"]
+    for place in (str(tmp_path), "fixtures", "http://", "extensions.duckdb.org"):
+        assert place not in str(line), place
+
+
 # --- the schema -------------------------------------------------------------------------------
 
 
@@ -658,7 +810,7 @@ def test_a_page_read_under_a_grant_is_audited_as_a_read_under_that_grant(ctx: Ap
     sessions = serve_records(ctx, HOLDER_A, SESSIONS, PageParams(), actor=actor, grant_id=grant)
 
     assert len(json.loads(bytes(records.body))["data"]) == ROWS[HOLDER_A]["session_ended"]
-    assert records.headers["cache-control"] == sessions.headers["cache-control"] == "no-store"
+    assert len(json.loads(bytes(sessions.body))["data"]) == len(SESSIONS_OF[HOLDER_A])
     assert [
         (row["action"], row["grant_id"], row["actor_role"], row["holder"], row["details"]["type"])
         for row in reads(ctx)

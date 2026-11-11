@@ -5,7 +5,8 @@ from __future__ import annotations
 import secrets
 import sqlite3
 import threading
-from collections.abc import Iterator, Sequence
+import time
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -88,13 +89,16 @@ def api_context(
     default_page_size: int = 1_000,
     max_page_size: int = 10_000,
     pool: DuckPool | None = None,
+    sources: DataSources | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> Iterator[ApiContext]:
     """A context assembled as the service's is, on test doubles; its engine and pool closed after.
 
     The database is a new :func:`thread_safe_engine` unless ``engine`` is given; the pepper is
-    made now, for this context only. The data are the fixtures of the lakehouse, read through
-    ``pool`` or else a pool of the settings' size over local DuckDB connections, which opens its
-    connection on its first query only.
+    made now, for this context only. The data are ``sources``, or else the fixtures of the
+    lakehouse, read through ``pool`` or else a pool of the settings' size over local DuckDB
+    connections, which opens its connection on its first query only. ``monotonic`` is the clock
+    of the probes' deadlines and of their results kept.
     """
     settings = ApiSettings(
         key_pepper=SecretStr(secrets.token_hex(24)),
@@ -112,8 +116,9 @@ def api_context(
             clock,
             probes,
             duck=queries,
-            sources=DataSources.from_root(LAKEHOUSE_FIXTURES),
+            sources=sources if sources is not None else DataSources.from_root(LAKEHOUSE_FIXTURES),
             probe_timeout_s=probe_timeout_s,
+            monotonic=monotonic,
         )
     finally:
         queries.close()

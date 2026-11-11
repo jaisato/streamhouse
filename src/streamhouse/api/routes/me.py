@@ -11,6 +11,7 @@ from streamhouse.api.auth import KEY_ERRORS, Principal, authenticate
 from streamhouse.api.context import Ctx
 from streamhouse.api.errors import error_responses
 from streamhouse.api.keys import Role
+from streamhouse.api.personal import personal_data
 
 router = APIRouter(tags=["me"])
 
@@ -45,6 +46,7 @@ class Me(BaseModel):
     " rol.",
     response_description="La clave con la que llamas.",
     responses=error_responses(*KEY_ERRORS),
+    openapi_extra=personal_data("GDPR Art. 15(1)"),  # the subject of a holder key: its pseudonym
 )
 def me(ctx: Ctx, principal: Annotated[Principal, Depends(authenticate)]) -> Me:
     """The key's id, role and subject (the holder's pseudonym, the organisation or none)."""

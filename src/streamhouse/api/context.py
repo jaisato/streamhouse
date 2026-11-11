@@ -11,6 +11,7 @@ sessions the lakehouse probe reads.
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Annotated
@@ -44,7 +45,7 @@ class ApiContext:
 
     ``probes`` are the checks of ``/ready``, each waited for ``probe_timeout_s`` from the start of
     its execution; ``readiness`` runs them for every call of ``/ready``, with at most one
-    execution of each in flight and each result kept two seconds
+    execution of each in flight and each result kept two seconds by ``monotonic``
     (:class:`~streamhouse.api.health.ProbeRunner`). ``duck`` is the one DuckDB connection of the
     process and the bound on the queries in flight on it, the lakehouse probe's included;
     ``sources`` says where each holder's data are read from. ``verifying`` is held by the
@@ -62,6 +63,7 @@ class ApiContext:
     duck: DuckPool
     sources: DataSources
     probe_timeout_s: float = PROBE_TIMEOUT_S
+    monotonic: Callable[[], float] = field(default=time.monotonic, repr=False, compare=False)
     readiness: ProbeRunner = field(init=False, repr=False, compare=False)
     verifying: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False, compare=False
@@ -69,7 +71,8 @@ class ApiContext:
 
     def __post_init__(self) -> None:
         # Frozen: the field made from the others is set past the dataclass's own __setattr__.
-        object.__setattr__(self, "readiness", ProbeRunner(self.probes, self.probe_timeout_s))
+        runner = ProbeRunner(self.probes, self.probe_timeout_s, monotonic=self.monotonic)
+        object.__setattr__(self, "readiness", runner)
 
 
 def assemble_context(
@@ -81,14 +84,16 @@ def assemble_context(
     duck: DuckPool,
     sources: DataSources,
     probe_timeout_s: float = PROBE_TIMEOUT_S,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> ApiContext:
     """The context over its parts: the one place that wires them together.
 
     Keys are hashed with the subkey of ``settings.key_pepper`` for API keys and looked up in
     ``engine``, the limiter holds ``rate_limit_burst`` requests per key and earns
     ``rate_limit_per_minute``, and the keys, the audit log and the limiter all read ``clock``.
-    The holders' data are read from ``sources`` through ``duck``. :func:`build_context` gives it
-    the service's parts; the offline app of the OpenAPI document and the tests give it theirs.
+    The holders' data are read from ``sources`` through ``duck``; ``monotonic`` times the probes.
+    :func:`build_context` gives it the service's parts; the offline app of the OpenAPI document
+    and the tests give it theirs.
     """
     return ApiContext(
         settings=settings,
@@ -103,6 +108,7 @@ def assemble_context(
         duck=duck,
         sources=sources,
         probe_timeout_s=probe_timeout_s,
+        monotonic=monotonic,
     )
 
 
