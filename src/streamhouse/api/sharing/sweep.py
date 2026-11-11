@@ -9,9 +9,11 @@
    (:meth:`~streamhouse.api.sharing.exports.ExportJobStore.requeue_stale`);
 3. **exports expired**: each export kept past its expiry is marked and audited ``export.expired``
    (:meth:`~streamhouse.api.sharing.exports.ExportJobStore.expire_due`);
-4. **files deleted**: the whole directory of each expired or failed export whose files are not
-   known to be gone (:func:`~streamhouse.api.sharing.export_objects.job_prefix`: every attempt's
-   objects) is deleted, and only then the deletion recorded
+4. **files deleted**: the whole directory of each expired export, and of each failed one
+   :data:`STALE_AFTER` after it failed (its worker, taken for stale, may still be writing until
+   then), whose files are not known to be gone
+   (:func:`~streamhouse.api.sharing.export_objects.job_prefix`: every attempt's objects) is
+   deleted, and only then the deletion recorded
    (:meth:`~streamhouse.api.sharing.exports.ExportJobStore.mark_files_deleted`). A deletion that
    fails is not recorded, so the next sweep tries it again: these are personal data to be gone
    by their time;
@@ -130,7 +132,7 @@ def run_sweep(
     exports_expired = step("export_expiry", lambda: len(exports.expire_due(now)), 0)
     cleanup = step(
         "file_cleanup",
-        lambda: _clean_up(exports, delete_prefix, exports_bucket, hidden),
+        lambda: _clean_up(exports, delete_prefix, exports_bucket, hidden, now, stale_after),
         _Cleanup(),
     )
     if cleanup.refused:
@@ -153,8 +155,11 @@ def _clean_up(
     delete_prefix: Callable[[str], int],
     bucket: str,
     hidden: Sequence[str],
+    now: datetime,
+    grace: timedelta,
 ) -> _Cleanup:
-    """Delete the directory of each export awaiting the deletion of its files, then record it.
+    """Delete the directory of each export awaiting the deletion of its files at ``now``, a failed
+    one ``grace`` after it failed (:meth:`ExportJobStore.awaiting_cleanup`), then record it.
 
     No directory is built from a holder that is no pseudonym, and none is deleted for an export
     whose files lie elsewhere (its ``object_prefix`` outside that directory, as after the exports
@@ -164,7 +169,7 @@ def _clean_up(
     all the same.
     """
     cleaned = deleted = refused = 0
-    for job in exports.awaiting_cleanup():
+    for job in exports.awaiting_cleanup(now, grace):
         known: tuple[str, ...] = tuple(hidden)
         try:
             if _PSEUDONYM.fullmatch(job.holder) is None:

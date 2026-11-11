@@ -386,17 +386,25 @@ class ExportJobStore:
                 self._audit.append(conn, entry)
         return expired
 
-    def awaiting_cleanup(self) -> list[ExportJob]:
+    def awaiting_cleanup(self, now: datetime, grace: timedelta) -> list[ExportJob]:
         """Return the expired and failed exports whose files are not yet known to be gone.
 
-        A failed export may have written some of its files before it failed. Each stays here
-        until :meth:`mark_files_deleted` records it, so whoever deletes the files records the
-        deletion only after it, and one that failed comes back the next time. Oldest first.
+        A failed export may have written some of its files before it failed, and its worker, if
+        it was taken for stale, may still be writing after: a failed export awaits the deletion
+        only once ``grace`` has passed since it failed, by ``now`` (at that instant too), so its
+        files never come after the deletion was recorded. An expired one awaits it at once. Each
+        stays here until :meth:`mark_files_deleted` records it, so whoever deletes the files
+        records the deletion only after it, and one that failed comes back the next time. Oldest
+        first.
         """
+        settled = export_jobs.c.status == "expired"
+        failed_long_enough = (export_jobs.c.status == "failed") & (
+            export_jobs.c.finished_at <= as_utc(now) - grace
+        )
         with self._engine.connect() as conn:
             rows = conn.execute(
                 select(export_jobs)
-                .where(export_jobs.c.status.in_(_ENDED), export_jobs.c.files_deleted_at.is_(None))
+                .where(settled | failed_long_enough, export_jobs.c.files_deleted_at.is_(None))
                 .order_by(export_jobs.c.created_at, export_jobs.c.id)
             ).all()
         return [_job(row) for row in rows]

@@ -553,8 +553,9 @@ para correr cada hora. Da cinco pasos, en este orden:
    pasan a fallidas en su tercer intento (`export.failed`).
 3. **Exportaciones caducadas**: las terminadas que han pasado su plazo (`STREAMHOUSE_API_EXPORT_RETENTION_DAYS`, 7
    días) pasan a `expired` (`export.expired`).
-4. **Ficheros**: borra el directorio entero de cada exportación caducada o fallida cuyos ficheros no consta que se
-   hayan borrado (`s3://<exports>/holders/<titular>/<trabajo>/`, con todos sus intentos y sus subidas multiparte a
+4. **Ficheros**: borra el directorio entero de cada exportación caducada, y de cada fallida pasados 30 minutos desde
+   que falló (su trabajador, si se dio por abandonado, aún podría escribir), cuyos ficheros no consta que se hayan
+   borrado (`s3://<exports>/holders/<titular>/<trabajo>/`, con todos sus intentos y sus subidas multiparte a
    medias), y solo después anota el borrado. Si el borrado o su anotación fallan, el trabajo vuelve a salir en el
    barrido siguiente: son datos personales que deben desaparecer a su plazo. Tampoco borra ni anota, y lo cuenta como
    limpieza fallida, si el titular no es un seudónimo (64 hexadecimales) o si los ficheros del trabajo están fuera de

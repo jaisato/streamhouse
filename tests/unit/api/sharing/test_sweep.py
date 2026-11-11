@@ -327,6 +327,7 @@ def test_a_deletion_that_fails_is_not_recorded_and_the_next_export_is_cleaned_al
     first = failed(world)
     second = failed(world, OTHER_HOLDER)
     world.bucket.refused.add(directory_of(first))
+    world.clock.advance(STALE)
 
     with capture_logs() as logs:
         summary = world.sweep()
@@ -437,6 +438,7 @@ def test_a_deletion_whose_record_fails_is_done_again_and_recorded_the_next_time(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     job = failed(world)
+    world.clock.advance(STALE)
     record = world.exports.mark_files_deleted
 
     def refuse(job_id: Any) -> None:
@@ -464,7 +466,8 @@ def test_a_deletion_whose_record_fails_is_done_again_and_recorded_the_next_time(
 def test_an_abandoned_export_goes_back_to_the_queue_or_fails_at_its_last_attempt(
     world: World,
 ) -> None:
-    """One that fails so is cleaned in the same sweep: its files are no one's."""
+    """One that fails so is cleaned once its worker, taken for stale, cannot be writing any more:
+    a sweep after the grace, not the same one."""
     last = requested(world)
     for attempt in range(1, MAX_ATTEMPTS):
         claimed = world.exports.claim_next()
@@ -486,9 +489,27 @@ def test_an_abandoned_export_goes_back_to_the_queue_or_fails_at_its_last_attempt
     assert world.now_of(abandoned).status == "pending"
     gave_up = world.now_of(last)
     assert (gave_up.status, gave_up.error, gave_up.attempts) == ("failed", GAVE_UP, MAX_ATTEMPTS)
-    assert world.bucket.under(last) == set()
-    assert gave_up.files_deleted_at is not None
+    assert world.bucket.under(last)  # its worker might still be writing
+    assert gave_up.files_deleted_at is None
     assert world.now_of(fresh).status == "running"
+
+    world.clock.advance(STALE)
+    world.sweep()
+
+    assert world.bucket.under(last) == set()
+    assert world.now_of(last).files_deleted_at is not None
+
+
+def test_a_failed_export_is_cleaned_only_once_its_grace_has_passed(world: World) -> None:
+    job = failed(world)
+
+    soon = world.sweep()
+    world.clock.advance(STALE)
+    later = world.sweep()
+
+    assert (soon.exports_cleaned, later.exports_cleaned) == (0, 1)
+    assert world.bucket.asked == [directory_of(job)]
+    assert world.now_of(job).files_deleted_at is not None
 
 
 # --- a step that fails ----------------------------------------------------------------------------

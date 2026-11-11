@@ -710,15 +710,28 @@ def test_the_files_of_expired_and_failed_exports_await_deletion_until_it_is_reco
 ) -> None:
     """A failed export may have written some of its files before it failed."""
     expired, failed = an_expired_and_a_failed_export(store)
+    clock.advance(STALE)
 
-    assert store.awaiting_cleanup() == [expired, failed]
+    assert store.awaiting_cleanup(clock.now(), STALE) == [expired, failed]
     clock.advance(timedelta(minutes=5))
     cleaned = store.mark_files_deleted(expired.id)
     assert cleaned == replace(expired, files_deleted_at=clock.now())
-    assert store.awaiting_cleanup() == [failed]
+    assert store.awaiting_cleanup(clock.now(), STALE) == [failed]
     store.mark_files_deleted(failed.id)
-    assert store.awaiting_cleanup() == []
+    assert store.awaiting_cleanup(clock.now(), STALE) == []
     assert store.get(expired.id, HOLDER) == cleaned
+
+
+def test_a_failed_export_awaits_the_deletion_of_its_files_once_its_grace_has_passed(
+    store: ExportJobStore, clock: FakeClock
+) -> None:
+    """A worker taken for stale may still write after its job failed: its files must not come
+    after the deletion was recorded. An expired export awaits it at once."""
+    expired, failed = an_expired_and_a_failed_export(store)
+    assert failed.finished_at == START
+
+    assert store.awaiting_cleanup(START + STALE - timedelta(seconds=1), STALE) == [expired]
+    assert store.awaiting_cleanup(START + STALE, STALE) == [expired, failed]
 
 
 def test_recording_a_deletion_twice_keeps_the_first_time_and_audits_nothing(
@@ -745,7 +758,7 @@ def test_the_files_of_a_live_pending_or_running_export_never_await_deletion(
     assert live is not None
     clock.advance(timedelta(days=1))
 
-    assert store.awaiting_cleanup() == []
+    assert store.awaiting_cleanup(clock.now(), STALE) == []
     for job in (live, running, pending):
         assert store.mark_files_deleted(job.id) is None
         assert store.get(job.id, job.holder) == job

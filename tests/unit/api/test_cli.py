@@ -69,6 +69,7 @@ from tests.unit.api.support import (
     HOLDERS,
     LAKEHOUSE_FIXTURES,
     ORGANISATION,
+    FakeClock,
     KeptAnchors,
     LockNotAvailable,
     WithoutHttpfs,
@@ -1509,8 +1510,8 @@ def test_sweep_cleans_the_files_of_an_ended_export_and_anchors_the_chain(
     monkeypatch.setattr(
         S3ExportObjects, "delete_under", lambda objects, prefix: asked.append(prefix) or 3
     )
-    clock = SystemClock()
-    store = ExportJobStore(migrated.engine, AuditLog(clock), clock)
+    an_hour_ago = FakeClock(datetime.now(UTC) - timedelta(hours=1))  # past its grace now
+    store = ExportJobStore(migrated.engine, AuditLog(an_hour_ago), an_hour_ago)
     actor = Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER)
     store.request(HOLDER, ExportRequest(types=["sessions"]), actor)
     claimed = store.claim_next()
@@ -1528,7 +1529,8 @@ def test_sweep_cleans_the_files_of_an_ended_export_and_anchors_the_chain(
     assert done.files_deleted_at is not None
     [anchor] = anchors.kept.written
     assert summary["anchor"]["head_id"] == anchor.head_id
-    assert AuditLog(clock).verify(migrated.engine, anchors=anchors.kept).anchor_ok is True
+    verified = AuditLog(SystemClock()).verify(migrated.engine, anchors=anchors.kept)
+    assert verified.anchor_ok is True
 
 
 def test_sweep_after_a_cut_of_the_tail_writes_no_anchor_exits_1_and_verify_still_sees_it(

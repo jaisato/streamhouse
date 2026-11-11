@@ -684,11 +684,12 @@ def test_an_export_goes_through_the_queue_in_postgres_with_its_audit_trail(
         (stale.id, "failed"),
         (done.id, "expired"),
     ]
-    assert [job.id for job in store.awaiting_cleanup()] == [done.id, stale.id]
+    grace = timedelta(minutes=30)  # the failed one, past it within the hour
+    assert [job.id for job in store.awaiting_cleanup(hour, grace)] == [done.id, stale.id]
     cleaned = store.mark_files_deleted(done.id)
     assert cleaned is not None
     assert cleaned.files_deleted_at is not None
-    assert [job.id for job in store.awaiting_cleanup()] == [stale.id]
+    assert [job.id for job in store.awaiting_cleanup(hour, grace)] == [stale.id]
 
     actions = [row["action"] for row in reversed(log.recent(pg_engine, 10))]
     assert actions == [
