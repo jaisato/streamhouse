@@ -1,11 +1,12 @@
 """The pagination cursor: opaque text, signed, and good only for the query that issued it.
 
-The format is the one the decisions of PR 14 publish: the base64url (no padding) of the JSON
-``{"v":1,"t":<type>,"f":<freshness>,"a":<as_of>,"k":[<last time or null>,<last id>]}`` followed
-by its HMAC-SHA256, truncated to 16 bytes, under the cursor subkey. Anything else is an
-:class:`InvalidCursor`: another signature, version, type or freshness, text that is not base64url
-or JSON, or more than 512 characters. A cursor holds no holder: the holder of a page always comes
-from the key that asks for it.
+The format is the base64url (no padding) of the JSON ``{"v":2,"t":<type>,"f":<freshness>,
+"g":<grant id or null>,"a":<as_of>,"k":[<last time or null>,<last id>]}`` followed by its
+HMAC-SHA256, truncated to 16 bytes, under the cursor subkey. ``g`` is the way the walk came in:
+the holder's own routes (``null``) or one grant. Anything else is an :class:`InvalidCursor`:
+another signature, version, type, freshness or way in, text that is not base64url or JSON, or
+more than 512 characters. A cursor holds no holder: the holder of a page always comes from the key
+that asks for it, or from the grant it reads under.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import re
 import secrets
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -36,6 +38,7 @@ LAST = (
     "01a19bb3-9500-7000-8000-5e550000001b",
 )
 CURSOR = Cursor("meter_values", "settled", AS_OF, LAST)
+GRANT = UUID("01a19bb3-9500-7000-8000-5e5500000a01")
 BASE64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
 
@@ -47,9 +50,10 @@ def _signed(payload: bytes, key: bytes = KEY) -> str:
 
 def _payload(**changes: object) -> bytes:
     fields: dict[str, object] = {
-        "v": 1,
+        "v": 2,
         "t": "meter_values",
         "f": "settled",
+        "g": None,
         "a": "2026-11-10T10:00:00.000000Z",
         "k": ["2026-11-02T10:00:00.500000Z", LAST[1]],
     }
@@ -57,8 +61,13 @@ def _payload(**changes: object) -> bytes:
     return json.dumps(fields, separators=(",", ":")).encode()
 
 
-def _decode(raw: str, record_type: str = "meter_values", freshness: Any = "settled") -> Cursor:
-    return decode(raw, KEY, record_type=record_type, freshness=freshness)
+def _decode(
+    raw: str,
+    record_type: str = "meter_values",
+    freshness: Any = "settled",
+    grant_id: UUID | None = None,
+) -> Cursor:
+    return decode(raw, KEY, record_type=record_type, freshness=freshness, grant_id=grant_id)
 
 
 def test_a_cursor_comes_back_as_it_went() -> None:
@@ -67,10 +76,35 @@ def test_a_cursor_comes_back_as_it_went() -> None:
 
 def test_the_cursor_is_the_published_format_url_safe_and_short() -> None:
     raw = encode(CURSOR, KEY)
+    granted = encode(Cursor("meter_values", "settled", AS_OF, LAST, GRANT), KEY)
 
     assert raw == _signed(_payload())
+    assert granted == _signed(_payload(g=str(GRANT)))
     assert re.fullmatch(r"[A-Za-z0-9_-]+", raw)
-    assert len(raw) < MAX_CURSOR_LENGTH / 2  # UUIDs and microsecond times: about 220 characters
+    assert re.fullmatch(r"[A-Za-z0-9_-]+", granted)
+    assert len(raw) < MAX_CURSOR_LENGTH / 2  # UUIDs and microsecond times: about 230 characters
+    assert len(granted) < MAX_CURSOR_LENGTH * 0.6  # and a grant's id: about 280
+
+
+def test_a_cursor_issued_under_a_grant_comes_back_with_it() -> None:
+    cursor = Cursor("sessions", "live", AS_OF, (None, "s"), GRANT)
+
+    assert _decode(encode(cursor, KEY), "sessions", "live", GRANT) == cursor
+
+
+@pytest.mark.parametrize(
+    ("issued_under", "presented_under"),
+    [(None, GRANT), (GRANT, None), (GRANT, uuid4())],
+    ids=["holder-to-grant", "grant-to-holder", "grant-to-another-grant"],
+)
+def test_a_cursor_presented_by_another_way_in_is_invalid(
+    issued_under: UUID | None, presented_under: UUID | None
+) -> None:
+    """The holder's own routes and each grant are walks of their own: none takes another's."""
+    raw = encode(Cursor("meter_values", "settled", AS_OF, LAST, issued_under), KEY)
+
+    with pytest.raises(InvalidCursor, match="another way in"):
+        _decode(raw, grant_id=presented_under)
 
 
 def test_a_cursor_after_a_session_without_a_start_carries_a_null_time() -> None:
@@ -146,8 +180,22 @@ def test_a_cursor_of_another_query_is_invalid(
 
 
 def test_a_cursor_of_another_version_is_invalid() -> None:
+    """The first version named no way in: one of its cursors is refused, never read."""
+    first = json.dumps(
+        {
+            "v": 1,
+            "t": "meter_values",
+            "f": "settled",
+            "a": "2026-11-10T10:00:00.000000Z",
+            "k": ["2026-11-02T10:00:00.500000Z", LAST[1]],
+        },
+        separators=(",", ":"),
+    ).encode()
+
+    with pytest.raises(InvalidCursor):
+        _decode(_signed(first))
     with pytest.raises(InvalidCursor, match="another version"):
-        _decode(_signed(_payload(v=2)))
+        _decode(_signed(_payload(v=3)))
 
 
 @pytest.mark.parametrize(
@@ -192,8 +240,8 @@ def test_text_that_is_not_base64url_of_a_signed_cursor_is_invalid(raw: str) -> N
         b"not json",
         b"\xff\xfe",
         b"[]",
-        b'{"v":1}',
-        _payload(v="1"),
+        b'{"v":2}',
+        _payload(v="2"),
         _payload(v=True),
         _payload(f="stale"),
         _payload(a="yesterday"),
@@ -201,6 +249,8 @@ def test_text_that_is_not_base64url_of_a_signed_cursor_is_invalid(raw: str) -> N
         _payload(k=["2026-11-02T10:00:00.500000Z"]),
         _payload(k=["2026-11-02T10:00:00.500000Z", 7]),
         _payload(holder="a" * 64),
+        _payload(g="not-a-grant"),
+        _payload(g=7),
     ],
     ids=[
         "text",
@@ -215,6 +265,8 @@ def test_text_that_is_not_base64url_of_a_signed_cursor_is_invalid(raw: str) -> N
         "key-short",
         "key-id-number",
         "extra-field",
+        "grant-text",
+        "grant-number",
     ],
 )
 def test_a_signed_payload_that_is_not_a_cursor_is_invalid(payload: bytes) -> None:

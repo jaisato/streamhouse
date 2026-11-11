@@ -1,8 +1,9 @@
-"""``/admin/audit``: the operator reads the newest rows of the audit log and verifies its chain."""
+"""``/admin/audit``: the operator reads the rows of the audit log, newest first and filtered by who
+acted, about whom and what was done, page by page back through the log, and verifies its chain."""
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, WithJsonSchema
@@ -21,6 +22,25 @@ DEFAULT_AUDIT_ROWS = 100
 VERIFY_BATCH = 1_000
 #: Seconds a client is told to wait when a verification is running already.
 VERIFY_RETRY_AFTER_S = 5
+#: The values of :class:`~streamhouse.api.audit.AuditAction`, spelt for the filter ``action`` (a
+#: test keeps them equal): as a ``Literal`` the document lists them in the parameter, where an
+#: enumeration would add a schema of its own, described by its docstring.
+AuditActionName = Literal[
+    "key.created",
+    "key.revoked",
+    "data.read",
+    "sessions.read",
+    "grant.created",
+    "grant.revoked",
+    "grant.expired",
+    "grant.data.read",
+    "export.requested",
+    "export.succeeded",
+    "export.failed",
+    "export.url_issued",
+    "export.expired",
+    "access.denied",
+]
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -119,7 +139,11 @@ class AuditVerification(BaseModel):
     operation_id="list_audit_entries",
     summary="Leer las filas más recientes de la auditoría",
     description="Las `limit` filas más recientes del registro de auditoría, de la más nueva a la"
-    " más antigua, con los hashes en hexadecimal. No filtra. Solo para el rol `operator`.",
+    " más antigua, con los hashes en hexadecimal. `actor_key_id`, `holder` y `action` dejan solo"
+    " las filas iguales a cada uno que se dé, todos a la vez: lo que hizo una clave, lo que toca a"
+    " un titular o un tipo de acción. Para seguir hacia atrás, repite la petición con `before_id`"
+    " igual al `id` de la última fila (la más antigua) de la página: la siguiente empieza justo"
+    " antes; una página vacía es el final. Solo para el rol `operator`.",
     response_description="Las filas, de la más nueva a la más antigua.",
     responses=error_responses(*ROLE_ERRORS, "invalid_request"),
     openapi_extra=personal_data("GDPR Art. 5(2)"),  # each row names the holder it concerns
@@ -130,9 +154,44 @@ def audit(
     limit: Annotated[
         int, Query(ge=1, le=MAX_AUDIT_ROWS, description="Cuántas filas devolver.")
     ] = DEFAULT_AUDIT_ROWS,
+    before_id: Annotated[
+        int | None,
+        Query(
+            ge=1,
+            description="Solo las filas anteriores a esta: el `id` de la última fila de la página"
+            " anterior. Sin él, desde la más nueva.",
+        ),
+    ] = None,
+    actor_key_id: Annotated[
+        str | None,
+        Query(
+            pattern=r"^[0-9a-f]{16}$",
+            description="Solo las filas de lo que hizo esta clave: su identificador público, 16"
+            " hexadecimales.",
+        ),
+    ] = None,
+    holder: Annotated[
+        str | None,
+        Query(
+            pattern=r"^[0-9a-f]{64}$",
+            description="Solo las filas que tocan a este titular: su `driver_pseudo_id`, 64"
+            " hexadecimales en minúscula.",
+        ),
+    ] = None,
+    action: Annotated[
+        AuditActionName | None, Query(description="Solo las filas de esta acción.")
+    ] = None,
 ) -> list[AuditRow]:
-    """The newest ``limit`` rows, newest first, with their hashes in hex."""
-    return [AuditRow.model_validate(row) for row in ctx.audit.recent(ctx.engine, limit)]
+    """The newest ``limit`` rows older than ``before_id`` that match every filter given."""
+    rows = ctx.audit.recent(
+        ctx.engine,
+        limit,
+        before_id=before_id,
+        actor_key_id=actor_key_id,
+        holder=holder,
+        action=action,
+    )
+    return [AuditRow.model_validate(row) for row in rows]
 
 
 @router.post(

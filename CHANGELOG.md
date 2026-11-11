@@ -27,7 +27,16 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   `api migrate`, una tabla que no existe ya no recibe el consejo de ejecutar `streamhouse api migrate`.
 - **`AuditLog.recent` pagina hacia atrás y filtra**: `before_id` da las filas anteriores a un `id` (la página siguiente,
   con el `id` más antiguo de la anterior), y `actor_key_id`, `holder` y `action` filtran por igualdad, todos a la vez.
-  Sin ellos devuelve lo mismo que antes. `GET /admin/audit` todavía no los expone.
+  Sin ellos devuelve lo mismo que antes. `GET /admin/audit` los expone como parámetros, con los valores comprobados
+  (16 hexadecimales para la clave, 64 para el titular, una acción del registro), y cualquier otro valor es 422.
+- **El cursor de paginación queda atado a su vía** ([Paginación](docs/api.md#paginación)): las rutas del titular
+  (`/me/…`) y cada concesión son recorridos aparte, y un cursor presentado en otra vía es 400 `invalid_cursor`. El
+  formato pasa a la versión 2 (`"g"`: la concesión, o `null`), así que un cursor dado antes ya no vale y un recorrido
+  a medias vuelve a empezar.
+- **La auditoría de cada página dice qué entregó**: `data.read`, `sessions.read` y `grant.data.read` llevan, además de
+  `type`, `format`, `freshness`, `rows` y `as_of`, las cotas efectivas `since` y `until` (en UTC, o nulas) y la clave
+  de la primera y la última fila (`first_instant`, `first_id`, `last_instant` y `last_id`: `event_time` y `event_id`,
+  o `started_at` y `session_id`; nulas si la página va vacía, y el instante nulo en una sesión sin `started_at`).
 - **Lo que ejecuta cada revisión publicada, congelado** ([Migraciones](docs/api.md#migraciones)). El DDL solo de
   Postgres de la `0001` pasa a su propia función (`postgres_ddl_0001`, las mismas sentencias), y un test compara lo
   que cada revisión ejecuta en Postgres, tablas incluidas, con su instantánea en `tests/unit/api/revision_snapshots/`.
@@ -47,6 +56,16 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
+- **Concesiones a terceros en la API**, sobre la revisión `0002`. El titular concede (`POST /me/grants`), lista sus
+  concesiones con su estado (`GET /me/grants`: `active`, `revoked` o `expired`) y revoca al momento (`DELETE
+  /me/grants/{grant_id}`). La organización lista las vigentes hechas a ella (`GET /grants`) y lee con cada una los
+  registros y las sesiones del titular (`GET /grants/{grant_id}/data?type=…` y `GET /grants/{grant_id}/sessions`),
+  con los parámetros, formatos y corte de `/me/*`, solo lo que cubre la concesión y desde su `data_since`. Cada
+  petición vuelve a leer la concesión: una revocada o caducada deja de servir en la siguiente, también a mitad de un
+  recorrido. Una concesión ajena, revocada, caducada o inexistente es 404, igual en los cuatro casos y sin auditar; un
+  tipo fuera de su alcance, 403 `out_of_scope`, auditado como `access.denied` con la concesión y su titular. Cada
+  página se audita como `grant.data.read`. Un test recorre la matriz de autorización de toda la API (rol × ruta ×
+  método, y sin clave).
 - **Concesiones y cola de exportaciones en la base de la API** (revisión `0002`; las rutas llegan después). La tabla
   `grants` guarda a qué organización concede el titular qué tipos de registro, para qué (`purpose`, de 10 a 500
   caracteres, sin caracteres de control) y hasta cuándo: 30 días si no dice otra cosa y 90 como mucho. La base repite

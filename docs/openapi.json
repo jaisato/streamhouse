@@ -302,6 +302,178 @@
         "title": "ErrorResponse",
         "type": "object"
       },
+      "GrantBody": {
+        "additionalProperties": false,
+        "description": "Lo que concede el titular: a qué organización, qué, para qué, hasta cuándo y desde qué día.",
+        "properties": {
+          "data_since": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "El primer día (en UTC) de los datos que concedes, desde sus 00:00 UTC. Sin él, todos.",
+            "title": "Data Since"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Cuándo caduca, con su zona: después de ahora y como mucho 90 días después. Sin él, a los 30 días.",
+            "title": "Expires At"
+          },
+          "grantee": {
+            "description": "La organización a la que concedes el acceso: el identificador de sus claves `third_party`.",
+            "pattern": "^[a-z0-9][a-z0-9-]{2,62}$",
+            "title": "Grantee",
+            "type": "string"
+          },
+          "purpose": {
+            "description": "Para qué: la finalidad del acceso, de 10 a 500 caracteres y sin caracteres de control (tampoco saltos de línea ni tabuladores). Queda en la auditoría.",
+            "maxLength": 500,
+            "minLength": 10,
+            "title": "Purpose",
+            "type": "string"
+          },
+          "scope": {
+            "description": "Lo que concedes, cada cosa una vez y al menos una: tipos de registro de `/me/data` y, con `sessions`, las sesiones.",
+            "items": {
+              "enum": [
+                "meter_values",
+                "session_started",
+                "session_ended",
+                "payment_receipts",
+                "sessions"
+              ],
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Scope",
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "grantee",
+          "scope",
+          "purpose"
+        ],
+        "title": "GrantBody",
+        "type": "object"
+      },
+      "GrantView": {
+        "description": "Una concesión de un titular a una organización, con su estado en el momento de la respuesta.",
+        "properties": {
+          "created_at": {
+            "description": "Cuándo se hizo, en UTC.",
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "data_since": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "El primer día (en UTC) de los datos que cubre, desde sus 00:00 UTC; `null`: todos.",
+            "title": "Data Since"
+          },
+          "expires_at": {
+            "description": "Cuándo caduca, en UTC: en ese mismo instante deja de valer.",
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "grantee": {
+            "description": "La organización a la que se hizo: el sujeto de sus claves `third_party`.",
+            "title": "Grantee",
+            "type": "string"
+          },
+          "holder": {
+            "description": "El `driver_pseudo_id` del titular que la hizo: de quién son los datos.",
+            "title": "Holder",
+            "type": "string"
+          },
+          "id": {
+            "description": "El identificador de la concesión: el `grant_id` de sus rutas.",
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "purpose": {
+            "description": "Para qué: la finalidad que declaró el titular.",
+            "title": "Purpose",
+            "type": "string"
+          },
+          "revoked_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Cuándo la revocó el titular, en UTC; `null` si no la ha revocado.",
+            "title": "Revoked At"
+          },
+          "scope": {
+            "description": "Lo que cubre: tipos de registro de `/me/data` y, con `sessions`, las sesiones.",
+            "items": {
+              "enum": [
+                "meter_values",
+                "session_started",
+                "session_ended",
+                "payment_receipts",
+                "sessions"
+              ],
+              "type": "string"
+            },
+            "title": "Scope",
+            "type": "array"
+          },
+          "status": {
+            "description": "Su estado al responder: `active` (vigente), `revoked` (revocada por el titular) o `expired` (caducada).",
+            "enum": [
+              "active",
+              "revoked",
+              "expired"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "holder",
+          "grantee",
+          "scope",
+          "purpose",
+          "data_since",
+          "created_at",
+          "expires_at",
+          "revoked_at",
+          "status"
+        ],
+        "title": "GrantView",
+        "type": "object"
+      },
       "Health": {
         "description": "El proceso está en marcha.",
         "properties": {
@@ -470,7 +642,7 @@
   "paths": {
     "/admin/audit": {
       "get": {
-        "description": "Las `limit` filas más recientes del registro de auditoría, de la más nueva a la más antigua, con los hashes en hexadecimal. No filtra. Solo para el rol `operator`.",
+        "description": "Las `limit` filas más recientes del registro de auditoría, de la más nueva a la más antigua, con los hashes en hexadecimal. `actor_key_id`, `holder` y `action` dejan solo las filas iguales a cada uno que se dé, todos a la vez: lo que hizo una clave, lo que toca a un titular o un tipo de acción. Para seguir hacia atrás, repite la petición con `before_id` igual al `id` de la última fila (la más antigua) de la página: la siguiente empieza justo antes; una página vacía es el final. Solo para el rol `operator`.",
         "operationId": "list_audit_entries",
         "parameters": [
           {
@@ -485,6 +657,97 @@
               "minimum": 1,
               "title": "Limit",
               "type": "integer"
+            }
+          },
+          {
+            "description": "Solo las filas anteriores a esta: el `id` de la última fila de la página anterior. Sin él, desde la más nueva.",
+            "in": "query",
+            "name": "before_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Solo las filas anteriores a esta: el `id` de la última fila de la página anterior. Sin él, desde la más nueva.",
+              "title": "Before Id"
+            }
+          },
+          {
+            "description": "Solo las filas de lo que hizo esta clave: su identificador público, 16 hexadecimales.",
+            "in": "query",
+            "name": "actor_key_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[0-9a-f]{16}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Solo las filas de lo que hizo esta clave: su identificador público, 16 hexadecimales.",
+              "title": "Actor Key Id"
+            }
+          },
+          {
+            "description": "Solo las filas que tocan a este titular: su `driver_pseudo_id`, 64 hexadecimales en minúscula.",
+            "in": "query",
+            "name": "holder",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Solo las filas que tocan a este titular: su `driver_pseudo_id`, 64 hexadecimales en minúscula.",
+              "title": "Holder"
+            }
+          },
+          {
+            "description": "Solo las filas de esta acción.",
+            "in": "query",
+            "name": "action",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "key.created",
+                    "key.revoked",
+                    "data.read",
+                    "sessions.read",
+                    "grant.created",
+                    "grant.revoked",
+                    "grant.expired",
+                    "grant.data.read",
+                    "export.requested",
+                    "export.succeeded",
+                    "export.failed",
+                    "export.url_issued",
+                    "export.expired",
+                    "access.denied"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Solo las filas de esta acción.",
+              "title": "Action"
             }
           }
         ],
@@ -742,6 +1005,876 @@
         ]
       }
     },
+    "/grants": {
+      "get": {
+        "description": "Las concesiones vigentes hechas a tu organización, de la más nueva a la más antigua: de cada una, el titular, lo que cubre, desde qué día y hasta cuándo. Las revocadas y las caducadas no salen. Solo para el rol `third_party`.",
+        "operationId": "list_received_grants",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/GrantView"
+                  },
+                  "title": "Response List Received Grants",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Las concesiones vigentes hechas a tu organización.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `unauthorized`: no hay una clave de API válida. La respuesta es la misma sea cual sea el problema: sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Siempre `Bearer`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `forbidden`: el rol de la clave no puede usar esta ruta; la negativa queda en la auditoría.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Las peticiones que le quedan a la clave: ninguna.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.\n- `audit_unavailable`: no se ha podido auditar el acceso, así que no se ha hecho; vuelve a intentarlo pasado `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Listar las concesiones vigentes que te han hecho",
+        "tags": [
+          "grants"
+        ],
+        "x-legal-basis": [
+          "Data Act Art. 5(1)"
+        ],
+        "x-personal-data": true
+      }
+    },
+    "/grants/{grant_id}/data": {
+      "get": {
+        "description": "Una página de los registros del tipo `type` del titular de la concesión `grant_id`, con los mismos parámetros, formatos, orden y corte que `/me/data`. El titular es siempre el de la concesión, que se vuelve a leer en cada petición: una concesión revocada o caducada deja de servir en la petición siguiente, también a mitad de un recorrido. Una concesión que no es tuya, revocada, caducada o inexistente responde 404 `not_found`, sin distinguir el motivo; lo que no está en su alcance, 403 `out_of_scope`, y la negativa queda en la auditoría. Si la concesión tiene `data_since`, ninguna página de un recorrido trae nada anterior a las 00:00 UTC de ese día: cuenta el más tardío de ese instante y `since`, y un `until` anterior da una página vacía. El cursor solo sigue un recorrido de la misma concesión. Cada página queda en la auditoría (`grant.data.read`, con la concesión y el titular) antes de enviarse; si no puede auditarse, no se envía. Solo para el rol `third_party`.",
+        "operationId": "list_granted_records",
+        "parameters": [
+          {
+            "description": "El identificador de la concesión, tal como lo da `GET /grants`.",
+            "in": "path",
+            "name": "grant_id",
+            "required": true,
+            "schema": {
+              "description": "El identificador de la concesión, tal como lo da `GET /grants`.",
+              "format": "uuid",
+              "title": "Grant Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "El tipo de registro: `meter_values` (las lecturas del contador), `session_started`, `session_ended` o `payment_receipts`. Es obligatorio: cada tipo tiene sus propias columnas. Tiene que estar en el alcance de la concesión.",
+            "in": "query",
+            "name": "type",
+            "required": true,
+            "schema": {
+              "description": "El tipo de registro: `meter_values` (las lecturas del contador), `session_started`, `session_ended` o `payment_receipts`. Es obligatorio: cada tipo tiene sus propias columnas. Tiene que estar en el alcance de la concesión.",
+              "enum": [
+                "meter_values",
+                "session_started",
+                "session_ended",
+                "payment_receipts"
+              ],
+              "title": "Type",
+              "type": "string"
+            }
+          },
+          {
+            "description": "El formato de la respuesta: `json`, `ndjson`, `csv` o `parquet`. Gana a la cabecera `Accept`; sin él decide `Accept`, y sin `Accept`, JSON.",
+            "in": "query",
+            "name": "format",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "json",
+                    "ndjson",
+                    "csv",
+                    "parquet"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "El formato de la respuesta: `json`, `ndjson`, `csv` o `parquet`. Gana a la cabecera `Accept`; sin él decide `Accept`, y sin `Accept`, JSON.",
+              "title": "Format"
+            }
+          },
+          {
+            "description": "`settled`: solo lo asentado; en `/me/data`, en páginas que no cambian, y en `/me/sessions`, las sesiones que empezaron antes del corte, cada una con su estado actual. `live`: hasta ahora, con lo último quizá incompleto (`partial`). Con `cursor`, la de la primera página.",
+            "in": "query",
+            "name": "freshness",
+            "required": false,
+            "schema": {
+              "default": "settled",
+              "description": "`settled`: solo lo asentado; en `/me/data`, en páginas que no cambian, y en `/me/sessions`, las sesiones que empezaron antes del corte, cada una con su estado actual. `live`: hasta ahora, con lo último quizá incompleto (`partial`). Con `cursor`, la de la primera página.",
+              "enum": [
+                "settled",
+                "live"
+              ],
+              "title": "Freshness",
+              "type": "string"
+            }
+          },
+          {
+            "description": "El cursor de la página anterior (`next_cursor` o `X-Next-Cursor`), tal cual; sin él, la primera página. Vale para el mismo tipo, la misma frescura y la misma vía: el de las rutas del titular (`/me/…`) no sigue un recorrido bajo una concesión, ni el de una concesión el de otra o el del titular.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "El cursor de la página anterior (`next_cursor` o `X-Next-Cursor`), tal cual; sin él, la primera página. Vale para el mismo tipo, la misma frescura y la misma vía: el de las rutas del titular (`/me/…`) no sigue un recorrido bajo una concesión, ni el de una concesión el de otra o el del titular.",
+              "title": "Cursor"
+            }
+          },
+          {
+            "description": "Cuántos registros trae la página como mucho: al menos 1 y no más que la página más grande del servicio (10 000 salvo otra configuración). Sin él, el tamaño por defecto (1 000 salvo otra configuración).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Cuántos registros trae la página como mucho: al menos 1 y no más que la página más grande del servicio (10 000 salvo otra configuración). Sin él, el tamaño por defecto (1 000 salvo otra configuración).",
+              "title": "Limit"
+            }
+          },
+          {
+            "description": "Solo los registros con `event_time` igual o posterior; con su zona. No puede ser posterior a `until`. Si la concesión tiene `data_since`, cuenta el más tardío de los dos.",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Solo los registros con `event_time` igual o posterior; con su zona. No puede ser posterior a `until`. Si la concesión tiene `data_since`, cuenta el más tardío de los dos.",
+              "title": "Since"
+            }
+          },
+          {
+            "description": "Solo los registros con `event_time` anterior; con su zona. Si es anterior al `data_since` de la concesión, la página va vacía.",
+            "in": "query",
+            "name": "until",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Solo los registros con `event_time` anterior; con su zona. Si es anterior al `data_since` de la concesión, la página va vacía.",
+              "title": "Until"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataPage"
+                }
+              },
+              "application/vnd.apache.parquet": {
+                "schema": {
+                  "description": "Un fichero Parquet con zstd, con los tipos de las columnas.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "description": "Un objeto JSON por registro, cada uno en su línea.",
+                  "type": "string"
+                }
+              },
+              "text/csv; charset=utf-8": {
+                "schema": {
+                  "description": "RFC 4180 en UTF-8, con una cabecera con los nombres de las columnas; un nulo es un campo vacío.",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Una página de los registros del titular, en el formato pedido.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "X-As-Of": {
+                "description": "Solo en NDJSON, CSV y Parquet (JSON lo lleva en el cuerpo): el corte de la página (`as_of`), en UTC.",
+                "schema": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "X-Complete-Until": {
+                "description": "Solo en NDJSON, CSV y Parquet (JSON lo lleva en el cuerpo): hasta dónde está completa (`complete_until`), en UTC.",
+                "schema": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "X-Next-Cursor": {
+                "description": "Solo en NDJSON, CSV y Parquet (JSON lo lleva en el cuerpo): el `cursor` de la página siguiente; no está en la última.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Partial": {
+                "description": "Solo en NDJSON, CSV y Parquet (JSON lo lleva en el cuerpo): `true` si aún pueden llegar datos entre `complete_until` y `as_of` (`partial`); si no, `false`.",
+                "schema": {
+                  "enum": [
+                    "true",
+                    "false"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `invalid_cursor`: el cursor no es uno que la API haya dado para esta misma consulta: es de otro tipo de registro, de otra frescura o de otra vía (de las rutas del titular, `/me/…`, o de otra concesión), está alterado o mal formado. Vuelve a empezar sin cursor.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `unauthorized`: no hay una clave de API válida. La respuesta es la misma sea cual sea el problema: sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Siempre `Bearer`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `forbidden`: el rol de la clave no puede usar esta ruta; la negativa queda en la auditoría.\n- `out_of_scope`: la concesión no cubre lo pedido: el tipo de registro, o las sesiones, no están en su alcance; la negativa queda en la auditoría.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `not_found`: no hay ninguna concesión tuya con ese identificador; para el tercero, ninguna vigente hecha a él. La respuesta es la misma si es de otro, si se revocó, si caducó o si no existe: no dice cuál.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `not_acceptable`: ninguno de los cuatro formatos cabe en la cabecera `Accept`; `detail.available` da cada formato con su tipo de medio. El parámetro `format` elige uno sin negociar.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `invalid_request`: un parámetro no vale; `detail` es la lista de problemas, sin los valores recibidos.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Las peticiones que le quedan a la clave: ninguna.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.\n- `audit_unavailable`: no se ha podido auditar el acceso, así que no se ha hecho; vuelve a intentarlo pasado `Retry-After`.\n- `busy`: la API ya está haciendo todo lo que admite a la vez de esta operación (una verificación de la cadena, o el máximo de consultas de datos simultáneas); vuelve a intentarlo pasado `Retry-After`.\n- `lakehouse_unavailable`: el almacén de datos no ha respondido, o aún no tiene la tabla que hay que leer; vuelve a intentarlo pasado `Retry-After`. Nunca es una página vacía: no dice que no tengas datos.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Leer con una concesión los registros de un titular",
+        "tags": [
+          "grants"
+        ],
+        "x-legal-basis": [
+          "Data Act Art. 5(1)",
+          "Data Act Art. 6(1)",
+          "GDPR Art. 20(2)"
+        ],
+        "x-personal-data": true
+      }
+    },
+    "/grants/{grant_id}/sessions": {
+      "get": {
+        "description": "Una página de las sesiones de carga del titular de la concesión `grant_id`, con los mismos parámetros, formatos, orden y corte que `/me/sessions`; cada sesión, con su estado actual. El titular es siempre el de la concesión, que se vuelve a leer en cada petición: una concesión revocada o caducada deja de servir en la petición siguiente, también a mitad de un recorrido. Una concesión que no es tuya, revocada, caducada o inexistente responde 404 `not_found`, sin distinguir el motivo; lo que no está en su alcance, 403 `out_of_scope`, y la negativa queda en la auditoría. Si la concesión tiene `data_since`, ninguna página de un recorrido trae nada anterior a las 00:00 UTC de ese día: cuenta el más tardío de ese instante y `since`, y un `until` anterior da una página vacía. El cursor solo sigue un recorrido de la misma concesión. Cada página queda en la auditoría (`grant.data.read`, con la concesión y el titular) antes de enviarse; si no puede auditarse, no se envía. Solo para el rol `third_party`.",
+        "operationId": "list_granted_sessions",
+        "parameters": [
+          {
+            "description": "El identificador de la concesión, tal como lo da `GET /grants`.",
+            "in": "path",
+            "name": "grant_id",
+            "required": true,
+            "schema": {
+              "description": "El identificador de la concesión, tal como lo da `GET /grants`.",
+              "format": "uuid",
+              "title": "Grant Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "El formato de la respuesta: `json`, `ndjson`, `csv` o `parquet`. Gana a la cabecera `Accept`; sin él decide `Accept`, y sin `Accept`, JSON.",
+            "in": "query",
+            "name": "format",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "json",
+                    "ndjson",
+                    "csv",
+                    "parquet"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "El formato de la respuesta: `json`, `ndjson`, `csv` o `parquet`. Gana a la cabecera `Accept`; sin él decide `Accept`, y sin `Accept`, JSON.",
+              "title": "Format"
+            }
+          },
+          {
+            "description": "`settled`: solo lo asentado; en `/me/data`, en páginas que no cambian, y en `/me/sessions`, las sesiones que empezaron antes del corte, cada una con su estado actual. `live`: hasta ahora, con lo último quizá incompleto (`partial`). Con `cursor`, la de la primera página.",
+            "in": "query",
+            "name": "freshness",
+            "required": false,
+            "schema": {
+              "default": "settled",
+              "description": "`settled`: solo lo asentado; en `/me/data`, en páginas que no cambian, y en `/me/sessions`, las sesiones que empezaron antes del corte, cada una con su estado actual. `live`: hasta ahora, con lo último quizá incompleto (`partial`). Con `cursor`, la de la primera página.",
+              "enum": [
+                "settled",
+                "live"
+              ],
+              "title": "Freshness",
+              "type": "string"
+            }
+          },
+          {
+            "description": "El cursor de la página anterior (`next_cursor` o `X-Next-Cursor`), tal cual; sin él, la primera página. Vale para el mismo tipo, la misma frescura y la misma vía: el de las rutas del titular (`/me/…`) no sigue un recorrido bajo una concesión, ni el de una concesión el de otra o el del titular.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "El cursor de la página anterior (`next_cursor` o `X-Next-Cursor`), tal cual; sin él, la primera página. Vale para el mismo tipo, la misma frescura y la misma vía: el de las rutas del titular (`/me/…`) no sigue un recorrido bajo una concesión, ni el de una concesión el de otra o el del titular.",
+              "title": "Cursor"
+            }
+          },
+          {
+            "description": "Cuántos registros trae la página como mucho: al menos 1 y no más que la página más grande del servicio (10 000 salvo otra configuración). Sin él, el tamaño por defecto (1 000 salvo otra configuración).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Cuántos registros trae la página como mucho: al menos 1 y no más que la página más grande del servicio (10 000 salvo otra configuración). Sin él, el tamaño por defecto (1 000 salvo otra configuración).",
+              "title": "Limit"
+            }
+          },
+          {
+            "description": "Solo las sesiones con `started_at` igual o posterior; con su zona. No puede ser posterior a `until`. Las sesiones sin inicio (`started_at` nulo: el recibo llegó antes que el inicio) quedan fuera, porque la cota es sobre el inicio; sin `since` ni `until`, salen al final. Si la concesión tiene `data_since`, cuenta el más tardío de los dos. Con `data_since`, las sesiones sin inicio quedan siempre fuera.",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Solo las sesiones con `started_at` igual o posterior; con su zona. No puede ser posterior a `until`. Las sesiones sin inicio (`started_at` nulo: el recibo llegó antes que el inicio) quedan fuera, porque la cota es sobre el inicio; sin `since` ni `until`, salen al final. Si la concesión tiene `data_since`, cuenta el más tardío de los dos. Con `data_since`, las sesiones sin inicio quedan siempre fuera.",
+              "title": "Since"
+            }
+          },
+          {
+            "description": "Solo las sesiones con `started_at` anterior; con su zona. Las sesiones sin inicio (`started_at` nulo: el recibo llegó antes que el inicio) quedan fuera, porque la cota es sobre el inicio; sin `since` ni `until`, salen al final. Si es anterior al `data_since` de la concesión, la página va vacía.",
+            "in": "query",
+            "name": "until",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Solo las sesiones con `started_at` anterior; con su zona. Las sesiones sin inicio (`started_at` nulo: el recibo llegó antes que el inicio) quedan fuera, porque la cota es sobre el inicio; sin `since` ni `until`, salen al final. Si es anterior al `data_since` de la concesión, la página va vacía.",
+              "title": "Until"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataPage"
+                }
+              },
+              "application/vnd.apache.parquet": {
+                "schema": {
+                  "description": "Un fichero Parquet con zstd, con los tipos de las columnas.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "description": "Un objeto JSON por registro, cada uno en su línea.",
+                  "type": "string"
+                }
+              },
+              "text/csv; charset=utf-8": {
+                "schema": {
+                  "description": "RFC 4180 en UTF-8, con una cabecera con los nombres de las columnas; un nulo es un campo vacío.",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Una página de las sesiones del titular, en el formato pedido.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "X-As-Of": {
+                "description": "Solo en NDJSON, CSV y Parquet (JSON lo lleva en el cuerpo): el corte de la página (`as_of`), en UTC.",
+                "schema": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "X-Complete-Until": {
+                "description": "Solo en NDJSON, CSV y Parquet (JSON lo lleva en el cuerpo): hasta dónde está completa (`complete_until`), en UTC.",
+                "schema": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "X-Next-Cursor": {
+                "description": "Solo en NDJSON, CSV y Parquet (JSON lo lleva en el cuerpo): el `cursor` de la página siguiente; no está en la última.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Partial": {
+                "description": "Solo en NDJSON, CSV y Parquet (JSON lo lleva en el cuerpo): `true` si aún pueden llegar datos entre `complete_until` y `as_of` (`partial`); si no, `false`.",
+                "schema": {
+                  "enum": [
+                    "true",
+                    "false"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `invalid_cursor`: el cursor no es uno que la API haya dado para esta misma consulta: es de otro tipo de registro, de otra frescura o de otra vía (de las rutas del titular, `/me/…`, o de otra concesión), está alterado o mal formado. Vuelve a empezar sin cursor.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `unauthorized`: no hay una clave de API válida. La respuesta es la misma sea cual sea el problema: sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Siempre `Bearer`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `forbidden`: el rol de la clave no puede usar esta ruta; la negativa queda en la auditoría.\n- `out_of_scope`: la concesión no cubre lo pedido: el tipo de registro, o las sesiones, no están en su alcance; la negativa queda en la auditoría.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `not_found`: no hay ninguna concesión tuya con ese identificador; para el tercero, ninguna vigente hecha a él. La respuesta es la misma si es de otro, si se revocó, si caducó o si no existe: no dice cuál.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `not_acceptable`: ninguno de los cuatro formatos cabe en la cabecera `Accept`; `detail.available` da cada formato con su tipo de medio. El parámetro `format` elige uno sin negociar.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `invalid_request`: un parámetro no vale; `detail` es la lista de problemas, sin los valores recibidos.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Las peticiones que le quedan a la clave: ninguna.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.\n- `audit_unavailable`: no se ha podido auditar el acceso, así que no se ha hecho; vuelve a intentarlo pasado `Retry-After`.\n- `busy`: la API ya está haciendo todo lo que admite a la vez de esta operación (una verificación de la cadena, o el máximo de consultas de datos simultáneas); vuelve a intentarlo pasado `Retry-After`.\n- `lakehouse_unavailable`: el almacén de datos no ha respondido, o aún no tiene la tabla que hay que leer; vuelve a intentarlo pasado `Retry-After`. Nunca es una página vacía: no dice que no tengas datos.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Leer con una concesión las sesiones de un titular",
+        "tags": [
+          "grants"
+        ],
+        "x-legal-basis": [
+          "Data Act Art. 5(1)",
+          "Data Act Art. 6(1)",
+          "GDPR Art. 20(2)"
+        ],
+        "x-personal-data": true
+      }
+    },
     "/health": {
       "get": {
         "description": "200 mientras el proceso de la API está en marcha, con su versión. No consulta la base de datos ni el almacén, así que responde aunque no estén disponibles: para saber si lo están, usa `/ready`. `HEAD` da la misma respuesta sin cuerpo. No pide clave ni gasta límite.",
@@ -940,7 +2073,7 @@
             }
           },
           {
-            "description": "El cursor de la página anterior (`next_cursor` o `X-Next-Cursor`), tal cual; sin él, la primera página. Vale para el mismo tipo y la misma frescura.",
+            "description": "El cursor de la página anterior (`next_cursor` o `X-Next-Cursor`), tal cual; sin él, la primera página. Vale para el mismo tipo, la misma frescura y la misma vía: el de las rutas del titular (`/me/…`) no sigue un recorrido bajo una concesión, ni el de una concesión el de otra o el del titular.",
             "in": "query",
             "name": "cursor",
             "required": false,
@@ -953,7 +2086,7 @@
                   "type": "null"
                 }
               ],
-              "description": "El cursor de la página anterior (`next_cursor` o `X-Next-Cursor`), tal cual; sin él, la primera página. Vale para el mismo tipo y la misma frescura.",
+              "description": "El cursor de la página anterior (`next_cursor` o `X-Next-Cursor`), tal cual; sin él, la primera página. Vale para el mismo tipo, la misma frescura y la misma vía: el de las rutas del titular (`/me/…`) no sigue un recorrido bajo una concesión, ni el de una concesión el de otra o el del titular.",
               "title": "Cursor"
             }
           },
@@ -1091,7 +2224,7 @@
                 }
               }
             },
-            "description": "- `invalid_cursor`: el cursor no es uno que la API haya dado para esta misma consulta: es de otro tipo de registro o de otra frescura, está alterado o mal formado. Vuelve a empezar sin cursor.",
+            "description": "- `invalid_cursor`: el cursor no es uno que la API haya dado para esta misma consulta: es de otro tipo de registro, de otra frescura o de otra vía (de las rutas del titular, `/me/…`, o de otra concesión), está alterado o mal formado. Vuelve a empezar sin cursor.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/X-Request-ID"
@@ -1382,6 +2515,437 @@
         ]
       }
     },
+    "/me/grants": {
+      "get": {
+        "description": "Todas las concesiones que has hecho, también las revocadas y las caducadas, de la más nueva a la más antigua, cada una con su estado en el momento de la respuesta. Solo para el rol `holder`.",
+        "operationId": "list_my_grants",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/GrantView"
+                  },
+                  "title": "Response List My Grants",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Tus concesiones, de la más nueva a la más antigua.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `unauthorized`: no hay una clave de API válida. La respuesta es la misma sea cual sea el problema: sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Siempre `Bearer`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `forbidden`: el rol de la clave no puede usar esta ruta; la negativa queda en la auditoría.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Las peticiones que le quedan a la clave: ninguna.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.\n- `audit_unavailable`: no se ha podido auditar el acceso, así que no se ha hecho; vuelve a intentarlo pasado `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Listar tus concesiones",
+        "tags": [
+          "grants"
+        ],
+        "x-legal-basis": [
+          "GDPR Art. 15(1)"
+        ],
+        "x-personal-data": true
+      },
+      "post": {
+        "description": "Concede a la organización `grantee` (el sujeto de sus claves `third_party`) el acceso a lo que nombra `scope` de tus datos, para la finalidad `purpose`, hasta `expires_at` (como mucho 90 días desde ahora; sin él, 30) y, con `data_since`, solo a los datos desde las 00:00 UTC de ese día. La organización los lee con `/grants/{grant_id}/data` y `/grants/{grant_id}/sessions` mientras la concesión esté vigente, y puedes revocarla cuando quieras. La concesión, con su finalidad, queda en la auditoría. El titular es siempre el de la clave: ningún campo lo cambia. Solo para el rol `holder`.",
+        "operationId": "create_grant",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GrantBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GrantView"
+                }
+              }
+            },
+            "description": "La concesión hecha, vigente.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `unauthorized`: no hay una clave de API válida. La respuesta es la misma sea cual sea el problema: sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Siempre `Bearer`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `forbidden`: el rol de la clave no puede usar esta ruta; la negativa queda en la auditoría.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `invalid_request`: un parámetro no vale; `detail` es la lista de problemas, sin los valores recibidos.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Las peticiones que le quedan a la clave: ninguna.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.\n- `audit_unavailable`: no se ha podido auditar el acceso, así que no se ha hecho; vuelve a intentarlo pasado `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Conceder a una organización acceso a tus datos",
+        "tags": [
+          "grants"
+        ],
+        "x-legal-basis": [
+          "Data Act Art. 5(1)",
+          "GDPR Art. 7(3)"
+        ],
+        "x-personal-data": true
+      }
+    },
+    "/me/grants/{grant_id}": {
+      "delete": {
+        "description": "Revoca al momento tu concesión `grant_id`: desde la petición siguiente, la organización ya no lee nada con ella, tampoco a mitad de un recorrido. Revocar una que ya terminó (revocada o caducada) no cambia nada y responde igual. La revocación queda en la auditoría; si no puede auditarse, no se hace. Una concesión que no es tuya responde 404, como una que no existe. Solo para el rol `holder`.",
+        "operationId": "revoke_grant",
+        "parameters": [
+          {
+            "description": "El identificador de tu concesión, tal como lo dan `POST /me/grants` y `GET /me/grants`.",
+            "in": "path",
+            "name": "grant_id",
+            "required": true,
+            "schema": {
+              "description": "El identificador de tu concesión, tal como lo dan `POST /me/grants` y `GET /me/grants`.",
+              "format": "uuid",
+              "title": "Grant Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "La concesión ha terminado: revocada ahora, o ya antes.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `unauthorized`: no hay una clave de API válida. La respuesta es la misma sea cual sea el problema: sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Siempre `Bearer`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `forbidden`: el rol de la clave no puede usar esta ruta; la negativa queda en la auditoría.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `not_found`: no hay ninguna concesión tuya con ese identificador; para el tercero, ninguna vigente hecha a él. La respuesta es la misma si es de otro, si se revocó, si caducó o si no existe: no dice cuál.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `invalid_request`: un parámetro no vale; `detail` es la lista de problemas, sin los valores recibidos.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Las peticiones que le quedan a la clave: ninguna.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.\n- `audit_unavailable`: no se ha podido auditar el acceso, así que no se ha hecho; vuelve a intentarlo pasado `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Revocar una concesión",
+        "tags": [
+          "grants"
+        ],
+        "x-legal-basis": [
+          "Data Act Art. 5(1)",
+          "GDPR Art. 7(3)"
+        ]
+      }
+    },
     "/me/sessions": {
       "get": {
         "description": "Una página de tus sesiones de carga: el inicio, el final y el recibo de cada una fusionados en una fila, con `is_complete` (si han llegado los tres eventos), en el orden de `started_at`, con las sesiones sin inicio al final, y `session_id`. El titular es siempre el de la clave: ningún parámetro ni cursor lo cambia. El corte acota el inicio: `freshness=settled` (por defecto) trae las sesiones que empezaron antes del momento de la primera página menos el tiempo de asentamiento (2 h por defecto), y `freshness=live`, las que empezaron hasta ese momento. Cada sesión sale con su estado actual (final, energía, recibo), aunque llegara después del corte, así que la misma página puede traer otra cosa si se vuelve a pedir; `is_complete` dice si una sesión todavía puede cambiar. Las sesiones sin inicio salen siempre (sin `since` ni `until`), sea cual sea el corte, y cuando reciben su inicio pasan a su sitio en el orden: en un recorrido en curso, una de ellas puede quedarse sin salir. Un cliente que sincroniza vuelve a leer las sesiones con `is_complete` falso: desde el inicio de la más antigua (`since`) o, si alguna no tenía inicio, sin `since`. Para seguir, repite la petición con el `cursor` que da cada página (`next_cursor` en JSON, `X-Next-Cursor` en los demás formatos): todas las páginas de un recorrido cortan en el mismo `as_of`. El formato lo da `format` o, sin él, la cabecera `Accept`: JSON, NDJSON, CSV o Parquet. Cada página queda en la auditoría, con su número de registros, antes de enviarse; si no puede auditarse, no se envía. Solo para el rol `holder`.",
@@ -1428,7 +2992,7 @@
             }
           },
           {
-            "description": "El cursor de la página anterior (`next_cursor` o `X-Next-Cursor`), tal cual; sin él, la primera página. Vale para el mismo tipo y la misma frescura.",
+            "description": "El cursor de la página anterior (`next_cursor` o `X-Next-Cursor`), tal cual; sin él, la primera página. Vale para el mismo tipo, la misma frescura y la misma vía: el de las rutas del titular (`/me/…`) no sigue un recorrido bajo una concesión, ni el de una concesión el de otra o el del titular.",
             "in": "query",
             "name": "cursor",
             "required": false,
@@ -1441,7 +3005,7 @@
                   "type": "null"
                 }
               ],
-              "description": "El cursor de la página anterior (`next_cursor` o `X-Next-Cursor`), tal cual; sin él, la primera página. Vale para el mismo tipo y la misma frescura.",
+              "description": "El cursor de la página anterior (`next_cursor` o `X-Next-Cursor`), tal cual; sin él, la primera página. Vale para el mismo tipo, la misma frescura y la misma vía: el de las rutas del titular (`/me/…`) no sigue un recorrido bajo una concesión, ni el de una concesión el de otra o el del titular.",
               "title": "Cursor"
             }
           },
@@ -1579,7 +3143,7 @@
                 }
               }
             },
-            "description": "- `invalid_cursor`: el cursor no es uno que la API haya dado para esta misma consulta: es de otro tipo de registro o de otra frescura, está alterado o mal formado. Vuelve a empezar sin cursor.",
+            "description": "- `invalid_cursor`: el cursor no es uno que la API haya dado para esta misma consulta: es de otro tipo de registro, de otra frescura o de otra vía (de las rutas del titular, `/me/…`, o de otra concesión), está alterado o mal formado. Vuelve a empezar sin cursor.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/X-Request-ID"

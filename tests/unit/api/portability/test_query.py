@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Iterator, Sequence
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
+from uuid import UUID, uuid4
 
 import duckdb
 import pyarrow as pa
@@ -23,7 +25,7 @@ import pyarrow.parquet as pq
 import pytest
 from pydantic import SecretStr
 
-from streamhouse.api.portability.cursor import Cursor, Freshness, decode
+from streamhouse.api.portability.cursor import Cursor, Freshness, InvalidCursor, decode
 from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.query import (
     Page,
@@ -104,6 +106,7 @@ def _page(
     since: datetime | None = None,
     until: datetime | None = None,
     freshness: Freshness = "settled",
+    grant_id: UUID | None = None,
 ) -> Page:
     uri = SOURCES.silver[record_type]
     return fetch_page(
@@ -121,6 +124,7 @@ def _page(
         freshness=freshness,
         since=since,
         until=until,
+        grant_id=grant_id,
     )
 
 
@@ -134,6 +138,7 @@ def _sessions(
     limit: int = 1000,
     since: datetime | None = None,
     until: datetime | None = None,
+    grant_id: UUID | None = None,
 ) -> Page:
     return fetch_sessions_page(
         cast(duckdb.DuckDBPyConnection, con),
@@ -148,6 +153,7 @@ def _sessions(
         freshness="settled",
         since=since,
         until=until,
+        grant_id=grant_id,
     )
 
 
@@ -555,3 +561,30 @@ def test_a_tie_of_sessions_goes_to_the_lowest_pseudonym_and_no_driver_never_coun
 
     assert busiest_holder(con, relation_sql(str(tied)), [str(tied)]) == "b" * 64
     assert busiest_holder(con, relation_sql(str(empty)), [str(empty)]) is None
+
+
+def test_the_cursor_of_a_page_names_the_way_in_it_was_read_by(
+    con: duckdb.DuckDBPyConnection,
+) -> None:
+    """A page read under a grant gives a cursor of that grant, and one of the holder's own routes
+    a cursor of none: neither continues the other's walk."""
+    grant = uuid4()
+    pages = {
+        str(METER_VALUES): (_page(con, limit=1, grant_id=grant), _page(con, limit=1)),
+        SESSIONS: (_sessions(con, limit=1, grant_id=grant), _sessions(con, limit=1)),
+    }
+
+    for record_type, (granted, own) in pages.items():
+        assert granted.next_cursor is not None
+        assert own.next_cursor is not None
+        under = decode(
+            granted.next_cursor, KEY, record_type=record_type, freshness="settled", grant_id=grant
+        )
+        assert under.grant_id == grant
+        assert under.last == _keys(granted, *_KEY_OF[record_type])[0]
+        assert _next(own, record_type) == replace(under, grant_id=None)
+        with pytest.raises(InvalidCursor, match="another way in"):
+            _next(granted, record_type)
+
+
+_KEY_OF = {str(METER_VALUES): ("event_time", "event_id"), SESSIONS: ("started_at", "session_id")}

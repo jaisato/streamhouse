@@ -21,30 +21,32 @@ httpfs, which gives up within seconds: a store already down when the page starts
 delta-kernel and its minute of retries. One that goes down, or that lists but stops serving
 files, after that question still holds the slot for that minute. Any other error is a bug, a
 500. Once the slot is given back, the read is audited (``data.read``, ``sessions.read`` or, under
-a grant, ``grant.data.read``) with its exact number of rows, and only then is the answer sent: a
-page that cannot be audited is refused with 503 and no data, and one that cannot be written leaves
-no row. The two routes of pages are marked as ones
-with personal data (:mod:`streamhouse.api.personal`), so no cache keeps their answers; the schema
-holds none and only states the legal basis of what it gives.
+a grant, ``grant.data.read``) with its exact number of rows, the bounds it was asked for and the
+keys of its first and last row, and only then is the answer sent: a page that cannot be audited is
+refused with 503 and no data, and one that cannot be written leaves no row. The two routes of
+pages are marked as ones with personal data (:mod:`streamhouse.api.personal`), so no cache keeps
+their answers; the schema holds none and only states the legal basis of what it gives.
 
 :func:`serve_records` is that whole path for any reader: the holder's routes here, and a third
-party's under a grant.
+party's under a grant (:mod:`.grants`), whose pages start no earlier than the grant's
+``data_since`` and whose cursors continue no other walk.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Annotated, Literal, get_args
 from uuid import UUID
 
 import duckdb
+import pyarrow as pa
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime
 from starlette.responses import Response
 
-from streamhouse.api.audit import AuditAction
+from streamhouse.api.audit import AuditAction, JsonValue
 from streamhouse.api.auth import (
     KEY_ERRORS,
     ROLE_ERRORS,
@@ -52,6 +54,7 @@ from streamhouse.api.auth import (
     audit_or_refuse,
     authenticate,
     require_role,
+    subject_of,
 )
 from streamhouse.api.context import ApiContext, Ctx
 from streamhouse.api.error_text import log_fields
@@ -61,7 +64,13 @@ from streamhouse.api.personal import legal_basis_only, personal_data
 from streamhouse.api.portability.cursor import Freshness, InvalidCursor, decode
 from streamhouse.api.portability.duckpool import PoolBusy
 from streamhouse.api.portability.formats import Format, negotiate, render
-from streamhouse.api.portability.query import Page, fetch_page, fetch_sessions_page
+from streamhouse.api.portability.query import (
+    RECORD_KEY,
+    SESSION_KEY,
+    Page,
+    fetch_page,
+    fetch_sessions_page,
+)
 from streamhouse.api.portability.records import RECORD_SPECS, SESSIONS, RecordType
 from streamhouse.api.portability.schema import record_schema, sessions_schema
 from streamhouse.api.portability.sources import check_reachable, relation_sql
@@ -126,15 +135,19 @@ def serve_records(
     *,
     actor: Principal,
     grant_id: UUID | None = None,
+    data_since: date | None = None,
 ) -> Response:
     """The page ``params`` ask for of ``principal_holder``'s ``record_type``, once audited.
 
     ``record_type`` is a :class:`~streamhouse.api.portability.records.RecordType` or
     :data:`~streamhouse.api.portability.records.SESSIONS` (:class:`ValueError` otherwise: a bug of
     the caller). ``actor`` is the key that reads: the holder's own, or a third party's under
-    ``grant_id``. Before reading anything: 406 ``not_acceptable``, 422 ``invalid_request`` for a
-    ``limit`` below 1 or above ``max_page_size`` or a ``since`` after ``until``, and 400
-    ``invalid_cursor`` for a cursor not issued for this record type and freshness. Then 503
+    ``grant_id``, whose ``data_since`` (00:00 UTC of that day) is the earliest time any page
+    reaches, with or without a cursor: the page starts at the later of it and ``since``, and is
+    empty if ``until`` comes before. Before reading anything: 406 ``not_acceptable``, 422
+    ``invalid_request`` for a ``limit`` below 1 or above ``max_page_size`` or a ``since`` after
+    ``until``, and 400 ``invalid_cursor`` for a cursor not issued for this record type, freshness
+    and way in (the holder's own routes, or this very grant). Then 503
     ``busy`` if no slot of DuckDB frees up within the pool's wait, 503 ``lakehouse_unavailable``
     if DuckDB fails or its connection cannot be set up
     (:class:`~streamhouse.lakehouse.duck.DuckDBSetupError`), and 503 ``audit_unavailable`` if the
@@ -150,6 +163,7 @@ def serve_records(
     fmt = negotiate(params.format, params.accept)
     limit = _page_size(ctx, params.limit)
     _check_bounds(params.since, params.until)
+    since, until = _within_grant(params.since, params.until, data_since)
     cursor_key = derive_subkey(ctx.settings.key_pepper, LABEL_CURSOR)
     settling = timedelta(seconds=ctx.settings.settle_seconds)
     after: tuple[datetime | None, str] | None = None
@@ -159,7 +173,11 @@ def serve_records(
     else:
         try:
             cursor = decode(
-                params.cursor, cursor_key, record_type=record_type, freshness=params.freshness
+                params.cursor,
+                cursor_key,
+                record_type=record_type,
+                freshness=params.freshness,
+                grant_id=grant_id,
             )
         except InvalidCursor as error:  # its text never quotes the cursor
             raise ApiError(400, "invalid_cursor", str(error)) from None
@@ -173,13 +191,16 @@ def serve_records(
                 con,
                 uri,
                 kind,
-                params,
+                freshness=params.freshness,
                 holder=principal_holder,
                 as_of=as_of,
                 complete_until=complete_until,
                 after=after,
                 limit=limit,
                 cursor_key=cursor_key,
+                since=since,
+                until=until,
+                grant_id=grant_id,
             )
             # Written whole within the slot, so the bodies being written never outnumber the
             # slots, and before the audit: a row never tells of a page unsent. Only the body
@@ -187,6 +208,7 @@ def serve_records(
             # the chain's lock.
             response = render(page, fmt)
             rows, page_as_of = page.rows.num_rows, page.as_of
+            keys = _delivered(page.rows, SESSION_KEY if kind is None else RECORD_KEY)
             del page
     except PoolBusy:
         raise ApiError(
@@ -222,6 +244,9 @@ def serve_records(
             "freshness": params.freshness,
             "rows": rows,
             "as_of": utc_text(page_as_of),
+            "since": _utc_or_none(since),
+            "until": _utc_or_none(until),
+            **keys,
         },
     )
     audit_or_refuse(ctx, entry)
@@ -267,18 +292,36 @@ def _check_bounds(since: datetime | None, until: datetime | None) -> None:
         raise ApiError(422, "invalid_request", [problem])
 
 
+def _within_grant(
+    since: datetime | None, until: datetime | None, data_since: date | None
+) -> tuple[datetime | None, datetime | None]:
+    """``[since, until)`` within what a grant from ``data_since`` covers (all of it if ``None``).
+
+    The start is the later of ``since`` and 00:00 UTC of ``data_since``; an ``until`` before that
+    start leaves nothing within, so it becomes the start too: an empty page, not an error.
+    """
+    if data_since is None:
+        return since, until
+    floor = datetime.combine(data_since, time.min, tzinfo=UTC)
+    start = floor if since is None else max(since, floor)
+    return start, None if until is None else max(until, start)
+
+
 def _read(
     con: duckdb.DuckDBPyConnection,
     uri: str,
     kind: RecordType | None,
-    params: PageParams,
     *,
+    freshness: Freshness,
     holder: str,
     as_of: datetime,
     complete_until: datetime,
     after: tuple[datetime | None, str] | None,
     limit: int,
     cursor_key: bytes,
+    since: datetime | None,
+    until: datetime | None,
+    grant_id: UUID | None,
 ) -> Page:
     """The page of ``holder``'s records of ``kind`` at ``uri``, or of their sessions if ``None``."""
     if kind is None:
@@ -292,9 +335,10 @@ def _read(
             after=after,
             limit=limit,
             cursor_key=cursor_key,
-            freshness=params.freshness,
-            since=params.since,
-            until=params.until,
+            freshness=freshness,
+            since=since,
+            until=until,
+            grant_id=grant_id,
         )
     return fetch_page(
         con,
@@ -308,10 +352,33 @@ def _read(
         limit=limit,
         cursor_key=cursor_key,
         record_type=str(kind),
-        freshness=params.freshness,
-        since=params.since,
-        until=params.until,
+        freshness=freshness,
+        since=since,
+        until=until,
+        grant_id=grant_id,
     )
+
+
+def _delivered(rows: pa.Table, order: tuple[str, str]) -> dict[str, JsonValue]:
+    """The keys (``order``: a time and an id) of the first and last of ``rows``, for the audit.
+
+    All ``None`` without rows; the time alone is ``None`` for a session whose start is unknown.
+    """
+    if rows.num_rows == 0:
+        return dict.fromkeys(("first_instant", "first_id", "last_instant", "last_id"))
+    time_column, id_column = order
+    times, ids = rows[time_column], rows[id_column]
+    last = rows.num_rows - 1
+    return {
+        "first_instant": _utc_or_none(times[0].as_py()),
+        "first_id": str(ids[0].as_py()),
+        "last_instant": _utc_or_none(times[last].as_py()),
+        "last_id": str(ids[last].as_py()),
+    }
+
+
+def _utc_or_none(value: datetime | None) -> str | None:
+    return None if value is None else utc_text(value)
 
 
 def _action(kind: RecordType | None, grant_id: UUID | None) -> AuditAction:
@@ -320,14 +387,7 @@ def _action(kind: RecordType | None, grant_id: UUID | None) -> AuditAction:
     return AuditAction.SESSIONS_READ if kind is None else AuditAction.DATA_READ
 
 
-def _pseudonym_of(holder: Principal) -> str:
-    """The ``driver_pseudo_id`` of a holder key: its subject, which ``api_keys`` always sets."""
-    if holder.subject is None:
-        raise RuntimeError("a holder key without a subject: the CHECK of api_keys forbids it")
-    return holder.subject
-
-
-def _page_params(
+def page_params(
     request: Request,
     *,
     fmt: Format | None,
@@ -337,7 +397,8 @@ def _page_params(
     since: datetime | None,
     until: datetime | None,
 ) -> PageParams:
-    """What ``request`` asks of its page, with its ``Accept`` and its request id."""
+    """What ``request`` asks of its page, with its ``Accept`` and its request id: what a route of
+    pages (the holder's here, a third party's under a grant) hands :func:`serve_records`."""
     return PageParams(
         format=fmt,
         accept=request.headers.get("accept"),
@@ -352,10 +413,11 @@ def _page_params(
 
 # --- the routes -------------------------------------------------------------------------------
 
-_FORMAT = Annotated[Format | None, Query(alias="format", description=docs.FORMAT)]
-_FRESHNESS = Annotated[Freshness, Query(description=docs.FRESHNESS)]
-_CURSOR = Annotated[str | None, Query(description=docs.CURSOR)]
-_LIMIT = Annotated[int | None, Query(ge=1, description=docs.LIMIT)]
+#: The parameters of every route of pages, described once.
+FormatParam = Annotated[Format | None, Query(alias="format", description=docs.FORMAT)]
+FreshnessParam = Annotated[Freshness, Query(description=docs.FRESHNESS)]
+CursorParam = Annotated[str | None, Query(description=docs.CURSOR)]
+LimitParam = Annotated[int | None, Query(ge=1, description=docs.LIMIT)]
 
 
 @router.get(
@@ -371,15 +433,15 @@ def my_records(
     ctx: Ctx,
     holder: Holder,
     record_type: Annotated[RecordTypeName, Query(alias="type", description=docs.RECORD_TYPE)],
-    fmt: _FORMAT = None,
-    freshness: _FRESHNESS = "settled",
-    cursor: _CURSOR = None,
-    limit: _LIMIT = None,
+    fmt: FormatParam = None,
+    freshness: FreshnessParam = "settled",
+    cursor: CursorParam = None,
+    limit: LimitParam = None,
     since: Annotated[AwareDatetime | None, Query(description=docs.RECORDS_SINCE)] = None,
     until: Annotated[AwareDatetime | None, Query(description=docs.RECORDS_UNTIL)] = None,
 ) -> Response:
     """A page of the records of ``type`` of the key's holder (:func:`serve_records`)."""
-    params = _page_params(
+    params = page_params(
         request,
         fmt=fmt,
         freshness=freshness,
@@ -388,7 +450,7 @@ def my_records(
         since=since,
         until=until,
     )
-    return serve_records(ctx, _pseudonym_of(holder), record_type, params, actor=holder)
+    return serve_records(ctx, subject_of(holder), record_type, params, actor=holder)
 
 
 @router.get(
@@ -403,15 +465,15 @@ def my_sessions(
     request: Request,
     ctx: Ctx,
     holder: Holder,
-    fmt: _FORMAT = None,
-    freshness: _FRESHNESS = "settled",
-    cursor: _CURSOR = None,
-    limit: _LIMIT = None,
+    fmt: FormatParam = None,
+    freshness: FreshnessParam = "settled",
+    cursor: CursorParam = None,
+    limit: LimitParam = None,
     since: Annotated[AwareDatetime | None, Query(description=docs.SESSIONS_SINCE)] = None,
     until: Annotated[AwareDatetime | None, Query(description=docs.SESSIONS_UNTIL)] = None,
 ) -> Response:
     """A page of the sessions of the key's holder (:func:`serve_records`)."""
-    params = _page_params(
+    params = page_params(
         request,
         fmt=fmt,
         freshness=freshness,
@@ -420,7 +482,7 @@ def my_sessions(
         since=since,
         until=until,
     )
-    return serve_records(ctx, _pseudonym_of(holder), SESSIONS, params, actor=holder)
+    return serve_records(ctx, subject_of(holder), SESSIONS, params, actor=holder)
 
 
 @router.get(

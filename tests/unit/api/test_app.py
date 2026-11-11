@@ -8,7 +8,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import anyio.to_thread
 import duckdb
@@ -32,7 +32,8 @@ import streamhouse
 from streamhouse.api import context as context_module
 from streamhouse.api import health
 from streamhouse.api.app import create_app
-from streamhouse.api.audit import AuditLog, VerifyResult
+from streamhouse.api.audit import AuditAction, AuditLog, VerifyResult
+from streamhouse.api.auth import Principal
 from streamhouse.api.context import ApiContext, build_context, duckdb_factory
 from streamhouse.api.db import audit_log
 from streamhouse.api.errors import ApiError
@@ -42,7 +43,9 @@ from streamhouse.api.migrate import HEAD
 from streamhouse.api.personal import answers_personal_data
 from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.sources import DataSources
+from streamhouse.api.routes import admin
 from streamhouse.api.security import LABEL_API_KEY, derive_subkey, generate_key
+from streamhouse.api.sharing.grants import GrantRequest
 from streamhouse.clock import SystemClock
 from streamhouse.config import ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings
 from streamhouse.lakehouse import duck
@@ -99,6 +102,12 @@ def test_the_schema_declares_bearer_keys_on_the_routes_that_need_one(client: Tes
         ("/me/data", "get"),
         ("/me/data/schema", "get"),
         ("/me/sessions", "get"),
+        ("/me/grants", "get"),
+        ("/me/grants", "post"),
+        ("/me/grants/{grant_id}", "delete"),
+        ("/grants", "get"),
+        ("/grants/{grant_id}/data", "get"),
+        ("/grants/{grant_id}/sessions", "get"),
         ("/admin/audit", "get"),
         ("/admin/audit/verify", "post"),
     }
@@ -112,30 +121,62 @@ def test_every_route_with_personal_data_answers_no_store_and_no_other_route_does
     error carries no data, and the other routes none either, the schema included, which states a
     legal basis but holds no personal data."""
     app = create_app(ctx)
-    marked = {route.path for route in app.routes if answers_personal_data(route)}
+    marked = {
+        (method, route.path)
+        for route in app.routes
+        if answers_personal_data(route)
+        for method in route.methods
+    }
     holder, operator = bearer(holder_key(ctx)), bearer(operator_key(ctx))
+    third_party = bearer(third_party_key(ctx))
+    grant = ctx.grants.create(
+        HOLDER,
+        GrantRequest(grantee=ORGANISATION, scope=["sessions"], purpose="Gestión de la flota"),
+        Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER),
+    )
+    revoked = ctx.grants.create(
+        HOLDER,
+        GrantRequest(grantee=ORGANISATION, scope=["sessions"], purpose="Gestión de la flota"),
+        Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER),
+    )
+    new_grant = {"grantee": ORGANISATION, "scope": ["sessions"], "purpose": "Gestión de la flota"}
     personal = {
-        "/me": holder,
-        "/me/data?type=meter_values": holder,
-        "/me/sessions": holder,
-        "/admin/audit": operator,
+        ("GET", "/me"): ("/me", holder),
+        ("GET", "/me/data"): ("/me/data?type=meter_values", holder),
+        ("GET", "/me/sessions"): ("/me/sessions", holder),
+        ("GET", "/me/grants"): ("/me/grants", holder),
+        ("POST", "/me/grants"): ("/me/grants", holder),
+        ("GET", "/grants"): ("/grants", third_party),
+        ("GET", "/grants/{grant_id}/sessions"): (f"/grants/{grant.id}/sessions", third_party),
+        ("GET", "/admin/audit"): ("/admin/audit", operator),
     }
 
     with TestClient(app) as client:
-        answers = {path: client.get(path, headers=headers) for path, headers in personal.items()}
+        answers = {
+            key: client.request(
+                key[0], url, headers=headers, json=new_grant if key[0] == "POST" else None
+            )
+            for key, (url, headers) in personal.items()
+        }
+        granted_records = client.get(
+            f"/grants/{grant.id}/data?type=meter_values", headers=third_party
+        )  # an error of a marked route: out of the grant's scope
         others = [
             client.get("/health"),
             client.get("/ready"),
             client.post("/admin/audit/verify", headers=operator),
             client.get("/me/data/schema", headers=holder),
+            client.delete(f"/me/grants/{revoked.id}", headers=holder),
             client.get("/me"),  # an error of a marked route
+            granted_records,
         ]
 
-    assert {path.partition("?")[0] for path in personal} == marked
-    for path, answer in answers.items():
-        assert (answer.status_code, answer.headers.get("cache-control")) == (200, "no-store"), path
-    assert [answer.status_code for answer in others] == [200, 200, 200, 200, 401]
-    assert [answer.headers.get("cache-control") for answer in others] == [None] * 5
+    assert {*personal, ("GET", "/grants/{grant_id}/data")} == marked
+    for key, answer in answers.items():
+        assert answer.status_code in {200, 201}, key
+        assert answer.headers.get("cache-control") == "no-store", key
+    assert [answer.status_code for answer in others] == [200, 200, 200, 200, 204, 401, 403]
+    assert [answer.headers.get("cache-control") for answer in others] == [None] * 7
 
 
 # --- /health ----------------------------------------------------------------------------------
@@ -282,6 +323,67 @@ def test_the_operator_reads_the_newest_audit_rows(client: TestClient, ctx: ApiCo
     assert newest_two.json() == ctx.audit.recent(ctx.engine, 2)
     assert newest_two.json()[0]["details"] == {"key_id": key.key_id, "role": "operator"}
     assert [row["id"] for row in every_row.json()] == [3, 2, 1]
+
+
+def test_the_operator_filters_the_audit_rows_and_pages_back_through_them(
+    client: TestClient, ctx: ApiContext
+) -> None:
+    """Each filter keeps the rows equal to it, all of them at once, and ``before_id`` (the oldest id
+    of a page) gives the page after it."""
+    holder = holder_key(ctx)  # 1: key.created, about the holder
+    third_party = third_party_key(ctx)  # 2: key.created
+    key = operator_key(ctx)  # 3: key.created
+    assert client.get("/me/sessions", headers=bearer(holder)).status_code == 200  # 4
+    assert client.get("/me/sessions", headers=bearer(third_party)).status_code == 403  # 5
+
+    def ids(**params: Any) -> list[int]:
+        response = client.get("/admin/audit", params=params, headers=bearer(key))
+        assert response.status_code == 200, response.text
+        return [row["id"] for row in response.json()]
+
+    assert ids() == [5, 4, 3, 2, 1]
+    assert ids(action="key.created") == [3, 2, 1]
+    assert ids(action="access.denied") == [5]
+    assert ids(holder=HOLDER) == [4, 1]
+    assert ids(actor_key_id=holder.key_id) == [4]
+    assert ids(actor_key_id=third_party.key_id, action="access.denied") == [5]
+    assert ids(actor_key_id=third_party.key_id, action="sessions.read") == []
+    assert ids(action="key.created", before_id=3) == [2, 1]
+    assert ids(before_id=1) == []
+    # A walk back through the log, two rows a page, each from the oldest id of the one before.
+    pages, before = [], None
+    while page := ids(limit=2, **({} if before is None else {"before_id": before})):
+        pages.append(page)
+        before = page[-1]
+    assert pages == [[5, 4], [3, 2], [1]]
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("action", "key.deleted"),
+        ("action", "KEY.CREATED"),
+        ("actor_key_id", "0123456789ABCDEF"),
+        ("actor_key_id", "0123"),
+        ("holder", "a" * 63),
+        ("holder", "acme-fleet"),
+        ("before_id", "0"),
+        ("before_id", "the-last"),
+    ],
+)
+def test_an_audit_filter_out_of_its_values_is_an_invalid_request_that_does_not_echo_it(
+    client: TestClient, ctx: ApiContext, name: str, value: str
+) -> None:
+    response = client.get("/admin/audit", params={name: value}, headers=bearer(operator_key(ctx)))
+
+    assert (response.status_code, response.json()["error"]) == (422, "invalid_request")
+    [problem] = response.json()["detail"]
+    assert problem["loc"] == ["query", name]
+    assert "input" not in problem
+
+
+def test_the_actions_of_the_audit_filter_are_every_action_of_the_log() -> None:
+    assert get_args(admin.AuditActionName) == tuple(AuditAction)
 
 
 @pytest.mark.parametrize("limit", ["0", "501", "-7777", "999999", "lots-of-rows"])
@@ -733,6 +835,13 @@ def test_the_context_is_built_from_the_settings(
     assert isinstance(ctx.clock, SystemClock)
     assert isinstance(ctx.audit, AuditLog)
     assert ctx.audit.clock is ctx.clock
+    # The grants are kept in the same database and audited in the same log.
+    made = ctx.grants.create(
+        HOLDER,
+        GrantRequest(grantee=ORGANISATION, scope=["sessions"], purpose="Gestión de la flota"),
+        Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER),
+    )
+    assert ctx.audit.recent(engine, 1)[0]["grant_id"] == str(made.id)
     assert ctx.probe_timeout_s == PROBE_TIMEOUT_S
     assert (ctx.readiness.probes, ctx.readiness.timeout_s) == (tuple(ctx.probes), PROBE_TIMEOUT_S)
     # The keys are hashed with the subkey of the pepper, as the CLI's keys are.

@@ -116,7 +116,7 @@ exportaciones son de la PR 15.
 | `GET /me/data?type=…` | `holder` | Una página de los registros del titular de un tipo ([Los datos del titular](#los-datos-del-titular)). |
 | `GET /me/sessions` | `holder` | Una página de las sesiones de carga del titular. |
 | `GET /me/data/schema[?type=…]` | cualquier rol | El JSON Schema de un tipo o de las sesiones; sin `type`, la lista de los tipos con su `$id`. No se audita. |
-| `GET /admin/audit?limit=N` | `operator` | Las `N` filas más nuevas de la auditoría (1 a 500; 100 por defecto), con los hashes en hexadecimal. No filtra: para las filas de una clave, la consulta de `psql` del [runbook](#una-clave-filtrada). |
+| `GET /admin/audit?limit=N` | `operator` | Las `N` filas más nuevas de la auditoría (1 a 500; 100 por defecto), con los hashes en hexadecimal. `actor_key_id`, `holder` y `action` dejan las filas iguales a cada uno que se dé, todos a la vez, y `before_id` (el `id` de la última fila de una página) da la página siguiente hacia atrás. |
 | `POST /admin/audit/verify` | `operator` | El resultado de recorrer la cadena entera ([Verificar la cadena](#verificar-la-cadena)), en lotes de 1 000 filas y una verificación a la vez: otra pedida mientras tanto recibe 503 `busy`. |
 
 `/health`, `/ready`, `/docs` y `/openapi.json` no piden clave y no gastan límite. Una ruta con barra final (`/me/`) no
@@ -293,9 +293,10 @@ El orden es `(event_time, event_id)`, y en las sesiones `(started_at, session_id
 final. Cada página da el cursor de la siguiente: `next_cursor` en JSON (`null` en la última), `X-Next-Cursor` en los
 demás formatos (ausente en la última).
 
-El cursor es opaco y va firmado (HMAC con una subclave del pepper), y mide unos 220 caracteres. Vale para el mismo tipo
-y la misma frescura. Uno alterado, de otro tipo o frescura, mal formado o de más de 512 caracteres es 400
-`invalid_cursor`, sin citarlo. Cambiar el pepper invalida los cursores en curso.
+El cursor es opaco y va firmado (HMAC con una subclave del pepper), y mide unos 230 caracteres (unos 280 bajo una
+concesión). Vale para el mismo tipo, la misma frescura y la misma vía: las rutas del titular o una misma concesión. Uno
+alterado, de otro tipo, frescura o vía, mal formado o de más de 512 caracteres es 400 `invalid_cursor`, sin citarlo.
+Cambiar el pepper invalida los cursores en curso.
 
 ### Formatos
 
@@ -349,7 +350,7 @@ decidir según ellos.
 
 | Código | Estado | Cuándo | Cabeceras |
 |---|---|---|---|
-| `invalid_cursor` | 400 | El cursor no es uno que la API haya dado para esta misma consulta: de otro tipo o frescura, alterado, mal formado o de más de 512 caracteres. El texto nunca cita el cursor. | |
+| `invalid_cursor` | 400 | El cursor no es uno que la API haya dado para esta misma consulta: de otro tipo, frescura o vía (las rutas del titular u otra concesión), alterado, mal formado o de más de 512 caracteres. El texto nunca cita el cursor. | |
 | `unauthorized` | 401 | Sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada. La respuesta es idéntica en todos los casos. Un 401 no se audita: solo queda la línea del log. | `WWW-Authenticate: Bearer` |
 | `forbidden` | 403 | El rol de la clave no puede usar la ruta. Antes de responder se audita `access.denied`, con el método, la plantilla de la ruta, los roles que pide y el `request_id`. | |
 | `not_acceptable` | 406 | Ningún formato cabe en la cabecera `Accept`. `detail.available` da cada formato con su tipo de medio. | |
@@ -417,7 +418,7 @@ Qué se audita hoy (PR 13 y PR 14):
 |---|---|---|
 | `key.created`, `key.revoked` | Crear o revocar una clave (CLI). `holder` es el sujeto si la clave es de un titular; el actor, nulo, porque la CLI no tiene identidad. | `key_id`, `role` y, si es de un tercero, `subject` (la organización) |
 | `access.denied` | Un 403. | `method`, `path` (la plantilla), `required_roles` |
-| `data.read`, `sessions.read` | Una página de `/me/data` o `/me/sessions` (PR 14), antes de enviarla. `holder` es el titular de la clave. | `type`, `format`, `freshness`, `rows` (el número exacto de filas de la página) y `as_of` |
+| `data.read`, `sessions.read` | Una página de `/me/data` o `/me/sessions` (PR 14), antes de enviarla. `holder` es el titular de la clave. | `type`, `format`, `freshness`, `rows` (el número exacto de filas de la página), `as_of`, `since` y `until` (las cotas efectivas, en UTC, o nulas) y la clave de la primera y la última fila: `first_instant`, `first_id`, `last_instant` y `last_id` (`event_time` y `event_id`, o `started_at` y `session_id`; nulas si la página va vacía) |
 
 Las otras acciones del registro (`grant.*`, incluida `grant.data.read`, y `export.*`) las escribe la PR 15. No se
 auditan un 401 (queda en el log), un error de parámetros o de cursor (no se lee nada), un 503 del lakehouse, `/me`,
@@ -723,8 +724,9 @@ El 11-11-2026, en un proyecto de compose aislado (`streamhouse-verify-pr14`), co
 1. Busca su `key_id`: los 16 hexadecimales que siguen a `shk_`. `keys list` muestra todos.
 2. Revócala: `docker compose exec api streamhouse api keys revoke <key_id>`. Desde ese momento da 401, y la revocación
    queda en la auditoría (`key.revoked`).
-3. Mira qué hizo. `GET /admin/audit` no filtra (solo da las 500 filas más nuevas), así que su rastro en la cadena se
-   saca con `psql`: las filas que hizo ella (`actor_key_id`) y las de su alta y su baja (`details->>'key_id'`):
+3. Mira qué hizo. `GET /admin/audit?actor_key_id=<key_id>` da las filas que hizo ella, de la más nueva hacia atrás
+   (`before_id` para seguir). Las de su alta y su baja llevan su `key_id` en `details`, no como actor; todo su rastro
+   en la cadena, de una vez, con `psql`:
    `docker compose exec postgres psql -U streamhouse -d streamhouse -c "SELECT id, occurred_at, action, outcome, holder, details FROM audit_log WHERE actor_key_id = '<key_id>' OR details->>'key_id' = '<key_id>' ORDER BY id"`.
    Su rastro en el log, en las líneas con su `key_id` (`docker compose logs api | grep <key_id>`).
 4. Crea otra para su dueño (`keys create`) y dásela por un canal seguro.

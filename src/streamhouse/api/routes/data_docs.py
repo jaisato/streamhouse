@@ -82,7 +82,9 @@ FRESHNESS = (
 )
 CURSOR = (
     "El cursor de la página anterior (`next_cursor` o `X-Next-Cursor`), tal cual; sin él, la"
-    " primera página. Vale para el mismo tipo y la misma frescura."
+    " primera página. Vale para el mismo tipo, la misma frescura y la misma vía: el de las rutas"
+    " del titular (`/me/…`) no sigue un recorrido bajo una concesión, ni el de una concesión el de"
+    " otra o el del titular."
 )
 LIMIT = (
     "Cuántos registros trae la página como mucho: al menos 1 y no más que la página más grande del"

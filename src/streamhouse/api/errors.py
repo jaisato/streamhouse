@@ -102,7 +102,8 @@ _ERRORS: dict[str, _ErrorDoc] = {
     "invalid_cursor": _ErrorDoc(
         400,
         "el cursor no es uno que la API haya dado para esta misma consulta: es de otro tipo de"
-        " registro o de otra frescura, está alterado o mal formado. Vuelve a empezar sin cursor.",
+        " registro, de otra frescura o de otra vía (de las rutas del titular, `/me/…`, o de otra"
+        " concesión), está alterado o mal formado. Vuelve a empezar sin cursor.",
     ),
     "unauthorized": _ErrorDoc(
         401,
@@ -112,6 +113,17 @@ _ERRORS: dict[str, _ErrorDoc] = {
     ),
     "forbidden": _ErrorDoc(
         403, "el rol de la clave no puede usar esta ruta; la negativa queda en la auditoría."
+    ),
+    "out_of_scope": _ErrorDoc(
+        403,
+        "la concesión no cubre lo pedido: el tipo de registro, o las sesiones, no están en su"
+        " alcance; la negativa queda en la auditoría.",
+    ),
+    "not_found": _ErrorDoc(
+        404,
+        "no hay ninguna concesión tuya con ese identificador; para el tercero, ninguna vigente"
+        " hecha a él. La respuesta es la misma si es de otro, si se revocó, si caducó o si no"
+        " existe: no dice cuál.",
     ),
     "not_acceptable": _ErrorDoc(
         406,

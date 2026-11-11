@@ -1,4 +1,5 @@
-"""What the routes of the API share: settings, database, keys, audit log, rate limit, probes, data.
+"""What the routes of the API share: settings, database, keys, audit log, grants, rate limit,
+probes, data.
 
 :func:`build_context` makes it from the settings once per process, and :func:`assemble_context`
 is how anything makes one from its parts; :func:`~streamhouse.api.app.create_app` keeps it in
@@ -34,6 +35,7 @@ from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.ratelimit import TokenBucketLimiter
 from streamhouse.api.security import LABEL_API_KEY, derive_subkey
+from streamhouse.api.sharing.grants import GrantStore
 from streamhouse.clock import Clock, SystemClock
 from streamhouse.config import ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings
 from streamhouse.lakehouse.duck import connect
@@ -48,7 +50,8 @@ class ApiContext:
     execution of each in flight and each result kept two seconds by ``monotonic``
     (:class:`~streamhouse.api.health.ProbeRunner`). ``duck`` is the one DuckDB connection of the
     process and the bound on the queries in flight on it, the lakehouse probe's included;
-    ``sources`` says where each holder's data are read from. ``verifying`` is held by the
+    ``sources`` says where each holder's data are read from. ``grants`` keeps the holders' grants
+    to third parties, audited in ``audit``. ``verifying`` is held by the
     verification of the audit chain that ``POST /admin/audit/verify`` runs, one at a time for the
     process.
     """
@@ -57,6 +60,7 @@ class ApiContext:
     engine: Engine
     keys: KeyStore
     audit: AuditLog
+    grants: GrantStore
     limiter: TokenBucketLimiter
     clock: Clock
     probes: Sequence[Probe]
@@ -90,16 +94,19 @@ def assemble_context(
 
     Keys are hashed with the subkey of ``settings.key_pepper`` for API keys and looked up in
     ``engine``, the limiter holds ``rate_limit_burst`` requests per key and earns
-    ``rate_limit_per_minute``, and the keys, the audit log and the limiter all read ``clock``.
-    The holders' data are read from ``sources`` through ``duck``; ``monotonic`` times the probes.
+    ``rate_limit_per_minute``, and the keys, the audit log, the grants and the limiter all read
+    ``clock``. The grants live in ``engine`` and are audited in the same log as the rest. The
+    holders' data are read from ``sources`` through ``duck``; ``monotonic`` times the probes.
     :func:`build_context` gives it the service's parts; the offline app of the OpenAPI document
     and the tests give it theirs.
     """
+    audit = AuditLog(clock)
     return ApiContext(
         settings=settings,
         engine=engine,
         keys=KeyStore(engine, derive_subkey(settings.key_pepper, LABEL_API_KEY), clock),
-        audit=AuditLog(clock),
+        audit=audit,
+        grants=GrantStore(engine, audit, clock),
         limiter=TokenBucketLimiter(
             settings.rate_limit_per_minute, settings.rate_limit_burst, clock
         ),

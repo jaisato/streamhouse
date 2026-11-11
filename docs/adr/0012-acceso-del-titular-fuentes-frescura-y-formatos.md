@@ -84,11 +84,13 @@ personales) y Gold.
   - `partial` es `as_of > complete_until`. Las páginas siguientes de un recorrido toman `as_of` del cursor, y
     `complete_until` se deriva de él igual: un recorrido nunca mueve su corte.
 - **Paginación por conjunto de claves** `(event_time, event_id)`, y en sesiones `(started_at, session_id)`. El cursor es
-  opaco: base64url sin relleno de `{"v":1,"t":tipo,"f":frescura,"a":as_of,"k":[último_instante|null, último_id]}` más un
-  HMAC-SHA256 truncado a 16 bytes con `k_cursor = HMAC-SHA256(pepper, etiqueta del cursor)`, una subclave propia como la
-  de las claves. Mide unos 220 caracteres y se rechaza por encima de 512. Un cursor alterado, firmado con otra clave, de
-  otro tipo o de otra frescura es 400 `invalid_cursor`, sin citarlo. **El titular sale siempre de la clave**, nunca del
-  cursor ni de un parámetro: un cursor ajeno solo trae datos del titular de la clave.
+  opaco: base64url sin relleno de `{"v":2,"t":tipo,"f":frescura,"g":concesión|null,"a":as_of,"k":[último_instante|null,
+  último_id]}` más un HMAC-SHA256 truncado a 16 bytes con `k_cursor = HMAC-SHA256(pepper, etiqueta del cursor)`, una
+  subclave propia como la de las claves. `g` es la vía del recorrido: `null` en las rutas del titular y el id de la
+  concesión bajo una concesión (PR 15; la versión 1 no lo llevaba). Mide unos 230 caracteres (unos 280 bajo una
+  concesión) y se rechaza por encima de 512. Un cursor alterado, firmado con otra clave, de otro tipo, de otra frescura
+  o de otra vía es 400 `invalid_cursor`, sin citarlo. **El titular sale siempre de la clave** (o de la concesión), nunca
+  del cursor ni de un parámetro: un cursor ajeno solo trae datos del titular de la clave.
 - **Tamaño de página**: `limit` 1 000 por defecto y 10 000 como mucho (`STREAMHOUSE_API_DEFAULT_PAGE_SIZE` y
   `STREAMHOUSE_API_MAX_PAGE_SIZE`). La consulta pide una fila de más para saber si hay página siguiente, y acota
   `event_date` para que DuckDB pode los días que no hacen falta.

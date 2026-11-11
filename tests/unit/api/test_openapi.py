@@ -47,16 +47,30 @@ OPERATION_IDS = {
     ("get", "/me/data"): "list_my_records",
     ("get", "/me/data/schema"): "get_record_schema",
     ("get", "/me/sessions"): "list_my_sessions",
+    ("get", "/me/grants"): "list_my_grants",
+    ("post", "/me/grants"): "create_grant",
+    ("delete", "/me/grants/{grant_id}"): "revoke_grant",
+    ("get", "/grants"): "list_received_grants",
+    ("get", "/grants/{grant_id}/data"): "list_granted_records",
+    ("get", "/grants/{grant_id}/sessions"): "list_granted_sessions",
     ("get", "/admin/audit"): "list_audit_entries",
     ("post", "/admin/audit/verify"): "verify_audit_chain",
 }
 #: The legal basis (``x-legal-basis``) of every operation that answers with personal data: an
 #: identifier of a holder (``driver_pseudo_id``) or their data.
 DATA_BASIS = ["Data Act Art. 4(1)", "GDPR Art. 15", "GDPR Art. 20(1)"]
+#: Of a third party's access under a grant, and of a holder's grants (which name the holder).
+GRANTED_BASIS = ["Data Act Art. 5(1)", "Data Act Art. 6(1)", "GDPR Art. 20(2)"]
+GRANTING_BASIS = ["Data Act Art. 5(1)", "GDPR Art. 7(3)"]
 WITH_PERSONAL_DATA = {
     ("get", "/me"): ["GDPR Art. 15(1)"],
     ("get", "/me/data"): DATA_BASIS,
     ("get", "/me/sessions"): DATA_BASIS,
+    ("get", "/me/grants"): ["GDPR Art. 15(1)"],
+    ("post", "/me/grants"): GRANTING_BASIS,
+    ("get", "/grants"): ["Data Act Art. 5(1)"],
+    ("get", "/grants/{grant_id}/data"): GRANTED_BASIS,
+    ("get", "/grants/{grant_id}/sessions"): GRANTED_BASIS,
     ("get", "/admin/audit"): ["GDPR Art. 5(2)"],
 }
 #: The legal basis of the operations that answer with no personal data but state the basis of
@@ -65,12 +79,23 @@ WITH_A_LEGAL_BASIS_ONLY = {
     ("get", "/me/data/schema"): [
         "Data Act Art. 4(1) (metadatos necesarios para interpretar los datos)"
     ],
+    ("delete", "/me/grants/{grant_id}"): GRANTING_BASIS,  # 204: no body, so nothing to cache
 }
 #: The operations with neither. Every operation is in exactly one of the three classes: a new one
 #: fails the tests until it is classified.
 WITH_NEITHER = {("get", "/health"), ("get", "/ready"), ("post", "/admin/audit/verify")}
-#: The operations that answer with a page of a holder's data.
-PAGES = {("get", "/me/data"), ("get", "/me/sessions")}
+#: The operations that answer with a page of a holder's data: theirs, and a third party's under a
+#: grant, which take the same parameters and the grant's id.
+PAGES = {
+    ("get", "/me/data"),
+    ("get", "/me/sessions"),
+    ("get", "/grants/{grant_id}/data"),
+    ("get", "/grants/{grant_id}/sessions"),
+}
+GRANTED_PAGES = {
+    ("get", "/grants/{grant_id}/data"): ("get", "/me/data"),
+    ("get", "/grants/{grant_id}/sessions"): ("get", "/me/sessions"),
+}
 #: What a docstring would bring into a description: reST roles and literals, and the code's names.
 FOREIGN_TEXT = (":meth:", ":class:", ":func:", ":data:", ":mod:", "``", "streamhouse.api.", "ctx.")
 #: How every operationId of FastAPI's own ends: ``<function><path>_<method>``.
@@ -85,6 +110,15 @@ PAGE_ERRORS = {
     "422": {"invalid_request"},
     "429": {"rate_limited"},
     "503": {"database_unavailable", "audit_unavailable", "busy", "lakehouse_unavailable"},
+}
+#: Those of a page under a grant: the same, a grant that is not there and a type out of its scope.
+GRANTED_PAGE_ERRORS = PAGE_ERRORS | {"403": {"forbidden", "out_of_scope"}, "404": {"not_found"}}
+#: Those of a route of one role that reads or writes in Postgres alone.
+ROLE_ERRORS = {
+    "401": {"unauthorized"},
+    "403": {"forbidden"},
+    "429": {"rate_limited"},
+    "503": {"database_unavailable", "audit_unavailable"},
 }
 #: The error codes of each operation, by status: exactly what its handlers and dependencies raise.
 ERRORS: dict[tuple[str, str], dict[str, set[str]]] = {
@@ -103,13 +137,14 @@ ERRORS: dict[tuple[str, str], dict[str, set[str]]] = {
         "429": {"rate_limited"},
         "503": {"database_unavailable"},
     },
-    ("get", "/admin/audit"): {
-        "401": {"unauthorized"},
-        "403": {"forbidden"},
-        "422": {"invalid_request"},
-        "429": {"rate_limited"},
-        "503": {"database_unavailable", "audit_unavailable"},
-    },
+    ("get", "/me/grants"): ROLE_ERRORS,
+    ("post", "/me/grants"): ROLE_ERRORS | {"422": {"invalid_request"}},
+    ("delete", "/me/grants/{grant_id}"): ROLE_ERRORS
+    | {"404": {"not_found"}, "422": {"invalid_request"}},
+    ("get", "/grants"): ROLE_ERRORS,
+    ("get", "/grants/{grant_id}/data"): GRANTED_PAGE_ERRORS,
+    ("get", "/grants/{grant_id}/sessions"): GRANTED_PAGE_ERRORS,
+    ("get", "/admin/audit"): ROLE_ERRORS | {"422": {"invalid_request"}},
     ("post", "/admin/audit/verify"): {
         "401": {"unauthorized"},
         "403": {"forbidden"},
@@ -123,6 +158,7 @@ HEADERS = {
     "400": set(),
     "401": {"WWW-Authenticate"},
     "403": set(),
+    "404": set(),
     "406": set(),
     "422": set(),
     "429": {"Retry-After", "X-RateLimit-Remaining"},
@@ -302,6 +338,22 @@ def test_a_page_of_data_comes_in_four_formats_with_the_headers_of_its_cut(
             assert answer["headers"][name]["description"], (key, name)
 
 
+def test_a_page_under_a_grant_takes_the_parameters_of_the_holder_s_page_and_the_grant_s_id(
+    document: dict[str, Any],
+) -> None:
+    """The same parameters and formats as ``/me/*`` (test_a_page_of_data... checks the formats):
+    a client walks a grant as the holder walks their own data, naming the grant in the path."""
+    operations = _operations(document)
+    for granted, own in GRANTED_PAGES.items():
+        names = [(p["in"], p["name"]) for p in operations[granted]["parameters"]]
+        assert names == [("path", "grant_id")] + [
+            (p["in"], p["name"]) for p in operations[own]["parameters"]
+        ], granted
+        grant_id = operations[granted]["parameters"][0]
+        assert (grant_id["required"], grant_id["schema"]["format"]) == (True, "uuid"), granted
+        assert "data_since" in operations[granted]["description"], granted
+
+
 def test_the_time_bounds_of_the_sessions_say_they_leave_out_a_session_without_a_start(
     document: dict[str, Any],
 ) -> None:
@@ -367,9 +419,15 @@ def test_times_are_date_times_and_only_what_the_table_holds_to_is_an_enumeration
     }
     row = schemas["AuditRow"]["properties"]
 
-    assert ("AuditRow", "occurred_at") in times
+    assert {("AuditRow", "occurred_at"), ("GrantView", "revoked_at")} <= times.keys()
     for key, subschema in times.items():
-        assert (subschema["type"], subschema["format"]) == ("string", "date-time"), key
+        # A time that may be missing is a date-time or null, nothing else.
+        kinds = {
+            (variant.get("type"), variant.get("format"))
+            for variant in subschema.get("anyOf", [subschema])
+        }
+        assert ("string", "date-time") in kinds, key
+        assert kinds <= {("string", "date-time"), ("null", None)}, key
     assert row["outcome"]["enum"] == list(get_args(Outcome))
     assert row["actor_role"]["anyOf"] == [{"type": "string"}, {"type": "null"}]
     described = row["actor_role"]["description"]
