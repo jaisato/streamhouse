@@ -23,7 +23,18 @@ from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, field_validator
-from sqlalchemy import ColumnElement, Connection, Engine, Row, func, insert, select, text, update
+from sqlalchemy import (
+    ColumnElement,
+    Connection,
+    Engine,
+    Row,
+    exists,
+    func,
+    insert,
+    select,
+    text,
+    update,
+)
 from uuid_utils.compat import uuid7
 
 from streamhouse.api.audit import AuditAction, AuditLog
@@ -236,6 +247,16 @@ class ExportJobStore:
                 .order_by(export_jobs.c.created_at.desc(), export_jobs.c.id.desc())
             ).all()
         return [_job(row) for row in rows]
+
+    def has_pending(self) -> bool:
+        """Whether an export waits in the queue to be claimed.
+
+        One read, which the partial index of the pending exports answers: what a worker asks
+        before anything else, so that while the queue is empty it reaches nothing but the database.
+        """
+        with self._engine.connect() as conn:
+            pending = select(exists().where(export_jobs.c.status == "pending"))
+            return bool(conn.execute(pending).scalar())
 
     def claim_next(self) -> ExportJob | None:
         """Take the oldest pending export: mark it running, one attempt more; ``None`` if none.

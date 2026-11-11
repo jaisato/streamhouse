@@ -1054,6 +1054,23 @@ def test_exports_run_runs_the_queue_of_the_database_without_the_pepper(
         assert conn.execute(select(export_jobs.c.id)).scalars().all() == [queued.id]
 
 
+def test_exports_run_with_the_store_not_answering_exits_1_leaving_the_jobs_queued(
+    migrated: Database, runs: list[Run], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def down(*args: Any, **options: Any) -> RunSummary:
+        return RunSummary(claimed=1, succeeded=1, failed=0, store_answered=False)
+
+    monkeypatch.setattr(export_worker, "run_pending", down)
+
+    result = runner.invoke(app, ["api", "exports", "run"])
+
+    assert result.exit_code == 1
+    assert _said(result.output) == [
+        "exports: 1 claimed, 1 succeeded, 0 failed",
+        "the object store did not answer: the other exports wait in the queue",
+    ]
+
+
 def test_exports_run_takes_how_many_jobs_and_how_settled_and_long_lived(
     migrated: Database, runs: list[Run]
 ) -> None:

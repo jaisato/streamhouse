@@ -322,6 +322,29 @@ def test_a_claim_is_not_audited(store: ExportJobStore, engine: Engine) -> None:
     assert actions(engine) == ["export.requested"]
 
 
+def test_the_queue_says_whether_an_export_waits_to_be_claimed(store: ExportJobStore) -> None:
+    assert store.has_pending() is False
+    job = store.request(HOLDER, ExportRequest(), ACTOR)
+    assert store.has_pending() is True
+    running = claimed(store)
+    assert store.has_pending() is False  # running is no longer waiting
+    store.fail(running, RuntimeError("the store went away"))
+    assert store.has_pending() is False
+    assert job.id == running.id
+
+
+def test_asking_whether_an_export_waits_writes_nothing(
+    store: ExportJobStore, engine: Engine
+) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR)
+
+    store.has_pending()
+
+    assert actions(engine) == ["export.requested"]
+    [job] = store.for_holder(HOLDER)
+    assert (job.status, job.attempts) == ("pending", 0)
+
+
 def test_an_empty_queue_gives_nothing_to_claim(store: ExportJobStore) -> None:
     assert store.claim_next() is None
 

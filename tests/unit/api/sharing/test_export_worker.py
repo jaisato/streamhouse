@@ -44,9 +44,11 @@ from streamhouse.api.portability.records import GRANT_SCOPES, RECORD_SPECS, SESS
 from streamhouse.api.portability.schema import SCHEMA_VERSION
 from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.portability.utc import utc_text
+from streamhouse.api.sharing import export_worker
 from streamhouse.api.sharing.export_worker import ExportWorker, RunSummary, run_job, run_pending
 from streamhouse.api.sharing.exports import ExportJob, ExportJobStore, ExportRequest
 from streamhouse.lakehouse import duck
+from streamhouse.lakehouse.duck import DuckDBSetupError
 from tests.unit.api.support import (
     HOLDERS,
     LAKEHOUSE_FIXTURES,
@@ -349,10 +351,128 @@ def without_table(name: RecordType, root: Path) -> DataSources:
     return replace(SOURCES, silver={**SOURCES.silver, name: str(root / "missing")})
 
 
-def test_an_empty_queue_claims_nothing(
-    store: ExportJobStore, pool: DuckPool, objects: LocalExportObjects, clock: FakeClock
+class Untouchable(LocalExportObjects):
+    """Objects that fail the test if anything is asked of them."""
+
+    def prefix(self, holder: str, job_id: UUID, attempt: int) -> str:
+        raise AssertionError("the store of the exports was reached")
+
+
+def test_an_empty_queue_claims_nothing_and_opens_no_duckdb_nor_store(
+    store: ExportJobStore, clock: FakeClock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """An API at rest asks the database alone, every few seconds; never DuckDB nor the store."""
+    opened: list[None] = []
+    idle = DuckPool(lambda: opened.append(None) or duckdb.connect(), 1)  # type: ignore[func-returns-value]
+    monkeypatch.setattr(export_worker, "check_reachable", never_asked)
+
+    summary = run(store, idle, Untouchable(tmp_path), clock)
+
+    assert summary == RunSummary(claimed=0, succeeded=0, failed=0)
+    assert summary.store_answered is True
+    assert opened == []
+
+
+class Raced(ExportJobStore):
+    """A queue whose last pending job another worker claims between the question and the claim."""
+
+    def has_pending(self) -> bool:
+        return True
+
+
+def test_a_job_another_worker_claimed_first_ends_the_run(
+    engine: Engine, pool: DuckPool, objects: LocalExportObjects, clock: FakeClock
+) -> None:
+    store = Raced(engine, AuditLog(clock), clock)
+
     assert run(store, pool, objects, clock) == RunSummary(claimed=0, succeeded=0, failed=0)
+    assert objects.files() == {}
+
+
+def never_asked(con: duckdb.DuckDBPyConnection, uri: str) -> None:
+    raise AssertionError("the store was asked")
+
+
+def store_down(con: duckdb.DuckDBPyConnection, uri: str) -> None:
+    raise duckdb.IOException("IO Error: Timeout was reached error for HTTP GET to 'http://x:8333/'")
+
+
+def test_with_the_store_not_answering_nothing_is_claimed(
+    store: ExportJobStore,
+    pool: DuckPool,
+    clock: FakeClock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Asked as the routes ask it, with the same short waits, before each claim: the jobs wait
+    in the queue instead of failing one after another."""
+    jobs = [requested(store, types=["sessions"]) for _ in range(2)]
+    asked: list[str] = []
+
+    def down(con: duckdb.DuckDBPyConnection, uri: str) -> None:
+        asked.append(uri)
+        store_down(con, uri)
+
+    monkeypatch.setattr(export_worker, "check_reachable", down)
+
+    with capture_logs() as logs:
+        summary = run(store, pool, Untouchable(tmp_path), clock)
+
+    assert summary == RunSummary(claimed=0, succeeded=0, failed=0, store_answered=False)
+    assert asked == [SOURCES.sessions]
+    for job in jobs:
+        waiting = store.get(job.id, HOLDER_A)
+        assert waiting is not None
+        assert (waiting.status, waiting.attempts) == ("pending", 0)
+    [line] = [log for log in logs if log["event"] == "export_store_unavailable"]
+    assert (line["error"], line["log_level"]) == ("IOException", "warning")
+    assert "x:8333" not in json.dumps(logs, default=str)
+
+
+def test_with_a_duckdb_that_cannot_be_set_up_nothing_is_claimed(
+    store: ExportJobStore, clock: FakeClock, tmp_path: Path
+) -> None:
+    job = requested(store, types=["sessions"])
+
+    def cannot(*args: object) -> duckdb.DuckDBPyConnection:
+        raise DuckDBSetupError("objectstore:8333", "IOException")
+
+    with capture_logs() as logs:
+        summary = run(store, DuckPool(cannot, 1), Untouchable(tmp_path), clock)
+
+    assert (summary.claimed, summary.store_answered) == (0, False)
+    waiting = store.get(job.id, HOLDER_A)
+    assert waiting is not None
+    assert waiting.status == "pending"
+    [line] = [log for log in logs if log["event"] == "export_store_unavailable"]
+    assert (line["error"], line["cause"]) == ("DuckDBSetupError", "IOException")
+
+
+def test_a_store_that_stops_answering_between_two_jobs_stops_the_run(
+    store: ExportJobStore,
+    pool: DuckPool,
+    objects: LocalExportObjects,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, second = (requested(store, types=["sessions"]) for _ in range(2))
+    answers = iter([None, None])  # before the first claim, and before its table is read
+
+    def once(con: duckdb.DuckDBPyConnection, uri: str) -> None:
+        if next(answers, "down") == "down":
+            store_down(con, uri)
+
+    monkeypatch.setattr(export_worker, "check_reachable", once)
+
+    summary = run(store, pool, objects, clock)
+
+    assert summary == RunSummary(claimed=1, succeeded=1, failed=0, store_answered=False)
+    left = store.get(second.id, HOLDER_A)
+    assert left is not None
+    assert left.status == "pending"
+    done = store.get(first.id, HOLDER_A)
+    assert done is not None
+    assert done.status == "succeeded"
 
 
 def test_a_job_that_fails_stops_none_of_the_rest_and_leaves_no_files(
@@ -731,15 +851,28 @@ def test_the_worker_runs_rounds_until_it_stops_and_then_closes_its_pool(
     assert closed(con)
 
 
-def test_a_round_that_claimed_a_job_is_followed_by_another_at_once(
-    own_pool: DuckPool,
-) -> None:
-    work = Rounds(own_pool, RunSummary(1, 1, 0), RunSummary(1, 0, 1))
+def test_after_a_round_whose_job_failed_the_worker_waits(own_pool: DuckPool) -> None:
+    """A job that failed may be the first of many failing alike: the next waits the interval."""
+    work = Rounds(own_pool, RunSummary(1, 0, 1))
     worker = ExportWorker(work, own_pool, poll_seconds=60)
 
     worker.start()
     try:
-        assert work.wait_for(3)  # two rounds with a job, then one without: 60 s from the next
+        assert work.wait_for(1)
+        assert work.wait_for(2, timeout=0.3) is False
+    finally:
+        assert worker.stop() is True
+
+
+def test_a_round_that_claimed_a_job_is_followed_by_another_at_once(
+    own_pool: DuckPool,
+) -> None:
+    work = Rounds(own_pool, RunSummary(1, 1, 0), RunSummary(1, 1, 0))
+    worker = ExportWorker(work, own_pool, poll_seconds=60)
+
+    worker.start()
+    try:
+        assert work.wait_for(3)  # two rounds that wrote a job, then one without: 60 s from the next
         assert work.wait_for(4, timeout=0.2) is False
     finally:
         started = time.monotonic()

@@ -12,7 +12,10 @@ file with its columns and no rows. The manifest gives each file's rows and its S
 from the store, so it describes what a download gets.
 
 :func:`run_pending` runs the queue: it claims a job, writes it and completes it, or fails it, one
-job after another, and a job that fails stops none of the rest. An attempt that finds its job
+job after another, and a job that fails stops none of the rest. Before each claim it asks the
+database whether a job waits at all, and then the store whether it answers, as the routes ask it
+before they read: with the queue empty it reaches nothing else, and with the store down it claims
+nothing, so the jobs wait instead of failing one after another. An attempt that finds its job
 taken by a later one (completing or failing it changes nothing) deletes what it wrote, and so does
 one that failed, as best it can: the sweep deletes whatever is left once the job has ended. Each
 outcome is logged with the export's id and attempt, never its holder, a URL or a place in the
@@ -41,6 +44,7 @@ from streamhouse.api.portability.utc import utc_text
 from streamhouse.api.sharing.export_objects import ExportObjects
 from streamhouse.api.sharing.exports import ExportFormat, ExportJob, ExportJobStore
 from streamhouse.clock import Clock
+from streamhouse.lakehouse.duck import DuckDBSetupError
 from streamhouse.logging import get_logger
 
 #: The name of the manifest, beside the files it describes.
@@ -131,11 +135,13 @@ def _quoted(column: str) -> str:
 @dataclass(frozen=True, slots=True)
 class RunSummary:
     """What a run of the queue did: the jobs it ``claimed``, and of them those it completed and
-    those whose attempt failed. The rest were taken by a later attempt while it wrote them."""
+    those whose attempt failed. The rest were taken by a later attempt while it wrote them.
+    ``store_answered`` is false if the run stopped because the store did not answer."""
 
     claimed: int
     succeeded: int
     failed: int
+    store_answered: bool = True
 
 
 def run_pending(
@@ -157,10 +163,17 @@ def run_pending(
     without places, which its holder reads) and the files of its attempt are deleted; but if
     neither the completion nor the failure was recorded, the completion may have been committed
     after all, so the files stay. An error of the database while claiming ends the run: it is
-    raised, and the jobs already run keep their outcome.
+    raised, and the jobs already run keep their outcome. Before each claim, the run ends if no job
+    waits, without opening ``pool``, or if the store does not answer the question the routes ask
+    before they read (:func:`~streamhouse.api.portability.sources.check_reachable` on the sessions,
+    on a cursor of ``pool``), with ``store_answered`` false and the job left in the queue.
     """
     claimed = succeeded = failed = 0
     while claimed < max_jobs:
+        if not store.has_pending():
+            break
+        if not _store_answers(pool, sources):
+            return RunSummary(claimed, succeeded, failed, store_answered=False)
         job = store.claim_next()
         if job is None:
             break
@@ -202,12 +215,12 @@ class ExportWorker:
     """The thread of the API process that runs the queue of exports, one job at a time.
 
     Each round calls ``work`` (:func:`run_pending` of one job, on ``pool``, the worker's own
-    DuckDB); after a round that claimed nothing, or failed, it waits ``poll_seconds``, and after
-    one that claimed a job it goes on at once. An error of a round (the database or the store
-    down) is logged and the thread goes on. :meth:`stop` ends it: no claim after it, the job under
-    way waited for ``stop_wait_s`` at most, then the pool closed. The thread is a daemon: a job
-    still running then ends with the process, and stays running in the queue until it is taken
-    back as stale.
+    DuckDB); after a round that claimed nothing, whose job failed or that failed itself, it waits
+    ``poll_seconds``, and after one that wrote its job it goes on at once. An error of a round
+    (the database down) is logged and the thread goes on. :meth:`stop` ends it: no claim after it,
+    the job under way waited for ``stop_wait_s`` at most, then the pool closed. The thread is a
+    daemon: a job still running then ends with the process, and stays running in the queue until
+    it is taken back as stale.
     """
 
     def __init__(
@@ -256,12 +269,25 @@ class ExportWorker:
     def _loop(self) -> None:
         while not self._stopping.is_set():
             try:
-                claimed = self._work().claimed
+                summary = self._work()
+                going = summary.claimed > 0 and not summary.failed
             except Exception as error:
                 _log.error("export_worker_round_failed", **_error_fields(error))
-                claimed = 0
-            if not claimed:
+                going = False
+            if not going:
                 self._stopping.wait(self.poll_seconds)
+
+
+def _store_answers(pool: DuckPool, sources: DataSources) -> bool:
+    """Whether the store answers, asked through httpfs within its short waits; if not, or if the
+    connection cannot be set up, a log line without the store's places says why."""
+    try:
+        with pool.cursor() as con:
+            check_reachable(con, sources.sessions)
+    except (duckdb.Error, DuckDBSetupError) as error:
+        _log.warning("export_store_unavailable", **log_fields(error, sources.sessions))
+        return False
+    return True
 
 
 def _record_failure(store: ExportJobStore, job: ExportJob, error: Exception) -> bool | None:

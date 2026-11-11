@@ -16,12 +16,12 @@ FastAPI, uvicorn, SQLAlchemy and Alembic (the serving extra) are imported inside
 
 Exit codes: 0 done (``migrate`` on a database at a later revision too, which it leaves as it is,
 and ``exports run`` with some job failed, which the queue keeps as failed); 1 a setting is missing
-or not valid, the database did not answer or refused a statement, the
-database was never migrated (every command but ``migrate`` and ``openapi``), ``migrate`` found a
-revision it cannot place, ``audit verify`` found a break, ``keys revoke`` found no active key
-with that id, ``keys demo`` could not read the sessions or found none, or ``openapi --check``
-found a difference; 2 a usage error (Click's own, a subject that does not fit the role and a
-``keys revoke`` id that is not 16 hex digits).
+or not valid, the database did not answer or refused a statement, the database was never
+migrated (every command but ``migrate`` and ``openapi``), the object store did not answer
+``exports run``, ``migrate`` found a revision it cannot place, ``audit verify`` found a break,
+``keys revoke`` found no active key with that id, ``keys demo`` could not read the sessions or
+found none, or ``openapi --check`` found a difference; 2 a usage error (Click's own, a subject
+that does not fit the role and a ``keys revoke`` id that is not 16 hex digits).
 """
 
 from __future__ import annotations
@@ -238,7 +238,8 @@ def run_exports(
     The worker of ``serve`` runs them on its own: this empties the queue by hand. Each export is
     written to the exports bucket from the tables of the streaming bucket, with the DuckDB of that
     worker (its default memory limit and threads). A job that fails is kept as failed and does
-    not change the exit code.
+    not change the exit code; a store that does not answer, which leaves the jobs in the queue,
+    ends it with 1.
     """
     errors: list[str] = []
     database = load_settings(DatabaseSettings, errors)
@@ -281,6 +282,8 @@ def run_exports(
         f"exports: {summary.claimed} claimed, {summary.succeeded} succeeded,"
         f" {summary.failed} failed"
     )
+    if not summary.store_answered:
+        _fail(["the object store did not answer: the other exports wait in the queue"])
 
 
 @api_app.command("migrate")
