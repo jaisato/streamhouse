@@ -82,9 +82,10 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   hay pendientes y al almacén si responde: con el almacén caído, las exportaciones esperan en la cola en vez de
   fallar. Un final que la base rechaza porque no está disponible (no responde, el cerrojo de la cadena tarda demasiado o
   el pool no da conexión) se reintenta y, si no se anota, el trabajo queda en curso para la devolución de los atascados;
-  cualquier otro error del final falla el trabajo con su causa. El trabajador borra lo que escribió solo con la prueba
-  de que su intento no confirmó nada: tras un rechazo así, la respuesta pudo perderse con el final ya confirmado, y
-  decide la fila (terminada con su prefijo: éxito; si no, los ficheros quedan para el barrido). La limpieza de un
+  cualquier otro error del final falla el trabajo con su causa, salvo que la fila pruebe que una llamada anterior ya
+  lo había confirmado. El trabajador borra lo que escribió solo con la prueba de que su intento no confirmó nada: tras
+  un rechazo así, la respuesta pudo perderse con el final ya confirmado, y decide la fila (terminada con éxito y con
+  su prefijo, es un éxito; si no, los ficheros quedan para el barrido). La limpieza de un
   intento aborta también sus subidas multiparte a medias. Se apaga con `STREAMHOUSE_API_EXPORT_WORKER_ENABLED=false`.
   `streamhouse api exports run` (`make export-run`) vacía la cola a mano.
 - **Barrido de lo que vence con el tiempo** ([El barrido](docs/api.md#el-barrido)). `streamhouse api sweep` (`make

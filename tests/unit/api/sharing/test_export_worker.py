@@ -862,7 +862,8 @@ def permanent(kind: str) -> Exception:
 class Scripted(ExportJobStore):
     """A store whose completions follow ``steps``, one per call: :data:`COMMIT_LOST`,
     :data:`CALL`, or an exception raised before anything is written. ``before(call)`` runs first,
-    to change the job meanwhile; ``fail_raises`` and ``get_raises`` make those refuse."""
+    to change the job meanwhile; ``fail_raises`` and ``get_raises`` make those refuse, and
+    ``get_missing`` makes the read find no job."""
 
     def __init__(
         self,
@@ -871,6 +872,7 @@ class Scripted(ExportJobStore):
         before: Callable[[int], None] = lambda call: None,
         fail_raises: bool = False,
         get_raises: bool = False,
+        get_missing: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -878,6 +880,7 @@ class Scripted(ExportJobStore):
         self._before = before
         self._fail_raises = fail_raises
         self._get_raises = get_raises
+        self._get_missing = get_missing
         self.completions = 0
 
     def complete(
@@ -901,6 +904,8 @@ class Scripted(ExportJobStore):
     def get(self, job_id: UUID, holder: str) -> ExportJob | None:
         if self._get_raises and self.completions:
             raise answer_lost()
+        if self._get_missing and self.completions:
+            return None
         return super().get(job_id, holder)
 
 
@@ -991,6 +996,47 @@ def test_a_definite_error_after_a_refusal_that_committed_nothing_fails_the_expor
     assert objects.files() == {}
 
 
+def test_a_definite_error_on_the_first_call_with_a_failure_that_raises_deletes_the_files(
+    engine: Engine, pool: DuckPool, objects: LocalExportObjects, clock: FakeClock
+) -> None:
+    """The database goes down just as the failure is recorded. No call of this attempt raised
+    before, so nothing of it was committed: its files are deleted, the row stays running to be
+    taken back as stale, and the run counts a failure."""
+    store = scripted(engine, clock, steps=[permanent("programming")], fail_raises=True)
+    job = requested(store, types=["sessions"])
+
+    with capture_logs() as logs:
+        summary = run(store, pool, objects, clock)
+
+    assert summary == RunSummary(claimed=1, succeeded=0, failed=1)
+    assert objects.deleted == [objects.prefix(HOLDER_A, job.id, 1)]
+    assert objects.files() == {}
+    running = store.get(job.id, HOLDER_A)
+    assert running is not None
+    assert (running.status, running.attempts) == ("running", 1)
+    events = [log["event"] for log in logs]
+    assert "export_failure_not_recorded" in events
+    assert "export_outcome_unknown" not in events
+
+
+def test_a_retried_completion_whose_job_is_no_longer_there_leaves_the_files_and_counts_for_nothing(
+    engine: Engine, pool: DuckPool, objects: LocalExportObjects, clock: FakeClock
+) -> None:
+    """The first call committed and lost its answer; the second finds the job no longer running,
+    and reading it back finds no job at all: whose the files are is not known."""
+    store = scripted(engine, clock, steps=[COMMIT_LOST, CALL], get_missing=True)
+    requested(store, types=["sessions"])
+
+    with capture_logs() as logs:
+        summary = run(store, pool, objects, clock)
+
+    assert summary == RunSummary(claimed=1, succeeded=0, failed=0)
+    assert files_kept(objects)
+    [line] = [log for log in logs if log["event"] == "export_outcome_unknown"]
+    assert line["attempt"] == 1
+    assert "export_succeeded" not in [log["event"] for log in logs]
+
+
 def test_a_definite_error_on_the_first_call_of_an_overtaken_attempt_deletes_its_files(
     engine: Engine, pool: DuckPool, objects: LocalExportObjects, clock: FakeClock
 ) -> None:
@@ -1060,13 +1106,14 @@ def test_nothing_after_a_retry_for_a_job_of_this_attempt_no_longer_succeeded_is_
     engine: Engine, pool: DuckPool, objects: LocalExportObjects, clock: FakeClock
 ) -> None:
     """This attempt's files, but expired by the time the row is read: the state tells."""
+    store = scripted(engine, clock, steps=[COMMIT_LOST, CALL])
 
     def expire(call: int) -> None:
         if call == 2:
             clock.advance(timedelta(days=8))
             assert len(ExportJobStore.expire_due(store, clock.now())) == 1
 
-    store = scripted(engine, clock, steps=[COMMIT_LOST, CALL], before=expire)
+    store._before = expire
     job = requested(store, types=["sessions"])
 
     with capture_logs() as logs:
@@ -1271,13 +1318,16 @@ def test_a_failure_of_an_overtaken_attempt_deletes_its_files_too(
     objects = Overtaking(tmp_path / "exports", store, clock)
     sources = without_table(RecordType.meter_values, tmp_path)
 
-    summary = run(store, pool, objects, clock, sources=sources)
+    with capture_logs() as logs:
+        summary = run(store, pool, objects, clock, sources=sources)
 
     assert summary == RunSummary(1, 0, 1)
     assert objects.deleted == [objects.prefix(HOLDER_A, job.id, 1)]
     current = store.get(job.id, HOLDER_A)
     assert current is not None
     assert (current.status, current.attempts, current.error) == ("running", 2, None)
+    [overtaken] = [log for log in logs if log["event"] == "export_overtaken"]
+    assert (overtaken["export_id"], overtaken["attempt"]) == (str(job.id), 1)
 
 
 def test_a_database_that_does_not_answer_ends_the_run(

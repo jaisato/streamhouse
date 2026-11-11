@@ -149,8 +149,9 @@ def _select(name: str, uri: str, holder: str, as_of: datetime) -> tuple[str, lis
 class RunSummary:
     """What a run of the queue did: the jobs it ``claimed``, and of them those it completed and
     those whose attempt did not end well (failed, or written but its completion never recorded).
-    The rest were taken by a later attempt while it wrote them. ``store_answered`` is false if the
-    run stopped because the store did not answer."""
+    The rest were taken by a later attempt while it wrote them, or are left with their outcome to
+    be decided (the row of the job will say it). ``store_answered`` is false if the run stopped
+    because the store did not answer."""
 
     claimed: int
     succeeded: int
@@ -341,7 +342,8 @@ def _complete(
     waits: Sequence[float],
 ) -> _Completion:
     """:meth:`ExportJobStore.complete`, tried again after each of ``waits`` while the database is
-    not available (:data:`_UNAVAILABLE`); the error of the last try is raised."""
+    not available (:data:`_UNAVAILABLE`). Only such an error is raised, the one of the last try; a
+    definite one is returned in the outcome."""
     for tried, wait in enumerate(waits):
         try:
             return _complete_once(store, job, prefix, manifest, expires_at, in_doubt=tried > 0)
