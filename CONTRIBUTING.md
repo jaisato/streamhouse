@@ -45,9 +45,9 @@ make ci                      # lo mismo que el CI: lint, tipos, tests (también 
 - `.github/workflows/integration.yml` ejecuta lo mismo que `make test-integration` (Kafka, SeaweedFS y Postgres
   reales en contenedores de Testcontainers) solo a mano (`gh workflow run integration.yml --ref <rama>`). No corre
   en las PR ni al fusionar, y no es un check obligatorio, para no gastar minutos de pago (ADR-0002).
+  La plataforma local y sus comandos están en [docs/local-dev.md](docs/local-dev.md).
 - Ningún workflow se ejecuta al fusionar en `main`: la fusión no repite el CI. Quien fusiona se asegura antes de que
   `make ci` y `make test-integration` han pasado en local con lo que sube y de que la rama está al día con `main`.
-  La plataforma local y sus comandos están en [docs/local-dev.md](docs/local-dev.md).
 - `main` exige PR (sin aprobaciones obligatorias), los dos checks en verde, historial lineal y conversaciones
   resueltas, y no admite force-push. Los administradores pueden saltarse la protección (`enforce_admins: false`)
   para fusionar PR cuyo CI no llega a ejecutarse, como las que llevan `[skip ci]` o las que se quedan sin presupuesto

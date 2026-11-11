@@ -75,13 +75,37 @@ def test_integration_runs_only_by_hand() -> None:
     assert set(_load("integration.yml")["on"]) == {"workflow_dispatch"}
 
 
+def _pushes_only_on_tags_if_at_all(triggers: dict[str, Any]) -> bool:
+    if "push" not in triggers:
+        return True
+    push = triggers["push"]
+    return isinstance(push, dict) and set(push) == {"tags"}
+
+
+@pytest.mark.parametrize(
+    ("triggers", "accepted"),
+    [
+        ({"pull_request": None}, True),
+        ({"push": {"tags": ["v*"]}}, True),
+        ({"push": None}, False),
+        ({"push": {"paths": ["src/**"]}}, False),
+        ({"push": {"branches-ignore": ["dependabot/**"]}}, False),
+        ({"push": {"branches": ["main"]}}, False),
+        ({"push": {"tags": ["v*"], "paths": ["src/**"]}}, False),
+    ],
+    ids=["no-push", "tags", "empty-push", "paths", "branches-ignore", "branches", "tags-and-paths"],
+)
+def test_only_a_push_limited_to_tags_is_accepted(triggers: dict[str, Any], accepted: bool) -> None:
+    assert _pushes_only_on_tags_if_at_all(triggers) is accepted
+
+
 @all_workflows
 def test_no_workflow_runs_on_a_branch_push_or_on_a_schedule(path: Path) -> None:
     triggers = _load(path.name)["on"]
 
     assert "schedule" not in triggers
     # A release workflow may start on a tag; nothing may start on a branch.
-    assert "branches" not in (triggers.get("push") or {})
+    assert _pushes_only_on_tags_if_at_all(triggers)
 
 
 def test_integration_has_a_single_job_that_runs_the_integration_tests() -> None:

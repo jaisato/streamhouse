@@ -142,7 +142,7 @@ jobs:
         run: docker compose --profile '*' config -q
 
       # La misma imagen de hadolint, por digest, que `make hadolint`, sobre los tres Dockerfile. Las PR
-      # no construyen imágenes (coste de Actions): la construcción corre en integration.yml, en main.
+      # no construyen imágenes (coste de Actions): la construcción corre en integration.yml, a mano.
       - name: Dockerfiles (hadolint)
         run: |
           image=hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
@@ -150,7 +150,7 @@ jobs:
           docker run --rm -i "$image" < docker/spark/Dockerfile
           docker run --rm -i "$image" < docker/airflow/Dockerfile
 
-      # --log-opts=HEAD: historial completo de la rama analizada (main o la PR), no de otras ramas.
+      # --log-opts=HEAD: historial completo de la rama analizada (la PR), no de otras ramas.
       - name: Secretos en el historial (gitleaks)
         run: >-
           docker run --rm

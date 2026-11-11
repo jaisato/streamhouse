@@ -48,5 +48,5 @@ sumó el 44 % de los 481 minutos del mes; el CI en cada push a `main`, el 32 %, 
 fusión costaba unos 28 minutos para probar otra vez un árbol que el CI de la PR ya había probado, porque las PR se
 fusionan en serie, con squash y sobre una rama al día con `main`. Por eso `ci.yml` corre solo en las PR e
 `integration.yml` solo a mano (`gh workflow run integration.yml --ref <rama>`); ninguno se ejecuta al fusionar. La
-integración se ejecuta en local antes de subir (`make test-integration`). Lo decidido arriba sobre el reparto en jobs
-no cambia.
+integración se ejecuta en local antes de subir (`make test-integration`). Los checks obligatorios de `main` (`Calidad` y
+`Repositorio`) dependen ahora solo del CI de la PR. Lo decidido arriba sobre el reparto en jobs no cambia.
