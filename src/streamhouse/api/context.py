@@ -109,16 +109,17 @@ def assemble_context(
     ``rate_limit_per_minute``, and the keys, the audit log, the grants, the exports and the
     limiter all read ``clock``. The grants and the exports live in ``engine`` and are audited in
     the same log as the rest. The holders' data are read from ``sources`` through ``duck``;
-    ``monotonic`` times the probes. The links to the files of an export are signed with the
-    credentials of ``s3`` for ``public_s3_endpoint`` (or else the store's own) and live
-    ``export_url_ttl_seconds`` at most. With an ``export_pool``, a worker runs the exports on it,
+    ``monotonic`` times the probes. A holder may have ``max_open_exports`` exports open. The
+    links to the files of an export are signed with the credentials of ``s3`` for
+    ``public_s3_endpoint`` (or else the store's own) and live ``export_url_ttl_seconds`` at most.
+    With an ``export_pool``, a worker runs the exports on it,
     one at a time: each cuts ``settle_seconds`` back (settled data alone), expires after
     ``export_retention_days`` and is written to the exports bucket of ``s3``; it looks for the
     next every ``export_poll_seconds`` while there is none. :func:`build_context` gives it the
     service's parts; the offline app of the OpenAPI document and the tests give it theirs.
     """
     audit = AuditLog(clock)
-    exports = ExportJobStore(engine, audit, clock)
+    exports = ExportJobStore(engine, audit, clock, max_open=settings.max_open_exports)
     worker = None
     if export_pool is not None:
         work = partial(

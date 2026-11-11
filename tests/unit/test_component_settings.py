@@ -831,6 +831,8 @@ def test_an_export_link_lives_at_most_the_seven_days_sigv4_allows(
         ("export_duckdb_memory_limit", "1.5GB"),
         ("export_duckdb_memory_limit", "0MB"),
         ("export_worker_enabled", "maybe"),
+        ("max_open_exports", "0"),
+        ("export_retention_days", "0"),
     ],
 )
 def test_the_query_settings_fail_at_start_not_in_every_request(

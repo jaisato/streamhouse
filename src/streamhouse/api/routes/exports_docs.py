@@ -40,8 +40,8 @@ REQUEST_DESCRIPTION = (
     " la API la escribe, con un `manifest.json` que da las filas de cada fichero y su SHA-256;"
     " consulta su estado con `GET /me/exports/{export_id}`. Cada fichero trae lo mismo que darían"
     " `/me/data` y `/me/sessions` con `freshness=settled` en el momento en que se escribe, en el"
-    " mismo orden: en CSV, el mismo texto. Puedes tener como mucho"
-    f" {MAX_OPEN_EXPORTS} pendientes o en curso; la petición queda en la auditoría y, si no puede"
+    " mismo orden: en CSV, el mismo texto. Puedes tener a la vez unas pocas pendientes o en"
+    f" curso ({MAX_OPEN_EXPORTS} por defecto); la petición queda en la auditoría y, si no puede"
     " auditarse, no se hace." + _HOLDER_ONLY
 )
 LIST_SUMMARY = "Listar tus exportaciones"

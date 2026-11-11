@@ -347,10 +347,11 @@ class ApiSettings(BaseSettings):
     least one row and a largest page no smaller than the default one, and a settling time that
     is not negative. ``request_threads`` (4 to 64) are the threads that run the synchronous routes
     and dependencies, each of which may hold a page: anyio's default of 40 is too many for the
-    memory of ``api``. Unless ``export_worker_enabled`` is false, a thread of the process runs the
-    exports, on a DuckDB of its own within ``export_duckdb_memory_limit`` (the same form as the
-    queries'), and looks for a new one every ``export_poll_seconds`` (more than 0) while there is
-    none.
+    memory of ``api``. An export is kept ``export_retention_days`` (at least 1) once written, and
+    a holder may have ``max_open_exports`` (at least 1) pending or running. Unless
+    ``export_worker_enabled`` is false, a thread of the process runs the exports, on a DuckDB of
+    its own within ``export_duckdb_memory_limit`` (the same form as the queries'), and looks for a
+    new one every ``export_poll_seconds`` (more than 0) while there is none.
     """
 
     model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_API_")
@@ -368,8 +369,8 @@ class ApiSettings(BaseSettings):
     duckdb_threads: int = Field(default=2, ge=1)
     request_threads: int = Field(default=16, ge=4, le=64)
     export_url_ttl_seconds: int = Field(default=900, gt=0, le=604_800)
-    export_retention_days: int = 7
-    max_open_exports: int = 3
+    export_retention_days: int = Field(default=7, ge=1)
+    max_open_exports: int = Field(default=3, ge=1)
     export_worker_enabled: bool = True
     export_poll_seconds: float = Field(default=5.0, gt=0)
     export_duckdb_memory_limit: str = Field(default="256MB", pattern=r"^[1-9][0-9]*(KB|MB|GB)$")

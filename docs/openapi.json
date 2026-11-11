@@ -2943,7 +2943,7 @@
         "x-personal-data": true
       },
       "post": {
-        "description": "Pide una copia de tus datos en ficheros: uno por cada tipo de `types` (sin él, todos los tipos de registro y las sesiones), en Parquet o en CSV. La exportación espera en una cola hasta que la API la escribe, con un `manifest.json` que da las filas de cada fichero y su SHA-256; consulta su estado con `GET /me/exports/{export_id}`. Cada fichero trae lo mismo que darían `/me/data` y `/me/sessions` con `freshness=settled` en el momento en que se escribe, en el mismo orden: en CSV, el mismo texto. Puedes tener como mucho 3 pendientes o en curso; la petición queda en la auditoría y, si no puede auditarse, no se hace. El titular es siempre el de la clave. Solo para el rol `holder`.",
+        "description": "Pide una copia de tus datos en ficheros: uno por cada tipo de `types` (sin él, todos los tipos de registro y las sesiones), en Parquet o en CSV. La exportación espera en una cola hasta que la API la escribe, con un `manifest.json` que da las filas de cada fichero y su SHA-256; consulta su estado con `GET /me/exports/{export_id}`. Cada fichero trae lo mismo que darían `/me/data` y `/me/sessions` con `freshness=settled` en el momento en que se escribe, en el mismo orden: en CSV, el mismo texto. Puedes tener a la vez unas pocas pendientes o en curso (3 por defecto); la petición queda en la auditoría y, si no puede auditarse, no se hace. El titular es siempre el de la clave. Solo para el rol `holder`.",
         "operationId": "request_export",
         "requestBody": {
           "content": {

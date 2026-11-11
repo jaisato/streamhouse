@@ -4,7 +4,7 @@ A holder asks for an export (:meth:`ExportJobStore.request`) in Parquet or CSV, 
 types and the sessions or of all of them, and the job waits in ``export_jobs`` until a worker
 claims it (:meth:`~ExportJobStore.claim_next`), writes the files and completes it or fails it. A
 job is ``pending``, ``running``, ``succeeded`` (its files kept until ``expires_at``), ``failed``
-or ``expired``. A holder has :data:`MAX_OPEN_EXPORTS` jobs pending or running at most. A job left
+or ``expired``. A holder has the store's ``max_open`` jobs pending or running at most. A job left
 running too long, as when its worker died, is taken back (:meth:`~ExportJobStore.requeue_stale`):
 to the queue again, or failed once it has had its attempts. The files of an expired job, and
 whatever a failed one wrote, await deletion (:meth:`~ExportJobStore.awaiting_cleanup`) until the
@@ -49,7 +49,8 @@ if TYPE_CHECKING:
     # Only a type: ``auth`` brings the web layer (FastAPI, the API context) that a store needs not.
     from streamhouse.api.auth import Principal
 
-#: How many exports a holder may have pending or running at once.
+#: How many exports a holder may have pending or running at once, unless the store is told
+#: otherwise (the API's ``max_open_exports``).
 MAX_OPEN_EXPORTS = 3
 #: The first key of the transaction advisory locks that serialise the export requests of each
 #: holder; the second comes from the holder. Keys of two integers never meet the one-integer key
@@ -67,7 +68,7 @@ _ENDED: tuple[ExportStatus, ...] = ("expired", "failed")
 
 
 class TooManyExports(Exception):
-    """The holder already has :data:`MAX_OPEN_EXPORTS` exports pending or running."""
+    """The holder already has as many exports pending or running as the store allows."""
 
 
 def export_requests_lock_sql(dialect: str, holder: str, timeout_ms: int) -> list[str]:
@@ -145,13 +146,19 @@ class ExportJobStore:
     The store does not decide who may do what: the routes do, and hand it the holder and the
     principal that asked, which the audit rows name. Completing and failing a job take the job as
     it was claimed and only change it while it is running that same attempt, so a worker that
-    took so long that its job went back to the queue cannot overwrite what came after.
+    took so long that its job went back to the queue cannot overwrite what came after. A holder
+    may have ``max_open`` exports pending or running at once (:class:`ValueError` below 1).
     """
 
-    def __init__(self, engine: Engine, audit: AuditLog, clock: Clock) -> None:
+    def __init__(
+        self, engine: Engine, audit: AuditLog, clock: Clock, *, max_open: int = MAX_OPEN_EXPORTS
+    ) -> None:
+        if max_open < 1:
+            raise ValueError(f"a holder may have at least one open export, not {max_open}")
         self._engine = engine
         self._audit = audit
         self._clock = clock
+        self.max_open = max_open
 
     def request(
         self, holder: str, req: ExportRequest, actor: Principal, *, request_id: str | None = None
@@ -160,7 +167,7 @@ class ExportJobStore:
 
         The audit row carries ``request_id``, the id of the request that asked, if there is one.
         :class:`TooManyExports`, and nothing written, if ``holder`` already has
-        :data:`MAX_OPEN_EXPORTS` open. In Postgres the requests of one holder count and write one
+        ``max_open`` open. In Postgres the requests of one holder count and write one
         after another (:func:`export_requests_lock_sql`, waited for as long as the audit chain's
         lock), so a burst of them never leaves more than that open. Each of the two locks, the
         holder's and then the chain's, is waited for that long at most, so a request may wait up
@@ -208,9 +215,9 @@ class ExportJobStore:
                 .select_from(export_jobs)
                 .where(export_jobs.c.holder == holder, export_jobs.c.status.in_(_OPEN))
             ).scalar_one()
-            if open_jobs >= MAX_OPEN_EXPORTS:
+            if open_jobs >= self.max_open:
                 raise TooManyExports(
-                    f"a holder has {MAX_OPEN_EXPORTS} exports pending or running at most:"
+                    f"a holder has {self.max_open} exports pending or running at most:"
                     " wait until one of them finishes"
                 )
             conn.execute(

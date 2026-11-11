@@ -45,7 +45,7 @@ from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.routes import admin
 from streamhouse.api.security import LABEL_API_KEY, derive_subkey, generate_key
-from streamhouse.api.sharing.exports import ExportRequest
+from streamhouse.api.sharing.exports import ExportRequest, TooManyExports
 from streamhouse.api.sharing.grants import GrantRequest
 from streamhouse.clock import SystemClock
 from streamhouse.config import ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings
@@ -819,6 +819,7 @@ def settings() -> tuple[ApiSettings, DatabaseSettings, S3Settings, StreamingLoca
             duckdb_threads=1,
             export_duckdb_memory_limit="64MB",
             export_poll_seconds=2.5,
+            max_open_exports=2,
         ),
         DatabaseSettings(host="db.internal", password=SecretStr(secrets.token_hex(12))),
         S3Settings(
@@ -922,6 +923,9 @@ def test_the_context_is_built_from_the_settings(
     actor = Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER)
     queued = ctx.exports.request(HOLDER, ExportRequest(types=["sessions"]), actor)
     assert ctx.audit.recent(engine, 1)[0]["details"]["export_id"] == str(queued.id)
+    ctx.exports.request(HOLDER, ExportRequest(), actor)
+    with pytest.raises(TooManyExports, match="2 exports"):  # max_open_exports of the settings
+        ctx.exports.request(HOLDER, ExportRequest(), actor)
     # The worker: not started yet, polling as the settings say, on a DuckDB of its own made by
     # the same factory (in UTC, the same network settings) within its own memory limit (64MB is
     # 61.0 MiB to DuckDB), with nowhere to spill and uploads in parts of about 5 MiB.

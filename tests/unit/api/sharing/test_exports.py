@@ -174,6 +174,27 @@ def test_the_fourth_open_export_of_a_holder_is_refused_and_leaves_no_trail(
     assert actions(engine) == ["export.requested"] * 3
 
 
+def test_the_most_open_exports_of_a_holder_is_the_store_s_own(
+    engine: Engine, clock: FakeClock
+) -> None:
+    store = ExportJobStore(engine, AuditLog(clock), clock, max_open=1)
+    store.request(HOLDER, ExportRequest(), ACTOR)
+
+    with pytest.raises(TooManyExports, match="1 exports pending or running at most"):
+        store.request(HOLDER, ExportRequest(), ACTOR)
+
+    assert len(store.for_holder(HOLDER)) == 1
+    assert actions(engine) == ["export.requested"]
+
+
+@pytest.mark.parametrize("most", [0, -1])
+def test_a_store_lets_a_holder_have_one_open_export_at_least(
+    engine: Engine, clock: FakeClock, most: int
+) -> None:
+    with pytest.raises(ValueError, match="at least one"):
+        ExportJobStore(engine, AuditLog(clock), clock, max_open=most)
+
+
 def test_a_running_export_is_still_open_and_a_finished_one_is_not(
     store: ExportJobStore,
 ) -> None:
