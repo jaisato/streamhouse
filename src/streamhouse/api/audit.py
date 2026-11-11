@@ -212,9 +212,10 @@ class AuditLog:
         """Walk the whole chain from its first row, ``batch`` rows per query, counting its breaks.
 
         Past a broken row the walk takes the ``row_hash`` that row keeps as the link to the next,
-        so each break counts once and the rest of the chain is still checked. The order is that
-        of the ids, never their count: a gap that a rolled back append left in the identity is
-        not a break.
+        so one break does not break every row after it, and the rest of the chain is still
+        checked: an edited or a removed row is one break, an edited ``row_hash`` two (that row and
+        the next). The order is that of the ids, never their count: a gap that a rolled back
+        append left in the identity is not a break.
         """
         if batch < 1:
             raise ValueError(f"batch must be at least 1, not {batch}")
@@ -233,7 +234,8 @@ class AuditLog:
                     reason = _break_in(row, expected)
                     if reason is not None:
                         breaks += 1
-                        first = first or (row.id, reason)
+                        if first is None:
+                            first = (row.id, reason)
                     elif first is None:
                         rows, head = rows + 1, row.row_hash
                     expected = row.row_hash
