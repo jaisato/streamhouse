@@ -18,6 +18,7 @@ from pydantic import SecretStr
 from sqlalchemy import Engine, event, inspect, text
 from sqlalchemy.exc import IntegrityError
 
+from streamhouse.api import migrate as migrate_module
 from streamhouse.api.db import as_utc, make_engine, metadata
 from streamhouse.api.migrate import (
     HEAD,
@@ -110,7 +111,6 @@ def test_the_revisions_are_numbered_in_four_digits_from_0001_up_to_the_head() ->
     ("revision", "expected"),
     [
         (None, Standing.BEHIND),  # never migrated
-        ("0000", Standing.BEHIND),
         (HEAD, Standing.AT_HEAD),
         (f"{int(HEAD) + 1:04d}", Standing.AHEAD),
         ("0099", Standing.AHEAD),
@@ -120,6 +120,24 @@ def test_the_revisions_are_numbered_in_four_digits_from_0001_up_to_the_head() ->
 def test_a_revision_stands_behind_at_or_ahead_of_the_head_by_its_number(
     revision: str | None, expected: Standing
 ) -> None:
+    assert standing(revision) is expected
+
+
+@pytest.mark.parametrize(
+    ("revision", "expected"),
+    [
+        ("0001", Standing.BEHIND),
+        ("0002", Standing.BEHIND),
+        ("0003", Standing.AT_HEAD),
+        ("0004", Standing.AHEAD),
+        ("0010", Standing.AHEAD),  # a number, not text: "0010" > "0003" either way, "10" would not
+    ],
+)
+def test_with_a_later_head_the_earlier_revisions_stand_behind(
+    monkeypatch: pytest.MonkeyPatch, revision: str, expected: Standing
+) -> None:
+    monkeypatch.setattr(migrate_module, "HEAD", "0003")
+
     assert standing(revision) is expected
 
 
@@ -134,6 +152,13 @@ def test_a_revision_stands_behind_at_or_ahead_of_the_head_by_its_number(
 def test_a_revision_that_is_not_four_digits_is_not_recognised(revision: str) -> None:
     with pytest.raises(UnknownRevision, match="not four digits"):
         standing(revision)
+
+
+def test_revision_0000_is_not_recognised_either() -> None:
+    """The revisions run from 0001 with no gap (a test above checks it): below 0001 there is none,
+    so the probe and `migrate` say the same without asking Alembic."""
+    with pytest.raises(UnknownRevision, match="numbered from 0001"):
+        standing("0000")
 
 
 def test_a_database_ahead_of_the_code_is_left_as_it_is(engine: Engine) -> None:
@@ -153,8 +178,8 @@ def test_a_database_ahead_of_the_code_is_left_as_it_is(engine: Engine) -> None:
         ]
 
 
-@pytest.mark.parametrize("revision", ["abcd", "1"])
-def test_a_database_at_a_revision_that_is_not_four_digits_is_refused_and_left_as_it_is(
+@pytest.mark.parametrize("revision", ["abcd", "1", "0000"])
+def test_a_database_at_a_revision_that_is_not_recognised_is_refused_and_left_as_it_is(
     engine: Engine, revision: str
 ) -> None:
     stamp(engine, revision)
@@ -165,15 +190,12 @@ def test_a_database_at_a_revision_that_is_not_four_digits_is_refused_and_left_as
     assert current_revision(engine) == revision
 
 
-def test_a_database_at_a_revision_the_code_does_not_know_is_refused_by_alembic(
-    engine: Engine,
-) -> None:
-    stamp(engine, "0000")  # four digits and behind, but no revision of this code is called so
+def test_an_error_of_alembic_s_own_comes_out_as_alembic_raises_it(engine: Engine) -> None:
+    """A target that is no revision of this code: Alembic refuses it and nothing changes."""
+    with pytest.raises(CommandError, match="0042"):
+        upgrade(engine, "0042")
 
-    with pytest.raises(CommandError, match="0000"):
-        upgrade(engine)
-
-    assert current_revision(engine) == "0000"
+    assert current_revision(engine) == HEAD
 
 
 def test_the_migrations_build_exactly_the_tables_the_code_queries(engine: Engine) -> None:

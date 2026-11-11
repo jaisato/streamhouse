@@ -155,15 +155,20 @@ migración `0002`, con una política de vuelta atrás:
 - **Los cambios de esquema son compatibles una revisión hacia atrás**: solo se añaden tablas, columnas que admiten
   nulos o tienen valor por defecto, e índices. El código de una revisión funciona sobre una base que va una por
   delante.
-- **Las revisiones son números de cuatro cifras** (`0001`, `0002`…) y se comparan como enteros.
+- **Las revisiones son números de cuatro cifras** (`0001`, `0002`…), seguidos desde `0001`, y se comparan como
+  enteros.
 - **Con la base por delante del código**, `api migrate` avisa, no la toca y termina con 0, y la sonda de Postgres de
   `/ready` la da por buena con el detalle `revision X ahead of code Y`. Volver atrás es desplegar la imagen anterior:
   no hay bajadas de revisión.
 - **Con la base por detrás o sin migrar**, todo sigue como arriba: `/ready` en rojo y `api migrate` migra.
-- **Una revisión que no son cuatro cifras, o una anterior a la del código que el código no tiene**, termina
-  `api migrate` con una línea y salida 1, sin traza, y deja `/ready` en rojo.
+- **Una revisión que no tiene ningún código** (no son cuatro cifras, o es `0000`) termina `api migrate` con una línea
+  y salida 1, sin traza, y deja `/ready` en rojo con `revision X not recognised`.
 - **Una revisión publicada no se cambia.** Lo que solo entiende Postgres va en una función propia de cada revisión
   (`postgres_ddl_0001`), y un test fija con una instantánea lo que cada una ejecuta en Postgres, tablas incluidas.
+- **Entre revisiones contiguas no cambia lo que la cadena de auditoría hashea.** Si una revisión añadiera a
+  `audit_log` una columna que entrara en `canonical_json`, la imagen anterior vería cada fila nueva como
+  `row_hash_mismatch` (y la nueva, las antiguas): la cadena fallaría cerrada, pero con un falso incidente en cada
+  vuelta atrás. Cambiar lo que se hashea no cabe en una revisión más y pide su propia decisión.
 
 El procedimiento está en el [runbook](../api.md#volver-a-una-imagen-anterior) y las reglas de las revisiones, en
 [Migraciones](../api.md#migraciones). Lo decidido arriba sobre la base no cambia.

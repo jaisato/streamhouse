@@ -15,6 +15,7 @@ from sqlalchemy import Engine, create_engine, text
 from structlog.testing import capture_logs
 
 from streamhouse.api import health
+from streamhouse.api import migrate as migrate_module
 from streamhouse.api.app import create_app
 from streamhouse.api.health import (
     PROBE_CACHE_S,
@@ -391,14 +392,20 @@ def test_postgres_ahead_of_the_code_is_ready_and_says_so(engine: Engine) -> None
     )
 
 
-def test_postgres_behind_the_code_is_not_ready(engine: Engine) -> None:
-    assert postgres_probe(at_revision(engine, "0000"))() == ProbeResult(
-        "postgres", False, f"revision 0000, expected {HEAD}"
+def test_postgres_behind_the_code_is_not_ready(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With code one revision ahead (its head made 0002 here), a database at 0001 is behind."""
+    monkeypatch.setattr(migrate_module, "HEAD", "0002")
+    monkeypatch.setattr(health, "HEAD", "0002")
+
+    assert postgres_probe(at_revision(engine, "0001"))() == ProbeResult(
+        "postgres", False, "revision 0001, expected 0002"
     )
 
 
-@pytest.mark.parametrize("revision", ["abcd", "1"])
-def test_postgres_at_a_revision_that_is_not_four_digits_is_not_ready(
+@pytest.mark.parametrize("revision", ["abcd", "1", "0000"])
+def test_postgres_at_a_revision_that_is_not_recognised_is_not_ready(
     engine: Engine, revision: str
 ) -> None:
     assert postgres_probe(at_revision(engine, revision))() == ProbeResult(

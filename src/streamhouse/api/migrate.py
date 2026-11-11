@@ -50,19 +50,23 @@ class Standing(StrEnum):
 
 
 class UnknownRevision(ValueError):
-    """A database at a revision that is not four digits: none of this code nor of later code."""
+    """A database at a revision that no code has: not four digits, or ``0000``."""
 
 
 def standing(revision: str | None) -> Standing:
     """Where a database at ``revision`` (``None``: never migrated) stands against :data:`HEAD`.
 
-    :class:`UnknownRevision` if ``revision`` is not four digits.
+    The revisions run from ``0001`` to :data:`HEAD` with no gap (a unit test checks it), so
+    every number in between is one of this code's: :class:`UnknownRevision` for one that is not
+    four digits or is ``0000``, without asking Alembic.
     """
     if revision is None:
         return Standing.BEHIND
     if _REVISION_ID.fullmatch(revision) is None:
         raise UnknownRevision(f"revision {revision!r} is not four digits")
     number, head = int(revision), int(HEAD)
+    if number < 1:
+        raise UnknownRevision(f"revision {revision!r} is none: they are numbered from 0001")
     if number < head:
         return Standing.BEHIND
     return Standing.AT_HEAD if number == head else Standing.AHEAD
@@ -72,9 +76,9 @@ def upgrade(engine: Engine, revision: str = "head") -> None:
     """Migrate the database of ``engine`` to ``revision``, in one transaction where it can.
 
     A database ahead of :data:`HEAD` is left as it is: later code migrated it, and this code runs
-    on it. One at a revision that is not four digits raises :class:`UnknownRevision`, and one at
-    any other revision this code does not have raises Alembic's
-    :class:`~alembic.util.CommandError`; both are left as they are.
+    on it. One at a revision that no code has (:func:`standing`) raises :class:`UnknownRevision`
+    and is left as it is too. Any error of Alembic's own (a target it cannot find, among others)
+    raises its :class:`~alembic.util.CommandError`.
     """
     with engine.begin() as connection:
         if standing(_revision_of(connection)) is Standing.AHEAD:

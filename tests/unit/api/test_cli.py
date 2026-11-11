@@ -27,6 +27,7 @@ import pyarrow.parquet as pq
 import pytest
 import typer.main
 import uvicorn
+from alembic.util import CommandError
 from fastapi import FastAPI
 from pydantic import SecretStr
 from sqlalchemy import Engine, create_engine, event, select, update
@@ -37,6 +38,7 @@ from streamhouse.api import cli as api_cli
 from streamhouse.api import context as context_module
 from streamhouse.api import db as db_module
 from streamhouse.api import keys as keys_module
+from streamhouse.api import migrate as migrate_module
 from streamhouse.api.audit import AuditLog
 from streamhouse.api.db import audit_log
 from streamhouse.api.keys import KeyStore
@@ -633,9 +635,9 @@ def test_migrate_leaves_a_database_ahead_of_the_code_as_it_is_and_says_so(
     ("revision", "error"),
     [
         ("abcd", "UnknownRevision: revision 'abcd' is not four digits"),
-        ("0000", "CommandError: Can't locate revision identified by '0000'"),
+        ("0000", "UnknownRevision: revision '0000' is none: they are numbered from 0001"),
     ],
-    ids=["not-four-digits", "unknown-to-alembic"],
+    ids=["not-four-digits", "zero"],
 )
 def test_migrate_on_a_revision_it_cannot_place_exits_1_with_one_line_and_changes_nothing(
     migrated: Database, revision: str, error: str
@@ -648,6 +650,24 @@ def test_migrate_on_a_revision_it_cannot_place_exits_1_with_one_line_and_changes
     assert isinstance(result.exception, SystemExit)  # an exit of its own, not a traceback
     assert _said(result.output) == [f"the API database could not be migrated: {error}"]
     assert current_revision(migrated.engine) == revision
+
+
+def test_migrate_ends_any_error_of_alembic_s_own_with_one_line(
+    migrated: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(engine: Engine, revision: str = "head") -> None:
+        raise CommandError("Multiple heads are present; please specify the head revision")
+
+    monkeypatch.setattr(migrate_module, "upgrade", refuse)
+
+    result = runner.invoke(app, ["api", "migrate"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert _said(result.output) == [
+        "the API database could not be migrated: CommandError: Multiple heads are present;"
+        " please specify the head revision"
+    ]
 
 
 @pytest.mark.parametrize("command", [["migrate"], ["audit", "verify"]])
@@ -827,6 +847,31 @@ def test_a_chain_lock_not_granted_in_time_says_the_audit_chain_is_busy(
     assert result.output.strip().splitlines() == [
         "the audit chain is busy, try again in a moment:"
         " LockNotAvailable: canceling statement due to lock timeout"
+    ]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(["keys", "list"], id="keys-list"),
+        pytest.param(["audit", "verify"], id="verify"),
+    ],
+)
+def test_a_lock_not_granted_in_a_command_that_audits_nothing_is_no_busy_audit_chain(
+    migrated: Database, pepper: SecretStr, monkeypatch: pytest.MonkeyPatch, command: list[str]
+) -> None:
+    """They never take the lock of the chain: the plain line of the error, never "did not
+    answer" either, since the database answered."""
+    _failing_engine(
+        monkeypatch, migrated, LockNotAvailable("canceling statement due to lock timeout")
+    )
+
+    result = runner.invoke(app, ["api", *command])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert result.output.strip().splitlines() == [
+        "the API database failed: LockNotAvailable: canceling statement due to lock timeout"
     ]
 
 

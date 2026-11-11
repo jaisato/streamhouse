@@ -69,6 +69,11 @@ Las revisiones de Alembic viven en el paquete (`src/streamhouse/api/migrations/v
   Alembic, sin base, lo que cada revisión ejecuta en Postgres, y lo compara con su instantánea
   (`tests/unit/api/revision_snapshots/0001.sql`). Si cambias lo que ejecuta una revisión publicada, el test falla
   diciendo que se añade otra.
+- **Entre revisiones contiguas no cambia lo que la cadena de auditoría hashea** (`canonical_json`). Si una revisión
+  añadiera a `audit_log` una columna que entrara en el hash, la imagen anterior, que no la conoce, vería cada fila
+  nueva como `row_hash_mismatch`, y la nueva vería así las antiguas: la cadena fallaría cerrada, pero con un falso
+  incidente en cada vuelta atrás. Una columna nueva de `audit_log` puede añadirse; cambiar lo que se hashea no cabe
+  en una revisión más y pide su propia decisión.
 
 Una revisión nueva lleva su script (`0002_….py`, con `down_revision = "0001"`), su función de DDL solo de Postgres si
 la necesita, su instantánea (el test que falla imprime lo que hay que escribir en ella) y la subida de `HEAD`.
@@ -132,7 +137,8 @@ Las sondas de `/ready` son dos:
     ([Volver a una imagen anterior](#volver-a-una-imagen-anterior));
   - `revision none, expected 0001` en una base sin migrar (y, cuando el código esté en la `0002`, `revision 0001,
     expected 0002` en una por detrás): en rojo hasta que `api migrate` la lleva a la revisión del código;
-  - `revision x1 not recognised`: la revisión no son cuatro cifras; en rojo.
+  - `revision x1 not recognised`: la revisión no es ninguna, porque no son cuatro cifras o es `0000`; en rojo, y
+    `api migrate` sale con 1 por lo mismo.
 - **`lakehouse`**: DuckDB lee el log de Delta de `s3://<bucket de streaming>/aggregates/charging_sessions`. El detalle
   es `version N` o `no Delta table`. Desde la PR 14 lee con la conexión compartida de las consultas, en un hueco del
   semáforo: si todos siguen ocupados pasados 2 s, el detalle es `busy`.
@@ -191,7 +197,9 @@ docker compose exec api streamhouse api keys revoke <key_id>
   ``the API database has no tables yet: run `streamhouse api migrate` first``; `migrate` no da ese consejo, porque
   es él quien migra. Si otra transacción retiene el bloqueo de la cadena de auditoría más de 5 s, `keys
   create|revoke|demo` dicen `the audit chain is busy, try again in a moment: LockNotAvailable: …`: la base respondió,
-  y basta con repetir el comando ([runbook](#la-api-no-arranca-o-no-está-lista)). Cualquier otro error da su tipo y
+  y basta con repetir el comando ([runbook](#la-api-no-arranca-o-no-está-lista)). Los comandos que no auditan
+  (`keys list`, `audit verify`, `migrate`) no toman ese bloqueo: allí un `LockNotAvailable` sale como cualquier otro
+  error, `the API database failed: LockNotAvailable: …`. Cualquier otro error da su tipo y
   la primera línea del error del driver (`the API database did not answer: OperationalError: …`), nunca la sentencia
   ni sus valores, que en `keys create` serían el HMAC del secreto, el sujeto y la etiqueta. El motor oculta además
   los parámetros en el texto de todo error de SQL (`hide_parameters`), así que tampoco llegan a los logs del servidor.
@@ -775,11 +783,14 @@ cadena no suma nada: solo lo delata comparar con una copia de la cabeza guardada
   `docker compose up api-migrate` o `make api-migrate`.
 - **`/ready` da `postgres: revision 0002 ahead of code 0001`** (en verde): corre una imagen anterior sobre una base que
   migró una más nueva. Es lo esperado tras [volver a una imagen anterior](#volver-a-una-imagen-anterior).
-- **`api-migrate` falla con `the API database could not be migrated: …`**, o `/ready` da `postgres: revision …
-  not recognised`: la base está en una revisión que este código no sabe situar, porque no son cuatro cifras
-  (`UnknownRevision`) o porque no es ninguna de las suyas ni posterior (`CommandError: Can't locate revision …`).
-  Alguien escribió a mano en `alembic_version`, o la base es de otra aplicación. No toques nada hasta saber cuál:
+- **`api-migrate` falla con `the API database could not be migrated: UnknownRevision: …`, y `/ready` da `postgres:
+  revision … not recognised`**: la base está en una revisión que no tiene ningún código, porque no son cuatro cifras
+  o es `0000` (las revisiones van seguidas desde `0001`). Alguien escribió a mano en `alembic_version`, o la base es
+  de otra aplicación. No toques nada hasta saber cuál:
   `docker compose exec postgres psql -U streamhouse -d streamhouse -c "SELECT version_num FROM alembic_version"`.
+- **`api-migrate` falla con `the API database could not be migrated: CommandError: …`**: es un error del propio
+  Alembic con los scripts del paquete, no de la revisión de la base; `/ready` dice lo que vea en la base. La línea
+  dice cuál.
 - **`/ready` da `lakehouse: no Delta table`**: todavía no hay sesiones en el lakehouse. Es lo normal en un stack nuevo
   sin el perfil `streaming`.
 - **503 `database_unavailable`**: la base no respondió en 5 s. Mira `make ps` y `make logs SERVICE=postgres`; la API se

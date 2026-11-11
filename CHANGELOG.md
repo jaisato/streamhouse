@@ -12,8 +12,9 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   [ADR-0011](docs/adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md)). Los cambios de esquema solo añaden, y
   las revisiones son cuatro cifras que se comparan como números. Con la base en una revisión posterior a la del
   código, `streamhouse api migrate` avisa, no la toca y termina con 0, y `/ready` la da por buena (`revision X ahead
-  of code Y`). Una revisión que no son cuatro cifras, o una anterior a la del código que el código no tiene, termina
-  `api migrate` con una línea y salida 1, sin traza.
+  of code Y`). Una revisión que no tiene ningún código (no son cuatro cifras, o es `0000`) termina `api migrate` con
+  una línea y salida 1, sin traza, y `/ready` la da por no reconocida. Entre revisiones contiguas no cambia lo que la
+  cadena de auditoría hashea.
 - **`audit verify` cuenta todas las roturas** ([Verificar la cadena](docs/api.md#verificar-la-cadena)). Ya no se
   detiene en la primera fila rota: sigue hasta el final, enlazando con el `row_hash` guardado de cada fila rota, y el
   resultado gana `breaks`, las comprobaciones que fallan: dos por fila e independientes, el enlace con la anterior y
@@ -22,8 +23,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   `breaks`; `docs/openapi.json` cambia con el modelo de la respuesta.
 - **Mensajes de la CLI de la API**: si el bloqueo de la cadena de auditoría no llega en su plazo (`LockNotAvailable`),
   `keys create|revoke|demo` dicen `the audit chain is busy, try again in a moment: …` en vez de `the API database did
-  not answer`. Durante `api migrate`, una tabla que no existe ya no recibe el consejo de ejecutar
-  `streamhouse api migrate`.
+  not answer`; los comandos que no auditan dan `the API database failed: LockNotAvailable: …`. Durante
+  `api migrate`, una tabla que no existe ya no recibe el consejo de ejecutar `streamhouse api migrate`.
 - **`AuditLog.recent` pagina hacia atrás y filtra**: `before_id` da las filas anteriores a un `id` (la página siguiente,
   con el `id` más antiguo de la anterior), y `actor_key_id`, `holder` y `action` filtran por igualdad, todos a la vez.
   Sin ellos devuelve lo mismo que antes. `GET /admin/audit` todavía no los expone.

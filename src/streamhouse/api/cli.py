@@ -78,7 +78,7 @@ _TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 #: The SQLSTATE of a table that does not exist (psycopg's ``UndefinedTable``): never migrated.
 _UNDEFINED_TABLE = "42P01"
 #: The SQLSTATE of a lock not granted within its ``lock_timeout`` (psycopg's ``LockNotAvailable``):
-#: in the commands that audit, the lock of the audit chain, held by another transaction too long.
+#: in a command that audits, the lock of the audit chain, held by another transaction too long.
 _LOCK_NOT_AVAILABLE = "55P03"
 
 
@@ -97,16 +97,18 @@ def _database_settings() -> DatabaseSettings:
 
 
 @contextmanager
-def _engine(settings: DatabaseSettings, *, migrating: bool = False) -> Iterator[Engine]:
+def _engine(
+    settings: DatabaseSettings, *, migrating: bool = False, audits: bool = False
+) -> Iterator[Engine]:
     """An engine on the API database, disposed of on the way out.
 
     Any error of the database ends the command with exit 1 and one line, never a traceback: a
     database never migrated asks for ``streamhouse api migrate``, unless ``migrating`` (that
-    command itself); the lock of the audit chain not granted in time says that the chain is busy;
-    a database that does not answer (down, unreachable, refusing the login) or refuses a
-    statement gives the type and the first line of the driver's error, which may name the server
-    and the user but never the password, the statement or its values (those of the key store
-    carry a secret's HMAC and a subject).
+    command itself); in a command that ``audits``, the lock of the audit chain not granted in
+    time says that the chain is busy; a database that does not answer (down, unreachable,
+    refusing the login) or refuses a statement gives the type and the first line of the
+    driver's error, which may name the server and the user but never the password, the
+    statement or its values (those of the key store carry a secret's HMAC and a subject).
     """
     from sqlalchemy.exc import SQLAlchemyError
 
@@ -116,17 +118,19 @@ def _engine(settings: DatabaseSettings, *, migrating: bool = False) -> Iterator[
     try:
         yield engine
     except SQLAlchemyError as error:
-        _fail([_database_failure(error, migrating=migrating)])
+        _fail([_database_failure(error, migrating=migrating, audits=audits)])
     finally:
         engine.dispose()
 
 
-def _database_failure(error: SQLAlchemyError, *, migrating: bool = False) -> str:
+def _database_failure(
+    error: SQLAlchemyError, *, migrating: bool = False, audits: bool = False
+) -> str:
     """The line that ends a command on ``error``, without the statement or its parameters.
 
-    While ``migrating`` a missing table is no database never migrated, and no lock not granted
-    is the audit chain's: migrating takes none of it. A lock not granted in time is no database
-    that did not answer either way.
+    While ``migrating`` a missing table is no database never migrated. Only a command that
+    ``audits`` takes the lock of the audit chain, so only there is a lock not granted in time
+    the chain being busy; anywhere, it is no database that did not answer.
     """
     from sqlalchemy.exc import InterfaceError, OperationalError
 
@@ -135,37 +139,41 @@ def _database_failure(error: SQLAlchemyError, *, migrating: bool = False) -> str
     cause = getattr(error, "orig", None)
     sqlstate = getattr(cause, "sqlstate", None)
     source: BaseException = error if cause is None else cause
-    if not migrating:
-        if sqlstate == _UNDEFINED_TABLE or str(cause).startswith(
-            "no such table"  # SQLite's words for it
-        ):
-            return "the API database has no tables yet: run `streamhouse api migrate` first"
-        if sqlstate == _LOCK_NOT_AVAILABLE:
-            return f"the audit chain is busy, try again in a moment: {describe(source)}"
+    if not migrating and (
+        sqlstate == _UNDEFINED_TABLE or str(cause).startswith("no such table")  # SQLite's words
+    ):
+        return "the API database has no tables yet: run `streamhouse api migrate` first"
+    if audits and sqlstate == _LOCK_NOT_AVAILABLE:
+        return f"the audit chain is busy, try again in a moment: {describe(source)}"
     unanswered = isinstance(error, OperationalError | InterfaceError)
     what = "did not answer" if unanswered and sqlstate != _LOCK_NOT_AVAILABLE else "failed"
     return f"the API database {what}: {describe(source)}"
 
 
 @contextmanager
-def _key_store() -> Iterator[KeyStore]:
-    """The key store of the settings: the pepper's subkey for API keys, on the API database."""
+def _key_store(*, audits: bool = False) -> Iterator[KeyStore]:
+    """The key store of the settings: the pepper's subkey for API keys, on the API database.
+
+    ``audits`` says that the command changes keys, and so appends to the audit chain.
+    """
     errors: list[str] = []
     settings = load_settings(ApiSettings, errors)
     database = load_settings(DatabaseSettings, errors)
     if settings is None or database is None:
         _fail(errors)
-    with _key_store_of(settings, database) as store:
+    with _key_store_of(settings, database, audits=audits) as store:
         yield store
 
 
 @contextmanager
-def _key_store_of(settings: ApiSettings, database: DatabaseSettings) -> Iterator[KeyStore]:
+def _key_store_of(
+    settings: ApiSettings, database: DatabaseSettings, *, audits: bool = False
+) -> Iterator[KeyStore]:
     """The key store of ``settings``'s pepper on the database of ``database``."""
     from streamhouse.api.keys import KeyStore
     from streamhouse.api.security import LABEL_API_KEY, derive_subkey
 
-    with _engine(database) as engine:
+    with _engine(database, audits=audits) as engine:
         yield KeyStore(engine, derive_subkey(settings.key_pepper, LABEL_API_KEY), SystemClock())
 
 
@@ -209,8 +217,8 @@ def migrate() -> None:
     """Bring the API database to the newest revision of this code and print that revision.
 
     A database at a later revision, which a newer image migrated, is left as it is: this code
-    runs on it. A revision this code cannot place (not four digits, or an earlier one that is
-    none of its own) ends the command with one line.
+    runs on it. A revision that no code has (not four digits, or ``0000``), or any other error of
+    Alembic's, ends the command with one line.
     """
     database = _database_settings()
 
@@ -306,7 +314,7 @@ def keys_create(
     ] = None,
 ) -> None:
     """Create a key and print it, once: only its HMAC is kept, so nobody can show it again."""
-    with _key_store() as store:
+    with _key_store(audits=True) as store:
         expires_at = None
         if expires_days is not None:
             expires_at = SystemClock().now() + timedelta(days=expires_days)
@@ -341,7 +349,7 @@ def keys_revoke(
             "a key id is the 16 hex digits after shk_ (keys list shows them)",
             param_hint="'KEY_ID'",
         )
-    with _key_store() as store:
+    with _key_store(audits=True) as store:
         revoked = store.revoke(key_id)
     if not revoked:
         _fail([f"no active key with id {key_id}"])
@@ -396,7 +404,7 @@ def keys_demo(
         holder = _busiest_holder(settings, s3, location)
     elif settings is None or database is None:
         _fail(errors)
-    with _key_store_of(settings, database) as store:
+    with _key_store_of(settings, database, audits=True) as store:
         try:
             keys = _demo_keys(store, holder)
         except ValueError as error:
