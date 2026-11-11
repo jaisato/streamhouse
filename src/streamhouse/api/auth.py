@@ -164,9 +164,10 @@ def audit_or_refuse(ctx: ApiContext, entry: AuditEntry) -> None:
     An error of the database (it is down, the chain's lock was not granted in time, or the chain
     refused a row after a stale head) means the access cannot be audited, and an access that
     cannot be audited is not made: 503 ``audit_unavailable`` with ``Retry-After``, the error's
-    types and SQLSTATE in the log (:func:`~streamhouse.api.errors.database_error_fields`).
+    types and SQLSTATE in the log (``audit_append_failed``,
+    :func:`~streamhouse.api.errors.database_error_fields`).
     """
-    with refused_unless_audited(entry.action), ctx.engine.begin() as conn:
+    with _refused_on_error("audit_append_failed", entry.action), ctx.engine.begin() as conn:
         ctx.audit.append(conn, entry)
 
 
@@ -175,14 +176,23 @@ def refused_unless_audited(action: str) -> Iterator[None]:
     """Refuse the request with 503 ``audit_unavailable`` if the block's database work fails.
 
     For a change that a store writes with its audit row in one transaction (``action``: what that
-    row records): whatever failed, the change and its row rolled back together, so nothing was
-    done and the client is told to try again, never that the database alone failed. The error's
-    types and SQLSTATE go to the log (:func:`~streamhouse.api.errors.database_error_fields`).
+    row records): whatever failed, the change or its row, they rolled back together, so nothing
+    was done and the client is told to try again, never that the database alone failed. The log
+    says just that, a change that could not be made (``audited_change_failed``), with the error's
+    types and SQLSTATE (:func:`~streamhouse.api.errors.database_error_fields`), not that the chain
+    refused a row, which it may not have been.
     """
+    with _refused_on_error("audited_change_failed", action):
+        yield
+
+
+@contextmanager
+def _refused_on_error(event: str, action: str) -> Iterator[None]:
+    """503 ``audit_unavailable`` for a database error in the block, logged as ``event``."""
     try:
         yield
     except SQLAlchemyError as error:
-        _log.error("audit_append_failed", action=action, **database_error_fields(error))
+        _log.error(event, action=action, **database_error_fields(error))
         raise ApiError(
             503,
             "audit_unavailable",

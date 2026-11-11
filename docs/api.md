@@ -500,10 +500,13 @@ Cada petición deja una sola línea JSON, `api_request`, con `method`, `path`, `
 - `path` es la plantilla de la ruta (`/admin/audit`), nunca lo que envió el cliente. Si ninguna ruta casa, es `null`.
 - Nunca se registran cabeceras ni la query string. El log de acceso de uvicorn está apagado, y sus propias líneas
   salen por el mismo manejador JSON.
-- Otras líneas: `api_internal_error`, `api_database_unavailable` y `audit_append_failed` llevan el `request_id` o la
-  acción y el tipo del error, nunca su texto. Las dos últimas añaden el tipo del error del driver (`cause`) y su
-  SQLSTATE (`sqlstate`), si los hay, porque al cliente le llega el mismo 503 por causas distintas: una contraseña
-  errónea, un fallo de DNS, un `ConnectionTimeout` o un bloqueo de la cadena retenido (`LockNotAvailable`, `55P03`).
+- Otras líneas: `api_internal_error`, `api_database_unavailable`, `audit_append_failed` y `audited_change_failed`
+  llevan el `request_id` o la acción y el tipo del error, nunca su texto. Las tres últimas añaden el tipo del error del
+  driver (`cause`) y su SQLSTATE (`sqlstate`), si los hay, porque al cliente le llega el mismo 503 por causas
+  distintas: una contraseña errónea, un fallo de DNS, un `ConnectionTimeout` o un bloqueo de la cadena retenido
+  (`LockNotAvailable`, `55P03`). `audit_append_failed` es una fila de auditoría que no se pudo escribir;
+  `audited_change_failed`, un cambio auditado en su misma transacción (una concesión hecha o revocada, una exportación
+  pedida) que no se pudo hacer, falle el cambio o su fila.
   `api_probe_timed_out` y `api_probe_failed` llevan la sonda y, la segunda, el error como `api_lakehouse_unavailable`
   (abajo).
 - `api_lakehouse_unavailable` (PR 14) lleva el `request_id`, el tipo de registro, el tipo del error (`error`) y su

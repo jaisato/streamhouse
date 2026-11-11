@@ -25,6 +25,7 @@ from fastapi.testclient import TestClient
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from sqlalchemy import Engine, event
+from structlog.testing import capture_logs
 
 from streamhouse.api.app import create_app
 from streamhouse.api.auth import Principal
@@ -326,12 +327,15 @@ def test_another_holder_neither_sees_nor_revokes_a_grant_nor_learns_that_it_exis
 
 
 def test_a_grant_that_cannot_be_audited_is_neither_made_nor_revoked(ctx: ApiContext) -> None:
+    """The change and its audit row are one transaction: whichever of them fails, nothing is done.
+    The log says that a change failed, with the types and SQLSTATE of the error, not that the
+    chain refused a row, which it may not have been."""
     key = holder_key(ctx)
     made = grant(ctx)
     fail_audit_inserts(ctx.engine)
     body = {"grantee": ORGANISATION, "scope": ["sessions"], "purpose": PURPOSE}
 
-    with TestClient(create_app(ctx)) as client:
+    with capture_logs() as logs, TestClient(create_app(ctx)) as client:
         created = client.post("/me/grants", json=body, headers=bearer(key))
         revoked = client.delete(f"/me/grants/{made.id}", headers=bearer(key))
 
@@ -339,6 +343,11 @@ def test_a_grant_that_cannot_be_audited_is_neither_made_nor_revoked(ctx: ApiCont
         assert (response.status_code, response.json()["error"]) == (503, "audit_unavailable")
         assert response.headers["retry-after"] == "5"
     assert ctx.grants.for_holder(HOLDER_A) == [made]  # neither a new one nor a revocation
+    failed = [log for log in logs if log["log_level"] == "error"]
+    assert [(log["event"], log["action"], log["error"]) for log in failed] == [
+        ("audited_change_failed", "grant.created", "OperationalError"),
+        ("audited_change_failed", "grant.revoked", "OperationalError"),
+    ]
 
 
 @pytest.mark.parametrize(
