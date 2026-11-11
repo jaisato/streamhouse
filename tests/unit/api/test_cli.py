@@ -1497,7 +1497,29 @@ def test_sweep_with_a_step_failed_says_which_and_exits_1(
     else:
         assert said.endswith("cleanups failed 1; no anchor")
     assert result.stderr.strip().splitlines() == [
-        "the sweep did not finish file_cleanup, audit_anchor: the next one tries them again"
+        "the sweep did not finish file_cleanup, audit_anchor: the next one tries file_cleanup"
+        f" again, but {ANCHOR_NOT_FIXED}"
+    ]
+
+
+#: What the sweep says of its anchor when that step is among those that failed: the next sweep
+#: does not mend it if the chain no longer holds the anchor before it, or that one cannot be read.
+ANCHOR_NOT_FIXED = (
+    "the anchor was not written, and if the chain no longer holds the anchor before it, or that"
+    " anchor cannot be read, no later sweep will fix it: see the runbook in docs/api.md"
+)
+
+
+def test_sweep_with_a_step_failed_that_the_next_sweep_mends_says_so(
+    migrated: Database, sweeps: Sweeps
+) -> None:
+    sweeps.answer = dataclasses.replace(SWEPT, cleanups_failed=1, failed=("file_cleanup",))
+
+    result = runner.invoke(app, ["api", "sweep"])
+
+    assert result.exit_code == 1
+    assert result.stderr.strip().splitlines() == [
+        "the sweep did not finish file_cleanup: the next one tries them again"
     ]
 
 
@@ -1552,7 +1574,7 @@ def test_sweep_after_a_cut_of_the_tail_writes_no_anchor_exits_1_and_verify_still
     assert [json.loads(line)["error"] for line in logged] == ["AnchorNotHeld"]
     assert (json.loads(said)["failed"], json.loads(said)["anchor"]) == (["audit_anchor"], None)
     assert swept.stderr.strip().splitlines() == [
-        "the sweep did not finish audit_anchor: the next one tries them again"
+        f"the sweep did not finish audit_anchor: {ANCHOR_NOT_FIXED}"
     ]
     assert anchors.kept.written == [before]
     assert verified.exit_code == 1

@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import Engine, event, func, select
+from sqlalchemy import Engine, event, func, select, update
 
 from streamhouse.api.audit import AuditLog
 from streamhouse.api.auth import Principal
@@ -732,6 +732,23 @@ def test_a_failed_export_awaits_the_deletion_of_its_files_once_its_grace_has_pas
 
     assert store.awaiting_cleanup(START + STALE - timedelta(seconds=1), STALE) == [expired]
     assert store.awaiting_cleanup(START + STALE, STALE) == [expired, failed]
+
+
+def test_a_failed_export_without_an_end_time_awaits_the_deletion_from_its_creation(
+    store: ExportJobStore, engine: Engine
+) -> None:
+    """Every path that fails an export sets when it ended, but nothing in the table demands it:
+    a failed row without it must not stay out of the cleanup for ever (``NULL <= x`` is no
+    truth), so its creation stands in for it."""
+    expired, failed = an_expired_and_a_failed_export(store)
+    with engine.begin() as conn:
+        conn.execute(
+            update(export_jobs).where(export_jobs.c.id == failed.id).values(finished_at=None)
+        )
+    forced = replace(failed, finished_at=None)
+
+    assert store.awaiting_cleanup(START + STALE - timedelta(seconds=1), STALE) == [expired]
+    assert store.awaiting_cleanup(START + STALE, STALE) == [expired, forced]
 
 
 def test_recording_a_deletion_twice_keeps_the_first_time_and_audits_nothing(

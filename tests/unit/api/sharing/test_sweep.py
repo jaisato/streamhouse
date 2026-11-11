@@ -572,8 +572,11 @@ def test_a_step_that_fails_stops_none_of_the_others_and_the_summary_says_so(
         "error",
         step,
     )
-    for leak in ("SELECT", "s3://", QUALITY, BUCKET):  # what the error said, if anything
-        assert leak not in logged.get("message", ""), leak
+    entry = json.dumps(logged, default=str)  # the whole entry: no field may carry what it said
+    for leak in ("SELECT", "s3://"):
+        assert leak not in entry, leak
+    for bucket in (QUALITY, BUCKET):
+        assert bucket not in logged.get("message", ""), bucket
     if step == "audit_anchor":
         assert logged["message"] == "the bucket <source> refused audit/anchors/2026-11-18.json"
 

@@ -495,6 +495,20 @@ def test_no_anchor_is_written_while_the_one_before_cannot_be_read(
     assert kept.written == []
 
 
+def test_no_anchor_is_written_while_the_store_cannot_list_the_ones_kept(
+    engine: Engine, clock: FakeClock, settings: S3Settings, stub: Stubber
+) -> None:
+    """With the real store: the anchor before is read strictly, so a listing that fails is raised
+    and nothing is put, instead of reading nothing and anchoring a chain that was never checked."""
+    fill(engine, clock, 2)
+    stub.add_client_error("list_objects_v2", "AccessDenied", http_status_code=403)
+
+    with capture_logs() as logs, pytest.raises(ClientError, match="AccessDenied"):
+        write_anchor(AuditLog(clock), engine, S3AuditAnchors(settings), clock.now())
+
+    assert logs == []  # the failure was raised, not said in the log and turned into no anchor
+
+
 def test_the_anchor_before_is_the_newest_up_to_the_day_of_now_in_utc(
     engine: Engine, clock: FakeClock
 ) -> None:

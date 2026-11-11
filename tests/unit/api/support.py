@@ -235,7 +235,14 @@ class KeptAnchors:
         return kept[-1] if kept else None
 
     def latest(self, today: date) -> Anchor | None:
-        return self.newest(today)
+        """:meth:`newest`, but an error of the store leaves ``None``, as the real one's does; an
+        object that holds no anchor is still raised."""
+        try:
+            return self.newest(today)
+        except UnreadableAnchor:
+            raise
+        except Exception:
+            return None
 
 
 class LockNotAvailable(sqlite3.OperationalError):

@@ -320,7 +320,9 @@ def sweep(
     It audits the grants expired, takes back the exports abandoned, expires the exports past their
     time, deletes the files of the expired and failed ones from the exports bucket and anchors the
     audit chain in the quality bucket. A step that fails stops none of the others and is taken
-    again by the next sweep, which Airflow runs every hour.
+    again by the next sweep, which Airflow runs every hour; the anchor is the exception when the
+    chain no longer holds the one before it or that one cannot be read: the runbook of
+    ``docs/api.md`` says what to do.
     """
     errors: list[str] = []
     database = load_settings(DatabaseSettings, errors)
@@ -357,9 +359,24 @@ def sweep(
     else:
         typer.echo(_sweep_line(summary))
     if not summary.ok:
-        _fail(
-            [f"the sweep did not finish {', '.join(summary.failed)}: the next one tries them again"]
-        )
+        _fail([_sweep_failure(summary.failed)])
+
+
+def _sweep_failure(failed: tuple[str, ...]) -> str:
+    """What ``sweep`` says on stderr of the steps that failed. The next sweep mends them all but
+    the anchor: if the chain no longer holds the anchor before it, or that one cannot be read, no
+    later sweep writes a new one, and the operator must act."""
+    said = f"the sweep did not finish {', '.join(failed)}: "
+    mended = [step for step in failed if step != "audit_anchor"]
+    if len(mended) == len(failed):
+        return said + "the next one tries them again"
+    anchor = (
+        "the anchor was not written, and if the chain no longer holds the anchor before it, or that"
+        " anchor cannot be read, no later sweep will fix it: see the runbook in docs/api.md"
+    )
+    if not mended:
+        return said + anchor
+    return f"{said}the next one tries {', '.join(mended)} again, but {anchor}"
 
 
 def _check_schema(engine: Engine) -> None:

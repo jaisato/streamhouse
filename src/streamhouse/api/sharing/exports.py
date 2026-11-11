@@ -392,14 +392,16 @@ class ExportJobStore:
         A failed export may have written some of its files before it failed, and its worker, if
         it was taken for stale, may still be writing after: a failed export awaits the deletion
         only once ``grace`` has passed since it failed, by ``now`` (at that instant too), so its
-        files never come after the deletion was recorded. An expired one awaits it at once. Each
+        files never come after the deletion was recorded (one with no end time, which no path leaves
+        but nothing forbids, counts from its creation). An expired one awaits it at once. Each
         stays here until :meth:`mark_files_deleted` records it, so whoever deletes the files
         records the deletion only after it, and one that failed comes back the next time. Oldest
         first.
         """
         settled = export_jobs.c.status == "expired"
         failed_long_enough = (export_jobs.c.status == "failed") & (
-            export_jobs.c.finished_at <= as_utc(now) - grace
+            func.coalesce(export_jobs.c.finished_at, export_jobs.c.created_at)
+            <= as_utc(now) - grace
         )
         with self._engine.connect() as conn:
             rows = conn.execute(
