@@ -129,12 +129,59 @@ def test_the_digest_of_an_object_is_read_back_from_the_store_a_chunk_at_a_time(
     assert digest == hashlib.sha256(data).hexdigest()
 
 
+def no_unfinished_uploads(stub: Stubber) -> None:
+    """The store answers that no upload under the prefix is unfinished."""
+    stub.add_response(
+        "list_multipart_uploads", {"IsTruncated": False}, {"Bucket": "exports", "Prefix": KEY}
+    )
+
+
+def test_delete_under_aborts_the_unfinished_uploads_of_the_prefix_page_by_page(
+    settings: S3Settings, stub: Stubber
+) -> None:
+    """A write that died half way leaves its parts in an upload that no listing of objects shows:
+    personal data that no cleanup would reach."""
+    listing = {"Bucket": "exports", "Prefix": KEY}
+    first = [(f"{KEY}meter_values.parquet", "u1"), (f"{KEY}sessions.parquet", "u2")]
+    second = [(f"{KEY}meter_values.parquet", "u3")]
+    stub.add_response(
+        "list_multipart_uploads",
+        {
+            "Uploads": [{"Key": key, "UploadId": upload} for key, upload in first],
+            "IsTruncated": True,
+            "NextKeyMarker": f"{KEY}sessions.parquet",
+            "NextUploadIdMarker": "u2",
+        },
+        listing,
+    )
+    for key, upload in first:
+        stub.add_response(
+            "abort_multipart_upload", {}, {"Bucket": "exports", "Key": key, "UploadId": upload}
+        )
+    stub.add_response(
+        "list_multipart_uploads",
+        {
+            "Uploads": [{"Key": key, "UploadId": upload} for key, upload in second],
+            "IsTruncated": False,
+        },
+        {**listing, "KeyMarker": f"{KEY}sessions.parquet", "UploadIdMarker": "u2"},
+    )
+    for key, upload in second:
+        stub.add_response(
+            "abort_multipart_upload", {}, {"Bucket": "exports", "Key": key, "UploadId": upload}
+        )
+    stub.add_response("list_objects_v2", {"IsTruncated": False}, listing)
+
+    assert S3ExportObjects(settings).delete_under(PREFIX) == 3
+
+
 def test_delete_under_removes_every_object_of_the_prefix_page_by_page(
     settings: S3Settings, stub: Stubber
 ) -> None:
     first = [f"{KEY}{n}.parquet" for n in range(3)]
     second = [f"{KEY}manifest.json"]
     listing = {"Bucket": "exports", "Prefix": KEY}
+    no_unfinished_uploads(stub)
     stub.add_response(
         "list_objects_v2",
         {
@@ -170,6 +217,7 @@ def test_delete_under_removes_every_object_of_the_prefix_page_by_page(
 
 
 def test_delete_under_an_empty_prefix_deletes_nothing(settings: S3Settings, stub: Stubber) -> None:
+    no_unfinished_uploads(stub)
     stub.add_response(
         "list_objects_v2", {"IsTruncated": False}, {"Bucket": "exports", "Prefix": KEY}
     )
@@ -180,6 +228,7 @@ def test_delete_under_an_empty_prefix_deletes_nothing(settings: S3Settings, stub
 def test_objects_the_store_would_not_delete_are_an_error_that_names_none(
     settings: S3Settings, stub: Stubber
 ) -> None:
+    no_unfinished_uploads(stub)
     stub.add_response(
         "list_objects_v2",
         {"Contents": [{"Key": f"{KEY}sessions.parquet"}], "IsTruncated": False},

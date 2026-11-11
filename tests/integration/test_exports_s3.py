@@ -22,6 +22,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import pyarrow.parquet as pq
 import pytest
 from fastapi.testclient import TestClient
@@ -32,9 +33,15 @@ from typer.testing import CliRunner
 from streamhouse.api.app import create_app
 from streamhouse.api.audit import AuditLog
 from streamhouse.api.auth import Principal
-from streamhouse.api.context import assemble_context, duckdb_factory, export_duckdb_factory
+from streamhouse.api.context import (
+    assemble_context,
+    duckdb_factory,
+    export_connections,
+    export_duckdb_factory,
+)
 from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.sources import DataSources
+from streamhouse.api.sharing.export_objects import S3ExportObjects
 from streamhouse.api.sharing.exports import ExportJob, ExportJobStore, ExportRequest
 from streamhouse.api.sharing.presign import Presigner
 from streamhouse.cli import app
@@ -209,6 +216,51 @@ def test_an_export_of_tables_not_in_the_store_fails_with_a_line_that_names_no_pl
     for place in (host, host.split(":")[0], s3_settings.quality_bucket, "s3://", HOLDER_A):
         assert place not in failed.error, place
     assert objects_of(s3_settings, job) == []
+
+
+def test_the_cleanup_of_an_attempt_takes_what_a_failed_write_left_and_unfinished_uploads(
+    s3_settings: S3Settings,
+) -> None:
+    """A ``COPY`` that fails after its first parts completes its upload: what it wrote stays as an
+    object. A writer that dies leaves its upload unfinished, its parts in no listing of objects.
+    Deleting the attempt takes both, and nothing of another attempt."""
+    attempt = f"s3://exports/holders/{HOLDER_A}/{uuid.uuid4()}/1/"
+    other = f"holders/{HOLDER_A}/{uuid.uuid4()}/1/sessions.parquet"
+    key = attempt.removeprefix("s3://exports/")
+    con = export_connections(s3_settings, memory_limit="256MB", threads=1)()
+    try:
+        with pytest.raises(duckdb.InvalidInputException, match="half way"):
+            con.execute(  # about 12 MB of text: several parts of 5 MiB before the error
+                "COPY (SELECT range, md5(range::VARCHAR) || md5((range + 1)::VARCHAR) AS text,"
+                " CASE WHEN range > 150000 THEN error('half way') END AS stop FROM range(300000))"
+                " TO $1 (FORMAT csv)",
+                [f"{attempt}meter_values.csv"],
+            )
+    finally:
+        con.close()
+    client = make_s3_client(s3_settings)
+    for upload_key in (f"{key}sessions.parquet", other):
+        upload = client.create_multipart_upload(Bucket="exports", Key=upload_key)
+        client.upload_part(
+            Bucket="exports",
+            Key=upload_key,
+            UploadId=upload["UploadId"],
+            PartNumber=1,
+            Body=secrets.token_bytes(5 * 1024 * 1024),
+        )
+
+    def under(prefix: str) -> tuple[list[str], list[str]]:
+        objects = client.list_objects_v2(Bucket="exports", Prefix=prefix).get("Contents", [])
+        uploads = client.list_multipart_uploads(Bucket="exports", Prefix=prefix).get("Uploads", [])
+        return [obj["Key"] for obj in objects], [each["Key"] for each in uploads]
+
+    assert under(key) == ([f"{key}meter_values.csv"], [f"{key}sessions.parquet"])
+
+    assert S3ExportObjects(s3_settings).delete_under(attempt) == 2
+
+    assert under(key) == ([], [])
+    [left] = client.list_multipart_uploads(Bucket="exports", Prefix=other)["Uploads"]
+    client.abort_multipart_upload(Bucket="exports", Key=other, UploadId=left["UploadId"])
 
 
 @pytest.fixture

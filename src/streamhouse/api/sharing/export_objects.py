@@ -4,7 +4,9 @@ The files of an export live in the exports bucket, under ``holders/<holder>/<job
 (:func:`object_prefix`): the attempt is in the path, so two attempts of one job never write the
 same objects. DuckDB writes the data files there itself (``COPY ... TO``); the rest goes through
 :class:`ExportObjects`: the manifest written beside them, the digest of each file read back from
-the store, and the objects of an attempt deleted when the attempt is of no use.
+the store, and the objects of an attempt deleted when the attempt is of no use, with the uploads
+it left unfinished. (A ``COPY`` that fails half way completes its upload: what it wrote stays as
+an object. Only a writer that dies leaves an upload unfinished.)
 :class:`S3ExportObjects` is the store's, through boto3, and touches the exports bucket alone. An
 object is named by its URI, ``s3://<bucket>/<key>``.
 """
@@ -58,7 +60,7 @@ class ExportObjects(Protocol):
         ...
 
     def delete_under(self, prefix: str) -> int:
-        """Delete every object under ``prefix``; return how many there were."""
+        """Delete every object under ``prefix``, unfinished uploads too; return how many."""
         ...
 
 
@@ -92,9 +94,12 @@ class S3ExportObjects:
         return digest.hexdigest()
 
     def delete_under(self, prefix: str) -> int:
-        """Delete every object under the directory ``prefix`` of the exports bucket.
+        """Delete every object under the directory ``prefix`` of the exports bucket, and abort
+        every upload under it left unfinished; return how many of both there were.
 
-        A listing page at a time, each deleted in one request (both hold up to 1 000 keys).
+        An upload that a writer left half way (its process died) holds the parts it sent, which
+        no listing of objects shows: they are aborted first, page by page. The objects go a
+        listing page at a time, each deleted in one request (both hold up to 1 000 keys).
         :class:`ValueError` for a prefix that is no directory (ending in ``/``) of the exports
         bucket, and :class:`RuntimeError`, naming no key, for objects the store would not delete.
         """
@@ -103,6 +108,14 @@ class S3ExportObjects:
             raise ValueError("only a directory of the exports bucket is deleted at once")
         client = self._s3()
         deleted = 0
+        for page in client.get_paginator("list_multipart_uploads").paginate(
+            Bucket=self.bucket, Prefix=key
+        ):
+            for upload in page.get("Uploads", []):
+                client.abort_multipart_upload(
+                    Bucket=self.bucket, Key=upload["Key"], UploadId=upload["UploadId"]
+                )
+                deleted += 1
         for page in client.get_paginator("list_objects_v2").paginate(
             Bucket=self.bucket, Prefix=key
         ):
