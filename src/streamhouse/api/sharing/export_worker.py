@@ -24,7 +24,8 @@ store down it claims nothing, so the jobs wait instead of failing one after anot
 that finds, on its first try, its job taken by a later one (completing or failing it changes
 nothing) deletes what it wrote, and so does one that failed, as best it can: the sweep deletes
 whatever is left once the job has ended. Each outcome is logged with the export's id and attempt,
-never its holder, a URL or a place in the store. :class:`ExportWorker` runs it, a job at a time, in a thread of the API process.
+never its holder, a URL or a place in the store. :class:`ExportWorker` runs it, a job at a time,
+in a thread of the API process.
 """
 
 from __future__ import annotations
