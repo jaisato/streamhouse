@@ -26,8 +26,10 @@ first) has a NULL ``started_at``: it is in every page's cut, sorts after the dat
 a cursor with a NULL time; a ``since`` or ``until`` bound, which is about the start, leaves it
 out. When its start arrives it moves to its place in the order, so a walk under way may miss it.
 
-:func:`busiest_holder` is the one query about no single holder: the driver with most sessions,
-the holder of the demo keys.
+:func:`records_query` and :func:`sessions_query` are those queries without the ``LIMIT``: the one
+definition of a holder's rows, which the exports read whole
+(:mod:`streamhouse.api.sharing.export_worker`). :func:`busiest_holder` is the one query about no
+single holder: the driver with most sessions, the holder of the demo keys.
 """
 
 from __future__ import annotations
@@ -98,32 +100,10 @@ def fetch_page(
         raise ValueError("the columns of a page must include event_time and event_id: its key")
     if after is not None and after[0] is None:
         raise ValueError("a page of records starts after a time: only a session's key may lack one")
-    where = ["driver_pseudo_id = ?", "event_time < ?"]
-    args: list[object] = [*params, holder, as_of]
-    if after is not None:
-        where.append("(event_time > ? OR (event_time = ? AND event_id > ?))")
-        args += [after[0], after[0], after[1]]
-    if since is not None:
-        where.append("event_time >= ?")
-        args.append(since)
-    if until is not None:
-        where.append("event_time < ?")
-        args.append(until)
-    # event_date is the UTC date of event_time, so the bounds of event_time (since and after
-    # below, as_of and until above) bound it too and DuckDB skips the other days' partitions.
-    lower = [t for t in (since, None if after is None else after[0]) if t is not None]
-    if lower:
-        where.append("event_date >= ?")
-        args.append(_utc_date(max(lower)))
-    where.append("event_date <= ?")
-    args.append(_utc_date(as_of if until is None else min(as_of, until)))
-    select = ", ".join(_quoted(column) for column in columns)
-    # Only the quoted ``columns`` and relation_sql's FROM item go into the text; values are ?.
-    sql = (
-        f"SELECT {select} FROM {source_sql} WHERE {' AND '.join(where)} "  # noqa: S608
-        "ORDER BY event_time, event_id LIMIT ? + 1"
+    sql, args = records_query(
+        source_sql, columns, holder=holder, as_of=as_of, after=after, since=since, until=until
     )
-    rows, last = _run(con, sql, [*args, limit], limit, *RECORD_KEY)
+    rows, last = _run(con, f"{sql} LIMIT ? + 1", [*params, *args, limit], limit, *RECORD_KEY)
     return _page(rows, last, record_type, freshness, as_of, complete_until, cursor_key, grant_id)
 
 
@@ -152,8 +132,74 @@ def fetch_sessions_page(
     zone.
     """
     _check(limit, as_of, complete_until, since, until, None if after is None else after[0])
+    sql, args = sessions_query(
+        source_sql, holder=holder, as_of=as_of, after=after, since=since, until=until
+    )
+    rows, last = _run(con, f"{sql} LIMIT ? + 1", [*params, *args, limit], limit, *SESSION_KEY)
+    return _page(rows, last, SESSIONS, freshness, as_of, complete_until, cursor_key, grant_id)
+
+
+def records_query(
+    source_sql: str,
+    columns: Sequence[str],
+    *,
+    holder: str,
+    as_of: datetime,
+    after: tuple[datetime | None, str] | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+) -> tuple[str, list[object]]:
+    """The ``SELECT`` of ``holder``'s records of ``source_sql`` before ``as_of``, in key order.
+
+    With the values of its ``?`` markers, which come after those of ``source_sql``: the one
+    definition of the holder filter, the cut, the bounds, the keyset after ``after`` and the order
+    that a page (with a ``LIMIT``) and an export (the whole of it) both read. No value is checked
+    here: :func:`fetch_page` does that before it asks.
+    """
+    where = ["driver_pseudo_id = ?", "event_time < ?"]
+    args: list[object] = [holder, as_of]
+    if after is not None:
+        where.append("(event_time > ? OR (event_time = ? AND event_id > ?))")
+        args += [after[0], after[0], after[1]]
+    if since is not None:
+        where.append("event_time >= ?")
+        args.append(since)
+    if until is not None:
+        where.append("event_time < ?")
+        args.append(until)
+    # event_date is the UTC date of event_time, so the bounds of event_time (since and after
+    # below, as_of and until above) bound it too and DuckDB skips the other days' partitions.
+    lower = [t for t in (since, None if after is None else after[0]) if t is not None]
+    if lower:
+        where.append("event_date >= ?")
+        args.append(_utc_date(max(lower)))
+    where.append("event_date <= ?")
+    args.append(_utc_date(as_of if until is None else min(as_of, until)))
+    select = ", ".join(_quoted(column) for column in columns)
+    # Only the quoted ``columns`` and relation_sql's FROM item go into the text; values are ?.
+    sql = (
+        f"SELECT {select} FROM {source_sql} WHERE {' AND '.join(where)} "  # noqa: S608
+        "ORDER BY event_time, event_id"
+    )
+    return sql, args
+
+
+def sessions_query(
+    source_sql: str,
+    *,
+    holder: str,
+    as_of: datetime,
+    after: tuple[datetime | None, str] | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+) -> tuple[str, list[object]]:
+    """The ``SELECT`` of ``holder``'s sessions of ``source_sql`` started before ``as_of``, or
+    not known to have started, in key order; :func:`records_query` for sessions.
+
+    Its columns are :data:`~.records.SESSION_SELECT`, ``is_complete`` included.
+    """
     where = ["driver_pseudo_id = ?", "(started_at < ? OR started_at IS NULL)"]
-    args: list[object] = [*params, holder, as_of]
+    args: list[object] = [holder, as_of]
     if after is not None and after[0] is None:
         where.append("started_at IS NULL AND session_id > ?")
         args.append(after[1])
@@ -175,10 +221,9 @@ def fetch_sessions_page(
     # Only records.SESSION_SELECT and relation_sql's FROM item go into the text; values are ?.
     sql = (
         f"SELECT {', '.join(SESSION_SELECT)} FROM {source_sql} WHERE {' AND '.join(where)} "  # noqa: S608
-        "ORDER BY started_at NULLS LAST, session_id LIMIT ? + 1"
+        "ORDER BY started_at NULLS LAST, session_id"
     )
-    rows, last = _run(con, sql, [*args, limit], limit, *SESSION_KEY)
-    return _page(rows, last, SESSIONS, freshness, as_of, complete_until, cursor_key, grant_id)
+    return sql, args
 
 
 def busiest_holder(

@@ -2,10 +2,13 @@
 
 :func:`run_job` writes the files of one export with DuckDB, ``COPY (SELECT ...) TO`` straight into
 the store: one per type asked for, in Parquet (zstd) or CSV, then ``manifest.json`` beside them.
-Each file holds the rows the holder's own routes give (:mod:`streamhouse.api.routes.data`): the
-same holder filter, the columns of :mod:`~streamhouse.api.portability.records` in their order,
-the same cut (``event_time`` before ``as_of``; for sessions the start, with the sessions whose
-start is not known yet always in) and the same order. Parquet keeps the routes' types and CSV their
+Each file holds the rows the holder's own routes give (:mod:`streamhouse.api.routes.data`), read
+with the very query of their pages without its ``LIMIT``
+(:func:`~streamhouse.api.portability.query.records_query` and
+:func:`~streamhouse.api.portability.query.sessions_query`): the same holder filter, the columns of
+:mod:`~streamhouse.api.portability.records` in their order, the same cut (``event_time`` before
+``as_of``; for sessions the start, with the sessions whose start is not known yet always in) and
+the same order. Parquet keeps the routes' types and CSV their
 very text: a header, times in UTC with six digits and ``Z``, amounts with their scale, booleans
 as ``true`` or ``false``, nulls empty, ``\\r\\n`` at the end of each line. A type without rows is a
 file with its columns and no rows. The manifest gives each file's rows and its SHA-256, read back
@@ -29,7 +32,7 @@ import json
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import duckdb
@@ -38,7 +41,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from streamhouse.api.error_text import log_fields
 from streamhouse.api.errors import database_error_fields
 from streamhouse.api.portability.duckpool import DuckPool
-from streamhouse.api.portability.records import RECORD_SPECS, SESSION_SELECT, SESSIONS, RecordType
+from streamhouse.api.portability.query import records_query, sessions_query
+from streamhouse.api.portability.records import RECORD_SPECS, SESSIONS, RecordType
 from streamhouse.api.portability.schema import SCHEMA_VERSION
 from streamhouse.api.portability.sources import DataSources, check_reachable, relation_sql
 from streamhouse.api.portability.utc import utc_text
@@ -88,10 +92,11 @@ def run_job(
         uri = sources.sessions if name == SESSIONS else sources.silver[RecordType(name)]
         filename = f"{name}.{job.format}"
         check_reachable(con, uri)
-        # Only this module's SQL and records' column names are text; every value is a parameter.
-        sql = f"COPY ({_select(name, uri)}) TO $5 ({_COPY_OPTIONS[job.format]})"
-        args = [uri, job.holder, as_of, as_of.astimezone(UTC).date(), f"{prefix}{filename}"]
-        [(rows,)] = con.execute(sql, args).fetchall()
+        select, args = _select(name, uri, job.holder, as_of)
+        # The target is $1, a parameter too: DuckDB takes no ? there. The ? of the SELECT number
+        # on from 2, after it.
+        sql = f"COPY ({select}) TO $1 ({_COPY_OPTIONS[job.format]})"
+        [(rows,)] = con.execute(sql, [f"{prefix}{filename}", *args]).fetchall()
         types[name] = {
             "object": filename,
             "rows": int(rows),
@@ -109,31 +114,16 @@ def run_job(
     return manifest
 
 
-def _select(name: str, uri: str) -> str:
-    """The ``SELECT`` of ``name``'s rows of a holder (``$2``) at ``uri`` (``$1``), before the cut
-    (``$3``, whose UTC date is ``$4``), in the order of the routes.
-
-    The cut bounds ``event_date`` (``start_date`` for sessions) too, so DuckDB skips the later
-    partitions; the sessions whose start is not known yet are in every cut, after the dated ones.
-    """
-    source = relation_sql(uri).replace("?", "$1")
+def _select(name: str, uri: str, holder: str, as_of: datetime) -> tuple[str, list[object]]:
+    """The ``SELECT`` of ``holder``'s rows of ``name`` at ``uri`` before ``as_of``, with its
+    values: the very query of a page of the routes, without its ``LIMIT``."""
+    source = relation_sql(uri)
     if name == SESSIONS:
-        return (
-            f"SELECT {', '.join(SESSION_SELECT)} FROM {source} "  # noqa: S608
-            "WHERE driver_pseudo_id = $2 AND (started_at < $3 OR started_at IS NULL) "
-            "AND (start_date <= $4 OR start_date IS NULL) "
-            "ORDER BY started_at NULLS LAST, session_id"
-        )
-    columns = ", ".join(_quoted(column) for column in RECORD_SPECS[RecordType(name)].columns)
-    return (
-        f"SELECT {columns} FROM {source} "  # noqa: S608
-        "WHERE driver_pseudo_id = $2 AND event_time < $3 AND event_date <= $4 "
-        "ORDER BY event_time, event_id"
-    )
-
-
-def _quoted(column: str) -> str:
-    return '"' + column.replace('"', '""') + '"'
+        sql, args = sessions_query(source, holder=holder, as_of=as_of)
+    else:
+        columns = RECORD_SPECS[RecordType(name)].columns
+        sql, args = records_query(source, columns, holder=holder, as_of=as_of)
+    return sql, [uri, *args]
 
 
 @dataclass(frozen=True, slots=True)
