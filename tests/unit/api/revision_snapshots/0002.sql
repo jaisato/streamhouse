@@ -14,7 +14,8 @@ CREATE TABLE grants (
     created_at TIMESTAMP WITH TIME ZONE NOT NULL,
     expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
     revoked_at TIMESTAMP WITH TIME ZONE,
-    PRIMARY KEY (id)
+    PRIMARY KEY (id),
+    CONSTRAINT grants_purpose_check CHECK (length(purpose) BETWEEN 10 AND 500)
 );
 
 CREATE INDEX grants_holder_idx ON grants (holder);

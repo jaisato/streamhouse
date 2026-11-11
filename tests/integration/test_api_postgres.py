@@ -470,6 +470,22 @@ def test_ninety_days_cross_a_change_of_the_clocks_in_any_session(
         assert conn.execute(select(func.count()).select_from(grants)).scalar_one() == 1
 
 
+_PURPOSE_ROW = (
+    "INSERT INTO grants (id, holder, grantee, scope, purpose, created_at, expires_at)"
+    " VALUES (%s, %s, 'acme-fleet', '[\"sessions\"]', %s, now(), now() + interval '1 hour')"
+)
+
+
+def test_postgres_counts_the_characters_of_a_purpose_as_the_store_does(
+    pg_engine: Engine, db_settings: DatabaseSettings
+) -> None:
+    """Ten to five hundred characters, not bytes: each ñ takes two in UTF-8."""
+    with plain_session(db_settings, pg_engine) as session:
+        session.execute(_PURPOSE_ROW, [uuid.uuid4(), "ab" * 32, "ñ" * 500])
+        with pytest.raises(psycopg.errors.CheckViolation, match="grants_purpose_check"):
+            session.execute(_PURPOSE_ROW, [uuid.uuid4(), "ab" * 32, "x" * 9])
+
+
 def test_a_grant_lives_and_ends_in_postgres_with_its_audit_trail(pg_engine: Engine) -> None:
     log = AuditLog(CLOCK)
     store = GrantStore(pg_engine, log, CLOCK)

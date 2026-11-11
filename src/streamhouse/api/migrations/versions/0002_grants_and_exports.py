@@ -44,6 +44,7 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("revoked_at", sa.DateTime(timezone=True)),
+        sa.CheckConstraint("length(purpose) BETWEEN 10 AND 500", name="grants_purpose_check"),
     )
     op.create_index("grants_holder_idx", "grants", ["holder"])
     op.create_index("grants_grantee_idx", "grants", ["grantee"])

@@ -104,9 +104,10 @@ audit_log = Table(
 )
 
 #: The grants of holders to organisations (:mod:`streamhouse.api.sharing.grants`). ``scope`` is
-#: the list of record types it covers. In Postgres a check also refuses a grant that does not end
-#: after ``created_at`` and within 90 days of it; it is not declared here because SQLite cannot
-#: write it (:func:`streamhouse.api.migrate.postgres_ddl_0002`).
+#: the list of record types it covers; ``purpose`` has 10 to 500 characters, as the store checks
+#: first. In Postgres a check also refuses a grant that does not end after ``created_at`` and
+#: within 90 days of it; it is not declared here because SQLite cannot write it
+#: (:func:`streamhouse.api.migrate.postgres_ddl_0002`).
 grants = Table(
     "grants",
     metadata,
@@ -119,6 +120,7 @@ grants = Table(
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("expires_at", DateTime(timezone=True), nullable=False),
     Column("revoked_at", DateTime(timezone=True)),
+    CheckConstraint("length(purpose) BETWEEN 10 AND 500", name="grants_purpose_check"),
     Index("grants_holder_idx", "holder"),
     Index("grants_grantee_idx", "grantee"),
 )

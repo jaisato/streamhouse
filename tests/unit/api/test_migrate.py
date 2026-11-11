@@ -405,6 +405,26 @@ def test_the_audit_log_refuses_an_outcome_it_does_not_know(engine: Engine) -> No
         )
 
 
+_GRANT_ROW = (
+    "INSERT INTO grants (id, holder, grantee, scope, purpose, created_at, expires_at)"
+    " VALUES ('1', 'h', 'acme-fleet', '[]', :purpose, '2026-11-10', '2026-11-11')"
+)
+
+
+@pytest.mark.parametrize("purpose", ["ñ" * 10, "ñ" * 500], ids=["ten", "five_hundred"])
+def test_a_purpose_of_ten_to_five_hundred_characters_fits(engine: Engine, purpose: str) -> None:
+    """Characters, not bytes: each ñ takes two in UTF-8."""
+    with engine.begin() as conn:
+        conn.execute(text(_GRANT_ROW), {"purpose": purpose})
+
+
+@pytest.mark.parametrize("length", [0, 9, 501])
+def test_the_table_refuses_a_purpose_too_short_or_too_long(engine: Engine, length: int) -> None:
+    """The store refuses it first, with a reason; the table is the net beneath."""
+    with pytest.raises(IntegrityError, match="grants_purpose_check"), engine.begin() as conn:
+        conn.execute(text(_GRANT_ROW), {"purpose": "x" * length})
+
+
 _EXPORT_ROW = (
     "INSERT INTO export_jobs (id, holder, requested_by, format, record_types, status, attempts,"
     " created_at) VALUES ('1', 'h', '0123456789abcdef', :format, '[]', :status, 0, '2026-11-10')"
