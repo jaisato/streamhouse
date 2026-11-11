@@ -12,8 +12,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   [ADR-0011](docs/adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md)). Los cambios de esquema solo añaden, y
   las revisiones son cuatro cifras que se comparan como números. Con la base en una revisión posterior a la del
   código, `streamhouse api migrate` avisa, no la toca y termina con 0, y `/ready` la da por buena (`revision X ahead
-  of code Y`). Una revisión que no son cuatro cifras, o que el código no tiene, termina `api migrate` con una línea y
-  salida 1, sin traza.
+  of code Y`). Una revisión que no son cuatro cifras, o una anterior a la del código que el código no tiene, termina
+  `api migrate` con una línea y salida 1, sin traza.
 - **`audit verify` cuenta todas las roturas** ([Verificar la cadena](docs/api.md#verificar-la-cadena)). Ya no se
   detiene en la primera fila rota: sigue hasta el final, enlazando con el `row_hash` guardado de cada fila rota, y el
   resultado gana `breaks`. `first_broken_id` y `reason` siguen describiendo la primera rotura, y `rows` las filas

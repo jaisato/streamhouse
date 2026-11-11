@@ -209,8 +209,8 @@ def migrate() -> None:
     """Bring the API database to the newest revision of this code and print that revision.
 
     A database at a later revision, which a newer image migrated, is left as it is: this code
-    runs on it. A revision this code cannot place (not four digits, or one it does not have)
-    ends the command with one line.
+    runs on it. A revision this code cannot place (not four digits, or an earlier one that is
+    none of its own) ends the command with one line.
     """
     database = _database_settings()
 
