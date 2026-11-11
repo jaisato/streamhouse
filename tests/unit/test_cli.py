@@ -1020,6 +1020,7 @@ def test_the_api_help_imports_neither_fastapi_nor_sqlalchemy() -> None:
         ["api", "serve", "--help"],
         ["api", "keys", "create", "--help"],
         ["api", "audit", "verify", "--help"],
+        ["api", "sweep", "--help"],
         ["api", "openapi", "--help"],
     ]
     code = (
