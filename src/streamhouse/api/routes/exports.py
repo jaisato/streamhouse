@@ -39,7 +39,8 @@ from streamhouse.api.middleware import request_id_of
 from streamhouse.api.personal import personal_data
 from streamhouse.api.portability.utc import utc_text
 from streamhouse.api.routes import exports_docs as docs
-from streamhouse.api.sharing.exports import TooManyExports
+from streamhouse.api.sharing.export_objects import object_prefix
+from streamhouse.api.sharing.exports import ExportJob, TooManyExports
 
 router = APIRouter(prefix="/me", tags=["exports"])
 
@@ -108,17 +109,18 @@ def my_export(
     now = ctx.clock.now()
     shown = docs.ExportView.of(job, now)
     if shown.status == "expired":
-        raise ApiError(410, "export_expired", "the export expired: ask for another")
+        raise _expired()
     if shown.status != "succeeded":
         return shown
-    if job.object_prefix is None or job.manifest is None or job.expires_at is None:
-        raise RuntimeError(f"the succeeded export {job.id} has no files: a row edited by hand")
-    files = {name: entry["object"] for name, entry in job.manifest["types"].items()}
-    # Whole seconds, and never past the export's own expiry: a link outliving it would serve
-    # its files until the sweep deletes them.
+    prefix, files = _own_files(job, owner, ctx.presigner.bucket)
+    if job.expires_at is None:
+        raise RuntimeError(f"the succeeded export {job.id} has no expiry: a row edited by hand")
+    # Whole seconds, never past the export's own expiry: a link outliving it would serve its
+    # files until the sweep deletes them.
     left = int((job.expires_at - now).total_seconds())
-    expires_in = max(1, min(ctx.presigner.ttl_s, left))
-    url_expires_at = now + timedelta(seconds=expires_in)
+    if left < 1:
+        raise _expired()
+    url_expires_at = now + timedelta(seconds=min(ctx.presigner.ttl_s, left))
     entry = ctx.audit.entry(
         AuditAction.EXPORT_URL_ISSUED,
         "allowed",
@@ -133,6 +135,33 @@ def my_export(
         },
     )
     audit_or_refuse(ctx, entry)
-    links = ctx.presigner.urls(job.object_prefix, list(files.values()), expires_in=expires_in)
+    # Signed after the audit, which may have waited for the lock of the chain: from the clock
+    # read now, so that no link outlives what the audit row says.
+    expires_in = int((url_expires_at - ctx.clock.now()).total_seconds())
+    if expires_in < 1:
+        raise _expired()
+    links = ctx.presigner.urls(prefix, list(files.values()), expires_in=expires_in)
     by_type = {name: links[filename] for name, filename in files.items()}
     return docs.ExportView.of(job, now, files=by_type, url_expires_at=url_expires_at)
+
+
+def _expired() -> ApiError:
+    return ApiError(410, "export_expired", "the export expired: ask for another")
+
+
+def _own_files(job: ExportJob, owner: str, bucket: str) -> tuple[str, dict[str, str]]:
+    """The prefix of ``job``'s files and the file of each type, by type, once checked to be the
+    export's own.
+
+    Its prefix is that of its attempt in ``bucket`` under ``owner`` and its id, and each name is
+    ``<type>.<format>`` for each type it holds. Anything else is a row edited by hand:
+    :class:`RuntimeError` (an internal error, logged), never a link to it.
+    """
+    expected = object_prefix(bucket, owner, job.id, job.attempts)
+    types = (job.manifest or {}).get("types")
+    files = {name: entry.get("object") for name, entry in (types or {}).items()}
+    if job.object_prefix != expected or files != {
+        name: f"{name}.{job.format}" for name in job.record_types
+    }:
+        raise RuntimeError(f"the succeeded export {job.id} is not where its files are")
+    return expected, files

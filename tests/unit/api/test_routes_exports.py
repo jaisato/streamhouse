@@ -292,6 +292,104 @@ def test_the_links_of_an_export_about_to_expire_live_no_longer_than_it(
     assert clock.now() + timedelta(seconds=60) <= done.expires_at
 
 
+def advance_while_auditing(engine: Engine, clock: FakeClock, delta: timedelta) -> None:
+    """Move the clock by ``delta`` while the row of the links is written, as a wait for the lock
+    of the audit chain would."""
+
+    @event.listens_for(engine, "do_execute")
+    def _wait(cursor: Any, statement: str, parameters: Any, context: Any) -> None:
+        if statement.startswith("INSERT INTO audit_log") and "export.url_issued" in parameters:
+            clock.advance(delta)
+
+
+def test_links_signed_after_a_slow_audit_end_when_the_audit_row_says(
+    client: TestClient, ctx: ApiContext, clock: FakeClock
+) -> None:
+    key = holder_key(ctx)
+    done = succeeded(ctx, types=["sessions"])
+    advance_while_auditing(ctx.engine, clock, timedelta(seconds=3))
+
+    answer = client.get(f"/me/exports/{done.id}", headers=bearer(key)).json()
+
+    assert answer["url_expires_at"] == utc(START + timedelta(seconds=900))
+    url = answer["files"]["sessions"]
+    assert parse_qs(urlsplit(url).query)["X-Amz-Expires"] == ["897"]  # signed 3 s later
+    (issued,) = audit_rows(ctx, "export.url_issued")
+    assert issued["details"]["url_expires_at"] == answer["url_expires_at"]
+
+
+@pytest.mark.parametrize(
+    ("left", "audit_takes", "audited"),
+    [
+        (timedelta(milliseconds=500), timedelta(0), False),
+        (timedelta(milliseconds=1500), timedelta(seconds=1), True),
+    ],
+    ids=["less-than-a-second-left", "the-second-left-spent-auditing"],
+)
+def test_an_export_with_less_than_a_second_left_is_gone_with_410(
+    client: TestClient,
+    ctx: ApiContext,
+    clock: FakeClock,
+    left: timedelta,
+    audit_takes: timedelta,
+    audited: bool,
+) -> None:
+    key = holder_key(ctx)
+    done = succeeded(ctx, types=["sessions"])
+    assert done.expires_at is not None
+    clock.set(done.expires_at - left)
+    advance_while_auditing(ctx.engine, clock, audit_takes)
+
+    response = client.get(f"/me/exports/{done.id}", headers=bearer(key))
+
+    assert (response.status_code, response.json()["error"]) == (410, "export_expired")
+    assert "X-Amz" not in response.text
+    assert len(audit_rows(ctx, "export.url_issued")) == int(audited)
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        {"object_prefix": f"s3://exports/holders/{HOLDER_B}/x/1/"},
+        {"object_prefix": "s3://lakehouse/silver/"},
+        {"attempts": 2},  # the files are those of another attempt
+        {"manifest": "sessions.csv"},  # a name that is not the type's in the export's format
+        {"manifest": "../meter_values.parquet"},
+        {"manifest": None},
+        {"expires_at": None},
+    ],
+    ids=[
+        "other-holder",
+        "other-bucket",
+        "other-attempt",
+        "other-format",
+        "path",
+        "no-manifest",
+        "no-expiry",
+    ],
+)
+def test_links_are_signed_only_for_the_export_s_own_files(
+    ctx: ApiContext, edit: dict[str, Any]
+) -> None:
+    """A row that says otherwise was edited by hand: an internal error, never a link to it."""
+    key = holder_key(ctx)
+    done = succeeded(ctx, types=["sessions"])
+    values: dict[str, Any] = dict(edit)
+    if "manifest" in edit:
+        manifest = manifest_of(done)
+        manifest["types"]["sessions"]["object"] = edit["manifest"]
+        values["manifest"] = None if edit["manifest"] is None else manifest
+    with ctx.engine.begin() as conn:
+        conn.execute(update(export_jobs).values(**values))
+
+    with TestClient(create_app(ctx), raise_server_exceptions=False) as client:
+        response = client.get(f"/me/exports/{done.id}", headers=bearer(key))
+
+    assert (response.status_code, response.json()["error"]) == (500, "internal_error")
+    assert "X-Amz" not in response.text
+    assert audit_rows(ctx, "export.url_issued") == []
+
+
 def test_each_look_at_a_succeeded_export_hands_out_new_links_and_is_audited(
     client: TestClient, ctx: ApiContext, clock: FakeClock
 ) -> None:
@@ -424,17 +522,3 @@ def test_no_link_is_written_to_a_log_or_to_the_audit_log(ctx: ApiContext) -> Non
         assert link not in written
         assert parse_qs(urlsplit(link).query)["X-Amz-Signature"][0] not in written
     assert "X-Amz" not in written
-
-
-def test_a_succeeded_export_without_its_files_is_an_internal_error(ctx: ApiContext) -> None:
-    """A row edited by hand, which no worker writes: never a link to nothing."""
-    key = holder_key(ctx)
-    done = succeeded(ctx)
-    with ctx.engine.begin() as conn:
-        conn.execute(update(export_jobs).values(object_prefix=None))
-
-    with TestClient(create_app(ctx), raise_server_exceptions=False) as client:
-        response = client.get(f"/me/exports/{done.id}", headers=bearer(key))
-
-    assert (response.status_code, response.json()["error"]) == (500, "internal_error")
-    assert audit_rows(ctx, "export.url_issued") == []

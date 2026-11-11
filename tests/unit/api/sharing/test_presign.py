@@ -64,6 +64,14 @@ def test_only_an_object_of_the_store_gets_a_link() -> None:
         Presigner(STORE, None, 900).urls("/tmp/holders/a/", ["sessions.csv"])  # noqa: S108
 
 
+def test_only_an_object_of_the_exports_bucket_gets_a_link() -> None:
+    presigner = Presigner(STORE, None, 900)
+
+    assert presigner.bucket == STORE.exports_bucket
+    with pytest.raises(ValueError, match="exports bucket"):
+        presigner.urls("s3://lakehouse/silver/meter_values/", ["part-0.parquet"])
+
+
 def test_the_client_is_made_once_and_only_when_a_link_is_asked_for(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

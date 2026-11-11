@@ -22,13 +22,15 @@ if TYPE_CHECKING:
 
 
 class Presigner:
-    """Links to objects of the store of ``s3``, at ``public_endpoint`` if there is one, each good
-    for ``ttl_s`` seconds at most. The client is made on the first link, once."""
+    """Links to objects of the exports bucket of ``s3`` (:attr:`bucket`), never another's, at
+    ``public_endpoint`` if there is one, each good for ``ttl_s`` seconds at most. The client is
+    made on the first link, once."""
 
     def __init__(self, s3: S3Settings, public_endpoint: str | None, ttl_s: int) -> None:
         self._settings = (
             s3 if public_endpoint is None else s3.model_copy(update={"endpoint": public_endpoint})
         )
+        self.bucket = s3.exports_bucket
         self.ttl_s = ttl_s
         self._client: S3Client | None = None
         self._lock = threading.Lock()
@@ -39,12 +41,15 @@ class Presigner:
         """A link to each of ``keys`` under ``prefix`` (``s3://<bucket>/<key>/``), by key.
 
         Each is good for ``expires_in`` seconds, :attr:`ttl_s` without it; :class:`ValueError` for
-        a lifetime below 1 s or above :attr:`ttl_s`, or a prefix that is no object of the store.
+        a lifetime below 1 s or above :attr:`ttl_s`, or a prefix that is no object of the exports
+        bucket.
         """
         seconds = self.ttl_s if expires_in is None else expires_in
         if not 1 <= seconds <= self.ttl_s:
             raise ValueError(f"a link lives between 1 and {self.ttl_s} seconds")
         bucket, path = split_uri(prefix)
+        if bucket != self.bucket:
+            raise ValueError("only an object of the exports bucket gets a link")
         client = self._s3()
         return {
             key: client.generate_presigned_url(
