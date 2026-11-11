@@ -21,11 +21,13 @@ from psycopg import sql
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+from typer.testing import CliRunner
 
 from streamhouse.api.audit import AuditAction, AuditEntry, AuditLog
 from streamhouse.api.db import audit_log, make_engine, metadata
 from streamhouse.api.keys import KeyStore
 from streamhouse.api.migrate import AUDIT_CHAIN_LOCK, HEAD, current_revision, upgrade
+from streamhouse.cli import app
 from streamhouse.clock import SystemClock
 from streamhouse.config import DatabaseSettings
 
@@ -35,17 +37,23 @@ CLOCK = SystemClock()
 
 
 @pytest.fixture
-def pg_engine(db_settings: DatabaseSettings) -> Iterator[Engine]:
-    """A new database in the shared container, migrated to the head revision."""
+def new_database(db_settings: DatabaseSettings) -> Iterator[DatabaseSettings]:
+    """The settings of a new database in the shared container, never migrated."""
     name = f"api_{uuid.uuid4().hex[:16]}"
     with psycopg.connect(db_settings.dsn(), autocommit=True) as admin:
         admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
-    engine = make_engine(db_settings.model_copy(update={"name": name}))
+    yield db_settings.model_copy(update={"name": name})
+    with psycopg.connect(db_settings.dsn(), autocommit=True) as admin:
+        admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+
+
+@pytest.fixture
+def pg_engine(new_database: DatabaseSettings) -> Iterator[Engine]:
+    """A new database in the shared container, migrated to the head revision."""
+    engine = make_engine(new_database)
     upgrade(engine)
     yield engine
     engine.dispose()
-    with psycopg.connect(db_settings.dsn(), autocommit=True) as admin:
-        admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
 
 
 def an_entry(n: int) -> AuditEntry:
@@ -263,3 +271,42 @@ def test_a_key_lives_and_dies_in_postgres_with_its_audit_trail(pg_engine: Engine
     actions = [row["action"] for row in AuditLog(CLOCK).recent(pg_engine, 10)]
     assert actions == ["key.revoked", "key.created"]
     assert AuditLog(CLOCK).verify(pg_engine).ok
+
+
+SUBJECT = secrets.token_hex(32)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(
+            ["keys", "create", "--role", "holder", "--subject", SUBJECT, "--label", "phone"],
+            id="keys-create",
+        ),
+        pytest.param(["keys", "list"], id="keys-list"),
+        pytest.param(["keys", "revoke", "0123456789abcdef"], id="keys-revoke"),
+        pytest.param(["audit", "verify"], id="audit-verify"),
+    ],
+)
+def test_the_cli_on_a_database_never_migrated_asks_to_migrate_it_and_shows_no_sql(
+    new_database: DatabaseSettings, monkeypatch: pytest.MonkeyPatch, command: list[str]
+) -> None:
+    """Postgres answers a missing table with a ProgrammingError whose text quotes the statement
+    and, unless hidden, its parameters: a secret's HMAC, the subject and the label."""
+    for name, value in {
+        "HOST": new_database.host,
+        "PORT": str(new_database.port),
+        "NAME": new_database.name,
+        "USER": new_database.user,
+        "PASSWORD": new_database.password.get_secret_value(),
+    }.items():
+        monkeypatch.setenv(f"STREAMHOUSE_DB_{name}", value)
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+
+    result = CliRunner().invoke(app, ["api", *command])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)  # an exit of its own, not a traceback
+    assert "run `streamhouse api migrate`" in result.output
+    for leak in (SUBJECT, "phone", "LINE 1", "[SQL", "[parameters", "secret_hash"):
+        assert leak not in result.output

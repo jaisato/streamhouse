@@ -10,9 +10,11 @@ FastAPI, uvicorn, SQLAlchemy and Alembic (the serving extra) are imported inside
 - ``migrate`` and ``audit verify``: the database alone; they never see the pepper.
 - ``openapi``: nothing: the document depends on the routes alone.
 
-Exit codes: 0 done; 1 a setting is missing or not valid, the database did not answer, ``audit
-verify`` found a break, ``keys revoke`` found no active key with that id or ``openapi --check``
-found a difference; 2 a usage error (Click's own, and a subject that does not fit the role).
+Exit codes: 0 done; 1 a setting is missing or not valid, the database did not answer or refused
+a statement, the database was never migrated (every command but ``migrate`` and ``openapi``),
+``audit verify`` found a break, ``keys revoke`` found no active key with that id or ``openapi
+--check`` found a difference; 2 a usage error (Click's own, a subject that does not fit the role
+and a ``keys revoke`` id that is not 16 hex digits).
 """
 
 from __future__ import annotations
@@ -40,6 +42,7 @@ from streamhouse.config import (
 
 if TYPE_CHECKING:
     from sqlalchemy import Engine
+    from sqlalchemy.exc import SQLAlchemyError
 
     from streamhouse.api.keys import KeyRecord, KeyStore
 
@@ -64,6 +67,8 @@ MAX_EXPIRES_DAYS = 36_500
 
 _KEY_ID = re.compile(r"[0-9a-f]{16}")
 _TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+#: The SQLSTATE of a table that does not exist (psycopg's ``UndefinedTable``): never migrated.
+_UNDEFINED_TABLE = "42P01"
 
 
 def _fail(lines: Sequence[str]) -> NoReturn:
@@ -84,20 +89,38 @@ def _database_settings() -> DatabaseSettings:
 def _engine(settings: DatabaseSettings) -> Iterator[Engine]:
     """An engine on the API database, disposed of on the way out.
 
-    A database that does not answer (down, unreachable, refusing the login) ends the command with
-    exit 1 and the driver's message, which names the server and the user but never the password.
+    Any error of the database ends the command with exit 1 and one line, never a traceback: a
+    database never migrated asks for ``streamhouse api migrate``; one that does not answer (down,
+    unreachable, refusing the login) or refuses a statement gives the type and the first line of
+    the driver's error, which may name the server and the user but never the password, the
+    statement or its values (those of the key store carry a secret's HMAC and a subject).
     """
-    from sqlalchemy.exc import InterfaceError, OperationalError
+    from sqlalchemy.exc import SQLAlchemyError
 
     from streamhouse.api import db
 
     engine = db.make_engine(settings)
     try:
         yield engine
-    except (OperationalError, InterfaceError) as error:
-        _fail([f"the API database did not answer: {error.orig}"])
+    except SQLAlchemyError as error:
+        _fail([_database_failure(error)])
     finally:
         engine.dispose()
+
+
+def _database_failure(error: SQLAlchemyError) -> str:
+    """The line that ends a command on ``error``, without the statement or its parameters."""
+    from sqlalchemy.exc import InterfaceError, OperationalError
+
+    cause = getattr(error, "orig", None)
+    if getattr(cause, "sqlstate", None) == _UNDEFINED_TABLE or str(cause).startswith(
+        "no such table"  # SQLite's words for it
+    ):
+        return "the API database has no tables yet: run `streamhouse api migrate` first"
+    source: BaseException = error if cause is None else cause
+    lines = str(source).strip().splitlines()
+    what = "did not answer" if isinstance(error, OperationalError | InterfaceError) else "failed"
+    return f"the API database {what}: {type(source).__name__}: {lines[0] if lines else ''}"
 
 
 @contextmanager

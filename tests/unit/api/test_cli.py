@@ -11,6 +11,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import typing
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
@@ -23,7 +24,7 @@ import typer.main
 import uvicorn
 from fastapi import FastAPI
 from pydantic import SecretStr
-from sqlalchemy import Engine, create_engine, select, update
+from sqlalchemy import Engine, create_engine, event, select, update
 from typer.testing import CliRunner
 
 from streamhouse.api import cli as api_cli
@@ -389,7 +390,102 @@ def test_a_database_that_does_not_answer_ends_the_command_with_its_message(
 
     assert result.exit_code == 1
     assert isinstance(result.exception, SystemExit)  # an exit of its own, not a traceback
-    assert "the API database did not answer: unable to open database file" in result.output
+    assert (
+        "the API database did not answer: OperationalError: unable to open database file"
+        in result.output
+    )
+
+
+_COMMANDS_ON_THE_SCHEMA = [
+    pytest.param(
+        ["keys", "create", "--role", "holder", "--subject", HOLDER, "--label", "phone"],
+        id="keys-create",
+    ),
+    pytest.param(["keys", "list"], id="keys-list"),
+    pytest.param(["keys", "revoke", "0123456789abcdef"], id="keys-revoke"),
+    pytest.param(["audit", "verify"], id="audit-verify"),
+]
+
+
+@pytest.mark.parametrize("command", _COMMANDS_ON_THE_SCHEMA)
+def test_a_database_never_migrated_ends_the_command_asking_to_migrate_it(
+    database: Database, pepper: SecretStr, command: list[str]
+) -> None:
+    result = runner.invoke(app, ["api", *command])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert "run `streamhouse api migrate`" in _message(result.output)
+    assert "no such table" not in result.output
+
+
+class UndefinedTable(sqlite3.ProgrammingError):
+    """Postgres's answer to a table that does not exist, as psycopg raises it (SQLSTATE 42P01).
+
+    Its second line quotes the statement, as Postgres's own does.
+    """
+
+    sqlstate = "42P01"
+
+
+class UniqueViolation(sqlite3.IntegrityError):
+    """A refusal whose details, on the lines after the first, quote the values."""
+
+    sqlstate = "23505"
+
+
+def _failing_engine(monkeypatch: pytest.MonkeyPatch, database: Database, error: Exception) -> None:
+    """Make each ``make_engine`` of the commands give an engine whose statements raise ``error``."""
+
+    def make_engine(settings: DatabaseSettings) -> Engine:
+        engine = create_engine(f"sqlite:///{database.path}")
+
+        @event.listens_for(engine, "do_execute")
+        def _fail(cursor: Any, statement: str, parameters: Any, context: Any) -> None:
+            raise error
+
+        return engine
+
+    monkeypatch.setattr(db_module, "make_engine", make_engine)
+
+
+@pytest.mark.parametrize("command", _COMMANDS_ON_THE_SCHEMA)
+def test_a_postgres_never_migrated_ends_the_command_asking_to_migrate_it(
+    migrated: Database, pepper: SecretStr, monkeypatch: pytest.MonkeyPatch, command: list[str]
+) -> None:
+    missing = UndefinedTable('relation "api_keys" does not exist\nLINE 1: INSERT INTO api_keys')
+    _failing_engine(monkeypatch, migrated, missing)
+
+    result = runner.invoke(app, ["api", *command])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert "run `streamhouse api migrate`" in _message(result.output)
+    assert "LINE 1" not in result.output
+
+
+def test_any_other_error_of_the_database_ends_the_command_with_its_first_line_only(
+    migrated: Database, pepper: SecretStr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The type and the first line of the driver's error: never the statement nor its values."""
+    refused = UniqueViolation(
+        'duplicate key value violates unique constraint "api_keys_key_id_key"\n'
+        f"DETAIL:  Key (subject)=({HOLDER}) already exists."
+    )
+    _failing_engine(monkeypatch, migrated, refused)
+
+    result = runner.invoke(
+        app, ["api", "keys", "create", "--role", "holder", "--subject", HOLDER, "--label", "phone"]
+    )
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert result.output.strip().splitlines() == [
+        "the API database failed: UniqueViolation: duplicate key value violates unique"
+        ' constraint "api_keys_key_id_key"'
+    ]
+    for leak in (HOLDER, "phone", "INSERT", "[SQL", "[parameters", "secret_hash"):
+        assert leak not in result.output
 
 
 # --- serve --------------------------------------------------------------------------------------
