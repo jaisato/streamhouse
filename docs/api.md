@@ -74,7 +74,7 @@ fija además la base (`postgres`), el almacén (`http://objectstore:8333` con la
 `STREAMHOUSE_STREAMING_BUCKET`, porque Silver y los agregados viven en el bucket de streaming. Los ajustes de las
 exportaciones son de la PR 15.
 
-**Un `.env` anterior a esta PR no tiene `STREAMHOUSE_API_KEY_PEPPER`, y entonces no arranca ningún perfil**, no solo
+**Un `.env` anterior a la PR 13 no tiene `STREAMHOUSE_API_KEY_PEPPER`, y entonces no arranca ningún perfil**, no solo
 `serving`: compose interpola todos los servicios de `compose.yaml` y se para con
 `required variable STREAMHOUSE_API_KEY_PEPPER is missing a value`. Añádela con
 `printf '\nSTREAMHOUSE_API_KEY_PEPPER=%s\n' "$(openssl rand -hex 24)" >> .env`.
@@ -157,7 +157,9 @@ docker compose exec api streamhouse api keys revoke <key_id>
 - **`keys demo`** (`make api-keys` desde el host) crea una clave de cada rol para probar: `holder` para el conductor
   con más sesiones del agregado (empate: el seudónimo menor), `third_party` para `demo-partner` y `operator`, todas
   con la etiqueta `demo`. Escribe en stdout una línea `<rol> <clave>` por clave, una sola vez. Con `--holder
-  <driver_pseudo_id>` no lee el almacén. Si falla una, revoca las que ya había creado y no imprime ninguna.
+  <driver_pseudo_id>` no lee el almacén. Si falla una, revoca las que ya había creado y no imprime ninguna. No es
+  idempotente: cada ejecución crea tres claves más, y las anteriores siguen valiendo hasta que se revocan
+  (`keys list`, `keys revoke`).
 - **Un error de la base acaba el comando con una línea y salida 1**, nunca con una traza. En una base sin migrar,
   `keys create|list|revoke` y `audit verify` dicen
   ``the API database has no tables yet: run `streamhouse api migrate` first``. Cualquier otro error da su tipo y la
@@ -367,7 +369,7 @@ row_hash = SHA-256(prev_hash ‖ canonical_json(fila))       prev_hash de la pri
 - **La sesión** va en UTC (`TimeZone=UTC`, así que `timestamptz` vuelve en UTC), con un pool de 5 conexiones (más 10 de
   desborde, el valor de SQLAlchemy) y los plazos de 5 s de la tabla de errores.
 
-Qué se audita en esta PR:
+Qué se audita hoy (PR 13 y PR 14):
 
 | Acción | Cuándo | Detalles |
 |---|---|---|
@@ -544,7 +546,8 @@ y cada ejecución tarda 8–14 ms sobre la conexión compartida, frente a 60–7
 - ahora la conexión de DuckDB reutiliza las suyas (`httpfs_connection_caching`), y `api` reutiliza los puertos en
   `TIME_WAIT` y tiene de 1024 a 65535;
 - 200 consultas a 10 por segundo: antes, 28 `lakehouse_unavailable` y 28 231 sockets en `TIME_WAIT` (todos los
-  puertos); ahora, ninguno, con 1 408–2 517 sockets en `TIME_WAIT`.
+  puertos); ahora, ninguno, con 1 408–2 517 sockets en `TIME_WAIT`. En esas dos tandas, 33 y 73 de las 200
+  recibieron 503 `busy`: el semáforo repartiendo la carga, no el almacén (abajo).
 
 **El límite: los ficheros sin compactar de la partición del día.** Una consulta lee todos los ficheros del día que no
 puede podar, y Silver escribe uno por micro-lote:
@@ -559,7 +562,7 @@ puede podar, y Silver escribe uno por micro-lote:
 - La partición crece unos **12 ficheros por minuto** con el tráfico del simulador.
 - `OPTIMIZE` solo corre a las 02:30 ([orchestration.md](orchestration.md)).
 - Con 1 020 ficheros, 4 huecos sirven unas 8 consultas por segundo: de 200 a 10 por segundo, 73 recibieron `busy`.
-  En otra tanda, sobre una partición cuyos ficheros no se contaron, las 200 dieron 200, con p50 de 109 ms.
+  En otra tanda, sobre una partición cuyos ficheros no se contaron, las 200 dieron 200.
 - Al final de un día, unos 17 000 ficheros: extrapolando, varios segundos por consulta. **Compactar cada hora la
   partición del día queda para la fase siguiente.**
 
@@ -575,8 +578,7 @@ puede podar, y Silver escribe uno por micro-lote:
   - la sonda no retiene el hueco más allá.
 - **Al volver el almacén**, la primera lectura funciona sin reiniciar `api` (200 en 0,1–3,9 s). Tras 5 y 15 minutos
   sin tráfico, o tras reiniciar el almacén, ninguna lectura falla por una conexión que el almacén ya cerró.
-- **La pregunta cuesta** unos 1,4 ms (p95 de 1,9 ms) en una página `live` de 1 000 lecturas, que tarda 66 ms (p95 de
-  85 ms).
+- **La pregunta cuesta** unos 1,4 ms (p95 de 1,9 ms) en una página `live` de 1 000 lecturas, que tarda 66 ms (p50).
 - **Ventana residual**: un almacén que cae después de la pregunta, o que lista pero no sirve los ficheros, sigue
   costando el minuto de delta-kernel, con el hueco retenido; cuatro así dejan las lecturas en `busy` ese minuto.
 
@@ -588,8 +590,8 @@ ninguna.
 **Un cliente que no lee retiene memoria.** Un cuerpo ya escrito vive hasta que el cliente lo lee. Un cliente con clave
 que pida páginas grandes y no lea las respuestas, o las lea despacio, retiene esos cuerpos, y hoy no hay tope de
 conexiones ni de peticiones en vuelo por clave: el límite de peticiones (120 por minuto y clave) acota el ritmo, no la
-memoria retenida. Hoy la API solo escucha en local; el tope de conexiones llega con la exposición a Internet, en la
-fase de producción.
+memoria retenida. Hoy la API solo escucha en local. El tope de conexiones y de peticiones en vuelo por clave es
+trabajo de la PR 18 (infraestructura de producción), con la exposición a Internet.
 
 ## Lo verificado
 
@@ -645,7 +647,7 @@ El 11-11-2026, en un proyecto de compose aislado (`streamhouse-verify-pr14`), co
 | Conexión compartida | La API lee del almacén real con el secreto y las extensiones de la conexión del pool. |
 | Almacén parado y vuelto a arrancar | Ver [Memoria y rendimiento](#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14): 503 `lakehouse_unavailable` en 2–4 s y recuperación sin reiniciar `api`. |
 | Logs | En unas 34 000 líneas de todos los servicios, ninguna clave, ningún `shk_` ni query string. |
-| **Defectos encontrados y arreglados** en esta PR | (1) El kernel mataba `api` (512 MiB) con 40 clientes × 5 páginas de 10 000 filas. (2) Cada consulta abría una conexión por fichero, y en un minuto se agotaban los puertos (503 durante un minuto). (3) Con el almacén caído, el 503 tardaba 53–59 s y retenía los huecos. Las cifras de antes y después, en [Memoria y rendimiento](#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14). |
+| **Defectos encontrados y arreglados** en la PR 14 | (1) El kernel mataba `api` (512 MiB) con 40 clientes × 5 páginas de 10 000 filas. (2) Cada consulta abría una conexión por fichero, y en un minuto se agotaban los puertos (503 durante un minuto). (3) Con el almacén caído, el 503 tardaba 53–59 s y retenía los huecos. Las cifras de antes y después, en [Memoria y rendimiento](#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14). |
 
 ## Runbook
 
@@ -701,7 +703,7 @@ la fila N, porque no hay orden para «reparar» la cadena: reescribirla es justo
 ### La API no arranca o no está lista
 
 - **`make up` con cualquier perfil dice `required variable STREAMHOUSE_API_KEY_PEPPER is missing a value`**: tu `.env`
-  es anterior a esta PR ([Variables](#variables)).
+  es anterior a la PR 13 ([Variables](#variables)).
 - **`api` no arranca porque `api-migrate` falló**: `make logs SERVICE=api-migrate`. Suele ser la base: Postgres no
   está sano o la contraseña de `.env` no es la del volumen.
 - **`/ready` da `postgres: revision none, expected 0001`**: la base no está migrada. Ejecuta
@@ -725,7 +727,9 @@ la fila N, porque no hay orden para «reparar» la cadena: reescribirla es justo
 - **503 `busy` en `/me/data` o `/me/sessions`**: los 4 huecos de DuckDB siguieron ocupados 2 s. Con poca carga y muchos
   `busy`, mira cuánto tarda una página. La causa habitual es el número de ficheros sin compactar de la partición del día
   ([el límite](#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)). `make optimize` compacta en el driver; el DAG de
-  mantenimiento lo hace a las 02:30.
+  mantenimiento lo hace a las 02:30. Ese remedio vale para `/me/data` (Silver), no para `/me/sessions`: en
+  `charging_sessions`, `OPTIMIZE` no toca la partición de hoy, que el `MERGE` reescribe en cada micro-lote, ni la de
+  las sesiones sin inicio (`start_date` nulo).
 - **503 `lakehouse_unavailable`**: la línea `api_lakehouse_unavailable` dice el tipo del error.
   - `Could not resolve hostname` o `Could not connect`: el almacén no responde (`make ps`, `make logs
     SERVICE=objectstore`). La API se recupera sola cuando vuelve: no hace falta reiniciarla.

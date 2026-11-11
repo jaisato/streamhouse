@@ -80,7 +80,7 @@ además, `region` y `event_date` del lakehouse, y `schema_version`.
 
 | Artículo | Qué pide (resumen propio) | Dónde | Evidencia |
 |---|---|---|---|
-| Data Act, Art. 4(1) | Que el titular de datos ponga a disposición del usuario los datos fácilmente disponibles **sin demora indebida** | `GET /me/data`, `GET /me/sessions` | Responden en la misma petición. Medido con el almacén sano: una página `live` de 1 000 lecturas, p50 de 66 ms y p95 de 85 ms; 200 páginas a 10 por segundo, p50 de 109 ms ([api.md](api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)). |
+| Data Act, Art. 4(1) | Que el titular de datos ponga a disposición del usuario los datos fácilmente disponibles **sin demora indebida** | `GET /me/data`, `GET /me/sessions` | Responden en la misma petición. Medido con el almacén sano: una página `live` de 1 000 lecturas, p50 de 66 ms; 200 páginas a 10 por segundo, sin ningún `lakehouse_unavailable` (con 1 020 ficheros del día sin compactar, 73 recibieron `busy`) ([api.md](api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)). |
 | Data Act, Art. 4(1) | **De la misma calidad** que la que tiene el titular de datos | Silver | Silver es la tabla validada que usa el resto de la plataforma, con todas sus columnas salvo las del proceso. |
 | Data Act, Art. 4(1) | **Fácilmente y de forma segura** | Clave `Bearer` por rol | El titular sale siempre de su clave: ningún parámetro ni cursor lo cambia, y el cursor va firmado. Toda respuesta con datos personales lleva `Cache-Control: no-store`. TLS llega con el proxy de la PR 18. |
 | Data Act, Art. 4(1) | **Gratuitamente** | Todas | Sin coste. El límite de 120 peticiones por minuto y clave (ráfaga de 30) es técnico, no un precio. |
@@ -122,9 +122,11 @@ ninguna de las tres cosas.
   fórmula un texto que empiece por `=`.
 - **La disponibilidad tiene límites medidos** ([api.md](api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)):
   - el coste de una consulta crece con los ficheros sin compactar de la partición del día;
-  - cuatro consultas a la vez, y el resto `busy`;
+  - cuatro consultas a la vez: una quinta espera hueco hasta 2 s, y solo recibe 503 `busy` si ninguno se libera;
   - un almacén que cae después de la pregunta previa retiene un hueco cerca de un minuto;
-  - de vez en cuando, bajo carga, la auditoría no consigue a tiempo su bloqueo (503 `audit_unavailable`).
+  - de vez en cuando, bajo carga, la auditoría no consigue a tiempo su bloqueo (503 `audit_unavailable`);
+  - un cliente que no lee las respuestas retiene su memoria: el tope de conexiones y de peticiones en vuelo por clave
+    es trabajo de la PR 18 (infraestructura de producción).
 - **Sin TLS ni identidad del conductor.** Las claves se crean por CLI y viajan en claro en local; el proxy con TLS es
   de la PR 18.
 - **El Art. 15(1)(a)–(h)**, la información sobre el tratamiento, no lo cubre la API.

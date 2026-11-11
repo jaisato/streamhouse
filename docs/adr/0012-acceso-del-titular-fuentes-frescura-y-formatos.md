@@ -215,8 +215,11 @@ personales) y Gold.
 - **Un cliente que no lee retiene memoria.** Un cuerpo ya escrito vive hasta que el cliente lo lee. Un cliente con
   clave que pida páginas grandes y no lea las respuestas, o las lea despacio, retiene esos cuerpos, y no hay tope de
   conexiones ni de peticiones en vuelo por clave: el límite de peticiones (120 por minuto) acota el ritmo, no la memoria
-  retenida. Hoy la API solo escucha en local; el tope de conexiones llega con la exposición a Internet, en la fase de
-  producción.
+  retenida. Hoy la API solo escucha en local. El tope de conexiones y de peticiones en vuelo por clave es trabajo de la
+  PR 18 (infraestructura de producción), con la exposición a Internet.
+- **Un intento de 1 s para resolver nombres** (`dns_opt`) rige toda resolución de `api`, Postgres incluido: una
+  respuesta perdida o un resolvedor que tarde más de 1 s es un 503. Importa cuando el almacén o la base no estén en el
+  DNS de Docker.
 - **La auditoría bajo carga.** Con 16 hilos escribiendo JSON, el bloqueo de la cadena pudo tardar más de 5 s: en cinco
   tandas JSON de 200 peticiones, 2 de las 1 000 recibieron 503 `audit_unavailable` (una en cada una de dos tandas); en
   cinco tandas Parquet, ninguna.

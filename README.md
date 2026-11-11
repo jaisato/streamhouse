@@ -62,7 +62,7 @@ final de esta README las pondrá al día. Método y condiciones: [docs/performan
 | Caos (`make chaos`, 200 ev/s) | Worker, driver y broker tumbados con `SIGKILL`: 68 220 eventos, 0 perdidos y 0 duplicados; de vuelta en 6,0, 41,9 y 24,0 s |
 | Resistencia (45 minutos a 500 ev/s) | Latencia plana; el driver se queda en 2,1–2,65 GiB y el worker llega a 3,45 de 3,5 GB (pendiente) |
 | API base, 50 clientes a la vez sobre `/me` | 435–520 peticiones/s con p95 ≈ 136–155 ms y 131–143 MiB de memoria ([método](docs/api.md#memoria-y-rendimiento)) |
-| Datos del titular, 40 clientes × 5 páginas de 10 000 filas | 623–684 MiB de pico sobre 1 024 MiB; `live` con 15–28 s de retraso en una ronda y 1,5–17 s en otra (sin contar el corte de emisión del simulador); 200 consultas a 10/s sin ningún 503 del lakehouse; una consulta cuesta ≈ 0,7 ms por fichero sin compactar del día ([detalle](docs/api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)) |
+| Datos del titular, 40 clientes × 5 páginas de 10 000 filas | 623–684 MiB de pico sobre 1 024 MiB; `live` con 15–28 s de retraso en una ronda y 1,5–17 s en otra (sin contar el corte de emisión del simulador); 200 consultas a 10/s sin ningún 503 del lakehouse (33 y 73 de 200, según la tanda, recibieron 503 `busy`: el semáforo, no el almacén); una consulta cuesta ≈ 0,7 ms por fichero sin compactar del día ([detalle](docs/api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)) |
 
 Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md#garantías-y-límites).
 

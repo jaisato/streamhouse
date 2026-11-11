@@ -138,3 +138,11 @@ de un CDN; no hay ReDoc. `/health`, `/ready`, `/docs` y `/openapi.json` van sin 
 - **Memoria medida**: 76 MiB recién arrancada, 124 MiB en reposo con DuckDB cargado, 131–143 MiB con 50 clientes sobre
   `/me` y hasta 239 MiB de pico del cgroup con 50 clientes sobre `/ready`, el 47 % de los 512 MiB. El límite no cambia
   en esta PR; la PR 15 lo sube a 1 024 MiB para el trabajador de exportaciones.
+
+## Actualización (11-nov-2026)
+
+El límite de `api` no esperó a la PR 15: subió a 1 024 MiB con la PR 14
+([ADR-0012](0012-acceso-del-titular-fuentes-frescura-y-formatos.md)). En la verificación de esa PR en un stack real, con
+512 MiB, el kernel mató `api` con 40 clientes pidiendo páginas de 10 000 filas, y, una vez escrita cada página dentro de
+su hueco del semáforo de DuckDB, los picos medidos siguieron en 623–684 MiB, por encima de 512. Lo decidido arriba sobre
+la base no cambia.

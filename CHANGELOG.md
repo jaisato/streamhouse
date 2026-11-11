@@ -53,7 +53,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     de la auditoría.
   - **Medido** ([docs/api.md](docs/api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)):
     - picos de 623–684 MiB con 40 clientes × 5 páginas de 10 000 filas (antes, con 512 MiB, el kernel mataba `api`);
-    - 200 consultas a 10 por segundo sin ningún `lakehouse_unavailable` (antes se agotaban los puertos);
+    - 200 consultas a 10 por segundo sin ningún `lakehouse_unavailable` (antes se agotaban los puertos), aunque 33
+      y 73 de 200, según la tanda, recibieron 503 `busy`;
     - `/ready` a unas 1 570 peticiones por segundo con 50 clientes;
     - `live` con 15–28 s de retraso en una ronda y 1,5–17 s en otra, sin contar el corte de emisión del
       simulador (270 s cada 10 minutos).

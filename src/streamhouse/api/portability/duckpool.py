@@ -2,9 +2,10 @@
 
 DuckDB connections are not shared between threads: each query gets its own cursor of the one
 connection, which shares that connection's database, memory limit and threads (DuckDB's global
-settings). A semaphore of ``max_concurrent`` slots bounds the queries in flight, and with them
-the memory: a request that finds no slot within ``wait_s`` gets :class:`PoolBusy` (503 ``busy``
-with ``Retry-After``) instead of joining an endless queue.
+settings). A semaphore of ``max_concurrent`` slots bounds the queries in flight, and, as the API
+writes each page within its slot, the pages being written: a body already written is not bounded
+by it. A request that finds no slot within ``wait_s`` gets :class:`PoolBusy` (503 ``busy`` with
+``Retry-After``) instead of joining an endless queue.
 
 Every query through the pool runs in UTC: a cursor does not inherit the session settings of its
 connection (``SET TimeZone`` is one; only ``SET GLOBAL`` reaches a cursor), so
