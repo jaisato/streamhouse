@@ -3,10 +3,10 @@
 A record is the flat object of its type's columns (:data:`~.records.RECORD_SPECS`). Each column has
 the schema of the contract field it holds, generated from the event model in serialization mode,
 so the patterns and enums are those of ``schemas/``: a decimal is text with the contract's pattern
-(never a JSON number), a UUID carries its pattern. A time is the exception (ruling R28): the API
+(never a JSON number), a UUID carries its pattern. A time is the exception: the API
 writes it in UTC with a final ``Z``, so its pattern is narrower than the contract's, which takes any
 offset. The two columns the lakehouse adds, ``region`` and ``event_date``, have their own. A
-session also has the derived ``is_complete``, a boolean (ruling R26). A column admits ``null``
+session also has the derived ``is_complete``, a boolean. A column admits ``null``
 where the table does: a record's where the contract's field is optional (Silver holds validated
 events), a session's unless every event of the session sets it. Every column is always present
 (``required``) and nothing else is (``additionalProperties: false``).

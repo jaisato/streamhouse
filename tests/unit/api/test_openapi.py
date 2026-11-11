@@ -305,7 +305,7 @@ def test_a_page_of_data_comes_in_four_formats_with_the_headers_of_its_cut(
 def test_the_time_bounds_of_the_sessions_say_they_leave_out_a_session_without_a_start(
     document: dict[str, Any],
 ) -> None:
-    """A bound is on the start (ruling R9): the sessions whose start has not arrived fall out."""
+    """A bound is on the start: the sessions whose start has not arrived fall out."""
     parameters = {
         parameter["name"]: parameter
         for parameter in _operations(document)[("get", "/me/sessions")]["parameters"]

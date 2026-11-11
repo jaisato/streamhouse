@@ -1,4 +1,4 @@
-"""The opaque, signed cursor of a holder's pages (keyset pagination, PR 14 decisions).
+"""The opaque, signed cursor of a holder's pages (keyset pagination).
 
 A cursor is the base64url text, without padding, of the JSON
 ``{"v":1,"t":<record type>,"f":<freshness>,"a":<as_of>,"k":[<last time or null>,<last id>]}``
@@ -8,7 +8,7 @@ every page of a walk cuts at the same instant; it never says whose rows: the hol
 from the key that asks. The signature keeps a client from moving the cursor, and the record type
 and freshness it names must be the request's. Times travel as the API writes every time
 (:func:`.utc.utc_text`: UTC, microseconds and a final ``Z``); the last time is ``null`` after a
-session whose start is not known yet (ruling R9).
+session whose start is not known yet (its receipt came first).
 
 The text is not encrypted: what it carries (a type, two instants, an event or session id the
 holder already has) is no secret, it only must not be changed.

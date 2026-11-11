@@ -1,4 +1,4 @@
-"""The one spelling of an instant that the API writes (ruling R28).
+"""The one spelling of an instant that the API writes.
 
 RFC 3339 in UTC, with six digits of microseconds and a final ``Z``: ``2026-11-02T23:58:00.123456Z``.
 The cursor (:mod:`.cursor`) and the formats (:mod:`.formats`) write every time with

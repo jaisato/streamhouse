@@ -1,7 +1,7 @@
 """The FastAPI application of the data portability API.
 
 Its endpoints are synchronous: DuckDB and psycopg block, and Starlette runs such endpoints in its
-pool of threads, ``request_threads`` of them (ruling R41: they bound the pages waiting for their
+pool of threads, ``request_threads`` of them (they bound the pages waiting for their
 audit, not those waiting to be sent, which the event loop sends once a route has returned its
 answer); only ``/health``, which blocks on nothing, runs on the event loop. One uvicorn
 process serves it (ADR-0011), which is what lets the rate limit live in memory. ``/docs`` is the
@@ -107,7 +107,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     """
     ctx: ApiContext = app.state.ctx
     anyio.to_thread.current_default_thread_limiter().total_tokens = ctx.settings.request_threads
-    # compose asks Arrow for jemalloc (ruling R41); without it, Arrow warns on stderr and falls back
+    # compose asks Arrow for jemalloc; without it, Arrow warns on stderr and falls back
     # to mimalloc, and the memory measured no longer holds: the log says which pool is in use.
     _log.info("api_arrow_memory_pool", backend=pyarrow.default_memory_pool().backend_name)
     yield

@@ -684,7 +684,7 @@ def test_api_settings_read_the_prefixed_variables(monkeypatch: pytest.MonkeyPatc
 
 
 def test_the_api_reads_no_gold_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The holder's data come from Silver and the sessions aggregate (ruling R26): nothing in the API
+    # The holder's data come from Silver and the sessions aggregate: nothing in the API
     # reads Gold, so a leftover variable is ignored like any unknown one.
     monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
     monkeypatch.setenv("STREAMHOUSE_API_GOLD_PREFIX", "oro")

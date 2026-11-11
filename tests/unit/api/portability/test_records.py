@@ -2,7 +2,7 @@
 
 The perimeter is ADR-0012's: the four Silver tables of events that carry a driver, every column of
 each but the Kafka coordinates and the pipeline's own times, and the sessions with every column of
-``charging_sessions`` plus ``is_complete`` (ruling R26). The tables of the charge point alone
+``charging_sessions`` plus ``is_complete``. The tables of the charge point alone
 (status notifications, heartbeats) are not a holder's data.
 """
 

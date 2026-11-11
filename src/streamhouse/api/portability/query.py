@@ -1,4 +1,4 @@
-"""A page of a holder's records or sessions: keyset pagination over DuckDB (PR 14 decisions).
+"""A page of a holder's records or sessions: keyset pagination over DuckDB.
 
 A page is at most ``limit`` rows of one holder, in key order (records ``event_time, event_id``;
 sessions ``started_at NULLS LAST, session_id``), strictly before ``as_of`` and within ``[since,
@@ -48,7 +48,7 @@ class Page:
     """A page of rows, the cursor of the next one (``None`` at the end) and its cut.
 
     Rows are complete up to ``complete_until``; ``as_of`` is the cut. A live page cuts at the
-    present and is complete only up to ``as_of`` minus the settling time (ruling R2).
+    present and is complete only up to ``as_of`` minus the settling time.
     """
 
     rows: pa.Table

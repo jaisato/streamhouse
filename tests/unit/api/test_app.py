@@ -182,14 +182,14 @@ def _threads_of_the_pool() -> int:
 def test_the_synchronous_routes_run_in_as_many_threads_as_the_settings_say(
     clock: FakeClock, threads: int
 ) -> None:
-    """Ruling R41: the threads that may hold a page at once are a setting, not anyio's 40."""
+    """The threads that may hold a page at once are a setting, not anyio's 40."""
     with api_context(clock, request_threads=threads) as ctx, TestClient(create_app(ctx)) as client:
         assert client.portal is not None
         assert client.portal.call(_threads_of_the_pool) == threads
 
 
 def test_the_app_logs_at_start_the_memory_pool_arrow_writes_with(clock: FakeClock) -> None:
-    """compose asks for jemalloc (ruling R41); without it, Arrow would warn on stderr and fall back
+    """compose asks for jemalloc; without it, Arrow would warn on stderr and fall back
     to mimalloc, and the memory measured would no longer hold: the log says which one is in use."""
     with capture_logs() as logs, api_context(clock) as ctx, TestClient(create_app(ctx)):
         pass
@@ -724,8 +724,8 @@ def test_the_context_is_built_from_the_settings(
         pass
     assert connected == [s3]
     # In UTC, within the API's limits of DuckDB (128MB is 122.0 MiB to DuckDB), reusing its
-    # connections to the store from one file to the next (ruling R42), and giving up on a store
-    # that does not answer after 3 s and one retry (ruling R43).
+    # connections to the store from one file to the next, and giving up on a store
+    # that does not answer after 3 s and one retry.
     limits = ["UTC", "122.0 MiB", 1, True, 3, 1]
     assert read == [("s3://streaming-bucket/aggregates/charging_sessions", limits)] * 2
     ctx.duck.close()
@@ -735,7 +735,7 @@ def test_the_context_is_built_from_the_settings(
 def test_a_connection_of_the_pool_sees_a_new_commit_on_its_next_query(tmp_path: Path) -> None:
     """A table copied without its last commit has no rows; once the commit is back, the next query
     on the same connection of the pool reads them. The table is local, so neither
-    ``httpfs_connection_caching`` (ruling R42) nor any cache of HTTP takes part: this only guards
+    ``httpfs_connection_caching`` nor any cache of HTTP takes part: this only guards
     against a cache of a table's snapshot in DuckDB or delta-kernel. That the store's new files are
     read on the next query is shown by the measure in the stack: docs/api.md, «Lo verificado en el
     acceso a los datos (PR 14)», row «`live` con una sesión en curso» (12 samples with the final

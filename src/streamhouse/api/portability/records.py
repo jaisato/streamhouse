@@ -88,8 +88,8 @@ SESSION_STORED_COLUMNS: tuple[str, ...] = _column_names(CHARGING_SESSIONS.schema
 SESSION_DERIVED_COLUMNS: Mapping[str, str] = MappingProxyType(
     {"is_complete": "started_at IS NOT NULL AND ended_at IS NOT NULL AND receipt_id IS NOT NULL"}
 )
-#: The columns of a holder's session (ruling R26: one shape, read from ``charging_sessions``): the
-#: stored ones, then the derived ones.
+#: The columns of a holder's session, one shape in both freshness modes (all read from
+#: ``charging_sessions``): the stored ones, then the derived ones.
 SESSION_COLUMNS: tuple[str, ...] = (*SESSION_STORED_COLUMNS, *SESSION_DERIVED_COLUMNS)
 #: The select list of a session over ``charging_sessions``, one item per :data:`SESSION_COLUMNS`:
 #: a stored column by its name, a derived one as ``(<expression>) AS <name>``.

@@ -2,10 +2,10 @@
 
 Silver and the aggregates live in the bucket of the streaming job
 (``STREAMHOUSE_STREAMING_BUCKET``), not in the lakehouse bucket of
-:class:`~streamhouse.config.S3Settings`. The API reads no Gold table (ruling R26): a holder's
+:class:`~streamhouse.config.S3Settings`. The API reads no Gold table: a holder's
 sessions come from ``aggregates/charging_sessions`` in both freshness modes. A URI never becomes
 SQL text: :func:`relation_sql` gives the ``FROM`` item with a ``?`` for it. Before a table is
-scanned, :func:`check_reachable` asks the store once whether it answers (ruling R43).
+scanned, :func:`check_reachable` asks the store once whether it answers.
 """
 
 from __future__ import annotations

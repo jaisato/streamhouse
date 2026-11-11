@@ -456,7 +456,7 @@ def test_live_brings_at_midnight_the_session_that_settled_does_not_have_yet(
 def test_settled_and_live_sessions_differ_only_by_their_cut(
     client: TestClient, ctx: ApiContext
 ) -> None:
-    """Both read the sessions aggregate, with is_complete (ruling R26): long after the last row,
+    """Both read the sessions aggregate, with is_complete: long after the last row,
     the two hold the same sessions and differ in as_of, and so in partial, alone."""
     headers = bearer(key_of(ctx, HOLDER_A))
 
@@ -674,7 +674,7 @@ def test_a_page_is_written_within_its_slot_and_audited_after_giving_it_back(
     params: dict[str, str],
     fmt: str,
 ) -> None:
-    """Ruling R41: a page's rows are read and its body written within the slot, and by its audit
+    """A page's rows are read and its body written within the slot, and by its audit
     (which may wait for the chain's lock) only the body is left: the rows are let go."""
     pool = DuckPool(duck.connect, max_concurrent=1, wait_s=0.05)
     seen: dict[str, bool] = {}
@@ -861,7 +861,7 @@ def test_a_page_asks_the_store_for_its_table_first_within_its_slot(
     params: dict[str, str],
     table: str,
 ) -> None:
-    """Ruling R43: before delta-kernel, which keeps to its own retries for a minute, httpfs asks
+    """Before delta-kernel, which keeps to its own retries for a minute, httpfs asks
     the store once, within the connection's time limits."""
     pool = DuckPool(duck.connect, max_concurrent=1, wait_s=0.05)
     asked: list[tuple[str, bool]] = []

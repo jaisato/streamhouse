@@ -6,7 +6,7 @@ with its column's scale, a time in UTC with ``Z``, a date in ISO 8601), must val
 schema of its type with ``jsonschema`` (Draft 2020-12); so must every row of
 ``charging_sessions`` against the sessions' schema, a receipt that arrived before its start
 included, with its ``is_complete`` derived by DuckDB from the one definition of ``records``. A time
-is UTC with a final ``Z`` in every schema (ruling R28): an offset, even ``+00:00``, does not
+is UTC with a final ``Z`` in every schema: an offset, even ``+00:00``, does not
 validate.
 """
 

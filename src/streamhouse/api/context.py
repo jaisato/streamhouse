@@ -151,14 +151,14 @@ def duckdb_factory(
     """DuckDB connections to the store of ``s3``, in UTC and within the API's memory and threads.
 
     They keep their connections to the store open from one file to the next
-    (``httpfs_connection_caching``, ruling R42): a query reads every file of its table that it
+    (``httpfs_connection_caching``): a query reads every file of its table that it
     cannot prune, a few hundred in a day of Silver before its compaction, and without it opened a
     connection for each one (690 per query on 688 files, 841 on 836, measured), which ran the
     container out of ports within a minute of steady reads; with it, 3 to 7 (7 on 836 and on
     1 020 files). It only reuses connections: no table's
     state is cached, so a new commit is in the next query. An operation of httpfs that the store
-    does not answer within :data:`HTTP_TIMEOUT_S` fails after :data:`HTTP_RETRIES` retry (ruling
-    R43; DuckDB's defaults, 30 s and 3, held a slot for up to two minutes).
+    does not answer within :data:`HTTP_TIMEOUT_S` fails after :data:`HTTP_RETRIES` retry
+    (DuckDB's defaults, 30 s and 3, held a slot for up to two minutes).
     """
 
     def open_connection() -> duckdb.DuckDBPyConnection:

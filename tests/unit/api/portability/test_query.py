@@ -229,7 +229,7 @@ def test_a_store_that_answers_has_its_table_reachable_whether_or_not_it_has_a_ch
 
 
 def test_a_store_that_does_not_answer_is_unreachable_at_once_through_httpfs() -> None:
-    """Ruling R43: the question goes through httpfs, so it keeps to the connection's http_timeout
+    """The question goes through httpfs, so it keeps to the connection's http_timeout
     and http_retries (delta-kernel keeps to its own: about a minute). Asked by listing, not by
     name: a path without a wildcard is never sent to the store."""
     store = S3Settings(
@@ -515,7 +515,7 @@ def test_a_session_without_a_start_is_its_holders_whatever_the_as_of(
     con: duckdb.DuckDBPyConnection,
 ) -> None:
     # A receipt that arrived before the start: the row has no start yet, and is still the
-    # holder's data (ruling R9), in every page whatever its as_of.
+    # holder's data, in every page whatever its as_of.
     holder = _driver_of_the_session_without_a_start(con)
 
     page = _sessions(con, holder=holder, as_of=datetime(2026, 10, 1, tzinfo=UTC))

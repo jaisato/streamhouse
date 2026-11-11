@@ -2,7 +2,7 @@
 
 The format is the request's ``format=`` if it names one, or else the best of its ``Accept``,
 weighed by quality (:func:`negotiate`); when ``Accept`` admits none of the four, 406
-``not_acceptable``. Every format writes the same values (PR 14 decisions, ruling R28): the text
+``not_acceptable``. Every format writes the same values: the text
 formats write each value as :func:`to_json_value` does (a time in UTC with six digits of
 microseconds and a final ``Z``, an amount as exact text with its column's scale, ``"12.30"``, a
 date in ISO 8601), and Parquet keeps the types (``timestamp[us, tz=UTC]``, ``decimal128``).
@@ -14,15 +14,15 @@ date in ISO 8601), and Parquet keeps the types (``timestamp[us, tz=UTC]``, ``dec
   a boolean is ``true`` or ``false`` and a null an empty field (no column holds an empty text: the
   contract's strings have a pattern or at least one character). A field with a comma, a quote or a
   line break is quoted. A text that begins with ``=``, ``+``, ``-`` or ``@`` is written as it is,
-  never neutralised (ruling R32): portability owes the exact value, a negative number begins with
+  never neutralised: portability owes the exact value, a negative number begins with
   ``-``, and a spreadsheet that opens the file may read such a text as a formula.
 - ``parquet``: the page's table, compressed with zstd; a null is a null.
 
 The last three carry the cursor and the cut in headers: ``X-Next-Cursor`` (absent on the last
-page), ``X-As-Of``, ``X-Complete-Until`` and ``X-Partial`` (``true`` or ``false``, ruling R2).
+page), ``X-As-Of``, ``X-Complete-Until`` and ``X-Partial`` (``true`` or ``false``).
 
 Every format is written whole before it is answered, never streamed: the route writes the page
-within its slot of DuckDB, so the pages being written are never more than the slots (ruling R41);
+within its slot of DuckDB, so the pages being written are never more than the slots;
 a streamed answer would be written after the slot is given back, as many at once as there are
 threads. A written body stays until it is sent. A page holds up to ``max_page_size`` rows, and it
 is never turned into Python objects whole: the text formats convert it :data:`BATCH_ROWS` rows at
@@ -182,7 +182,7 @@ def _rank(fmt: Format, ranges: list[tuple[str, str, float]]) -> tuple[float, int
 
 
 def to_json_value(value: object) -> JsonScalar:
-    """``value`` as the text formats write it (ruling R28).
+    """``value`` as the text formats write it.
 
     A :class:`~decimal.Decimal` is its exact text, with the scale of its column and never in
     exponent notation (an amount of ``DECIMAL(12,2)`` is ``"12.30"``, not ``12.3``); a

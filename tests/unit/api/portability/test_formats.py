@@ -6,11 +6,11 @@ in every format: the same UTC time with a final ``Z`` in JSON, NDJSON and CSV an
 as ``timestamp[us, tz=UTC]`` in Parquet; an amount as exact text (``"12.30"``) in JSON and CSV and
 as ``decimal128(12, 2)`` in Parquet; a null as ``null``, an empty field and a null. Every row that
 the JSON and NDJSON of a page hold, a real page of the fixtures or the fixed one, validates against
-the schema of its type (ruling R28: times with ``Z``). The one free text, ``tariff_id``, comes back
-intact from every format, quotes, commas, line breaks and formulas included (ruling R32: no
+the schema of its type (times with ``Z``). The one free text, ``tariff_id``, comes back
+intact from every format, quotes, commas, line breaks and formulas included (no
 neutralising). The cursor and the cut travel in the JSON object, or in headers for the other three
-(``partial`` and ``complete_until`` too, ruling R2), and every format is written whole before it
-is answered, never streamed (ruling R41); a column no format can write is refused. The negotiation
+(``partial`` and ``complete_until`` too), and every format is written whole before it
+is answered, never streamed; a column no format can write is refused. The negotiation
 takes ``format=`` over ``Accept``, weighs ``Accept`` by quality (a number, with or without its
 leading zero) and answers 406 ``not_acceptable`` when ``Accept`` admits none; a ``format=`` that
 names none is a bug of the caller, as the routes refuse it first.
@@ -459,7 +459,7 @@ def test_parquet_of_ten_thousand_rows_reads_back_the_same_rows(session_schema: p
 def test_every_format_is_written_whole_before_it_is_answered(
     session_schema: pa.Schema, fmt: Format
 ) -> None:
-    # The route writes the page within its slot of DuckDB (ruling R41): a streamed answer would
+    # The route writes the page within its slot of DuckDB: a streamed answer would
     # write it after the slot is given back, as many at a time as there are threads.
     big = Page(_many(session_schema, 2 * BATCH_ROWS + 1), None, AS_OF, AS_OF)
 
@@ -557,7 +557,7 @@ def test_free_text_comes_back_intact(session_schema: pa.Schema, fmt: Format) -> 
 
 
 def test_csv_writes_a_formula_as_it_is(session_schema: pa.Schema) -> None:
-    """Ruling R32: portability owes the exact value, and a negative number starts with ``-``."""
+    """Portability owes the exact value, and a negative number starts with ``-``."""
     page = _free_text_page(session_schema, "=1+1")
 
     record = _served(render(page, "csv")).content.decode("utf-8").split("\r\n")[1]
