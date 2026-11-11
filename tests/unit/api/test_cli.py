@@ -1017,7 +1017,8 @@ def runs(monkeypatch: pytest.MonkeyPatch) -> list[Run]:
         settings = (
             "SELECT current_setting('TimeZone'), current_setting('memory_limit'),"
             " current_setting('threads'), current_setting('temp_directory'),"
-            " current_setting('s3_uploader_max_filesize'), current_setting('http_timeout')"
+            " current_setting('s3_uploader_max_filesize'),"
+            " current_setting('s3_uploader_thread_limit'), current_setting('http_timeout')"
         )
         with pool.cursor() as con:
             limits = list(con.execute(settings).fetchone() or ())
@@ -1046,7 +1047,7 @@ def test_exports_run_runs_the_queue_of_the_database_without_the_pepper(
     assert run.options == {"settle_seconds": 7200, "retention_days": 7, "max_jobs": 10}
     # The worker's DuckDB of the API, with the defaults of its settings: in UTC, 256MB (244.1
     # MiB to DuckDB), two threads, nowhere to spill, small parts, the short waits of the store.
-    assert run.duckdb == ["UTC", "244.1 MiB", 2, "", "50GB", 3]
+    assert run.duckdb == ["UTC", "244.1 MiB", 2, "", "50GB", 4, 3]
     # The queue is the database's, audited there.
     actor = Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER)
     queued = run.store.request(HOLDER, ExportRequest(types=["sessions"]), actor)

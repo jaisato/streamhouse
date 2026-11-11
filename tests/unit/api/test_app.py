@@ -928,17 +928,19 @@ def test_the_context_is_built_from_the_settings(
         ctx.exports.request(HOLDER, ExportRequest(), actor)
     # The worker: not started yet, polling as the settings say, on a DuckDB of its own made by
     # the same factory (in UTC, the same network settings) within its own memory limit (64MB is
-    # 61.0 MiB to DuckDB), with nowhere to spill and uploads in parts of about 5 MiB.
+    # 61.0 MiB to DuckDB), with nowhere to spill and uploads in parts of about 5 MiB, four at most
+    # in flight.
     worker = ctx.export_worker
     assert worker is not None
     assert (worker.alive, worker.poll_seconds) == (False, 2.5)
     with pools[1].cursor() as con:
         read_log(con, "worker")
         own = con.execute(
-            "SELECT current_setting('temp_directory'), current_setting('s3_uploader_max_filesize')"
+            "SELECT current_setting('temp_directory'), current_setting('s3_uploader_max_filesize'),"
+            " current_setting('s3_uploader_thread_limit')"
         ).fetchone()
     assert read[-1] == ("worker", ["UTC", "61.0 MiB", 1, True, 3, 1])
-    assert own == ("", "50GB")
+    assert own == ("", "50GB", 4)
     assert connected == [s3, s3]
     worker.stop()
     ctx.duck.close()

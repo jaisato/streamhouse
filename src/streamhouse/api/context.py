@@ -218,13 +218,16 @@ def export_duckdb_factory(
 #: DuckDB writes a file to S3 in up to 10 000 parts, each a buffer within its memory limit sized
 #: as that largest file over 10 000: about 5 MiB here, 80 MiB with its default of 800GB.
 EXPORT_UPLOAD_MAX_FILE = "50GB"
+#: The parts of an export being uploaded at once, each a buffer of about 5 MiB within the memory
+#: limit: DuckDB's 50 could take 250 MiB of the 256MB when the store is slower than the writer.
+EXPORT_UPLOAD_THREADS = 4
 
 
 def export_connections(
     s3: S3Settings, *, memory_limit: str, threads: int
 ) -> Callable[[], duckdb.DuckDBPyConnection]:
     """The connections of :func:`store_connections` as an export needs them: they never spill to
-    disk and they upload in small parts.
+    disk and they upload in small parts, a few at a time.
 
     With nowhere to spill (``temp_directory`` empty), what does not fit in ``memory_limit`` fails
     with ``OutOfMemoryException``. DuckDB's default directory, ``.tmp`` under the working
@@ -233,7 +236,9 @@ def export_connections(
     would only move the memory out of DuckDB's limit, and the container could be killed for it.
     The uploads go in parts of about 5 MiB (:data:`EXPORT_UPLOAD_MAX_FILE`): with DuckDB's own,
     of 80 MiB, a part took a third of 256MB and an export of 250 000 rows ran out of memory where
-    with these one of 290 000 fits (measured against SeaweedFS).
+    with these one of 290 000 fits (measured against SeaweedFS). At most
+    :data:`EXPORT_UPLOAD_THREADS` parts are in flight, so the buffers of the uploads stay small
+    however slow the store is.
     """
     connections = store_connections(s3, memory_limit=memory_limit, threads=threads)
 
@@ -241,6 +246,7 @@ def export_connections(
         con = connections()
         con.execute("SET temp_directory = ''")  # the database's own: every cursor sees it
         con.execute("SET GLOBAL s3_uploader_max_filesize = ?", [EXPORT_UPLOAD_MAX_FILE])
+        con.execute("SET GLOBAL s3_uploader_thread_limit = ?", [EXPORT_UPLOAD_THREADS])
         return con
 
     return open_connection
