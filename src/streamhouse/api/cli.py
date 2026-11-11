@@ -350,6 +350,7 @@ def sweep(
             clock.now(),
             exports_bucket=objects.bucket,
             write_anchor=partial(audit_anchors.write_anchor, audit, engine, anchors),
+            places=(s3.quality_bucket,),
         )
     if as_json:
         typer.echo(json.dumps(_sweep_document(summary), sort_keys=True))

@@ -1436,6 +1436,7 @@ def test_sweep_runs_once_on_the_database_and_the_store_without_the_pepper(
     # The stores of the database, the exports bucket of the settings and the anchors of the
     # quality bucket, written with the chain of that database.
     assert sweep.options.pop("exports_bucket") == "descargas"
+    assert sweep.options.pop("places") == ("calidad",)  # never named in a log either
     write = sweep.options.pop("write_anchor")
     assert sweep.options == {}
     assert sweep.delete_prefix.__self__.bucket == "descargas"

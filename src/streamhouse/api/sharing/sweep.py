@@ -26,7 +26,8 @@ does twice what it did once.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal
@@ -45,6 +46,8 @@ from streamhouse.logging import get_logger
 STALE_AFTER = timedelta(minutes=30)
 #: The attempts an export has: one abandoned at the last of them fails.
 MAX_ATTEMPTS = 3
+#: A holder as the store keeps it, a ``driver_pseudo_id``: 64 lowercase hex digits.
+_PSEUDONYM = re.compile(r"[0-9a-f]{64}")
 
 SweepStep = Literal[
     "grant_expiry", "stale_exports", "export_expiry", "file_cleanup", "audit_anchor"
@@ -96,6 +99,7 @@ def run_sweep(
     *,
     exports_bucket: str,
     write_anchor: Callable[[datetime], Anchor | None],
+    places: Sequence[str] = (),
     stale_after: timedelta = STALE_AFTER,
     max_attempts: int = MAX_ATTEMPTS,
 ) -> SweepSummary:
@@ -105,16 +109,18 @@ def run_sweep(
     how many (:meth:`~streamhouse.api.sharing.export_objects.S3ExportObjects.delete_under`); the
     directories are those of the exports in ``exports_bucket``. ``write_anchor`` takes the anchor
     of the audit chain at ``now``, keeps it and returns it, ``None`` for an empty chain
-    (:func:`~streamhouse.api.audit_anchors.write_anchor`).
+    (:func:`~streamhouse.api.audit_anchors.write_anchor`). The logs never name ``exports_bucket``
+    nor any of ``places`` (the bucket of the anchors).
     """
     failed: list[SweepStep] = []
+    hidden = (exports_bucket, *places)
 
     def step[T](name: SweepStep, action: Callable[[], T], nothing: T) -> T:
         try:
             return action()
         except Exception as error:
             failed.append(name)
-            _log.error("sweep_step_failed", step=name, **_error_fields(error))
+            _log.error("sweep_step_failed", step=name, **_error_fields(error, *hidden))
             return nothing
 
     grants_expired = step("grant_expiry", lambda: len(grants.expire_due(now)), 0)
@@ -123,7 +129,9 @@ def run_sweep(
     )
     exports_expired = step("export_expiry", lambda: len(exports.expire_due(now)), 0)
     cleanup = step(
-        "file_cleanup", lambda: _clean_up(exports, delete_prefix, exports_bucket), _Cleanup()
+        "file_cleanup",
+        lambda: _clean_up(exports, delete_prefix, exports_bucket, hidden),
+        _Cleanup(),
     )
     if cleanup.refused:
         failed.append("file_cleanup")
@@ -141,23 +149,41 @@ def run_sweep(
 
 
 def _clean_up(
-    exports: ExportJobStore, delete_prefix: Callable[[str], int], bucket: str
+    exports: ExportJobStore,
+    delete_prefix: Callable[[str], int],
+    bucket: str,
+    hidden: Sequence[str],
 ) -> _Cleanup:
     """Delete the directory of each export awaiting the deletion of its files, then record it.
 
-    One that fails, the deletion or its record, is logged (the export's id, never its holder or
-    its directory) and left for the next sweep; the next export is cleaned all the same.
+    No directory is built from a holder that is no pseudonym, and none is deleted for an export
+    whose files lie elsewhere (its ``object_prefix`` outside that directory, as after the exports
+    bucket changed): deleting there would delete nothing and recording it would hide what stays.
+    Any of these, a deletion that fails or its record, is logged (the export's id, never its
+    holder, its directory or ``hidden``) and left for the next sweep; the next export is cleaned
+    all the same.
     """
     cleaned = deleted = refused = 0
     for job in exports.awaiting_cleanup():
-        prefix = job_prefix(bucket, job.holder, job.id)
+        known: tuple[str, ...] = tuple(hidden)
         try:
+            if _PSEUDONYM.fullmatch(job.holder) is None:
+                raise ValueError(
+                    "the holder of the export is no pseudonym: no directory is built from it"
+                )
+            prefix = job_prefix(bucket, job.holder, job.id)
+            known = (prefix, job.holder, *hidden)
+            if job.object_prefix is not None and not job.object_prefix.startswith(prefix):
+                raise ValueError(
+                    "the files of the export lie outside the directory the sweep deletes"
+                )
             deleted += delete_prefix(prefix)
             exports.mark_files_deleted(job.id)
         except Exception as error:
             refused += 1
-            fields = _error_fields(error, prefix, job.holder)
-            _log.error("sweep_cleanup_failed", export_id=str(job.id), **fields)
+            _log.error(
+                "sweep_cleanup_failed", export_id=str(job.id), **_error_fields(error, *known)
+            )
             continue
         cleaned += 1
     return _Cleanup(cleaned=cleaned, deleted=deleted, refused=refused)

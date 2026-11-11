@@ -32,6 +32,8 @@ from tests.unit.api.support import HOLDER, ORGANISATION, FakeClock, KeptAnchors
 
 OTHER_HOLDER = secrets.token_hex(32)
 BUCKET = "exports"
+#: The bucket of the anchors, a place the logs never name either.
+QUALITY = "calidad"
 MANIFEST = {"types": {}, "schema_version": 1}
 #: How long an export is kept once written, as the worker's default.
 RETENTION = timedelta(days=7)
@@ -92,6 +94,7 @@ class World:
             self.clock.now(),
             exports_bucket=BUCKET,
             write_anchor=lambda now: write_anchor(self.audit, self.engine, self.anchors, now),
+            places=(QUALITY,),
         )
 
     def now_of(self, job: ExportJob) -> ExportJob:
@@ -354,6 +357,82 @@ def test_a_deletion_that_fails_is_not_recorded_and_the_next_export_is_cleaned_al
     assert world.now_of(first).files_deleted_at is not None
 
 
+def test_an_export_whose_files_lie_elsewhere_is_neither_deleted_nor_recorded(
+    world: World,
+) -> None:
+    """Its files were written under another exports bucket (the setting changed since): deleting
+    the directory of this one would delete nothing, and recording it would leave personal data
+    behind unseen."""
+    job = running(world)
+    elsewhere = object_prefix("old-exports", job.holder, job.id, job.attempts)
+    done = world.exports.complete(job, elsewhere, MANIFEST, world.clock.now() + RETENTION)
+    assert done is not None
+    world.clock.advance(LATER)
+
+    with capture_logs() as logs:
+        summary = world.sweep()
+
+    assert (summary.exports_expired, summary.exports_cleaned, summary.cleanups_failed) == (1, 0, 1)
+    assert summary.failed == ("file_cleanup",)
+    assert world.bucket.asked == []
+    assert world.now_of(job).files_deleted_at is None
+    [logged] = logs
+    assert (logged["event"], logged["export_id"], logged["error"]) == (
+        "sweep_cleanup_failed",
+        str(job.id),
+        "ValueError",
+    )
+    assert (
+        logged["message"] == "the files of the export lie outside the directory the sweep deletes"
+    )
+    for place in ("old-exports", job.holder, "s3://"):
+        assert place not in json.dumps(logs), place
+
+
+@pytest.mark.parametrize(
+    "holder",
+    ["AB" * 32, "ab" * 31, f"{'ab' * 31}/x", "../" + "a" * 61],
+    ids=["capitals", "too-short", "a-slash", "dots"],
+)
+def test_an_export_whose_holder_is_no_pseudonym_is_neither_deleted_nor_recorded(
+    world: World, holder: str
+) -> None:
+    """No directory is built from what is no driver_pseudo_id: it could name another's."""
+    job = failed(world, holder)
+    world.clock.advance(STALE)
+
+    with capture_logs() as logs:
+        summary = world.sweep()
+
+    assert (summary.exports_cleaned, summary.cleanups_failed) == (0, 1)
+    assert world.bucket.asked == []
+    assert world.now_of(job).files_deleted_at is None
+    assert [(each["event"], each["message"]) for each in logs] == [
+        (
+            "sweep_cleanup_failed",
+            "the holder of the export is no pseudonym: no directory is built from it",
+        )
+    ]
+
+
+def test_the_logs_of_a_failed_deletion_never_name_the_buckets(world: World) -> None:
+    job = failed(world)
+    world.clock.advance(STALE)
+    directory = directory_of(job)
+
+    def refuse(prefix: str) -> int:
+        raise RuntimeError(f"the bucket {BUCKET} refused it, and {QUALITY} too")
+
+    world.bucket.delete_prefix = refuse  # type: ignore[method-assign]
+    with capture_logs() as logs:
+        world.sweep()
+
+    [logged] = logs
+    assert logged["message"] == "the bucket <source> refused it, and <source> too"
+    for place in (BUCKET, QUALITY, directory, job.holder):
+        assert place not in json.dumps(logged), place
+
+
 def test_a_deletion_whose_record_fails_is_done_again_and_recorded_the_next_time(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -420,7 +499,7 @@ def refused_by_the_database(*args: Any, **options: Any) -> Any:
 
 
 def write_refused(anchor: Any) -> None:
-    raise RuntimeError("could not write 's3://quality/audit/anchors/2026-11-18.json'")
+    raise RuntimeError("the bucket calidad refused audit/anchors/2026-11-18.json")
 
 
 #: What each step's failure takes from the summary of the world of the test below.
@@ -472,14 +551,17 @@ def test_a_step_that_fails_stops_none_of_the_others_and_the_summary_says_so(
         "error",
         step,
     )
-    for leak in ("SELECT", "s3://", "quality", "anchors/"):
-        assert leak not in json.dumps(logged), leak
+    for leak in ("SELECT", "s3://", QUALITY, BUCKET):  # what the error said, if anything
+        assert leak not in logged.get("message", ""), leak
+    if step == "audit_anchor":
+        assert logged["message"] == "the bucket <source> refused audit/anchors/2026-11-18.json"
 
 
 # --- whose files are deleted ----------------------------------------------------------------------
 
-#: Holders whose names begin as one another's: the directory of one must hold nothing of another.
-NAMES = ("a", "ab", "abc")
+#: Holders whose pseudonyms begin as one another's: the directory of one must hold nothing of
+#: another.
+NAMES = ("a" * 64, "a" * 63 + "b", "a" * 62 + "bc")
 STATES = ("pending", "running", "in_force", "due", "failed")
 
 

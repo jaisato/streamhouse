@@ -556,7 +556,10 @@ para correr cada hora. Da cinco pasos, en este orden:
 4. **Ficheros**: borra el directorio entero de cada exportación caducada o fallida cuyos ficheros no consta que se
    hayan borrado (`s3://<exports>/holders/<titular>/<trabajo>/`, con todos sus intentos y sus subidas multiparte a
    medias), y solo después anota el borrado. Si el borrado o su anotación fallan, el trabajo vuelve a salir en el
-   barrido siguiente: son datos personales que deben desaparecer a su plazo.
+   barrido siguiente: son datos personales que deben desaparecer a su plazo. Tampoco borra ni anota, y lo cuenta como
+   limpieza fallida, si el titular no es un seudónimo (64 hexadecimales) o si los ficheros del trabajo están fuera de
+   ese directorio (su `object_prefix`, como tras cambiar `STREAMHOUSE_S3_EXPORTS_BUCKET`): borraría nada y el
+   borrado anotado escondería los que se quedan.
 5. **Ancla de la auditoría**, al final, para que recoja las filas que acaba de escribir el propio barrido, y solo
    si la cadena cumple el ancla anterior ([El ancla diaria](#el-ancla-diaria)).
 
@@ -601,7 +604,8 @@ Cada petición deja una sola línea JSON, `api_request`, con `method`, `path`, `
 - `api_arrow_memory_pool` (PR 14), al arrancar, dice qué pool de memoria usa Arrow: `jemalloc` en compose. Si dice
   `mimalloc`, el pyarrow instalado no trae jemalloc, y la memoria medida deja de valer.
 - El barrido (PR 15): `sweep_step_failed` lleva el paso (`step`) y el error, y `sweep_cleanup_failed` el `export_id`
-  de la exportación cuyos ficheros no se pudieron borrar o anotar, nunca su titular ni su directorio.
+  de la exportación cuyos ficheros no se pudieron borrar o anotar, nunca su titular, su directorio ni el nombre de
+  los buckets de exportaciones y de calidad.
   `audit_anchor_unavailable` es un almacén que no respondió al leer el ancla, y `audit_anchor_ahead` una clave de
   ancla con una fecha posterior a hoy, que no cuenta. Un error de la base sale solo con sus tipos y su SQLSTATE, como
   en `audit_append_failed`; cualquier otro, con su tipo y su primera línea sin el bucket, la dirección del almacén ni
