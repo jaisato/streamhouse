@@ -13,12 +13,13 @@ from __future__ import annotations
 
 from alembic import command
 from alembic.config import Config
-from alembic.runtime.migration import MigrationContext
-from sqlalchemy import Engine
+from sqlalchemy import Engine, column, inspect, select, table
 
 #: The newest revision: ``/ready`` fails on a database at any other.
 HEAD = "0001"
 SCRIPT_LOCATION = "streamhouse.api:migrations"
+#: Where Alembic keeps the revision of the database: its default table, one row per head.
+_VERSION = table("alembic_version", column("version_num"))
 #: The key of the transaction advisory lock that serialises the appends to the audit chain.
 AUDIT_CHAIN_LOCK = 7243
 
@@ -54,9 +55,18 @@ def upgrade(engine: Engine, revision: str = "head") -> None:
 
 
 def current_revision(engine: Engine) -> str | None:
-    """Return the revision the database is at, or ``None`` if it was never migrated."""
+    """Return the revision the database is at, or ``None`` if it was never migrated.
+
+    It reads Alembic's version table itself: a ``MigrationContext`` logs two INFO lines each time
+    one is made, and the Postgres probe of ``/ready`` asks for the revision on every run.
+    """
     with engine.connect() as connection:
-        return MigrationContext.configure(connection).get_current_revision()
+        if not inspect(connection).has_table(_VERSION.name):
+            return None
+        revision: str | None = connection.execute(
+            select(_VERSION.c.version_num)
+        ).scalar_one_or_none()
+        return revision
 
 
 def postgres_only_ddl(dialect: str) -> list[str]:

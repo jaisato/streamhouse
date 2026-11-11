@@ -1,5 +1,6 @@
 """The API database: its tables, the migrations that build them and the engine that reaches them."""
 
+import logging
 import secrets
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
@@ -50,6 +51,20 @@ def test_upgrading_a_database_at_the_head_changes_nothing(engine: Engine) -> Non
     assert current_revision(engine) == HEAD
     with engine.connect() as conn:
         assert conn.execute(text("SELECT label FROM api_keys")).scalars().all() == ["kept"]
+
+
+def test_reading_the_revision_writes_no_log_line(
+    engine: Engine, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The Postgres probe of /ready reads the revision on every run: an Alembic MigrationContext
+    # would log two INFO lines ("Context impl …", "Will assume … DDL.") each time.
+    caplog.set_level(logging.DEBUG, logger="alembic")
+
+    assert current_revision(engine) == HEAD
+    assert current_revision(memory_engine()) is None
+
+    logged = [record.getMessage() for record in caplog.records if record.name.startswith("alembic")]
+    assert logged == []
 
 
 def test_the_migrations_build_exactly_the_tables_the_code_queries(engine: Engine) -> None:
