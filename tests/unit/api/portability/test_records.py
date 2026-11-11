@@ -2,12 +2,15 @@
 
 The perimeter is ADR-0012's: the four Silver tables of events that carry a driver, every column of
 each but the Kafka coordinates and the pipeline's own times, and the sessions with every column of
-``charging_sessions``. The tables of the charge point alone (status notifications, heartbeats) are
-not a holder's data.
+``charging_sessions`` plus ``is_complete`` (ruling R26). The tables of the charge point alone
+(status notifications, heartbeats) are not a holder's data.
 """
 
 from __future__ import annotations
 
+import itertools
+
+import duckdb
 import pytest
 
 from streamhouse.api.portability.records import (
@@ -15,6 +18,9 @@ from streamhouse.api.portability.records import (
     GRANT_SCOPES,
     RECORD_SPECS,
     SESSION_COLUMNS,
+    SESSION_DERIVED_COLUMNS,
+    SESSION_SELECT,
+    SESSION_STORED_COLUMNS,
     RecordType,
 )
 from streamhouse.contracts.enums import EventType
@@ -108,8 +114,41 @@ def test_a_session_start_exposes_the_pseudonym_and_its_pepper_version() -> None:
     assert {"driver_pseudo_id", "pepper_version"} <= set(columns)
 
 
-def test_the_sessions_have_every_column_of_charging_sessions() -> None:
-    assert list(SESSION_COLUMNS) == _ddl_names(CHARGING_SESSIONS)
+def test_a_session_is_every_column_of_charging_sessions_and_is_complete() -> None:
+    assert list(SESSION_STORED_COLUMNS) == _ddl_names(CHARGING_SESSIONS)
+    assert list(SESSION_DERIVED_COLUMNS) == ["is_complete"]
+    assert list(SESSION_COLUMNS) == [*SESSION_STORED_COLUMNS, "is_complete"]
+    assert set(SESSION_STORED_COLUMNS).isdisjoint(SESSION_DERIVED_COLUMNS)
+
+
+def test_the_select_list_has_one_item_per_column_and_derives_is_complete() -> None:
+    assert len(SESSION_SELECT) == len(SESSION_COLUMNS)
+    assert SESSION_SELECT[: len(SESSION_STORED_COLUMNS)] == SESSION_STORED_COLUMNS
+    assert SESSION_SELECT[-1] == f"({SESSION_DERIVED_COLUMNS['is_complete']}) AS is_complete"
+
+
+def test_a_session_is_complete_only_with_its_start_its_end_and_its_receipt() -> None:
+    # Every combination of the three columns present or NULL, through DuckDB as the API runs it.
+    cases = list(itertools.product([True, False], repeat=3))
+    rows = ", ".join(
+        "({}, {}, {}, {})".format(
+            number,
+            "TIMESTAMPTZ '2026-11-02 10:00:00+00'" if started else "NULL",
+            "TIMESTAMPTZ '2026-11-02 10:19:30+00'" if ended else "NULL",
+            "'r'" if receipt else "NULL",
+        )
+        for number, (started, ended, receipt) in enumerate(cases)
+    )
+    con = duckdb.connect()
+    try:
+        values = con.execute(
+            f"SELECT {SESSION_DERIVED_COLUMNS['is_complete']} "  # noqa: S608 - fixed literals
+            f"FROM (VALUES {rows}) AS s(number, started_at, ended_at, receipt_id) ORDER BY number"
+        ).fetchall()
+    finally:
+        con.close()
+
+    assert [value for (value,) in values] == [all(case) for case in cases]
 
 
 def test_a_grant_covers_the_record_types_and_the_sessions() -> None:

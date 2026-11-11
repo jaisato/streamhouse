@@ -4,7 +4,9 @@ Each row the fixtures hold for the holder A, written as the API's formats write 
 a decimal as text with its column's scale, a time in UTC with ``Z``, a date in ISO 8601), must
 validate against the schema of its type with ``jsonschema`` (Draft 2020-12); so must every row of
 ``charging_sessions`` against the sessions' schema, a receipt that arrived before its start
-included.
+included, with its ``is_complete`` derived by DuckDB from the one definition of ``records``. A time
+is UTC with a final ``Z`` in every schema (ruling R28): an offset, even ``+00:00``, does not
+validate.
 """
 
 from __future__ import annotations
@@ -20,10 +22,15 @@ import duckdb
 import pytest
 from jsonschema import Draft202012Validator
 
-from streamhouse.api.portability.records import RECORD_SPECS, SESSION_COLUMNS, RecordType
+from streamhouse.api.portability.records import (
+    RECORD_SPECS,
+    SESSION_COLUMNS,
+    SESSION_SELECT,
+    RecordType,
+)
 from streamhouse.api.portability.schema import SCHEMA_VERSION, record_schema, sessions_schema
 from streamhouse.contracts.enums import IdTagType, PaymentMethod, StopReason
-from streamhouse.contracts.events import WIRE_DATETIME_REGEX, WIRE_DECIMAL_REGEX
+from streamhouse.contracts.events import WIRE_DECIMAL_REGEX
 from streamhouse.lakehouse import duck
 from streamhouse.lakehouse.specs import CHARGING_SESSIONS
 
@@ -75,6 +82,27 @@ def _rows(
 def _holder_rows(con: duckdb.DuckDBPyConnection, record_type: RecordType) -> list[dict[str, Any]]:
     spec = RECORD_SPECS[record_type]
     return _rows(con, spec.table.path, spec.columns, "driver_pseudo_id = ?", HOLDER_A)
+
+
+def _sessions(
+    con: duckdb.DuckDBPyConnection, where: str = "TRUE", *params: object
+) -> list[dict[str, Any]]:
+    """The sessions of the fixtures as the API selects them: ``is_complete`` derived by DuckDB."""
+    cursor = con.execute(
+        f"SELECT {', '.join(SESSION_SELECT)} FROM delta_scan(?) "  # noqa: S608 - the select list
+        f"WHERE {where} ORDER BY session_id",
+        [str(FIXTURES / CHARGING_SESSIONS.path), *params],
+    )
+    return [dict(zip(SESSION_COLUMNS, row, strict=True)) for row in cursor.fetchall()]
+
+
+def _date_time_columns(schema: dict[str, Any]) -> list[str]:
+    """The columns of ``schema`` that hold a time, nullable or not."""
+    return [
+        column
+        for column, prop in schema["properties"].items()
+        if any(s.get("format") == "date-time" for s in prop.get("anyOf", [prop]))
+    ]
 
 
 def _validator(schema: dict[str, Any]) -> Draft202012Validator:
@@ -163,20 +191,46 @@ def test_an_amount_is_text_with_the_contracts_pattern(con: duckdb.DuckDBPyConnec
     assert not validator.is_valid({**receipt, "price_total": "-1.00"})
 
 
-def test_a_time_is_a_date_time_with_the_contracts_pattern(con: duckdb.DuckDBPyConnection) -> None:
+def test_a_time_is_a_utc_date_time_with_a_final_z(con: duckdb.DuckDBPyConnection) -> None:
     schema = record_schema(RecordType.meter_values)
     validator = _validator(schema)
     reading = _as_json(_holder_rows(con, RecordType.meter_values)[0])
 
-    assert schema["properties"]["event_time"] == {
-        "type": "string",
-        "format": "date-time",
-        "pattern": f"^{WIRE_DATETIME_REGEX}$",
-    }
+    assert schema["properties"]["event_time"]["type"] == "string"
+    assert schema["properties"]["event_time"]["format"] == "date-time"
     assert schema["properties"]["event_date"]["format"] == "date"
     assert reading["event_time"].endswith("Z")
-    assert not validator.is_valid({**reading, "event_time": "2026-11-02 10:00:00"})
+    assert validator.is_valid({**reading, "event_time": "2026-11-02T23:58:00.123456Z"})
+    assert validator.is_valid({**reading, "event_time": "2026-11-02T23:58:00.1Z"})
+    for wrong in (
+        "2026-11-02T23:58:00+00:00",
+        "2026-11-02T23:58:00.123456+05:00",
+        "2026-11-02T23:58:00",
+        "2026-11-02 23:58:00Z",
+        "2026-11-02T23:58Z",
+    ):
+        assert not validator.is_valid({**reading, "event_time": wrong}), wrong
     assert not validator.is_valid({**reading, "event_date": "02/11/2026"})
+
+
+def _schemas_and_rows(con: duckdb.DuckDBPyConnection) -> list[tuple[str, dict[str, Any], Any]]:
+    rows = [(str(t), record_schema(t), _as_json(_holder_rows(con, t)[0])) for t in RecordType]
+    [session] = _sessions(con, "session_id = ?", HOLDERS["sessions"][HOLDER_A][0])
+    return [*rows, ("sessions", sessions_schema(), _as_json(session))]
+
+
+def test_no_time_of_any_schema_takes_an_offset(con: duckdb.DuckDBPyConnection) -> None:
+    for name, schema, row in _schemas_and_rows(con):
+        validator = _validator(schema)
+        columns = _date_time_columns(schema)
+
+        assert columns, name
+        assert validator.is_valid(row), name
+        for column in columns:
+            utc = row[column].removesuffix("Z")
+            assert validator.is_valid({**row, column: f"{utc}.123456Z"}), (name, column)
+            for offset in ("+00:00", "+05:00"):
+                assert not validator.is_valid({**row, column: utc + offset}), (name, column)
 
 
 def test_null_only_where_the_contract_allows_it(con: duckdb.DuckDBPyConnection) -> None:
@@ -214,11 +268,25 @@ def test_the_sessions_schema_has_the_session_columns() -> None:
 
 def test_every_session_of_the_fixtures_validates(con: duckdb.DuckDBPyConnection) -> None:
     validator = _validator(sessions_schema())
-    rows = _rows(con, CHARGING_SESSIONS.path, SESSION_COLUMNS)
+    rows = _sessions(con)
 
     assert any(row["started_at"] is None for row in rows)  # the receipt that came first
+    assert {row["is_complete"] for row in rows} == {True, False}
     for row in rows:
         validator.validate(_as_json(row))
+
+
+def test_is_complete_is_a_boolean_never_null(con: duckdb.DuckDBPyConnection) -> None:
+    schema = sessions_schema()
+    validator = _validator(schema)
+    [session] = _sessions(con, "session_id = ?", HOLDERS["sessions"][HOLDER_A][0])
+    row = _as_json(session)
+
+    assert schema["properties"]["is_complete"]["type"] == "boolean"
+    assert row["is_complete"] is True
+    assert validator.is_valid({**row, "is_complete": False})
+    for wrong in (None, "true", 1, 0):
+        assert not validator.is_valid({**row, "is_complete": wrong}), wrong
 
 
 def test_a_session_may_lack_what_its_events_bring_but_not_its_key(
@@ -226,19 +294,21 @@ def test_a_session_may_lack_what_its_events_bring_but_not_its_key(
 ) -> None:
     schema = sessions_schema()
     validator = _validator(schema)
-    [session] = _rows(
-        con,
-        CHARGING_SESSIONS.path,
-        SESSION_COLUMNS,
-        "session_id = ?",
-        HOLDERS["sessions"][HOLDER_A][0],
-    )
+    [session] = _sessions(con, "session_id = ?", HOLDERS["sessions"][HOLDER_A][0])
     row = _as_json(session)
 
     assert validator.is_valid(row)
     for column in ("started_at", "start_date", "ended_at", "receipt_id", "site_id", "price_total"):
         assert validator.is_valid({**row, column: None}), column
-    for column in ("session_id", "charge_point_id", "driver_pseudo_id", "updated_at"):
+    for column in (
+        "session_id",
+        "charge_point_id",
+        "connector_id",
+        "region",
+        "driver_pseudo_id",
+        "updated_at",
+        "is_complete",
+    ):
         assert not validator.is_valid({**row, column: None}), column
     assert _allowed(schema, "payment_status") == ["CAPTURED", "FAILED", "REFUNDED"]
     assert not validator.is_valid({**row, "payment_method": "CASH"})

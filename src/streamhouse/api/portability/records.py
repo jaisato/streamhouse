@@ -5,7 +5,7 @@ A holder's data are the rows of the four Silver tables of events that carry a dr
 charge point alone, so they are no record type. A record exposes every column of its table but the
 Kafka coordinates and the times of the pipeline (:data:`EXCLUDED_COLUMNS`): what the event says,
 where and when, plus the lakehouse's ``region`` and ``event_date``. A session exposes every column
-of ``charging_sessions``.
+of ``charging_sessions`` and ``is_complete`` (:data:`SESSION_DERIVED_COLUMNS`).
 """
 
 from __future__ import annotations
@@ -80,8 +80,23 @@ RECORD_SPECS: Mapping[RecordType, RecordSpec] = MappingProxyType(
     }
 )
 
-#: The columns of a holder's session: every column of ``charging_sessions``.
-SESSION_COLUMNS: tuple[str, ...] = _column_names(CHARGING_SESSIONS.schema_ddl)
+#: The columns of a session stored in ``charging_sessions``: all of them, in order.
+SESSION_STORED_COLUMNS: tuple[str, ...] = _column_names(CHARGING_SESSIONS.schema_ddl)
+#: The columns of a session derived from the stored ones, with their SQL expression (DuckDB, over
+#: ``charging_sessions``): the one definition the queries and the exports select. ``is_complete``
+#: says whether the start, the end and the receipt have all arrived; never NULL.
+SESSION_DERIVED_COLUMNS: Mapping[str, str] = MappingProxyType(
+    {"is_complete": "started_at IS NOT NULL AND ended_at IS NOT NULL AND receipt_id IS NOT NULL"}
+)
+#: The columns of a holder's session (ruling R26: one shape, read from ``charging_sessions``): the
+#: stored ones, then the derived ones.
+SESSION_COLUMNS: tuple[str, ...] = (*SESSION_STORED_COLUMNS, *SESSION_DERIVED_COLUMNS)
+#: The select list of a session over ``charging_sessions``, one item per :data:`SESSION_COLUMNS`:
+#: a stored column by its name, a derived one as ``(<expression>) AS <name>``.
+SESSION_SELECT: tuple[str, ...] = (
+    *SESSION_STORED_COLUMNS,
+    *(f"({sql}) AS {name}" for name, sql in SESSION_DERIVED_COLUMNS.items()),
+)
 
 #: What a grant to a third party may cover: each record type and the sessions.
 GRANT_SCOPES: tuple[str, ...] = (*RecordType, "sessions")
