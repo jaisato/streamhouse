@@ -206,18 +206,47 @@ def duckdb_factory(
 def export_duckdb_factory(
     settings: ApiSettings, s3: S3Settings
 ) -> Callable[[], duckdb.DuckDBPyConnection]:
-    """The DuckDB connections of the export worker: :func:`store_connections`, as the queries',
-    within ``export_duckdb_memory_limit`` and without spilling to disk."""
-    return store_connections(
-        s3,
-        memory_limit=settings.export_duckdb_memory_limit,
-        threads=settings.duckdb_threads,
-        spill=False,
+    """The DuckDB connections of the export worker: :func:`export_connections` within
+    ``export_duckdb_memory_limit`` and ``duckdb_threads``."""
+    return export_connections(
+        s3, memory_limit=settings.export_duckdb_memory_limit, threads=settings.duckdb_threads
     )
 
 
+#: The largest file the uploads of an export to the store are sized for: the least DuckDB takes.
+#: DuckDB writes a file to S3 in up to 10 000 parts, each a buffer within its memory limit sized
+#: as that largest file over 10 000: about 5 MiB here, 80 MiB with its default of 800GB.
+EXPORT_UPLOAD_MAX_FILE = "50GB"
+
+
+def export_connections(
+    s3: S3Settings, *, memory_limit: str, threads: int
+) -> Callable[[], duckdb.DuckDBPyConnection]:
+    """The connections of :func:`store_connections` as an export needs them: they never spill to
+    disk and they upload in small parts.
+
+    With nowhere to spill (``temp_directory`` empty), what does not fit in ``memory_limit`` fails
+    with ``OutOfMemoryException``. DuckDB's default directory, ``.tmp`` under the working
+    directory, is on the read-only file system of the ``api`` container, and the one place it
+    could write there, the tmpfs of ``/tmp``, is memory of the same container: spilling there
+    would only move the memory out of DuckDB's limit, and the container could be killed for it.
+    The uploads go in parts of about 5 MiB (:data:`EXPORT_UPLOAD_MAX_FILE`): with DuckDB's own,
+    of 80 MiB, a part took a third of 256MB and an export of 250 000 rows ran out of memory where
+    with these one of 290 000 fits (measured against SeaweedFS).
+    """
+    connections = store_connections(s3, memory_limit=memory_limit, threads=threads)
+
+    def open_connection() -> duckdb.DuckDBPyConnection:
+        con = connections()
+        con.execute("SET temp_directory = ''")  # the database's own: every cursor sees it
+        con.execute("SET GLOBAL s3_uploader_max_filesize = ?", [EXPORT_UPLOAD_MAX_FILE])
+        return con
+
+    return open_connection
+
+
 def store_connections(
-    s3: S3Settings, *, memory_limit: str, threads: int, spill: bool = True
+    s3: S3Settings, *, memory_limit: str, threads: int
 ) -> Callable[[], duckdb.DuckDBPyConnection]:
     """DuckDB connections to the store of ``s3``, in UTC and within ``memory_limit`` and
     ``threads``.
@@ -231,12 +260,6 @@ def store_connections(
     state is cached, so a new commit is in the next query. An operation of httpfs that the store
     does not answer within :data:`HTTP_TIMEOUT_S` fails after :data:`HTTP_RETRIES` retry
     (DuckDB's defaults, 30 s and 3, held a slot for up to two minutes).
-
-    Without ``spill``, DuckDB has no directory to spill to: what does not fit in ``memory_limit``
-    fails with ``OutOfMemoryException``. Its default directory, ``.tmp`` under the working
-    directory, is on the read-only file system of the ``api`` container, and the one place it
-    could write there, the tmpfs of ``/tmp``, is memory of the same container: spilling there
-    would only move the memory out of DuckDB's limit, and the container could be killed for it.
     """
 
     def open_connection() -> duckdb.DuckDBPyConnection:
@@ -244,8 +267,6 @@ def store_connections(
         con.execute("SET TimeZone = 'UTC'")
         con.execute("SET memory_limit = ?", [memory_limit])
         con.execute("SET threads = ?", [threads])
-        if not spill:
-            con.execute("SET temp_directory = ''")
         # GLOBAL: a plain SET is the connection's own, and the pool's cursors would not see it.
         con.execute("SET GLOBAL httpfs_connection_caching = true")
         con.execute("SET GLOBAL http_timeout = ?", [HTTP_TIMEOUT_S])
