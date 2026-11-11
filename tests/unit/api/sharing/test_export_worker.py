@@ -12,6 +12,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import itertools
 import json
 import secrets
 import sqlite3
@@ -45,7 +46,13 @@ from streamhouse.api.portability.schema import SCHEMA_VERSION
 from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.portability.utc import utc_text
 from streamhouse.api.sharing import export_worker
-from streamhouse.api.sharing.export_worker import ExportWorker, RunSummary, run_job, run_pending
+from streamhouse.api.sharing.export_worker import (
+    COMPLETE_RETRY_WAITS,
+    ExportWorker,
+    RunSummary,
+    run_job,
+    run_pending,
+)
 from streamhouse.api.sharing.exports import ExportJob, ExportJobStore, ExportRequest
 from streamhouse.lakehouse import duck
 from streamhouse.lakehouse.duck import DuckDBSetupError
@@ -55,6 +62,7 @@ from tests.unit.api.support import (
     START,
     FakeClock,
     LocalExportObjects,
+    LockNotAvailable,
     bearer,
 )
 
@@ -635,59 +643,107 @@ def test_a_success_is_logged_with_the_export_and_its_rows(
     assert HOLDER_A not in json.dumps(logs, default=str)
 
 
-def fail_audit_of(engine: Engine, action: str, error: Callable[[], Exception]) -> None:
-    """Make each append of an ``action`` row to the audit log raise ``error()``."""
+def fail_audit_of(
+    engine: Engine, action: str, error: Callable[[], Exception], times: int | None = None
+) -> None:
+    """Make the appends of an ``action`` row to the audit log raise ``error()``: each of them, or
+    the first ``times``."""
+    failures = itertools.count()
 
     @event.listens_for(engine, "do_execute")
     def _fail(cursor: Any, statement: str, parameters: Any, context: Any) -> None:
-        if statement.startswith("INSERT INTO audit_log") and action in parameters:
+        hit = statement.startswith("INSERT INTO audit_log") and action in parameters
+        if hit and (times is None or next(failures) < times):
             raise error()
 
 
-def test_a_completion_that_cannot_be_audited_fails_the_export_and_deletes_its_files(
+def lock_timeout() -> Exception:
+    return LockNotAvailable("canceling statement due to lock timeout")
+
+
+def test_a_completion_the_database_refuses_for_a_moment_is_tried_again(
     store: ExportJobStore,
     pool: DuckPool,
     objects: LocalExportObjects,
     clock: FakeClock,
     engine: Engine,
 ) -> None:
+    """The lock of the audit chain held a few seconds is no reason to throw a written export."""
     job = requested(store, types=["sessions"])
-    fail_audit_of(engine, "export.succeeded", lambda: sqlite3.OperationalError("disk I/O error"))
-
-    summary = run(store, pool, objects, clock)
-
-    assert summary == RunSummary(1, 0, 1)
-    failed = store.get(job.id, HOLDER_A)
-    assert failed is not None
-    assert failed.status == "failed"
-    assert failed.error == "OperationalError: (sqlite3.OperationalError) disk I/O error"
-    assert objects.files() == {}
-
-
-def test_when_neither_completion_nor_failure_is_recorded_the_files_stay_for_the_sweep(
-    store: ExportJobStore,
-    pool: DuckPool,
-    objects: LocalExportObjects,
-    clock: FakeClock,
-    engine: Engine,
-) -> None:
-    """The completion may have been committed after all (an answer lost on the way back): the
-    files are left, and the job, still running if it was not, is taken back later as stale."""
-    job = requested(store, types=["sessions"])
-    for action in ("export.succeeded", "export.failed"):
-        fail_audit_of(engine, action, lambda: sqlite3.OperationalError("disk I/O error"))
+    fail_audit_of(engine, "export.succeeded", lock_timeout, times=2)
 
     with capture_logs() as logs:
         summary = run(store, pool, objects, clock)
 
-    assert summary == RunSummary(1, 0, 1)
+    assert summary == RunSummary(claimed=1, succeeded=1, failed=0)
+    done = store.get(job.id, HOLDER_A)
+    assert done is not None
+    assert done.status == "succeeded"
+    assert clock.now() == START + timedelta(seconds=1 + 2)  # the first two waits
+    retries = [log for log in logs if log["event"] == "export_completion_retried"]
+    assert [(log["wait_s"], log["sqlstate"]) for log in retries] == [(1.0, "55P03"), (2.0, "55P03")]
+
+
+def test_a_completion_never_recorded_leaves_the_export_running_with_its_files(
+    store: ExportJobStore,
+    pool: DuckPool,
+    objects: LocalExportObjects,
+    clock: FakeClock,
+    engine: Engine,
+) -> None:
+    """Never failed: the completion may even have been committed with its answer lost, and the
+    job, if still running, is taken back later as stale and written again."""
+    job = requested(store, types=["sessions"])
+    fail_audit_of(engine, "export.succeeded", lock_timeout)
+
+    with capture_logs() as logs:
+        summary = run(store, pool, objects, clock)
+
+    assert summary == RunSummary(claimed=1, succeeded=0, failed=1)
     running = store.get(job.id, HOLDER_A)
     assert running is not None
-    assert running.status == "running"
+    assert (running.status, running.error) == ("running", None)
     assert [Path(name).name for name in objects.files()] == ["manifest.json", "sessions.parquet"]
     assert objects.deleted == []
-    events = [log["event"] for log in logs]
-    assert "export_outcome_unknown" in events
+    assert clock.now() == START + timedelta(seconds=sum(COMPLETE_RETRY_WAITS))
+    assert "export.failed" not in [row["action"] for row in AuditLog(clock).recent(engine, 20)]
+    [left] = [log for log in logs if log["event"] == "export_left_running"]
+    assert (left["export_id"], left["error"], left["sqlstate"]) == (
+        str(job.id),
+        "OperationalError",
+        "55P03",
+    )
+
+
+class BrokenCompletion(ExportJobStore):
+    """A store whose completion raises an error that is no database's, before writing anything."""
+
+    def complete(
+        self, claimed: ExportJob, prefix: str, manifest: Any, expires_at: datetime
+    ) -> ExportJob | None:
+        raise TypeError(f"the manifest of '{prefix}' is not JSON")
+
+
+def test_a_completion_that_fails_for_another_reason_fails_the_export_and_deletes_its_files(
+    engine: Engine, pool: DuckPool, objects: LocalExportObjects, clock: FakeClock
+) -> None:
+    store = BrokenCompletion(engine, AuditLog(clock), clock)
+    job = requested(store, types=["sessions"])
+
+    with capture_logs() as logs:
+        summary = run(store, pool, objects, clock)
+
+    assert summary == RunSummary(claimed=1, succeeded=0, failed=1)
+    failed = store.get(job.id, HOLDER_A)
+    assert failed is not None
+    assert (failed.status, failed.error) == (
+        "failed",
+        "TypeError: the manifest of <location> is not JSON",
+    )
+    assert objects.files() == {}
+    assert clock.now() == START  # no retry: it would fail again
+    [line] = [log for log in logs if log["event"] == "export_not_completed"]
+    assert line["message"] == "the manifest of <location> is not JSON"
 
 
 def test_a_failure_that_cannot_be_recorded_still_deletes_the_attempt_s_files(

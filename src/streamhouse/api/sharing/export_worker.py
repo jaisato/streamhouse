@@ -12,7 +12,8 @@ file with its columns and no rows. The manifest gives each file's rows and its S
 from the store, so it describes what a download gets.
 
 :func:`run_pending` runs the queue: it claims a job, writes it and completes it, or fails it, one
-job after another, and a job that fails stops none of the rest. Before each claim it asks the
+job after another, and a job that fails stops none of the rest; a completion that the database
+refuses is tried again, and left running if it never goes through. Before each claim it asks the
 database whether a job waits at all, and then the store whether it answers, as the routes ask it
 before they read: with the queue empty it reaches nothing else, and with the store down it claims
 nothing, so the jobs wait instead of failing one after another. An attempt that finds its job
@@ -26,7 +27,7 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -49,6 +50,9 @@ from streamhouse.logging import get_logger
 
 #: The name of the manifest, beside the files it describes.
 MANIFEST = "manifest.json"
+#: Seconds the worker waits before each new try of a completion that the database refused (the
+#: lock of the audit chain held a while, a database back within seconds): four tries in 7 s.
+COMPLETE_RETRY_WAITS: tuple[float, ...] = (1.0, 2.0, 4.0)
 #: Seconds a stopping worker waits for the job under way: well within the 10 s that Docker gives
 #: a container to stop before it kills it.
 STOP_WAIT_S = 5.0
@@ -135,8 +139,9 @@ def _quoted(column: str) -> str:
 @dataclass(frozen=True, slots=True)
 class RunSummary:
     """What a run of the queue did: the jobs it ``claimed``, and of them those it completed and
-    those whose attempt failed. The rest were taken by a later attempt while it wrote them.
-    ``store_answered`` is false if the run stopped because the store did not answer."""
+    those whose attempt did not end well (failed, or written but its completion never recorded).
+    The rest were taken by a later attempt while it wrote them. ``store_answered`` is false if the
+    run stopped because the store did not answer."""
 
     claimed: int
     succeeded: int
@@ -154,19 +159,22 @@ def run_pending(
     settle_seconds: int,
     retention_days: int,
     max_jobs: int,
+    complete_waits: Sequence[float] = COMPLETE_RETRY_WAITS,
 ) -> RunSummary:
     """Claim and write up to ``max_jobs`` exports, one after another, on a cursor of ``pool``.
 
     Each cuts ``settle_seconds`` before the time it starts, so it holds settled data alone, and
-    expires ``retention_days`` after it is completed. A job whose files cannot be written, or
-    whose completion cannot be recorded, is failed with the error (the store keeps a line of it
-    without places, which its holder reads) and the files of its attempt are deleted; but if
-    neither the completion nor the failure was recorded, the completion may have been committed
-    after all, so the files stay. An error of the database while claiming ends the run: it is
-    raised, and the jobs already run keep their outcome. Before each claim, the run ends if no job
-    waits, without opening ``pool``, or if the store does not answer the question the routes ask
-    before they read (:func:`~streamhouse.api.portability.sources.check_reachable` on the sessions,
-    on a cursor of ``pool``), with ``store_answered`` false and the job left in the queue.
+    expires ``retention_days`` after it is completed. A job whose files cannot be written is failed
+    with the error (the store keeps a line of it without places, which its holder reads) and the
+    files of its attempt are deleted. A completion that the database refuses is tried again after
+    each of ``complete_waits`` (the waits through ``clock``); if it is never recorded, the job is
+    left running with its files, never failed: the completion may have been committed with its
+    answer lost, and if not, the job is taken back later as stale. An error of the database while
+    claiming ends the run: it is raised, and the jobs already run keep their outcome. Before each
+    claim, the run ends if no job waits, without opening ``pool``, or if the store does not answer
+    the question the routes ask before they read
+    (:func:`~streamhouse.api.portability.sources.check_reachable` on the sessions, on a cursor of
+    ``pool``), with ``store_answered`` false and the job left in the queue.
     """
     claimed = succeeded = failed = 0
     while claimed < max_jobs:
@@ -192,14 +200,18 @@ def run_pending(
             continue
         expires_at = clock.now() + timedelta(days=retention_days)
         try:
-            done = store.complete(job, prefix, manifest, expires_at)
-        except Exception as error:
+            done = _complete(store, job, prefix, manifest, expires_at, clock, complete_waits)
+        except SQLAlchemyError as error:
+            # Never failed: the completion may have been committed and its answer lost, and if
+            # not, the job is taken back as stale and written again. Its files stay meanwhile.
             failed += 1
-            _log.error("export_not_completed", **_about(job), **_error_fields(error, *known))
-            if _record_failure(store, job, error) is True:
-                _discard(objects, job, prefix)
-            else:
-                _log.warning("export_outcome_unknown", **_about(job))
+            _log.error("export_left_running", **_about(job), **database_error_fields(error))
+            continue
+        except Exception as error:  # raised before anything was written: the job failed
+            failed += 1
+            _log.error("export_not_completed", **_about(job), **log_fields(error, *known))
+            _record_failure(store, job, error)
+            _discard(objects, job, prefix)
             continue
         if done is None:
             _log.warning("export_overtaken", **_about(job))
@@ -276,6 +288,31 @@ class ExportWorker:
                 going = False
             if not going:
                 self._stopping.wait(self.poll_seconds)
+
+
+def _complete(
+    store: ExportJobStore,
+    job: ExportJob,
+    prefix: str,
+    manifest: dict[str, Any],
+    expires_at: datetime,
+    clock: Clock,
+    waits: Sequence[float],
+) -> ExportJob | None:
+    """:meth:`ExportJobStore.complete`, tried again after each of ``waits`` while the database
+    refuses it; the error of the last try is raised."""
+    for wait in waits:
+        try:
+            return store.complete(job, prefix, manifest, expires_at)
+        except SQLAlchemyError as error:
+            _log.warning(
+                "export_completion_retried",
+                **_about(job),
+                wait_s=wait,
+                **database_error_fields(error),
+            )
+            clock.sleep(wait)
+    return store.complete(job, prefix, manifest, expires_at)
 
 
 def _store_answers(pool: DuckPool, sources: DataSources) -> bool:
