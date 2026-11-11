@@ -304,6 +304,7 @@ def test_the_maintenance_targets_call_the_control_plane_through_the_cli(
         ("api-migrate", "streamhouse api migrate"),
         ("api-audit-verify", "streamhouse api audit verify"),
         ("api-keys", "streamhouse api keys demo"),
+        ("export-run", "streamhouse api exports run"),
         ("openapi", "streamhouse api openapi --out docs/openapi.json"),
     ],
 )

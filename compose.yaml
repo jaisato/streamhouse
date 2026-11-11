@@ -398,7 +398,9 @@ services:
   # La API (FastAPI en un único proceso de uvicorn, puerto 8000; en local, 127.0.0.1:8000). Escucha en
   # todas las interfaces del contenedor; el host solo la ve en 127.0.0.1 (compose.override.yaml). Lee
   # con DuckDB Silver y los agregados del bucket de streaming (nunca Gold), y solo escribe en
-  # Postgres y en el bucket de exportaciones. Es el único servicio que recibe el pepper de las claves.
+  # Postgres y en el bucket de exportaciones: las exportaciones las escribe un hilo del mismo
+  # proceso, con su propio DuckDB, que no derrama a disco. Es el único servicio que recibe el pepper
+  # de las claves.
   # De solo lectura: DuckDB y boto3 buscan sus ficheros en $HOME, que apunta al tmpfs.
   # STREAMHOUSE_API_PUBLIC_S3_ENDPOINT es la dirección del almacén que firman los enlaces de descarga:
   # la que ve el cliente (en local, el puerto que publica el override), no la de la red de compose.

@@ -10,10 +10,13 @@ FastAPI, uvicorn, SQLAlchemy and Alembic (the serving extra) are imported inside
 - ``keys demo``: the same and, without ``--holder``, the object store and the streaming bucket,
   where it finds the driver with most sessions.
 - ``migrate`` and ``audit verify``: the database alone; they never see the pepper.
+- ``exports run``: the database, the object store and the streaming bucket, never the pepper: it
+  runs the queue of exports by hand, as the worker of ``serve`` does on its own.
 - ``openapi``: nothing: the document depends on the routes alone.
 
-Exit codes: 0 done (``migrate`` on a database at a later revision too, which it leaves as it is);
-1 a setting is missing or not valid, the database did not answer or refused a statement, the
+Exit codes: 0 done (``migrate`` on a database at a later revision too, which it leaves as it is,
+and ``exports run`` with some job failed, which the queue keeps as failed); 1 a setting is missing
+or not valid, the database did not answer or refused a statement, the
 database was never migrated (every command but ``migrate`` and ``openapi``), ``migrate`` found a
 revision it cannot place, ``audit verify`` found a break, ``keys revoke`` found no active key
 with that id, ``keys demo`` could not read the sessions or found none, or ``openapi --check``
@@ -57,8 +60,10 @@ api_app = typer.Typer(
 )
 keys_app = typer.Typer(help="Create, revoke and list the API keys.", no_args_is_help=True)
 audit_app = typer.Typer(help="Check the audit log.", no_args_is_help=True)
+exports_app = typer.Typer(help="Run the exports the holders asked for.", no_args_is_help=True)
 api_app.add_typer(keys_app, name="keys")
 api_app.add_typer(audit_app, name="audit")
+api_app.add_typer(exports_app, name="exports")
 
 #: The roles of :data:`streamhouse.api.keys.Role`, spelt here so that the help needs no SQLAlchemy.
 KeyRole = Literal["holder", "third_party", "operator"]
@@ -210,6 +215,72 @@ def serve() -> None:
     finally:
         ctx.duck.close()
         ctx.engine.dispose()
+
+
+@exports_app.command("run")
+def run_exports(
+    max_jobs: Annotated[
+        int, typer.Option("--max-jobs", min=1, help="The most exports to run, one after another.")
+    ] = 10,
+    settle_seconds: Annotated[
+        int,
+        typer.Option(
+            "--settle-seconds", min=0, help="How far back each export cuts: settled data alone."
+        ),
+    ] = 7200,
+    retention_days: Annotated[
+        int,
+        typer.Option("--retention-days", min=1, help="Days an export is kept once written."),
+    ] = 7,
+) -> None:
+    """Run the exports in the queue, up to --max-jobs, and print how many were done and failed.
+
+    The worker of ``serve`` runs them on its own: this empties the queue by hand. Each export is
+    written to the exports bucket from the tables of the streaming bucket, with the DuckDB of that
+    worker (its default memory limit and threads). A job that fails is kept as failed and does
+    not change the exit code.
+    """
+    errors: list[str] = []
+    database = load_settings(DatabaseSettings, errors)
+    s3 = load_settings(S3Settings, errors)
+    location = load_settings(StreamingLocationSettings, errors)
+    if database is None or s3 is None or location is None:
+        _fail(errors)
+
+    from streamhouse.api.audit import AuditLog
+    from streamhouse.api.context import export_connections
+    from streamhouse.api.portability.duckpool import DuckPool
+    from streamhouse.api.portability.sources import DataSources
+    from streamhouse.api.sharing import export_worker
+    from streamhouse.api.sharing.export_objects import S3ExportObjects
+    from streamhouse.api.sharing.exports import ExportJobStore
+
+    defaults = ApiSettings.model_fields
+    connections = export_connections(
+        s3,
+        memory_limit=defaults["export_duckdb_memory_limit"].default,
+        threads=defaults["duckdb_threads"].default,
+    )
+    clock = SystemClock()
+    pool = DuckPool(connections, 1)
+    try:
+        with _engine(database) as engine:
+            summary = export_worker.run_pending(
+                ExportJobStore(engine, AuditLog(clock), clock),
+                pool,
+                DataSources.from_settings(location),
+                S3ExportObjects(s3),
+                clock=clock,
+                settle_seconds=settle_seconds,
+                retention_days=retention_days,
+                max_jobs=max_jobs,
+            )
+    finally:
+        pool.close()
+    typer.echo(
+        f"exports: {summary.claimed} claimed, {summary.succeeded} succeeded,"
+        f" {summary.failed} failed"
+    )
 
 
 @api_app.command("migrate")

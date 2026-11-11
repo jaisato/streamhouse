@@ -1125,6 +1125,21 @@ def test_the_export_links_point_by_default_at_the_store_as_the_host_sees_it() ->
     ]
 
 
+def test_the_api_gets_what_its_export_worker_needs_and_runs_it() -> None:
+    """The worker runs in the process of the API: it writes to the exports bucket and the links
+    it hands out are signed for the store's public address. Nothing turns it off, and its DuckDB
+    spills nowhere, so the read-only file system and the tmpfs need nothing more."""
+    environment = _environment("api")
+
+    assert {"STREAMHOUSE_S3_EXPORTS_BUCKET", "STREAMHOUSE_API_PUBLIC_S3_ENDPOINT"} <= set(
+        environment
+    )
+    assert "STREAMHOUSE_API_EXPORT_WORKER_ENABLED" not in environment
+    service = _services()["api"]
+    assert service["command"] == ["api", "serve"]
+    assert (service["read_only"], service["tmpfs"]) == (True, ["/tmp"])  # noqa: S108
+
+
 def test_the_api_starts_once_its_database_is_migrated_and_the_buckets_exist() -> None:
     assert _services()["api"]["depends_on"] == {
         "api-migrate": {"condition": "service_completed_successfully"},

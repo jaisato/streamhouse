@@ -40,15 +40,22 @@ from streamhouse.api import db as db_module
 from streamhouse.api import keys as keys_module
 from streamhouse.api import migrate as migrate_module
 from streamhouse.api.audit import AuditLog
-from streamhouse.api.db import audit_log
+from streamhouse.api.auth import Principal
+from streamhouse.api.db import audit_log, export_jobs
 from streamhouse.api.keys import KeyStore
 from streamhouse.api.migrate import HEAD, current_revision, upgrade
 from streamhouse.api.openapi import offline_app, render
+from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.security import LABEL_API_KEY, derive_subkey, parse_key
+from streamhouse.api.sharing import export_worker
+from streamhouse.api.sharing.export_objects import S3ExportObjects
+from streamhouse.api.sharing.export_worker import RunSummary
+from streamhouse.api.sharing.export_worker import run_pending as real_run_pending
+from streamhouse.api.sharing.exports import ExportJobStore, ExportRequest
 from streamhouse.cli import app
 from streamhouse.clock import SystemClock
-from streamhouse.config import DatabaseSettings, S3Settings
+from streamhouse.config import DatabaseSettings, S3Settings, StreamingLocationSettings
 from streamhouse.lakehouse import duck
 from tests.unit.api.support import (
     HOLDER,
@@ -122,11 +129,11 @@ def _store(database: Database, pepper: SecretStr | None = None) -> KeyStore:
     return KeyStore(database.engine, derive_subkey(key_pepper, LABEL_API_KEY), SystemClock())
 
 
-def test_the_api_group_holds_serve_migrate_openapi_keys_and_audit() -> None:
+def test_the_api_group_holds_serve_migrate_openapi_keys_audit_and_exports() -> None:
     # Read from the command objects: the rendered help is colour-dependent.
     group = typer.main.get_command(app).commands["api"]  # type: ignore[attr-defined]
 
-    assert set(group.commands) == {"serve", "migrate", "openapi", "keys", "audit"}
+    assert set(group.commands) == {"serve", "migrate", "openapi", "keys", "audit", "exports"}
     assert set(group.commands["keys"].commands) == {"create", "revoke", "list", "demo"}
     assert set(group.commands["audit"].commands) == {"verify"}
 
@@ -966,6 +973,161 @@ def test_serve_runs_no_export_worker_when_told_not_to(
     [ctx] = [each.state.ctx for each in served]
     assert ctx.settings.export_worker_enabled is False
     assert ctx.export_worker is None
+
+
+# --- exports run --------------------------------------------------------------------------------
+
+
+@dataclass
+class Run:
+    """What a fake :func:`~streamhouse.api.sharing.export_worker.run_pending` was given, and the
+    settings of DuckDB on the pool it was given."""
+
+    store: ExportJobStore
+    sources: DataSources
+    objects: S3ExportObjects
+    options: dict[str, Any]
+    duckdb: list[Any]
+
+
+def local_store_connection(s3: S3Settings) -> duckdb.DuckDBPyConnection:
+    """A local DuckDB with httpfs loaded, as the real one is with a store: never connected."""
+    con = duckdb.connect()
+    con.execute("INSTALL httpfs")
+    con.execute("LOAD httpfs")
+    return con
+
+
+@pytest.fixture
+def runs(monkeypatch: pytest.MonkeyPatch) -> list[Run]:
+    """Every run of the queue the command makes, each answering 3 claimed, 2 done and 1 failed;
+    DuckDB is local (the store is never reached)."""
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", secrets.token_hex(16))
+    monkeypatch.setattr(context_module, "connect", local_store_connection)
+    made: list[Run] = []
+
+    def run_pending(
+        store: ExportJobStore,
+        pool: DuckPool,
+        sources: DataSources,
+        objects: S3ExportObjects,
+        **options: Any,
+    ) -> RunSummary:
+        settings = (
+            "SELECT current_setting('TimeZone'), current_setting('memory_limit'),"
+            " current_setting('threads'), current_setting('temp_directory'),"
+            " current_setting('s3_uploader_max_filesize'), current_setting('http_timeout')"
+        )
+        with pool.cursor() as con:
+            limits = list(con.execute(settings).fetchone() or ())
+        made.append(Run(store, sources, objects, options, limits))
+        return RunSummary(claimed=3, succeeded=2, failed=1)
+
+    monkeypatch.setattr(export_worker, "run_pending", run_pending)
+    return made
+
+
+def test_exports_run_runs_the_queue_of_the_database_without_the_pepper(
+    migrated: Database, runs: list[Run], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_EXPORTS_BUCKET", "descargas")
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_BUCKET", "flujo")
+    assert PEPPER not in os.environ
+
+    result = runner.invoke(app, ["api", "exports", "run"])
+
+    assert result.exit_code == 0, result.output
+    assert result.output == "exports: 3 claimed, 2 succeeded, 1 failed\n"
+    [run] = runs
+    assert run.sources == DataSources.from_settings(StreamingLocationSettings(bucket="flujo"))
+    assert run.objects.bucket == "descargas"
+    assert isinstance(run.options.pop("clock"), SystemClock)
+    assert run.options == {"settle_seconds": 7200, "retention_days": 7, "max_jobs": 10}
+    # The worker's DuckDB of the API, with the defaults of its settings: in UTC, 256MB (244.1
+    # MiB to DuckDB), two threads, nowhere to spill, small parts, the short waits of the store.
+    assert run.duckdb == ["UTC", "244.1 MiB", 2, "", "50GB", 3]
+    # The queue is the database's, audited there.
+    actor = Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER)
+    queued = run.store.request(HOLDER, ExportRequest(types=["sessions"]), actor)
+    with migrated.engine.connect() as conn:
+        assert conn.execute(select(export_jobs.c.id)).scalars().all() == [queued.id]
+
+
+def test_exports_run_takes_how_many_jobs_and_how_settled_and_long_lived(
+    migrated: Database, runs: list[Run]
+) -> None:
+    result = runner.invoke(
+        app,
+        [
+            "api",
+            "exports",
+            "run",
+            "--max-jobs",
+            "2",
+            "--settle-seconds",
+            "0",
+            "--retention-days",
+            "1",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    [run] = runs
+    run.options.pop("clock")
+    assert run.options == {"settle_seconds": 0, "retention_days": 1, "max_jobs": 2}
+
+
+@pytest.mark.parametrize(
+    "option",
+    [["--max-jobs", "0"], ["--settle-seconds", "-1"], ["--retention-days", "0"]],
+    ids=["no-jobs", "negative-settling", "no-retention"],
+)
+def test_exports_run_refuses_options_out_of_their_values_before_opening_anything(
+    migrated: Database, runs: list[Run], option: list[str]
+) -> None:
+    result = runner.invoke(app, ["api", "exports", "run", *option])
+
+    assert result.exit_code == 2
+    assert (runs, migrated.opened_with) == ([], [])
+
+
+def test_exports_run_without_the_store_s_settings_exits_1_naming_them(
+    migrated: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = runner.invoke(app, ["api", "exports", "run"])
+
+    assert result.exit_code == 1
+    assert "Falta la variable STREAMHOUSE_S3_ACCESS_KEY" in result.output
+    assert migrated.opened_with == []
+
+
+def test_exports_run_that_cannot_reach_the_database_exits_1_with_one_line(
+    runs: list[Run], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", secrets.token_hex(12))
+    unreachable = f"sqlite:///{tmp_path / 'no-such-directory' / 'api.db'}"
+    monkeypatch.setattr(db_module, "make_engine", lambda settings: create_engine(unreachable))
+    monkeypatch.setattr(export_worker, "run_pending", real_run_pending)
+
+    result = runner.invoke(app, ["api", "exports", "run"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert _said(result.output) == [
+        "the API database did not answer: OperationalError: unable to open database file"
+    ]
+
+
+def test_exports_run_on_a_database_never_migrated_asks_to_migrate_it(
+    database: Database, runs: list[Run], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(export_worker, "run_pending", real_run_pending)
+
+    result = runner.invoke(app, ["api", "exports", "run"])
+
+    assert result.exit_code == 1
+    assert "run `streamhouse api migrate`" in _message(result.output)
 
 
 # --- openapi ------------------------------------------------------------------------------------
