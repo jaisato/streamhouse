@@ -12,7 +12,8 @@ neutralising). The cursor and the cut travel in the JSON object, or in headers f
 (``partial`` and ``complete_until`` too, ruling R2), and every format is written whole before it
 is answered, never streamed (ruling R41); a column no format can write is refused. The negotiation
 takes ``format=`` over ``Accept``, weighs ``Accept`` by quality (a number, with or without its
-leading zero) and answers 406 ``not_acceptable`` when nothing fits.
+leading zero) and answers 406 ``not_acceptable`` when ``Accept`` admits none; a ``format=`` that
+names none is a bug of the caller, as the routes refuse it first.
 """
 
 from __future__ import annotations
@@ -716,15 +717,24 @@ def test_negotiate(format_param: str | None, accept: str | None, expected: Forma
         (None, "*/*;q=0"),
         (None, "garbage"),
         (None, "text/csv;q=abc"),
-        ("xml", None),
-        ("JSON", "application/json"),
-        ("", "application/json"),
     ],
 )
-def test_nothing_acceptable_is_406(format_param: str | None, accept: str | None) -> None:
+def test_an_accept_that_matches_no_format_is_406(format_param: str | None, accept: str) -> None:
     with pytest.raises(ApiError) as caught:
         negotiate(format_param, accept)
 
     assert caught.value.status == 406
     assert caught.value.code == "not_acceptable"
     assert caught.value.detail == {"available": dict(MEDIA_TYPES)}
+
+
+@pytest.mark.parametrize(
+    ("format_param", "accept"),
+    [("xml", None), ("JSON", "application/json"), ("", "application/json")],
+)
+def test_a_format_that_is_none_of_the_four_is_a_bug_of_the_caller(
+    format_param: str, accept: str | None
+) -> None:
+    """The routes refuse it with 422 when they type the parameter, before negotiating."""
+    with pytest.raises(ValueError, match="no format"):
+        negotiate(format_param, accept)

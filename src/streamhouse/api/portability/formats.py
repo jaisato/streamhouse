@@ -1,7 +1,7 @@
 """A page of a holder's data as JSON, NDJSON, CSV or Parquet, and which of them a request gets.
 
 The format is the request's ``format=`` if it names one, or else the best of its ``Accept``,
-weighed by quality (:func:`negotiate`); when none of the four is acceptable, 406
+weighed by quality (:func:`negotiate`); when ``Accept`` admits none of the four, 406
 ``not_acceptable``. Every format writes the same values (PR 14 decisions, ruling R28): the text
 formats write each value as :func:`to_json_value` does (a time in UTC with six digits of
 microseconds and a final ``Z``, an amount as exact text with its column's scale, ``"12.30"``, a
@@ -69,7 +69,7 @@ MEDIA_TYPES: Mapping[Format, str] = MappingProxyType(
 #: A column's value in JSON: a record is flat, so it is never an array or an object.
 type JsonScalar = str | int | float | bool | None
 
-#: The rows the text formats turn into Python objects, write and (NDJSON, CSV) send at a time.
+#: The rows the text formats turn into Python objects and write at a time: the body is sent whole.
 BATCH_ROWS = 1_000
 
 #: The ``q`` of a range as a number: a qvalue of RFC 9110 (section 12.4.2) and what clients send
@@ -107,14 +107,16 @@ def negotiate(format_param: str | None, accept: str | None) -> Format:
     other parameters do not count. No ``accept``, an empty one or ``*/*`` is ``json``.
 
     :class:`ApiError` 406 ``not_acceptable``, whose detail lists the formats and their media
-    types, for a ``format_param`` that names no format (names are exact: ``JSON`` is none) or an
-    ``accept`` that none of the four matches.
+    types, for an ``accept`` that none of the four matches. :class:`ValueError` for a
+    ``format_param`` that names no format (names are exact: ``JSON`` is none), as for a record
+    type that is none: a bug of the caller, since a route types the parameter and refuses any
+    other value with 422 before it gets here.
     """
     if format_param is not None:
         for fmt in MEDIA_TYPES:
             if format_param == fmt:
                 return fmt
-        raise _not_acceptable()
+        raise ValueError(f"no format is called {format_param!r}: one of {', '.join(MEDIA_TYPES)}")
     if accept is None or not accept.strip():
         return "json"
     ranges = _media_ranges(accept)
