@@ -66,6 +66,18 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   tipo fuera de su alcance, 403 `out_of_scope`, auditado como `access.denied` con la concesión y su titular. Cada
   página se audita como `grant.data.read`. Un test recorre la matriz de autorización de toda la API (rol × ruta ×
   método, y sin clave).
+- **Exportaciones asíncronas del titular**. El titular pide una copia de sus datos en ficheros (`POST /me/exports`,
+  202; Parquet con zstd o CSV, de algunos tipos o de todos; con 3 abiertas, 409 `too_many_exports`), lista las suyas
+  con su estado (`GET /me/exports`) y consulta una (`GET /me/exports/{export_id}`): terminada y sin caducar, trae su
+  manifiesto y un enlace firmado por fichero, que vale 15 minutos y nunca más allá de la caducidad de la exportación;
+  caducada, 410 `export_expired`; ajena o inexistente, 404. La entrega de enlaces se audita (`export.url_issued`)
+  antes de responder, y sin auditoría no hay enlaces; los enlaces no se guardan en ningún sitio. Un hilo del proceso
+  de la API escribe cada exportación con DuckDB (`COPY … TO` directo a `s3://<exports>/holders/<titular>/<trabajo>/
+  <intento>/`) con los mismos datos que las rutas del titular (en CSV, el mismo texto) y un `manifest.json` con las
+  filas y el SHA-256 de cada fichero releído del almacén; caduca a los 7 días. El hilo tiene su propio DuckDB de
+  256MB (`STREAMHOUSE_API_EXPORT_DUCKDB_MEMORY_LIMIT`), que no derrama a disco, busca trabajo cada 5 s
+  (`STREAMHOUSE_API_EXPORT_POLL_SECONDS`) y se apaga con `STREAMHOUSE_API_EXPORT_WORKER_ENABLED=false`.
+  `streamhouse api exports run` (`make export-run`) vacía la cola a mano.
 - **Concesiones y cola de exportaciones en la base de la API** (revisión `0002`; las rutas llegan después). La tabla
   `grants` guarda a qué organización concede el titular qué tipos de registro, para qué (`purpose`, de 10 a 500
   caracteres, sin caracteres de control) y hasta cuándo: 30 días si no dice otra cosa y 90 como mucho. La base repite
