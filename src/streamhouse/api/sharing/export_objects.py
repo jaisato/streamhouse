@@ -108,10 +108,10 @@ class S3ExportObjects:
             raise ValueError("only a directory of the exports bucket is deleted at once")
         client = self._s3()
         deleted = 0
-        for page in client.get_paginator("list_multipart_uploads").paginate(
+        for unfinished in client.get_paginator("list_multipart_uploads").paginate(
             Bucket=self.bucket, Prefix=key
         ):
-            for upload in page.get("Uploads", []):
+            for upload in unfinished.get("Uploads", []):
                 client.abort_multipart_upload(
                     Bucket=self.bucket, Key=upload["Key"], UploadId=upload["UploadId"]
                 )
