@@ -101,6 +101,7 @@ SINGULAR_TESTS = (
 UNIT_TESTS = {
     "fact_charging_session": (
         "a_session_without_an_end_has_no_duration_and_is_incomplete",
+        "an_end_and_a_receipt_without_the_start_event_are_not_a_complete_session",
         "a_session_crossing_midnight_ends_on_the_next_day",
         "an_unknown_tariff_gets_the_unknown_key",
     ),

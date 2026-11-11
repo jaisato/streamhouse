@@ -25,8 +25,12 @@ select
     s.stop_reason,
     s.payment_method,
     s.payment_status,
-    (s.started_at is not null and s.ended_at is not null and s.receipt_id is not null)
-        as is_complete,
+    -- started_at no prueba que haya llegado el inicio (el fin trae una copia); meter_start_wh solo
+    -- lo trae el evento de inicio. Misma definición que la API.
+    (
+        s.started_at is not null and s.meter_start_wh is not null
+        and s.ended_at is not null and s.receipt_id is not null
+    ) as is_complete,
     s.updated_at
 from {{ ref('stg_charging_sessions') }} as s
 left join {{ ref('dim_charge_point') }} as charge_point

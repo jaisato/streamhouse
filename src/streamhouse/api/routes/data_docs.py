@@ -43,8 +43,8 @@ RECORDS_DESCRIPTION = (
 SESSIONS_SUMMARY = "Leer tus sesiones de carga"
 SESSIONS_DESCRIPTION = (
     "Una página de tus sesiones de carga: el inicio, el final y el recibo de cada una fusionados"
-    " en una fila, con `is_complete` (si han llegado los tres), en el orden de `started_at`, con"
-    " las sesiones sin inicio al final, y `session_id`."
+    " en una fila, con `is_complete` (si han llegado los tres eventos), en el orden de"
+    " `started_at`, con las sesiones sin inicio al final, y `session_id`."
     + _THE_HOLDER
     + " El corte acota el inicio: `freshness=settled` (por defecto) trae las sesiones que"
     " empezaron antes del momento de la primera página menos el tiempo de asentamiento (2 h por"

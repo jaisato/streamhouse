@@ -213,8 +213,8 @@ Qué es exactamente «dato del titular», y qué no, está en
 
 - `/me/data` lee de Silver las filas con el `driver_pseudo_id` del titular, de cuatro tipos: `meter_values`,
   `session_started`, `session_ended` y `payment_receipts`.
-- `/me/sessions` lee siempre `aggregates/charging_sessions`: una fila por sesión, con `is_complete` (llegaron el
-  inicio, el final y el recibo). La API no lee Gold.
+- `/me/sessions` lee siempre `aggregates/charging_sessions`: una fila por sesión, con `is_complete` (llegaron los
+  tres eventos: el de inicio, el de final y el recibo). La API no lee Gold.
 - El titular sale siempre de la clave: ningún parámetro ni cursor lo cambia.
 
 ```bash
@@ -274,7 +274,7 @@ agregado que un `MERGE` reescribe a medida que llegan el final y el recibo, y la
   inicio deja de salir en las páginas `settled` y vuelve, ya en su sitio, cuando el corte alcanza su inicio.
 - **Un cliente que sincroniza** vuelve a leer las sesiones con `is_complete` falso: en el recorrido siguiente, con un
   `since` que no pase del inicio de la más antigua de ellas o, si alguna no tenía inicio, sin `since` (puede recibir
-  cualquier inicio). Con `is_complete` verdadero ya llegaron las tres partes, y lo que ya tiene valor no cambia: solo
+  cualquier inicio). Con `is_complete` verdadero ya llegaron los tres eventos, y lo que ya tiene valor no cambia: solo
   `updated_at`, si llega un evento repetido o tardío.
 
 ### Paginación

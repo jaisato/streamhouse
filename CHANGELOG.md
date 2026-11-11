@@ -36,6 +36,12 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   `api_lakehouse_unavailable`: sin lo que va entre comillas, sin URL, sin `host:puerto` y sin direcciones IPv4. Puede
   quedar una ruta o un nombre de host sin esas formas, y la traza de un error interno (500) lleva el texto completo;
   la salida de la CLI conserva las ubicaciones.
+- **`is_complete` exige que haya llegado el evento de inicio**, en la API (`/me/sessions`) y en Gold
+  (`fact_charging_session`). Antes bastaba con `started_at`, `ended_at` y `receipt_id`, pero el evento de fin trae una
+  copia de la hora de inicio que rellena `started_at`: una sesión con el fin y el recibo y sin el inicio salía completa,
+  con `pepper_version`, `id_tag_type` y `meter_start_wh` aún nulos, y un cliente que sincroniza no la volvía a leer. Ahora
+  también exige `meter_start_wh`, que solo trae el inicio. Una sesión sin el inicio pasa a `is_complete` falso hasta
+  que llegue.
 
 ### Añadido
 

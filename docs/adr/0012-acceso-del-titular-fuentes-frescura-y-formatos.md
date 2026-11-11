@@ -56,8 +56,10 @@ personales) y Gold.
   dos modos de frescura. **La API no lee Gold**: no tiene telemetría por conductor, se reconstruye cada hora y daría a
   las sesiones otra forma según el modo. Las URI salen del bucket de streaming (`STREAMHOUSE_STREAMING_BUCKET`), donde
   viven Silver y los agregados.
-- **Una sola forma de sesión.** Las columnas del agregado más `is_complete`, que es cierto cuando han llegado el
-  inicio, el final y el recibo (`started_at`, `ended_at` y `receipt_id` no nulos). La expresión está definida una vez
+- **Una sola forma de sesión.** Las columnas del agregado más `is_complete`, que es cierto cuando han llegado los
+  tres eventos (`started_at`, `meter_start_wh`, `ended_at` y `receipt_id` no nulos). `started_at` solo no prueba que
+  haya llegado el inicio, porque el evento de fin trae una copia que lo rellena; `meter_start_wh` solo lo trae el
+  inicio. Gold (`fact_charging_session`) usa la misma condición. La expresión está definida una vez
   (`SESSION_DERIVED_COLUMNS`, en `api/portability/records.py`) y la usan la consulta y el esquema.
 - **Sesiones sin inicio.** Una sesión con `started_at` nulo (el recibo llegó antes que el inicio) sigue siendo
   dato del titular: entra en el resultado con cualquier corte, al final (`ORDER BY started_at NULLS LAST,

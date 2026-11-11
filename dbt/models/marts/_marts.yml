@@ -246,7 +246,9 @@ models:
               arguments:
                 values: [CAPTURED, FAILED, REFUNDED]
       - name: is_complete
-        description: La sesión tiene inicio, fin y recibo.
+        description: >
+          Han llegado los tres eventos: el de inicio (meter_start_wh, que solo él trae; started_at
+          también lo rellena el de fin), el de fin y el recibo.
         data_tests: [not_null]
 
   - name: fact_meter_reading_1min
