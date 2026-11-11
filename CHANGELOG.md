@@ -87,9 +87,10 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 - **Barrido de lo que vence con el tiempo** ([El barrido](docs/api.md#el-barrido)). `streamhouse api sweep` (`make
   api-sweep`), pensado para correr cada hora, audita `grant.expired` una vez por concesión caducada, devuelve a la cola
   las exportaciones que llevan más de 30 minutos en curso (fallidas en su tercer intento), marca `expired` las que han
-  pasado su plazo, borra del bucket el directorio entero de cada exportación caducada o fallida (todos sus intentos) y
-  solo después anota el borrado, y escribe el ancla de la auditoría. Un paso que falla no impide los siguientes, y un
-  borrado que falla no se anota: el barrido siguiente lo repite. Lee la base y el almacén, nunca el pepper; imprime un
+  pasado su plazo, borra del bucket el directorio entero de cada exportación caducada, o fallida desde hace más de 30
+  minutos (todos sus intentos), y solo después anota el borrado, y escribe el ancla de la auditoría. Un paso que falla
+  no impide los siguientes, y un borrado que falla no se anota: el barrido siguiente lo repite. Tampoco anota el de
+  una exportación cuyos ficheros están fuera del directorio que borra (tras cambiar el bucket de exportaciones). Lee la base y el almacén, nunca el pepper; imprime un
   resumen en texto o en JSON (`--json`) y sale con 1 si falla un paso o la base no responde.
 - **Ancla diaria de la cadena de auditoría** ([El ancla diaria](docs/api.md#el-ancla-diaria)). El barrido guarda en el
   bucket de calidad (`audit/anchors/<AAAA-MM-DD>.json`) las filas de la cadena y su última fila, con su `row_hash`.
