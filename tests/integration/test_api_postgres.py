@@ -500,10 +500,15 @@ def test_a_grant_lives_and_ends_in_postgres_with_its_audit_trail(pg_engine: Engi
     expiring = store.create(holder, request, actor)
     revoked = store.create(holder, request, actor)
 
-    assert store.get(expiring.id) == expiring
-    assert store.for_grantee("acme-fleet") == store.for_holder(holder) == [revoked, expiring]
+    assert store.get(expiring.id, holder) == expiring
+    now = CLOCK.now()
+    assert store.for_grantee("acme-fleet", now) == store.for_holder(holder) == [revoked, expiring]
+    assert store.get_active(revoked.id, "acme-fleet", now) == revoked
     assert store.revoke(revoked.id, holder, actor) is not None
+    assert store.get_active(revoked.id, "acme-fleet", CLOCK.now()) is None
+    assert store.for_grantee("acme-fleet", CLOCK.now()) == [expiring]
     later = CLOCK.now() + timedelta(days=2)
+    assert store.get_active(expiring.id, "acme-fleet", later) is None
     assert store.expire_due(later) == [expiring.id]
     assert store.expire_due(later) == []
 

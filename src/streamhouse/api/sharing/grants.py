@@ -123,7 +123,9 @@ class GrantStore:
     """Creates, reads, revokes and expires the grants in the ``grants`` table.
 
     The store does not decide who may do what: the routes do, and hand it the holder and the
-    principal that asked, which the audit rows name.
+    principal that asked, which the audit rows name. Every lookup names whose grant it is: a
+    holder finds their own in any state, an organisation only those in force made to it, so a
+    third party never learns of a grant that is another's, revoked or expired.
     """
 
     def __init__(self, engine: Engine, audit: AuditLog, clock: Clock) -> None:
@@ -188,19 +190,26 @@ class GrantStore:
             self._audit.append(conn, entry)
         return grant
 
-    def get(self, grant_id: UUID) -> Grant | None:
-        """Return the grant ``grant_id`` whatever its state, or ``None`` if there is none."""
-        with self._engine.connect() as conn:
-            row = conn.execute(select(grants).where(grants.c.id == grant_id)).first()
-        return None if row is None else _grant(row)
+    def get(self, grant_id: UUID, holder: str) -> Grant | None:
+        """Return the grant ``grant_id`` of ``holder`` whatever its state; ``None`` if they have
+        none with that id, whoever else may."""
+        return self._one(grants.c.id == grant_id, grants.c.holder == holder)
+
+    def get_active(self, grant_id: UUID, grantee: str, now: datetime) -> Grant | None:
+        """Return the grant ``grant_id`` made to ``grantee`` if it is in force at ``now``.
+
+        ``None`` otherwise, whether it was made to another, was revoked, expired (at
+        ``expires_at`` itself too) or never existed: the answer does not tell them apart.
+        """
+        return self._one(grants.c.id == grant_id, *_in_force(grantee, now))
 
     def for_holder(self, holder: str) -> list[Grant]:
         """Return every grant ``holder`` made, ended ones too, newest first."""
         return self._list(grants.c.holder == holder)
 
-    def for_grantee(self, grantee: str) -> list[Grant]:
-        """Return every grant made to ``grantee``, ended ones too, newest first."""
-        return self._list(grants.c.grantee == grantee)
+    def for_grantee(self, grantee: str, now: datetime) -> list[Grant]:
+        """Return the grants made to ``grantee`` that are in force at ``now``, newest first."""
+        return self._list(*_in_force(grantee, now))
 
     def revoke(self, grant_id: UUID, holder: str, actor: Principal) -> Grant | None:
         """End the grant ``grant_id`` of ``holder`` now; return it as it is afterwards.
@@ -279,14 +288,28 @@ class GrantStore:
             self._audit.append(conn, entry)
         return True
 
-    def _list(self, condition: ColumnElement[bool]) -> list[Grant]:
+    def _one(self, *conditions: ColumnElement[bool]) -> Grant | None:
+        with self._engine.connect() as conn:
+            row = conn.execute(select(grants).where(*conditions)).first()
+        return None if row is None else _grant(row)
+
+    def _list(self, *conditions: ColumnElement[bool]) -> list[Grant]:
         with self._engine.connect() as conn:
             rows = conn.execute(
                 select(grants)
-                .where(condition)
+                .where(*conditions)
                 .order_by(grants.c.created_at.desc(), grants.c.id.desc())
             ).all()
         return [_grant(row) for row in rows]
+
+
+def _in_force(grantee: str, now: datetime) -> tuple[ColumnElement[bool], ...]:
+    """The grants made to ``grantee`` and in force at ``now``, as :meth:`Grant.is_active` says."""
+    return (
+        grants.c.grantee == grantee,
+        grants.c.revoked_at.is_(None),
+        grants.c.expires_at > as_utc(now),
+    )
 
 
 def _expiry_audited(grant_id: ColumnElement[UUID] | UUID) -> Exists:

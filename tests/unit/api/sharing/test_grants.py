@@ -145,14 +145,14 @@ def test_a_grant_lasts_thirty_days_unless_asked_otherwise(store: GrantStore) -> 
         expires_at=START + timedelta(days=30),
         revoked_at=None,
     )
-    assert store.get(grant.id) == grant
+    assert store.get(grant.id, HOLDER) == grant
 
 
 def test_a_grant_may_last_exactly_ninety_days(store: GrantStore) -> None:
     grant = store.create(HOLDER, a_request(expires_at=START + timedelta(days=90)), ACTOR)
 
     assert MAX_GRANT_DAYS == 90
-    assert store.get(grant.id) == grant
+    assert store.get(grant.id, HOLDER) == grant
     assert grant.expires_at == START + timedelta(days=90)
 
 
@@ -183,7 +183,7 @@ def test_an_expiry_in_another_time_zone_is_the_same_instant_kept_in_utc(store: G
 
     grant = store.create(HOLDER, a_request(expires_at=expiry), ACTOR)
 
-    stored = store.get(grant.id)
+    stored = store.get(grant.id, HOLDER)
     assert stored is not None
     assert grant.expires_at == stored.expires_at == datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
     assert grant.expires_at.tzinfo is stored.expires_at.tzinfo is UTC
@@ -192,7 +192,7 @@ def test_an_expiry_in_another_time_zone_is_the_same_instant_kept_in_utc(store: G
 def test_a_grant_keeps_the_day_its_data_start_from(store: GrantStore) -> None:
     grant = store.create(HOLDER, a_request(data_since=date(2026, 11, 1)), ACTOR)
 
-    stored = store.get(grant.id)
+    stored = store.get(grant.id, HOLDER)
     assert stored is not None
     assert grant.data_since == stored.data_since == date(2026, 11, 1)
 
@@ -246,7 +246,7 @@ def test_the_holder_revokes_their_grant_at_once(store: GrantStore, clock: FakeCl
     revoked = store.revoke(grant.id, HOLDER, ACTOR)
 
     assert revoked == replace(grant, revoked_at=START + timedelta(minutes=5))
-    assert store.get(grant.id) == revoked
+    assert store.get(grant.id, HOLDER) == revoked
     assert not revoked.is_active(clock.now())
     assert revoked.status(clock.now()) == revoked.status(grant.expires_at) == "revoked"
 
@@ -272,7 +272,7 @@ def test_another_holder_cannot_revoke_a_grant_and_leaves_no_trail(
 
     assert store.revoke(grant.id, OTHER_HOLDER, OTHER_ACTOR) is None
 
-    assert store.get(grant.id) == grant
+    assert store.get(grant.id, HOLDER) == grant
     assert actions(engine) == ["grant.created"]
 
 
@@ -308,7 +308,7 @@ def test_revoking_a_grant_that_expired_leaves_it_expired_and_audits_nothing(
 # --- listing ----------------------------------------------------------------------------------
 
 
-def test_a_holder_and_a_grantee_each_list_their_own_grants_newest_first(
+def test_a_holder_lists_every_grant_they_made_ended_ones_too_newest_first(
     store: GrantStore, clock: FakeClock
 ) -> None:
     first = store.create(HOLDER, a_request(), ACTOR)
@@ -320,13 +320,57 @@ def test_a_holder_and_a_grantee_each_list_their_own_grants_newest_first(
 
     assert store.for_holder(HOLDER) == [second, revoked]
     assert store.for_holder(OTHER_HOLDER) == [others]
-    assert store.for_grantee(ORGANISATION) == [others, revoked]
-    assert store.for_grantee("otra-org") == [second]
-    assert store.for_holder(secrets.token_hex(32)) == store.for_grantee("nadie") == []
+    assert store.for_holder(secrets.token_hex(32)) == []
 
 
-def test_an_unknown_grant_is_none(store: GrantStore) -> None:
-    assert store.get(uuid4()) is None
+def test_a_grantee_lists_only_the_grants_in_force_made_to_it_newest_first(
+    store: GrantStore, clock: FakeClock
+) -> None:
+    """Never a grant revoked, expired or made to someone else, nor its holder or purpose."""
+    revoked = store.create(HOLDER, a_request(), ACTOR)
+    clock.advance(timedelta(seconds=1))
+    expiring = store.create(HOLDER, a_request(expires_at=clock.now() + timedelta(days=1)), ACTOR)
+    clock.advance(timedelta(seconds=1))
+    others = store.create(OTHER_HOLDER, a_request(), OTHER_ACTOR)
+    elsewhere = store.create(HOLDER, a_request(grantee="otra-org"), ACTOR)
+    store.revoke(revoked.id, HOLDER, ACTOR)
+
+    assert store.for_grantee(ORGANISATION, clock.now()) == [others, expiring]
+    assert store.for_grantee(ORGANISATION, expiring.expires_at) == [others]
+    assert store.for_grantee("otra-org", clock.now()) == [elsewhere]
+    assert store.for_grantee("nadie", clock.now()) == []
+
+
+# --- looking a grant up -----------------------------------------------------------------------
+
+
+def test_a_holder_finds_their_grant_in_any_state_and_never_another_s(
+    store: GrantStore, clock: FakeClock
+) -> None:
+    grant = store.create(HOLDER, a_request(), ACTOR)
+    expiring = store.create(HOLDER, a_request(expires_at=START + timedelta(days=1)), ACTOR)
+    revoked = store.revoke(grant.id, HOLDER, ACTOR)
+    clock.set(START + timedelta(days=2))
+
+    assert store.get(grant.id, HOLDER) == revoked
+    assert store.get(expiring.id, HOLDER) == expiring
+    assert store.get(grant.id, OTHER_HOLDER) is None
+    assert store.get(uuid4(), HOLDER) is None
+
+
+def test_a_grantee_finds_a_grant_only_while_it_is_its_own_and_in_force(
+    store: GrantStore, clock: FakeClock
+) -> None:
+    """Another's, revoked, expired or none at all: the same nothing, whatever the reason."""
+    grant = store.create(HOLDER, a_request(expires_at=START + timedelta(days=1)), ACTOR)
+    in_force = grant.expires_at - MICROSECOND
+
+    assert store.get_active(grant.id, ORGANISATION, in_force) == grant
+    assert store.get_active(grant.id, "otra-org", in_force) is None
+    assert store.get_active(grant.id, ORGANISATION, grant.expires_at) is None
+    assert store.get_active(uuid4(), ORGANISATION, in_force) is None
+    store.revoke(grant.id, HOLDER, ACTOR)
+    assert store.get_active(grant.id, ORGANISATION, clock.now()) is None
 
 
 # --- the sweep of the expired -----------------------------------------------------------------
@@ -344,7 +388,11 @@ def test_each_expired_grant_is_due_once_and_its_row_is_left_as_it_was(
     assert store.expire_due(START + timedelta(days=2)) == []
     assert store.expire_due(START + timedelta(days=10)) == [later.id]
     assert store.expire_due(START + timedelta(days=10)) == []
-    assert [store.get(grant.id) for grant in (soon, later, in_force)] == [soon, later, in_force]
+    assert [store.get(grant.id, grant.holder) for grant in (soon, later, in_force)] == [
+        soon,
+        later,
+        in_force,
+    ]
 
 
 def test_the_grants_due_together_come_by_their_expiry(store: GrantStore) -> None:
