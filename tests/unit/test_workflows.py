@@ -117,6 +117,8 @@ def test_integration_builds_both_images_and_runs_them_after_the_tests() -> None:
     assert lines == [
         "docker build -t streamhouse-app:ci .",
         "docker run --rm streamhouse-app:ci --version",
+        # Renders the API's document: FastAPI, SQLAlchemy, Alembic and DuckDB import in the image.
+        "docker run --rm streamhouse-app:ci api openapi --out /tmp/openapi.json",
         # The Spark image takes its build arguments from docker/versions.env, as the Makefile does.
         ". docker/versions.env",
         "docker build -f docker/spark/Dockerfile \\",
