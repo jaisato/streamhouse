@@ -1,35 +1,56 @@
-"""``docs/openapi.json`` is the document the app renders, and it tells the API's errors as they are.
+"""``docs/openapi.json`` is the document the app renders: the API's contract, as it is.
 
 The drift test fails when a route changes without regenerating the document (``make openapi``).
-The rest pin what the document says about errors: one response per status that a route can really
-answer with, always in the API's own format (``ErrorResponse``), with the codes of that status and
-the headers they come with, and never FastAPI's default validation error, which the API never
-sends.
+The rest pin what the document promises: an ``operationId`` of its own for each operation,
+descriptions written for the clients, precise types, the ``X-Request-ID`` of every response,
+``/health`` as one operation that also answers ``HEAD``, and the errors as they are: one response
+per status that a route can really answer with, always in the API's own format
+(``ErrorResponse``), with the codes of that status and the headers they come with, and never
+FastAPI's default validation error, which the API never sends.
 """
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
-from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
+from fastapi import FastAPI
+from fastapi.routing import APIRoute
+from fastapi.testclient import TestClient
+from fastapi.utils import generate_unique_id
 
 from streamhouse.api.app import create_app
+from streamhouse.api.audit import Outcome
+from streamhouse.api.context import ApiContext
+from streamhouse.api.keys import Role
 from streamhouse.api.openapi import offline_app, render
-from tests.unit.api.conftest import FakeClock
-from tests.unit.api.support import api_context
 
 ROOT = Path(__file__).resolve().parents[3]
 DOCUMENT = ROOT / "docs" / "openapi.json"
 ERROR_SCHEMA = "#/components/schemas/ErrorResponse"
+REQUEST_ID = "X-Request-ID"
+
+#: The operationId of each operation. Clients generated from the document name their methods
+#: after them, so they are contract: set by hand, never derived from the name of a function.
+OPERATION_IDS = {
+    ("get", "/health"): "get_health",
+    ("get", "/ready"): "get_ready",
+    ("get", "/me"): "get_me",
+    ("get", "/admin/audit"): "list_audit_entries",
+    ("post", "/admin/audit/verify"): "verify_audit_chain",
+}
+#: What a docstring would bring into a description: reST roles and literals, and the code's names.
+FOREIGN_TEXT = (":meth:", ":class:", ":func:", ":data:", ":mod:", "``", "streamhouse.api.", "ctx.")
+#: How every operationId of FastAPI's own ends: ``<function><path>_<method>``.
+_AUTOMATIC_SUFFIX = re.compile(r"_(get|head|post|put|patch|delete|options|trace)$")
 
 #: The error codes of each operation, by status: exactly what its handlers and dependencies raise.
 ERRORS: dict[tuple[str, str], dict[str, set[str]]] = {
     ("get", "/health"): {},
-    ("head", "/health"): {},
     ("get", "/ready"): {"503": {"not_ready"}},
     ("get", "/me"): {
         "401": {"unauthorized"},
@@ -50,8 +71,8 @@ ERRORS: dict[tuple[str, str], dict[str, set[str]]] = {
         "503": {"database_unavailable", "audit_unavailable", "busy"},
     },
 }
-#: The headers each error status comes with (global constraints: 401 tells the scheme, 429 and
-#: 503 say when to come back).
+#: The headers each error status comes with besides the request id of every response (global
+#: constraints: 401 tells the scheme, 429 and 503 say when to come back).
 HEADERS = {
     "401": {"WWW-Authenticate"},
     "403": set(),
@@ -62,9 +83,13 @@ HEADERS = {
 
 
 @pytest.fixture
-def rendered(clock: FakeClock) -> Iterator[str]:
-    with api_context(clock) as ctx:
-        yield render(create_app(ctx))
+def app(ctx: ApiContext) -> FastAPI:
+    return create_app(ctx)
+
+
+@pytest.fixture
+def rendered(app: FastAPI) -> str:
+    return render(app)
 
 
 @pytest.fixture
@@ -85,6 +110,20 @@ def _errors(operation: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {status: r for status, r in operation["responses"].items() if not status.startswith("2")}
 
 
+def _documented_routes(app: FastAPI) -> list[APIRoute]:
+    return [r for r in app.routes if isinstance(r, APIRoute) and r.include_in_schema]
+
+
+def _resolved(document: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
+    """``item``, or what its ``$ref`` points to in ``document``."""
+    if "$ref" not in item:
+        return item
+    target: dict[str, Any] = document
+    for part in item["$ref"].removeprefix("#/").split("/"):
+        target = target[part]
+    return target
+
+
 def test_the_repository_document_is_the_one_the_app_renders(rendered: str) -> None:
     assert DOCUMENT.read_text(encoding="utf-8") == rendered, (
         "docs/openapi.json no coincide con la API: ejecuta `make openapi`"
@@ -101,12 +140,10 @@ def test_render_sorts_the_keys_indents_by_two_and_ends_with_a_newline(rendered: 
     assert not rendered.endswith("\n\n")
 
 
-def test_render_leaves_out_where_the_api_is_served(clock: FakeClock) -> None:
-    with api_context(clock) as ctx:
-        app = create_app(ctx)
-        app.servers = [{"url": "https://api.example.org"}]
+def test_render_leaves_out_where_the_api_is_served(app: FastAPI) -> None:
+    app.servers = [{"url": "https://api.example.org"}]
 
-        document = json.loads(render(app))
+    document = json.loads(render(app))
 
     assert "servers" not in document
     assert app.openapi()["servers"] == [{"url": "https://api.example.org"}]  # the app keeps them
@@ -122,6 +159,114 @@ def test_keys_are_bearer_tokens(document: dict[str, Any]) -> None:
     assert schemes.keys() == {"HTTPBearer"}
     assert schemes["HTTPBearer"]["type"] == "http"
     assert schemes["HTTPBearer"]["scheme"] == "bearer"
+
+
+# --- operations -------------------------------------------------------------------------------
+
+
+def test_every_operation_id_is_set_by_hand_unique_and_never_fastapi_s_own(
+    app: FastAPI, document: dict[str, Any]
+) -> None:
+    """FastAPI makes its own (``me_me_get``) from the name of the function: renaming one would
+    change the contract, and the clients generated from it."""
+    routes = _documented_routes(app)
+    ids = [operation.get("operationId") for operation in _operations(document).values()]
+
+    assert routes
+    assert [route.path for route in routes if not route.operation_id] == []
+    assert all(isinstance(op_id, str) and re.fullmatch(r"[a-z]+(_[a-z]+)*", op_id) for op_id in ids)
+    assert len(set(ids)) == len(ids)
+    assert {generate_unique_id(route) for route in routes}.isdisjoint(ids)
+    assert [op_id for op_id in ids if _AUTOMATIC_SUFFIX.search(str(op_id))] == []
+
+
+def test_each_operation_id_names_what_the_operation_does(document: dict[str, Any]) -> None:
+    operation_ids = {key: op["operationId"] for key, op in _operations(document).items()}
+
+    assert operation_ids == OPERATION_IDS
+
+
+def test_health_is_one_operation_that_answers_get_and_head(
+    document: dict[str, Any], client: TestClient
+) -> None:
+    """HEAD is GET without the body (RFC 9110), so it is no operation of its own; it is still
+    answered, and a 405 at /health lists both methods."""
+    assert document["paths"]["/health"].keys() == {"get"}
+
+    head = client.head("/health")
+    refused = client.delete("/health")
+
+    assert (head.status_code, head.content) == (200, b"")
+    assert refused.status_code == 405
+    assert refused.json() == {"error": "method_not_allowed", "detail": None}
+    assert {method.strip() for method in refused.headers["allow"].split(",")} == {"GET", "HEAD"}
+
+
+# --- descriptions and types -------------------------------------------------------------------
+
+
+def test_the_descriptions_are_written_for_clients_not_copied_from_docstrings(
+    app: FastAPI, rendered: str
+) -> None:
+    assert [text for text in FOREIGN_TEXT if text in rendered] == []
+    for route in _documented_routes(app):
+        # FastAPI's own summary is the name of the function, and its description the docstring.
+        assert route.summary, route.path
+        assert route.description != inspect.cleandoc(route.endpoint.__doc__ or ""), route.path
+
+
+def test_every_operation_parameter_schema_and_property_is_described(
+    document: dict[str, Any],
+) -> None:
+    for key, operation in _operations(document).items():
+        assert operation.get("summary"), key
+        assert operation.get("description"), key
+        for parameter in operation.get("parameters", []):
+            assert parameter.get("description"), (key, parameter["name"])
+        for status, response in operation["responses"].items():
+            # FastAPI's own description of a route's answer, the same for every route.
+            assert response["description"] != "Successful Response", (key, status)
+    for name, schema in document["components"]["schemas"].items():
+        assert schema.get("description"), name
+        for field, subschema in schema.get("properties", {}).items():
+            assert subschema.get("description"), (name, field)
+
+
+def test_times_are_date_times_and_closed_sets_of_values_are_enumerations(
+    document: dict[str, Any],
+) -> None:
+    schemas = document["components"]["schemas"]
+    times = {
+        (name, field): subschema
+        for name, schema in schemas.items()
+        for field, subschema in schema.get("properties", {}).items()
+        if field.endswith("_at")
+    }
+    row = schemas["AuditRow"]["properties"]
+
+    assert ("AuditRow", "occurred_at") in times
+    for key, subschema in times.items():
+        assert (subschema["type"], subschema["format"]) == ("string", "date-time"), key
+    assert row["outcome"]["enum"] == list(get_args(Outcome))
+    assert row["actor_role"]["anyOf"] == [
+        {"enum": list(get_args(Role)), "type": "string"},
+        {"type": "null"},
+    ]
+
+
+def test_every_response_documents_the_request_id_it_carries(document: dict[str, Any]) -> None:
+    header = document["components"]["headers"][REQUEST_ID]
+
+    assert header["schema"] == {"type": "string"}
+    assert header["description"]
+    for key, operation in _operations(document).items():
+        for status, response in operation["responses"].items():
+            assert response["headers"][REQUEST_ID] == {
+                "$ref": f"#/components/headers/{REQUEST_ID}"
+            }, (key, status)
+
+
+# --- errors -----------------------------------------------------------------------------------
 
 
 def test_each_operation_documents_the_errors_it_can_answer_with(document: dict[str, Any]) -> None:
@@ -163,6 +308,10 @@ def test_fastapi_s_default_validation_error_is_not_documented(rendered: str) -> 
 def test_the_errors_document_the_headers_they_come_with(document: dict[str, Any]) -> None:
     for key, operation in _operations(document).items():
         for status, response in _errors(operation).items():
-            assert set(response.get("headers", {})) == HEADERS[status], (key, status)
-            for header in response.get("headers", {}).values():
-                assert header["schema"]["type"] in {"string", "integer"}, (key, status)
+            headers = response.get("headers", {})
+            assert set(headers) - {REQUEST_ID} == HEADERS[status], (key, status)
+            for header in headers.values():
+                assert _resolved(document, header)["schema"]["type"] in {"string", "integer"}, (
+                    key,
+                    status,
+                )

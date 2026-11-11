@@ -1,4 +1,4 @@
-"""What the tests of the FastAPI app share: a context on a migrated SQLite database and fakes."""
+"""What the API tests share: a clock to move, a context on a migrated SQLite database, fakes."""
 
 from __future__ import annotations
 
@@ -8,25 +8,51 @@ import threading
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 
 from pydantic import SecretStr
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.pool import StaticPool
 
-from streamhouse.api.audit import AuditLog
-from streamhouse.api.context import ApiContext
+from streamhouse.api.context import ApiContext, assemble_context
 from streamhouse.api.health import PROBE_TIMEOUT_S, Probe, ProbeResult
-from streamhouse.api.keys import KeyStore
 from streamhouse.api.migrate import upgrade
-from streamhouse.api.ratelimit import TokenBucketLimiter
-from streamhouse.api.security import LABEL_API_KEY, ApiKey, derive_subkey
+from streamhouse.api.security import ApiKey
 from streamhouse.config import ApiSettings
-from tests.unit.api.conftest import FakeClock
 
+#: Where a :class:`FakeClock` stands unless told otherwise.
+START = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
 #: A driver_pseudo_id, as the producer derives it: 64 lowercase hex digits.
 HOLDER = secrets.token_hex(32)
 #: The slug of the organisation of the third-party keys.
 ORGANISATION = "acme-fleet"
+
+
+class FakeClock:
+    """Stands still until a test moves it, backwards too; safe to share between threads.
+
+    The test client runs the app in a thread of its own and the app runs its routes in a pool of
+    threads, so a test and the route it calls may read and move the clock at the same time.
+    """
+
+    def __init__(self, now: datetime = START) -> None:
+        self._now = now
+        self._lock = threading.Lock()
+
+    def now(self) -> datetime:
+        with self._lock:
+            return self._now
+
+    def sleep(self, seconds: float) -> None:
+        self.advance(timedelta(seconds=seconds))
+
+    def advance(self, delta: timedelta) -> None:
+        with self._lock:
+            self._now += delta
+
+    def set(self, now: datetime) -> None:
+        with self._lock:
+            self._now = now
 
 
 def thread_safe_engine() -> Engine:
@@ -53,7 +79,7 @@ def api_context(
     per_minute: int = 120,
     burst: int = 30,
 ) -> Iterator[ApiContext]:
-    """A context as :func:`~streamhouse.api.context.build_context` makes it, on test doubles.
+    """A context assembled as the service's is, on test doubles; its engine is disposed after.
 
     The database is a new :func:`thread_safe_engine` unless ``engine`` is given; the pepper is
     made now, for this context only.
@@ -65,16 +91,7 @@ def api_context(
     )
     database = engine if engine is not None else thread_safe_engine()
     try:
-        yield ApiContext(
-            settings=settings,
-            engine=database,
-            keys=KeyStore(database, derive_subkey(settings.key_pepper, LABEL_API_KEY), clock),
-            audit=AuditLog(clock),
-            limiter=TokenBucketLimiter(per_minute, burst, clock),
-            clock=clock,
-            probes=tuple(probes),
-            probe_timeout_s=probe_timeout_s,
-        )
+        yield assemble_context(settings, database, clock, probes, probe_timeout_s=probe_timeout_s)
     finally:
         database.dispose()
 

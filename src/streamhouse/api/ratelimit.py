@@ -63,8 +63,11 @@ class TokenBucketLimiter:
         self._buckets: dict[str, _Bucket] = {}
         self._next_sweep: datetime | None = None
 
-    def __len__(self) -> int:
-        """How many keys have a bucket in memory."""
+    def bucket_count(self) -> int:
+        """How many keys have a bucket in memory.
+
+        A method and not ``__len__``: with a length, a limiter no key has used yet would be false.
+        """
         with self._lock:
             return len(self._buckets)
 

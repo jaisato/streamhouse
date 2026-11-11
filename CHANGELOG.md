@@ -42,7 +42,9 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   - Compose: `api-migrate` (trabajo de un solo uso, solo con la base, 256 MiB) y `api` (`127.0.0.1:8000`, 512 MiB,
     healthcheck sobre `/health`). Objetivos `make openapi`, `make api-serve`, `make api-migrate` y
     `make api-audit-verify`. `docs/openapi.json`, versionado con un test de deriva, documenta las respuestas de error
-    de cada ruta. El CI de integración genera el OpenAPI dentro de la imagen de la aplicación (`api openapi`).
+    de cada ruta y el `X-Request-ID` de toda respuesta, con un `operationId` propio por operación (`get_health`,
+    `get_ready`, `get_me`, `list_audit_entries`, `verify_audit_chain`) y descripciones en castellano. El CI de
+    integración genera el OpenAPI dentro de la imagen de la aplicación (`api openapi`).
   - Dependencias: el extra `serving` añade FastAPI 0.136.3, uvicorn 0.54.0, SQLAlchemy 2.1, Alembic 1.20.1, DuckDB y
     PyArrow, que ya estaban en el lock por Airflow y los otros extras; el grupo `dev`, `httpx2` para el cliente de
     pruebas de Starlette. `uv.lock` solo añade `httpx2` y tres dependencias suyas, sin cambiar ninguna versión.

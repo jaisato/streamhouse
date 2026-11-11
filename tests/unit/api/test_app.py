@@ -4,7 +4,7 @@ import json
 import secrets
 import sqlite3
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import asdict
 from typing import Any
 
@@ -38,10 +38,10 @@ from streamhouse.api.migrate import HEAD
 from streamhouse.api.security import LABEL_API_KEY, derive_subkey, generate_key
 from streamhouse.clock import SystemClock
 from streamhouse.config import ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings
-from tests.unit.api.conftest import FakeClock
 from tests.unit.api.support import (
     HOLDER,
     ORGANISATION,
+    FakeClock,
     FakeProbe,
     LockNotAvailable,
     api_context,
@@ -51,19 +51,6 @@ from tests.unit.api.support import (
     third_party_key,
     thread_safe_engine,
 )
-
-
-@pytest.fixture
-def ctx(clock: FakeClock) -> Iterator[ApiContext]:
-    with api_context(clock) as ctx:
-        yield ctx
-
-
-@pytest.fixture
-def client(ctx: ApiContext) -> Iterator[TestClient]:
-    with TestClient(create_app(ctx)) as client:
-        yield client
-
 
 # --- the app ----------------------------------------------------------------------------------
 
@@ -264,6 +251,21 @@ def test_a_row_edited_so_that_its_details_are_no_object_is_still_shown(
     assert response.json()[0]["details"] == json.loads(tampered)
 
 
+def test_a_row_edited_so_that_its_actor_role_is_no_role_is_still_shown(
+    client: TestClient, ctx: ApiContext
+) -> None:
+    """The document lists the roles the service writes, but the column takes any text (no
+    constraint holds it, unlike ``outcome``): a row edited by hand is still shown as it is."""
+    key = operator_key(ctx)
+    with ctx.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE audit_log SET actor_role = 'root'")
+
+    response = client.get("/admin/audit", headers=bearer(key))
+
+    assert response.status_code == 200
+    assert response.json()[0]["actor_role"] == "root"
+
+
 def _spy_on_verify(ctx: ApiContext, monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """Record the batch of each verification of ``ctx``'s log, which still walks the chain."""
     batches: list[int] = []
@@ -369,7 +371,8 @@ def test_a_path_with_a_trailing_slash_is_not_found_rather_than_redirected(
 
 
 def test_a_method_the_route_lacks_is_not_allowed(client: TestClient) -> None:
-    response = client.delete("/health")
+    # /health, which answers HEAD too, has a test of its own in test_openapi.py.
+    response = client.delete("/ready")
 
     assert response.status_code == 405
     assert response.json() == {"error": "method_not_allowed", "detail": None}

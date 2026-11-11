@@ -1,8 +1,8 @@
 """What the routes of the API share: settings, database, keys, audit log, rate limit and probes.
 
-:func:`build_context` makes it from the settings once per process;
-:func:`~streamhouse.api.app.create_app` keeps it in ``app.state.ctx`` and the routes reach it
-through :data:`Ctx`. Silver and the aggregates live in
+:func:`build_context` makes it from the settings once per process, and :func:`assemble_context`
+is how anything makes one from its parts; :func:`~streamhouse.api.app.create_app` keeps it in
+``app.state.ctx`` and the routes reach it through :data:`Ctx`. Silver and the aggregates live in
 the bucket of the streaming job (``STREAMHOUSE_STREAMING_BUCKET``), not in the lakehouse bucket of
 :class:`~streamhouse.config.S3Settings`, so the lakehouse probe reads the sessions there.
 """
@@ -65,22 +65,22 @@ class ApiContext:
         object.__setattr__(self, "readiness", ProbeRunner(self.probes, self.probe_timeout_s))
 
 
-def build_context(
+def assemble_context(
     settings: ApiSettings,
-    db: DatabaseSettings,
-    s3: S3Settings,
-    location: StreamingLocationSettings,
+    engine: Engine,
+    clock: Clock,
+    probes: Sequence[Probe],
+    *,
+    probe_timeout_s: float = PROBE_TIMEOUT_S,
 ) -> ApiContext:
-    """The context of the service: Postgres of ``db``, the system clock and real probes.
+    """The context over its parts: the one place that wires them together.
 
-    Keys are hashed with the subkey of ``settings.key_pepper`` for API keys, the limiter holds
-    ``rate_limit_burst`` requests per key and earns ``rate_limit_per_minute``, and the lakehouse
-    probe reads ``charging_sessions`` in the streaming bucket of ``location``. Nothing connects
-    yet: the engine opens its connections when first used.
+    Keys are hashed with the subkey of ``settings.key_pepper`` for API keys and looked up in
+    ``engine``, the limiter holds ``rate_limit_burst`` requests per key and earns
+    ``rate_limit_per_minute``, and the keys, the audit log and the limiter all read ``clock``.
+    :func:`build_context` gives it the service's parts; the offline app of the OpenAPI document
+    and the tests give it theirs.
     """
-    clock = SystemClock()
-    engine = make_engine(db)
-    sessions = f"s3://{location.bucket}/{CHARGING_SESSIONS.path}"
     return ApiContext(
         settings=settings,
         engine=engine,
@@ -90,7 +90,29 @@ def build_context(
             settings.rate_limit_per_minute, settings.rate_limit_burst, clock
         ),
         clock=clock,
-        probes=(postgres_probe(engine), lakehouse_probe(_duckdb_connect(settings, s3), sessions)),
+        probes=tuple(probes),
+        probe_timeout_s=probe_timeout_s,
+    )
+
+
+def build_context(
+    settings: ApiSettings,
+    db: DatabaseSettings,
+    s3: S3Settings,
+    location: StreamingLocationSettings,
+) -> ApiContext:
+    """The context of the service: Postgres of ``db``, the system clock and real probes.
+
+    The lakehouse probe reads ``charging_sessions`` in the streaming bucket of ``location``.
+    Nothing connects yet: the engine opens its connections when first used.
+    """
+    engine = make_engine(db)
+    sessions = f"s3://{location.bucket}/{CHARGING_SESSIONS.path}"
+    return assemble_context(
+        settings,
+        engine,
+        SystemClock(),
+        (postgres_probe(engine), lakehouse_probe(_duckdb_connect(settings, s3), sessions)),
     )
 
 

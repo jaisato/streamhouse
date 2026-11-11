@@ -12,7 +12,11 @@ se los da a un tercero. Esta primera entrega (PR 13) es la base sobre la que se 
 
 Los datos del titular llegan en la PR 14, y las concesiones y las exportaciones en la PR 15. Por qué está montada así,
 con sus alternativas: [ADR-0011](adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md). El contrato completo está en
-[openapi.json](openapi.json), que genera `make openapi`.
+[openapi.json](openapi.json), que genera `make openapi`. Cada operación tiene un `operationId` propio y estable
+(`get_health`, `get_ready`, `get_me`, `list_audit_entries` y `verify_audit_chain`), que no depende del nombre de la
+función que la sirve y es el que heredan los clientes generados; `HEAD /health` no es una operación aparte (es
+`GET /health` sin cuerpo). Las descripciones del documento están en castellano y toda respuesta documenta su
+`X-Request-ID`.
 
 ## Arranque
 

@@ -13,20 +13,7 @@ from fastapi.testclient import TestClient
 from streamhouse.api.app import create_app
 from streamhouse.api.context import ApiContext
 from streamhouse.logging import configure_logging, get_logger
-from tests.unit.api.conftest import FakeClock
-from tests.unit.api.support import api_context, bearer, holder_key, operator_key
-
-
-@pytest.fixture
-def ctx(clock: FakeClock) -> Iterator[ApiContext]:
-    with api_context(clock) as ctx:
-        yield ctx
-
-
-@pytest.fixture
-def client(ctx: ApiContext) -> Iterator[TestClient]:
-    with TestClient(create_app(ctx)) as client:
-        yield client
+from tests.unit.api.support import bearer, holder_key, operator_key
 
 
 @pytest.fixture

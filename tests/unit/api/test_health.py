@@ -26,8 +26,8 @@ from streamhouse.api.health import (
 from streamhouse.api.migrate import HEAD
 from streamhouse.lakehouse import duck
 from streamhouse.lakehouse.specs import CHARGING_SESSIONS
-from tests.unit.api.conftest import FakeClock, memory_engine
-from tests.unit.api.support import FakeProbe, api_context
+from tests.unit.api.conftest import memory_engine
+from tests.unit.api.support import FakeClock, FakeProbe, api_context
 
 LAKEHOUSE_FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "lakehouse"
 

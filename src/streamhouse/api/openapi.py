@@ -16,11 +16,7 @@ from pydantic import SecretStr
 from sqlalchemy import create_engine
 
 from streamhouse.api.app import create_app
-from streamhouse.api.audit import AuditLog
-from streamhouse.api.context import ApiContext
-from streamhouse.api.keys import KeyStore
-from streamhouse.api.ratelimit import TokenBucketLimiter
-from streamhouse.api.security import LABEL_API_KEY, derive_subkey
+from streamhouse.api.context import assemble_context
 from streamhouse.clock import SystemClock
 from streamhouse.config import ApiSettings
 
@@ -44,18 +40,6 @@ def offline_app() -> FastAPI:
     document depends on the routes, not on a setting, a secret or a service that answers.
     """
     settings = ApiSettings.model_construct(key_pepper=SecretStr(secrets.token_hex(24)))
-    engine = create_engine("sqlite://")
-    clock = SystemClock()
     return create_app(
-        ApiContext(
-            settings=settings,
-            engine=engine,
-            keys=KeyStore(engine, derive_subkey(settings.key_pepper, LABEL_API_KEY), clock),
-            audit=AuditLog(clock),
-            limiter=TokenBucketLimiter(
-                settings.rate_limit_per_minute, settings.rate_limit_burst, clock
-            ),
-            clock=clock,
-            probes=(),
-        )
+        assemble_context(settings, create_engine("sqlite://"), SystemClock(), probes=())
     )
