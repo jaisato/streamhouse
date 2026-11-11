@@ -16,6 +16,7 @@ from streamhouse.api.sharing import export_objects
 from streamhouse.api.sharing.export_objects import (
     READ_CHUNK_BYTES,
     S3ExportObjects,
+    job_prefix,
     object_prefix,
     split_uri,
 )
@@ -54,6 +55,14 @@ def stub(settings: S3Settings, monkeypatch: pytest.MonkeyPatch) -> Iterator[Stub
         yield stubber
         stubber.assert_no_pending_responses()
     assert made in ([], [settings])  # made once, when first needed
+
+
+def test_the_directory_of_a_job_holds_the_directory_of_each_of_its_attempts() -> None:
+    directory = job_prefix("exports", HOLDER, JOB)
+
+    assert directory == f"s3://exports/holders/{HOLDER}/{JOB}/"
+    for attempt in (1, 2, 3):
+        assert object_prefix("exports", HOLDER, JOB, attempt).startswith(directory)
 
 
 def test_the_objects_of_an_attempt_go_under_its_holder_job_and_attempt() -> None:

@@ -35,6 +35,12 @@ def object_prefix(bucket: str, holder: str, job_id: UUID, attempt: int) -> str:
     return f"s3://{bucket}/holders/{holder}/{job_id}/{attempt}/"
 
 
+def job_prefix(bucket: str, holder: str, job_id: UUID) -> str:
+    """The directory of the export ``job_id`` of ``holder``, every attempt's objects within it:
+    ``s3://<bucket>/holders/<holder>/<job>/``, what the cleanup of an ended export deletes."""
+    return f"s3://{bucket}/holders/{holder}/{job_id}/"
+
+
 def split_uri(uri: str) -> tuple[str, str]:
     """The bucket and the key of ``s3://<bucket>/<key>``; :class:`ValueError` for anything else."""
     parts = urlsplit(uri)
