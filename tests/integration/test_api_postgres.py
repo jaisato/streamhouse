@@ -43,7 +43,7 @@ from streamhouse.api.migrate import AUDIT_CHAIN_LOCK, HEAD, current_revision, up
 from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.records import GRANT_SCOPES
 from streamhouse.api.portability.sources import DataSources
-from streamhouse.api.sharing.exports import ExportJobStore, ExportRequest
+from streamhouse.api.sharing.exports import ExportJobStore, ExportRequest, TooManyExports
 from streamhouse.api.sharing.grants import GrantRequest, GrantStore
 from streamhouse.cli import app
 from streamhouse.clock import SystemClock
@@ -535,6 +535,62 @@ def test_two_workers_claiming_the_only_pending_export_get_it_once(pg_engine: Eng
             claims = list(pool.map(claim, [start, start]))
 
         assert sorted(claims, key=lambda claimed: claimed is not None) == [None, job.id]
+
+
+def test_two_sweeps_at_once_audit_the_expiry_of_each_grant_once(pg_engine: Engine) -> None:
+    log = AuditLog(CLOCK)
+    store = GrantStore(pg_engine, log, CLOCK)
+    holder, actor = a_holder()
+    request = GrantRequest(
+        grantee="acme-fleet",
+        scope=["sessions"],
+        purpose="Gestión de la flota",
+        expires_at=CLOCK.now() + timedelta(days=1),
+    )
+    made = {store.create(holder, request, actor).id for _ in range(20)}
+    start = threading.Barrier(2)
+    later = CLOCK.now() + timedelta(days=2)
+
+    def sweep(_: int) -> list[uuid.UUID]:
+        start.wait()
+        return store.expire_due(later)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(sweep, range(2))
+
+    assert set(first).isdisjoint(second)
+    assert set(first) | set(second) == made
+    expiries = [row["grant_id"] for row in log.recent(pg_engine, 100, action="grant.expired")]
+    assert sorted(expiries) == sorted(str(grant_id) for grant_id in made)
+    assert log.verify(pg_engine).ok
+
+
+def test_a_burst_of_requests_never_leaves_a_holder_more_than_three_open_exports(
+    pg_engine: Engine,
+) -> None:
+    """With two open, two requests at once: exactly one more fits."""
+    store = ExportJobStore(pg_engine, AuditLog(CLOCK), CLOCK)
+
+    def ask(burst: tuple[threading.Barrier, str, Principal]) -> str:
+        start, holder, actor = burst
+        start.wait()
+        try:
+            store.request(holder, ExportRequest(), actor)
+        except TooManyExports:
+            return "refused"
+        return "queued"
+
+    for _ in range(10):
+        holder, actor = a_holder()
+        for _ in range(2):
+            store.request(holder, ExportRequest(), actor)
+        burst = (threading.Barrier(2), holder, actor)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = sorted(pool.map(ask, [burst, burst]))
+
+        assert outcomes == ["queued", "refused"]
+        assert len(store.for_holder(holder)) == 3
 
 
 def test_a_claim_skips_an_export_another_transaction_holds_instead_of_waiting(

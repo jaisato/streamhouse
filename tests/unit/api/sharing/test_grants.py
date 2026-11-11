@@ -379,6 +379,21 @@ def test_the_expiry_of_a_grant_is_audited_with_whose_and_when_by_nobody(
     assert AuditLog(clock).verify(engine).ok
 
 
+def test_a_grant_whose_expiry_another_sweep_audited_meanwhile_is_not_audited_again(
+    store: GrantStore, engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second sweep listed the grant before the first one audited it: it checks again under
+    the grant's lock. (Two sweeps at once on Postgres: tests/integration.)"""
+    grant = store.create(HOLDER, a_request(expires_at=START + timedelta(days=1)), ACTOR)
+    later = START + timedelta(days=2)
+    listed_before = store._due(later)
+    assert store.expire_due(later) == [grant.id]
+    monkeypatch.setattr(store, "_due", lambda _now: listed_before)
+
+    assert store.expire_due(later) == []
+    assert actions(engine) == ["grant.created", "grant.expired"]
+
+
 def test_only_the_expiry_of_a_grant_marks_it_as_done(store: GrantStore, engine: Engine) -> None:
     """Another audit row about the grant (its creation) is no expiry."""
     grant = store.create(HOLDER, a_request(expires_at=START + timedelta(days=1)), ACTOR)

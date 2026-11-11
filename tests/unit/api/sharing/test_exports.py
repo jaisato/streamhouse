@@ -1,5 +1,6 @@
 """The queue of exports: three open per holder, claimed once, taken back when stale, expired."""
 
+import re
 import secrets
 from dataclasses import replace
 from datetime import timedelta
@@ -8,20 +9,23 @@ from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, event, func, select
 
 from streamhouse.api.audit import AuditLog
 from streamhouse.api.auth import Principal
 from streamhouse.api.db import export_jobs
 from streamhouse.api.error_text import MAX_ERROR_TEXT
 from streamhouse.api.portability.records import GRANT_SCOPES
+from streamhouse.api.sharing import exports as exports_module
 from streamhouse.api.sharing.exports import (
+    EXPORT_REQUESTS_LOCK,
     GAVE_UP,
     MAX_OPEN_EXPORTS,
     ExportJob,
     ExportJobStore,
     ExportRequest,
     TooManyExports,
+    export_requests_lock_sql,
 )
 from streamhouse.lakehouse.duck import DuckDBSetupError
 from tests.unit.api.support import HOLDER, START, FakeClock
@@ -175,6 +179,73 @@ def test_a_running_export_is_still_open_and_a_finished_one_is_not(
 
     with pytest.raises(TooManyExports):
         store.request(HOLDER, ExportRequest(), ACTOR)
+
+
+_LOCK = re.compile(r"SELECT pg_advisory_xact_lock\(7244, (-?\d+)\)")
+
+
+def lock_key(holder: str) -> int:
+    """The second key of the lock that serialises the export requests of ``holder``."""
+    statement = export_requests_lock_sql("postgresql", holder, 1)[1]
+    match = _LOCK.fullmatch(statement)
+    assert match is not None, statement
+    return int(match.group(1))
+
+
+def test_the_requests_of_a_holder_wait_for_a_lock_of_their_own_in_postgres_only() -> None:
+    """Waited for as long as the audit chain's lock, and taken before it in every transaction,
+    so the two never wait for each other the other way round."""
+    statements = export_requests_lock_sql("postgresql", HOLDER, 5_000)
+
+    assert statements == [
+        "SET LOCAL lock_timeout = '5000ms'",
+        f"SELECT pg_advisory_xact_lock(7244, {lock_key(HOLDER)})",
+        "SET LOCAL lock_timeout = DEFAULT",
+    ]
+    assert EXPORT_REQUESTS_LOCK == 7244
+    assert export_requests_lock_sql("sqlite", HOLDER, 5_000) == []
+
+
+def test_each_holder_gets_the_same_lock_key_every_time_and_a_32_bit_one() -> None:
+    holders = [secrets.token_hex(32) for _ in range(200)]
+
+    keys = [lock_key(holder) for holder in holders]
+
+    assert keys == [lock_key(holder) for holder in holders]
+    assert len(set(keys)) == len(holders)
+    assert all(-(2**31) <= key < 2**31 for key in keys)
+
+
+def test_a_request_takes_the_lock_of_its_holder_before_it_counts(
+    engine: Engine, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real lock is Postgres's (see the integration tests); here a stand-in shows the order,
+    and that it waits as long as the audit log waits for the chain's lock."""
+    asked: list[tuple[str, str, int]] = []
+
+    def lock_sql(dialect: str, holder: str, timeout_ms: int) -> list[str]:
+        asked.append((dialect, holder, timeout_ms))
+        return ["SELECT 'requests lock'"]
+
+    monkeypatch.setattr(exports_module, "export_requests_lock_sql", lock_sql)
+    statements: list[str] = []
+    event.listen(engine, "before_cursor_execute", lambda *args: statements.append(args[2]))
+
+    ExportJobStore(engine, AuditLog(clock, lock_timeout_ms=250), clock).request(
+        HOLDER, ExportRequest(), ACTOR
+    )
+
+    assert asked == [("sqlite", HOLDER, 250)]
+    assert statements[0] == "SELECT 'requests lock'"
+    assert "count(" in statements[1]
+
+
+@pytest.mark.parametrize("dialect", ["postgresql", "sqlite"])
+@pytest.mark.parametrize("timeout_ms", [0, -1])
+def test_the_wait_for_the_lock_of_the_requests_always_ends(dialect: str, timeout_ms: int) -> None:
+    """A lock_timeout of 0 is no deadline at all in Postgres."""
+    with pytest.raises(ValueError, match="at least 1 ms"):
+        export_requests_lock_sql(dialect, HOLDER, timeout_ms)
 
 
 def test_the_open_exports_of_another_holder_do_not_count(store: ExportJobStore) -> None:

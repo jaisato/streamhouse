@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import ColumnElement, Engine, Row, insert, select, update
+from sqlalchemy import ColumnElement, Engine, Exists, Row, exists, insert, select, update
 from uuid_utils.compat import uuid7
 
 from streamhouse.api.audit import AuditAction, AuditLog
@@ -239,36 +239,45 @@ class GrantStore:
 
         A grant is due once it is past its expiry (at ``expires_at`` itself too) without having
         been revoked, until a ``grant.expired`` row names it, so a second call does not see it
-        again. They come by their expiry, each audited in a transaction of its own; their rows
-        are left as they are. Should two calls run at once, a grant could be audited twice: the
-        sweep that calls this runs one at a time.
+        again. They come by their expiry, each audited in a transaction of its own that first
+        locks the grant's row and looks for that row of the audit log again, so two calls at
+        once audit each grant once. The rows of the grants are left as they are.
         """
-        expired = select(audit_log.c.id).where(
-            audit_log.c.action == str(AuditAction.GRANT_EXPIRED),
-            audit_log.c.grant_id == grants.c.id,
-        )
+        return [grant.id for grant in self._due(now) if self._audit_expiry(grant)]
+
+    def _due(self, now: datetime) -> list[Grant]:
+        """The grants past their expiry at ``now``, not revoked and not yet audited as expired."""
         with self._engine.connect() as conn:
             rows = conn.execute(
                 select(grants)
                 .where(
                     grants.c.expires_at <= as_utc(now),
                     grants.c.revoked_at.is_(None),
-                    ~expired.exists(),
+                    ~_expiry_audited(grants.c.id),
                 )
                 .order_by(grants.c.expires_at, grants.c.id)
             ).all()
-        due = [_grant(row) for row in rows]
-        for grant in due:
-            entry = self._audit.entry(
-                AuditAction.GRANT_EXPIRED,
-                "allowed",
-                holder=grant.holder,
-                grant_id=grant.id,
-                details={"grantee": grant.grantee, "expires_at": utc_text(grant.expires_at)},
-            )
-            with self._engine.begin() as conn:
-                self._audit.append(conn, entry)
-        return [grant.id for grant in due]
+        return [_grant(row) for row in rows]
+
+    def _audit_expiry(self, grant: Grant) -> bool:
+        """Audit ``grant.expired`` for ``grant`` unless a row already does; whether it did.
+
+        The lock on the grant's row makes a second sweep wait until the first one commits; in
+        ``READ COMMITTED`` the next statement then sees the row the first one wrote.
+        """
+        entry = self._audit.entry(
+            AuditAction.GRANT_EXPIRED,
+            "allowed",
+            holder=grant.holder,
+            grant_id=grant.id,
+            details={"grantee": grant.grantee, "expires_at": utc_text(grant.expires_at)},
+        )
+        with self._engine.begin() as conn:
+            conn.execute(select(grants.c.id).where(grants.c.id == grant.id).with_for_update())
+            if conn.execute(select(_expiry_audited(grant.id))).scalar_one():
+                return False
+            self._audit.append(conn, entry)
+        return True
 
     def _list(self, condition: ColumnElement[bool]) -> list[Grant]:
         with self._engine.connect() as conn:
@@ -278,6 +287,13 @@ class GrantStore:
                 .order_by(grants.c.created_at.desc(), grants.c.id.desc())
             ).all()
         return [_grant(row) for row in rows]
+
+
+def _expiry_audited(grant_id: ColumnElement[UUID] | UUID) -> Exists:
+    """Whether a ``grant.expired`` row names the grant ``grant_id`` (a value or a column)."""
+    return exists().where(
+        audit_log.c.action == str(AuditAction.GRANT_EXPIRED), audit_log.c.grant_id == grant_id
+    )
 
 
 def _grant(row: Row[Any]) -> Grant:

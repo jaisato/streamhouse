@@ -15,6 +15,7 @@ that writes them; claiming it, putting it back in the queue and recording its de
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -22,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, field_validator
-from sqlalchemy import ColumnElement, Connection, Engine, Row, func, insert, select, update
+from sqlalchemy import ColumnElement, Connection, Engine, Row, func, insert, select, text, update
 from uuid_utils.compat import uuid7
 
 from streamhouse.api.audit import AuditAction, AuditLog
@@ -39,6 +40,10 @@ if TYPE_CHECKING:
 
 #: How many exports a holder may have pending or running at once.
 MAX_OPEN_EXPORTS = 3
+#: The first key of the transaction advisory locks that serialise the export requests of each
+#: holder; the second comes from the holder. Keys of two integers never meet the one-integer key
+#: of the audit chain's lock.
+EXPORT_REQUESTS_LOCK = 7244
 #: The error of an export taken back stale after its last attempt (its ``attempts`` say how many).
 GAVE_UP = "the export did not finish in any of its attempts"
 
@@ -52,6 +57,29 @@ _ENDED: tuple[ExportStatus, ...] = ("expired", "failed")
 
 class TooManyExports(Exception):
     """The holder already has :data:`MAX_OPEN_EXPORTS` exports pending or running."""
+
+
+def export_requests_lock_sql(dialect: str, holder: str, timeout_ms: int) -> list[str]:
+    """Return the statements that take the lock of ``holder``'s export requests; none elsewhere.
+
+    The lock (:data:`EXPORT_REQUESTS_LOCK` and a 32-bit key from the SHA-256 of ``holder``) is
+    held until the transaction ends, so requests of one holder count their open exports one after
+    another. It is waited for ``timeout_ms`` at most, then Postgres cancels the statement with
+    ``LockNotAvailable``. A request takes it before the audit chain's lock, as every transaction
+    that takes both does, so they never wait for each other the other way round. SQLite gets
+    none: it only serves tests from a single thread. :class:`ValueError` if ``timeout_ms`` is
+    below 1, on any dialect: a ``lock_timeout`` of 0 means no deadline at all.
+    """
+    if timeout_ms < 1:
+        raise ValueError(f"the wait for the lock is at least 1 ms, not {timeout_ms}")
+    if dialect != "postgresql":
+        return []
+    key = int.from_bytes(hashlib.sha256(holder.encode("utf-8")).digest()[:4], "big", signed=True)
+    return [
+        f"SET LOCAL lock_timeout = '{int(timeout_ms)}ms'",
+        f"SELECT pg_advisory_xact_lock({EXPORT_REQUESTS_LOCK}, {key})",
+        "SET LOCAL lock_timeout = DEFAULT",
+    ]
 
 
 class ExportRequest(BaseModel):
@@ -118,9 +146,9 @@ class ExportJobStore:
         """Queue an export of ``holder`` as ``req`` asks and audit ``export.requested``.
 
         :class:`TooManyExports`, and nothing written, if ``holder`` already has
-        :data:`MAX_OPEN_EXPORTS` open. The count and the new row are not serialised: two
-        requests at the same instant may both pass, which the limit tolerates, as it bounds the
-        work one holder queues and guards nothing else.
+        :data:`MAX_OPEN_EXPORTS` open. In Postgres the requests of one holder count and write one
+        after another (:func:`export_requests_lock_sql`, waited for as long as the audit chain's
+        lock), so a burst of them never leaves more than that open.
         """
         job = ExportJob(
             id=uuid7(),
@@ -151,7 +179,12 @@ class ExportJobStore:
                 "types": [*job.record_types],
             },
         )
+        lock = export_requests_lock_sql(
+            self._engine.dialect.name, holder, self._audit.lock_timeout_ms
+        )
         with self._engine.begin() as conn:
+            for statement in lock:
+                conn.execute(text(statement))
             open_jobs = conn.execute(
                 select(func.count())
                 .select_from(export_jobs)
