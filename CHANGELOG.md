@@ -80,10 +80,13 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   sube en partes de 5 MiB, cuatro a la vez; una exportación que no cabe falla con un texto que dice qué pasa y qué
   hacer. Busca trabajo cada 5 s (`STREAMHOUSE_API_EXPORT_POLL_SECONDS`), y antes de reclamar pregunta a la base si
   hay pendientes y al almacén si responde: con el almacén caído, las exportaciones esperan en la cola en vez de
-  fallar. Un final que la base rechaza se reintenta y, si no se anota, el trabajo queda en curso para la devolución de
-  los atascados; la limpieza de un intento aborta también sus subidas multiparte a medias. Se apaga con
-  `STREAMHOUSE_API_EXPORT_WORKER_ENABLED=false`. `streamhouse api exports run` (`make export-run`) vacía la cola a
-  mano.
+  fallar. Un final que la base rechaza porque no está disponible (no responde, el cerrojo de la cadena tarda demasiado o
+  el pool no da conexión) se reintenta y, si no se anota, el trabajo queda en curso para la devolución de los atascados;
+  cualquier otro error del final falla el trabajo con su causa. El trabajador borra lo que escribió solo con la prueba
+  de que su intento no confirmó nada: tras un rechazo así, la respuesta pudo perderse con el final ya confirmado, y
+  decide la fila (terminada con su prefijo: éxito; si no, los ficheros quedan para el barrido). La limpieza de un
+  intento aborta también sus subidas multiparte a medias. Se apaga con `STREAMHOUSE_API_EXPORT_WORKER_ENABLED=false`.
+  `streamhouse api exports run` (`make export-run`) vacía la cola a mano.
 - **Barrido de lo que vence con el tiempo** ([El barrido](docs/api.md#el-barrido)). `streamhouse api sweep` (`make
   api-sweep`), pensado para correr cada hora, audita `grant.expired` una vez por concesión caducada, devuelve a la cola
   las exportaciones que llevan más de 30 minutos en curso (fallidas en su tercer intento), marca `expired` las que han
