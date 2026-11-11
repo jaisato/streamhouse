@@ -141,13 +141,23 @@ def build_context(
 def duckdb_factory(
     settings: ApiSettings, s3: S3Settings
 ) -> Callable[[], duckdb.DuckDBPyConnection]:
-    """DuckDB connections to the store of ``s3``, in UTC and within the API's memory and threads."""
+    """DuckDB connections to the store of ``s3``, in UTC and within the API's memory and threads.
+
+    They keep their connections to the store open from one file to the next
+    (``httpfs_connection_caching``, ruling R42): a query reads every file of its table that it
+    cannot prune, a few hundred in a day of Silver before its compaction, and without it opened a
+    connection for each one (690 per query on 688 files, measured), which ran the container out
+    of ports within a minute of steady reads; with it, 3. It only reuses connections: no table's
+    state is cached, so a new commit is in the next query.
+    """
 
     def open_connection() -> duckdb.DuckDBPyConnection:
         con = connect(s3)
         con.execute("SET TimeZone = 'UTC'")
         con.execute("SET memory_limit = ?", [settings.duckdb_memory_limit])
         con.execute("SET threads = ?", [settings.duckdb_threads])
+        # GLOBAL: a plain SET is the connection's own, and the pool's cursors would not see it.
+        con.execute("SET GLOBAL httpfs_connection_caching = true")
         return con
 
     return open_connection

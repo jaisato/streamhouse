@@ -2,10 +2,12 @@
 
 import json
 import secrets
+import shutil
 import sqlite3
 import threading
 from collections.abc import Callable
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
 import anyio.to_thread
@@ -30,7 +32,7 @@ from streamhouse.api import context as context_module
 from streamhouse.api import health
 from streamhouse.api.app import create_app
 from streamhouse.api.audit import AuditLog, VerifyResult
-from streamhouse.api.context import ApiContext, build_context
+from streamhouse.api.context import ApiContext, build_context, duckdb_factory
 from streamhouse.api.errors import ApiError
 from streamhouse.api.health import PROBE_TIMEOUT_S, ProbeResult
 from streamhouse.api.keys import KeyStore
@@ -41,8 +43,10 @@ from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.security import LABEL_API_KEY, derive_subkey, generate_key
 from streamhouse.clock import SystemClock
 from streamhouse.config import ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings
+from streamhouse.lakehouse import duck
 from tests.unit.api.support import (
     HOLDER,
+    LAKEHOUSE_FIXTURES,
     ORGANISATION,
     FakeClock,
     FakeProbe,
@@ -652,12 +656,14 @@ def test_the_context_is_built_from_the_settings(
 
     def connect(given: S3Settings | None = None) -> duckdb.DuckDBPyConnection:
         connected.append(given)
-        return duckdb.connect()
+        con = duckdb.connect()
+        con.execute("LOAD httpfs")  # as the real one does with a store: the settings below are its
+        return con
 
     def read_log(con: duckdb.DuckDBPyConnection, uri: str) -> None:
         limits = (
             "SELECT current_setting('TimeZone'), current_setting('memory_limit'),"
-            " current_setting('threads')"
+            " current_setting('threads'), current_setting('httpfs_connection_caching')"
         )
         read.append((uri, list(con.execute(limits).fetchone() or ())))
 
@@ -698,10 +704,48 @@ def test_the_context_is_built_from_the_settings(
     with ctx.duck.cursor():
         pass
     assert connected == [s3]
-    # In UTC and within the API's limits of DuckDB: 128MB is 122.0 MiB to DuckDB.
+    # In UTC, within the API's limits of DuckDB (128MB is 122.0 MiB to DuckDB), and reusing its
+    # connections to the store from one file to the next (ruling R42).
     assert (
         read
-        == [("s3://streaming-bucket/aggregates/charging_sessions", ["UTC", "122.0 MiB", 1])] * 2
+        == [("s3://streaming-bucket/aggregates/charging_sessions", ["UTC", "122.0 MiB", 1, True])]
+        * 2
     )
     ctx.duck.close()
     engine.dispose()
+
+
+def test_a_connection_of_the_pool_sees_a_new_commit_on_its_next_query(tmp_path: Path) -> None:
+    """Ruling R42: what the factory sets to spare connections caches no table's state. A table
+    copied without its last commit has no rows; once the commit is back, the next query on the
+    same connection of the pool reads them."""
+    source = LAKEHOUSE_FIXTURES / "silver" / "meter_values"
+    table = tmp_path / "meter_values"
+    shutil.copytree(source, table)
+    last = sorted((table / "_delta_log").glob("*.json"))[-1]
+    hidden = tmp_path / last.name
+    last.rename(hidden)
+    settings = ApiSettings(key_pepper=SecretStr(secrets.token_hex(24)))
+    store = S3Settings(
+        endpoint="http://127.0.0.1:1",  # nothing listens: the table is local
+        access_key=SecretStr(secrets.token_hex(8)),
+        secret_key=SecretStr(secrets.token_hex(16)),
+    )
+    pool = DuckPool(duckdb_factory(settings, store), max_concurrent=1)
+    query = "SELECT count(*) FROM delta_scan(?)"
+    try:
+        with pool.cursor() as con:
+            before = con.execute(query, [str(table)]).fetchone()
+        hidden.rename(last)
+        with pool.cursor() as con:
+            after = con.execute(query, [str(table)]).fetchone()
+    finally:
+        pool.close()
+
+    plain = duck.connect()
+    try:
+        expected = duck.count_rows(plain, str(source))
+    finally:
+        plain.close()
+    assert before == (0,)
+    assert after == (expected,)

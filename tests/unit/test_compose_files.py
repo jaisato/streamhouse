@@ -1145,6 +1145,15 @@ def test_the_api_writes_with_arrow_s_jemalloc_pool() -> None:
     assert _environment("api")["ARROW_DEFAULT_MEMORY_POOL"] == "jemalloc"
 
 
+def test_the_api_reuses_its_closed_ports_to_the_store_and_has_room_for_many() -> None:
+    """Ruling R42: a query opens a connection per file it reads, and each one closed waits a
+    minute in TIME_WAIT; with the default 28 232 ports, a minute of steady reads ran out of them."""
+    assert _services()["api"]["sysctls"] == {
+        "net.ipv4.tcp_tw_reuse": 1,
+        "net.ipv4.ip_local_port_range": "1024 65535",
+    }
+
+
 class _HealthEndpoint(http.server.BaseHTTPRequestHandler):
     """Answers ``/health`` with :attr:`status`, as the API would."""
 

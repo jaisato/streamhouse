@@ -438,6 +438,11 @@ services:
     read_only: true
     tmpfs: ["/tmp"]
     security_opt: ["no-new-privileges:true"]
+    # Cada conexión cerrada al almacén espera un minuto en TIME_WAIT: con los 28 232 puertos por
+    # defecto, un minuto de lecturas seguidas los agotaba (R42). Reutilizarlos y tener más.
+    sysctls:
+      net.ipv4.tcp_tw_reuse: 1
+      net.ipv4.ip_local_port_range: "1024 65535"
     deploy:
       resources:
         limits:
