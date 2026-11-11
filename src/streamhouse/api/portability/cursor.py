@@ -6,8 +6,9 @@ followed by its HMAC-SHA256 under the cursor subkey (``derive_subkey(pepper, LAB
 truncated to 16 bytes. It says where the next page starts and which ``as_of`` the walk keeps, so
 every page of a walk cuts at the same instant; it never says whose rows: the holder always comes
 from the key that asks. The signature keeps a client from moving the cursor, and the record type
-and freshness it names must be the request's. Times travel in UTC with a final ``Z``; the last
-time is ``null`` after a session whose start is not known yet (ruling R9).
+and freshness it names must be the request's. Times travel as the API writes every time
+(:func:`.utc.utc_text`: UTC, microseconds and a final ``Z``); the last time is ``null`` after a
+session whose start is not known yet (ruling R9).
 
 The text is not encrypted: what it carries (a type, two instants, an event or session id the
 holder already has) is no secret, it only must not be changed.
@@ -26,6 +27,8 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, ValidationError
+
+from streamhouse.api.portability.utc import utc_text
 
 Freshness = Literal["settled", "live"]
 
@@ -63,12 +66,6 @@ class _Payload(BaseModel):
     k: tuple[AwareDatetime | None, str]
 
 
-def _utc_text(value: datetime) -> str:
-    if value.tzinfo is None:
-        raise ValueError("a cursor's times need a time zone: a naive datetime is no instant")
-    return value.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
-
-
 def _tag(payload: bytes, key: bytes) -> bytes:
     return hmac.new(key, payload, hashlib.sha256).digest()[:_TAG_BYTES]
 
@@ -81,8 +78,8 @@ def encode(c: Cursor, key: bytes) -> str:
             "v": CURSOR_VERSION,
             "t": c.record_type,
             "f": c.freshness,
-            "a": _utc_text(c.as_of),
-            "k": [None if last_time is None else _utc_text(last_time), last_id],
+            "a": utc_text(c.as_of),
+            "k": [None if last_time is None else utc_text(last_time), last_id],
         },
         separators=(",", ":"),
     ).encode("utf-8")

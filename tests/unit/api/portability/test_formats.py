@@ -6,10 +6,13 @@ in every format: the same UTC time with a final ``Z`` in JSON, NDJSON and CSV an
 as ``timestamp[us, tz=UTC]`` in Parquet; an amount as exact text (``"12.30"``) in JSON and CSV and
 as ``decimal128(12, 2)`` in Parquet; a null as ``null``, an empty field and a null. Every row that
 the JSON and NDJSON of a page hold, a real page of the fixtures or the fixed one, validates against
-the schema of its type (ruling R28: times with ``Z``). The cursor and the cut travel in the JSON
-object, or in headers for the other three (``partial`` and ``complete_until`` too, ruling R2), and
-the text formats are streamed a batch of rows at a time. The negotiation takes ``format=`` over
-``Accept``, weighs ``Accept`` by quality and answers 406 ``not_acceptable`` when nothing fits.
+the schema of its type (ruling R28: times with ``Z``). The one free text, ``tariff_id``, comes back
+intact from every format, quotes, commas, line breaks and formulas included (ruling R32: no
+neutralising). The cursor and the cut travel in the JSON object, or in headers for the other three
+(``partial`` and ``complete_until`` too, ruling R2), and the text formats are streamed a batch of
+rows at a time; a column no format can write is refused before anything is sent. The negotiation
+takes ``format=`` over ``Accept``, weighs ``Accept`` by quality (a number, with or without its
+leading zero) and answers 406 ``not_acceptable`` when nothing fits.
 """
 
 from __future__ import annotations
@@ -501,6 +504,60 @@ def test_a_time_without_a_zone_is_refused_before_anything_is_sent(fmt: Format) -
         render(Page(table, None, AS_OF, AS_OF), fmt)
 
 
+@pytest.mark.parametrize("fmt", FORMATS)
+@pytest.mark.parametrize(
+    ("data_type", "value"),
+    [(pa.time64("us"), time(12, 0)), (pa.list_(pa.int64()), [1, 2]), (pa.binary(), b"\x00")],
+    ids=["time", "list", "binary"],
+)
+def test_a_column_of_a_type_no_format_writes_is_refused_before_anything_is_sent(
+    fmt: Format, data_type: pa.DataType, value: object
+) -> None:
+    table = pa.table({"event_id": ["e1"], "odd": pa.array([value], type=data_type)})
+
+    with pytest.raises(TypeError, match="odd"):
+        render(Page(table, None, AS_OF, AS_OF), fmt)
+
+
+# --- free text ---------------------------------------------------------------------------------
+
+#: What ``tariff_id``, the one free text exported (1 to 36 characters, no pattern), may hold: the
+#: characters CSV quotes, text beyond ASCII, and what a spreadsheet would read as a formula.
+FREE_TEXTS = (
+    'Tarifa "Noche", ñ',
+    "línea 1\nlínea 2",
+    "fin\r\n",
+    "=1+1",
+    "+34",
+    "-12.30",
+    "@SUM(A1)",
+)
+
+
+def _free_text_page(schema: pa.Schema, *texts: str) -> Page:
+    rows = [
+        {**AMOUNTS, "session_id": f"01a1a000-0000-7000-8000-{i:012x}", "tariff_id": text}
+        for i, text in enumerate(texts)
+    ]
+    return Page(pa.Table.from_pylist(rows, schema=schema), None, AS_OF, AS_OF)
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_free_text_comes_back_intact(session_schema: pa.Schema, fmt: Format) -> None:
+    page = _free_text_page(session_schema, *FREE_TEXTS)
+
+    rows = _rows(fmt, _served(render(page, fmt)))
+    assert [row["tariff_id"] for row in rows] == list(FREE_TEXTS)
+
+
+def test_csv_writes_a_formula_as_it_is(session_schema: pa.Schema) -> None:
+    """Ruling R32: portability owes the exact value, and a negative number starts with ``-``."""
+    page = _free_text_page(session_schema, "=1+1")
+
+    record = _served(render(page, "csv")).content.decode("utf-8").split("\r\n")[1]
+    assert ",RFID,=1+1,2026-11-02T10:00:00.000000Z," in record  # no quote, apostrophe or tab
+
+
 # --- every row validates against its schema ----------------------------------------------------
 
 
@@ -625,10 +682,20 @@ def test_to_json_value_refuses_a_type_no_column_holds(value: object) -> None:
         (None, "TEXT/CSV; Q=0.5", "csv"),
         (None, "text/csv; charset=utf-8", "csv"),
         (None, "text/csv;q=1.000, application/json;q=0.999", "csv"),
-        # a q that is no qvalue leaves its range out
-        (None, "text/csv;q=2, application/json;q=0.5", "json"),
-        (None, "text/csv;q=abc, application/json;q=0.5", "json"),
+        # q is a number, with or without its leading zero; above 1 it counts as 1
+        (None, "text/html, image/gif, image/jpeg, *; q=.2, */*; q=.2", "json"),  # Java's default
+        (None, "*/*;q=.2", "json"),
+        (None, "*/*;q=0.8,text/csv;q=.9", "csv"),
+        (None, "application/json;q=.5", "json"),
         (None, "text/csv;q=0.1234, application/json;q=0.5", "json"),
+        (None, "text/csv;q=0.5678, application/json;q=0.5", "csv"),
+        (None, "text/csv;q=2, application/json;q=0.5", "csv"),
+        (None, "application/json, text/csv;q=5", "json"),  # 5 counts as 1: the client's order
+        (None, "text/csv;q=-1, */*;q=0.1", "json"),  # below 0: csv refused
+        # a q that is no number leaves its range out
+        (None, "text/csv;q=abc, application/json;q=0.5", "json"),
+        (None, "text/csv;q=nan, application/json;q=0.5", "json"),
+        (None, "text/csv;q=, application/json;q=0.5", "json"),
         (None, "image/png, text/csv;q=0.1", "csv"),
     ],
 )

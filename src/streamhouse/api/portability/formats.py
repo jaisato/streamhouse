@@ -12,7 +12,10 @@ date in ISO 8601), and Parquet keeps the types (``timestamp[us, tz=UTC]``, ``dec
 - ``ndjson``: one JSON object per row, each on its line and ending in ``\\n``; a null is ``null``.
 - ``csv``: RFC 4180 in UTF-8, a header with the column names, every line ending in ``\\r\\n``;
   a boolean is ``true`` or ``false`` and a null an empty field (no column holds an empty text: the
-  contract's strings have a pattern or at least one character).
+  contract's strings have a pattern or at least one character). A field with a comma, a quote or a
+  line break is quoted. A text that begins with ``=``, ``+``, ``-`` or ``@`` is written as it is,
+  never neutralised (ruling R32): portability owes the exact value, a negative number begins with
+  ``-``, and a spreadsheet that opens the file may read such a text as a formula.
 - ``parquet``: the page's table, compressed with zstd; a null is a null.
 
 The last three carry the cursor and the cut in headers: ``X-Next-Cursor`` (absent on the last
@@ -20,8 +23,10 @@ page), ``X-As-Of``, ``X-Complete-Until`` and ``X-Partial`` (``true`` or ``false`
 
 A page holds up to ``max_page_size`` rows and the API has 512 MB, so the page is never turned into
 Python objects whole: the text formats convert it :data:`BATCH_ROWS` rows at a time, and NDJSON
-and CSV send each batch as it is written (a streamed answer). A column of times without a zone is
-refused before anything is sent: such a time is no instant.
+and CSV send each batch as it is written (a streamed answer). So that a streamed answer never
+breaks off after its 200, every column is checked before anything is sent: one of a type that not
+every format can write (a time of day, a list, a binary) is refused, and so is one of times
+without a zone, which are no instants.
 """
 
 from __future__ import annotations
@@ -33,7 +38,7 @@ import math
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from decimal import Decimal
 from types import MappingProxyType
 from typing import Any, Literal
@@ -44,6 +49,7 @@ from starlette.responses import Response, StreamingResponse
 
 from streamhouse.api.errors import ApiError
 from streamhouse.api.portability.query import Page
+from streamhouse.api.portability.utc import utc_text
 
 Format = Literal["json", "ndjson", "csv", "parquet"]
 
@@ -59,15 +65,30 @@ MEDIA_TYPES: Mapping[Format, str] = MappingProxyType(
 )
 
 #: A column's value in JSON: a record is flat, so it is never an array or an object.
-type JsonValue = str | int | float | bool | None
+type JsonScalar = str | int | float | bool | None
 
 #: The rows the text formats turn into Python objects, write and (NDJSON, CSV) send at a time.
 BATCH_ROWS = 1_000
 
-#: A qvalue (RFC 9110, section 12.4.2): from 0 to 1, with at most three decimals.
-_QVALUE = re.compile(r"0(\.[0-9]{0,3})?|1(\.0{0,3})?")
+#: The ``q`` of a range as a number: a qvalue of RFC 9110 (section 12.4.2) and what clients send
+#: beside one, such as ``.2`` without its leading zero (``java.net.HttpURLConnection``), more
+#: decimals, or a value out of [0, 1].
+_QUALITY = re.compile(r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)")
 #: How a range of ``Accept`` matches a media type, from the least specific to the most.
 _ANY, _ANY_SUBTYPE, _EXACT = range(3)
+#: The types of the columns every format can write: those whose values :func:`to_json_value`
+#: takes and Parquet keeps.
+_WRITABLE: tuple[Callable[[pa.DataType], bool], ...] = (
+    pa.types.is_boolean,
+    pa.types.is_integer,
+    pa.types.is_float32,
+    pa.types.is_float64,
+    pa.types.is_decimal,
+    pa.types.is_string,
+    pa.types.is_large_string,
+    pa.types.is_date,
+    pa.types.is_timestamp,
+)
 _UTC_TIME = pa.timestamp("us", tz="UTC")
 
 
@@ -78,9 +99,10 @@ def negotiate(format_param: str | None, accept: str | None) -> Format:
     says: a format takes the quality of the most specific range that matches its media type
     (``text/csv`` over ``text/*`` over ``*/*``), and the highest quality above 0 wins; on a tie,
     the format a range names more specifically, then the one the client lists first, then the
-    order of :data:`MEDIA_TYPES`. Names and media types are compared without case; a range whose
-    ``q`` is not a qvalue is left out, and other parameters do not count. No ``accept``, an empty
-    one or ``*/*`` is ``json``.
+    order of :data:`MEDIA_TYPES`. Names and media types are compared without case. ``q`` is read
+    as a number, with or without its leading zero (``q=.2``, as ``java.net.HttpURLConnection``
+    sends it), and one above 1 counts as 1; a range whose ``q`` is no number is left out, and
+    other parameters do not count. No ``accept``, an empty one or ``*/*`` is ``json``.
 
     :class:`ApiError` 406 ``not_acceptable``, whose detail lists the formats and their media
     types, for a ``format_param`` that names no format (names are exact: ``JSON`` is none) or an
@@ -108,7 +130,7 @@ def _not_acceptable() -> ApiError:
 def _media_ranges(accept: str) -> list[tuple[str, str, float]]:
     """The ``(type, subtype, quality)`` of each range of ``accept``, in order and in lowercase.
 
-    A range whose ``q`` is not a qvalue is left out; a malformed one stays and matches nothing.
+    A range whose ``q`` is no number is left out; a malformed one stays and matches nothing.
     """
     ranges: list[tuple[str, str, float]] = []
     for item in accept.split(","):
@@ -121,12 +143,15 @@ def _media_ranges(accept: str) -> list[tuple[str, str, float]]:
 
 
 def _quality(params: list[str]) -> float | None:
-    """The ``q`` among a range's parameters: 1 without one, ``None`` if it is not a qvalue."""
+    """The ``q`` among a range's parameters: 1 without one, ``None`` if it is no number.
+
+    Above 1 it counts as 1; at or below 0 the range refuses what it matches.
+    """
     for param in params:
         name, _, value = param.partition("=")
         if name.strip().lower() == "q":
             value = value.strip()
-            return float(value) if _QVALUE.fullmatch(value) else None
+            return min(float(value), 1.0) if _QUALITY.fullmatch(value) else None
     return 1.0
 
 
@@ -152,7 +177,7 @@ def _rank(fmt: Format, ranges: list[tuple[str, str, float]]) -> tuple[float, int
     return best
 
 
-def to_json_value(value: object) -> JsonValue:
+def to_json_value(value: object) -> JsonScalar:
     """``value`` as the text formats write it (ruling R28).
 
     A :class:`~decimal.Decimal` is its exact text, with the scale of its column and never in
@@ -174,35 +199,32 @@ def to_json_value(value: object) -> JsonValue:
             raise ValueError("JSON has no NaN or infinity")
         return format(value, "f")
     if isinstance(value, datetime):
-        return _utc_text(value)
+        return utc_text(value)
     if isinstance(value, date):
         return value.isoformat()
     raise TypeError(f"no column holds a {type(value).__name__}: it has no JSON value")
 
 
-def _utc_text(value: datetime) -> str:
-    if value.utcoffset() is None:
-        raise ValueError("a datetime without a time zone is no instant")
-    return value.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
-
-
 def render(page: Page, fmt: Format) -> Response:
     """``page`` in ``fmt``, as the module says.
 
-    :class:`ValueError`, before any answer exists, if a column of the page holds times without a
-    zone.
+    Before any answer exists: :class:`TypeError` if a column of the page is of a type that not
+    every format can write, :class:`ValueError` if one holds times without a zone.
     """
-    return _RENDERERS[fmt](replace(page, rows=_in_utc(page.rows)))
+    return _RENDERERS[fmt](replace(page, rows=_writable(page.rows)))
 
 
-def _in_utc(table: pa.Table) -> pa.Table:
-    """``table`` with every column of times as ``timestamp[us, tz=UTC]``: the same instants.
+def _writable(table: pa.Table) -> pa.Table:
+    """``table`` checked column by column, with every column of times as ``timestamp[us, tz=UTC]``.
 
     Arrow keeps a time as a count since the epoch in UTC whatever its zone, so a zone other than
-    UTC is only relabelled. :class:`ValueError` for a column of times without a zone.
+    UTC is only relabelled: the instants stay. :class:`TypeError` for a column whose type is not
+    one of :data:`_WRITABLE`, :class:`ValueError` for a column of times without a zone.
     """
     schema = table.schema
     for index, field in enumerate(table.schema):
+        if not any(writable(field.type) for writable in _WRITABLE):
+            raise TypeError(f"the column {field.name} is {field.type}, which no format writes")
         if pa.types.is_timestamp(field.type):
             if field.type.tz is None:
                 raise ValueError(f"the column {field.name} holds times without a zone: no instants")
@@ -213,8 +235,8 @@ def _in_utc(table: pa.Table) -> pa.Table:
 def _headers(page: Page) -> dict[str, str]:
     """The cursor and the cut of ``page``, for the formats that cannot hold them in the body."""
     headers = {
-        "X-As-Of": _utc_text(page.as_of),
-        "X-Complete-Until": _utc_text(page.complete_until),
+        "X-As-Of": utc_text(page.as_of),
+        "X-Complete-Until": utc_text(page.complete_until),
         "X-Partial": "true" if page.partial else "false",
     }
     if page.next_cursor is not None:
@@ -228,7 +250,7 @@ def _row_batches(table: pa.Table) -> Iterator[list[dict[str, Any]]]:
         yield batch.to_pylist()
 
 
-def _json_row(row: Mapping[str, object]) -> dict[str, JsonValue]:
+def _json_row(row: Mapping[str, object]) -> dict[str, JsonScalar]:
     return {name: to_json_value(value) for name, value in row.items()}
 
 
@@ -245,10 +267,10 @@ def _json(page: Page) -> Response:
             body.write(b",")
         body.write(_dumps(_json_row(row)).encode("utf-8"))
     body.write(b"]")
-    cut: dict[str, JsonValue] = {
+    cut: dict[str, JsonScalar] = {
         "next_cursor": page.next_cursor,
-        "as_of": _utc_text(page.as_of),
-        "complete_until": _utc_text(page.complete_until),
+        "as_of": utc_text(page.as_of),
+        "complete_until": utc_text(page.complete_until),
         "partial": page.partial,
     }
     for name, value in cut.items():
