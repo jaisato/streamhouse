@@ -22,6 +22,7 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -48,6 +49,7 @@ from streamhouse.api.portability.utc import utc_text
 from streamhouse.api.sharing import export_worker
 from streamhouse.api.sharing.export_worker import (
     COMPLETE_RETRY_WAITS,
+    TOO_LARGE,
     ExportWorker,
     RunSummary,
     run_job,
@@ -64,6 +66,7 @@ from tests.unit.api.support import (
     LocalExportObjects,
     LockNotAvailable,
     bearer,
+    thread_safe_engine,
 )
 
 HOLDER_A: str = HOLDERS["HOLDER_A"]
@@ -988,3 +991,99 @@ def test_a_worker_stopped_before_it_started_closes_its_pool(
     assert worker.stop() is True
     assert not worker.alive
     assert closed(connections[0])
+
+
+# --- an export that does not fit in memory ----------------------------------------------------
+
+#: Readings of one holder, more than an export fits in :data:`TIGHT_MEMORY`.
+MANY_READINGS = 200_000
+#: A memory limit for DuckDB in which no export of :data:`MANY_READINGS` readings fits.
+TIGHT_MEMORY = "8MB"
+
+
+@pytest.fixture(scope="module")
+def many_readings(tmp_path_factory: pytest.TempPathFactory) -> DataSources:
+    """The fixtures, but with :data:`MANY_READINGS` readings of A as meter values, in Parquet."""
+    path = tmp_path_factory.mktemp("readings") / "meter_values.parquet"
+    con = duckdb.connect()
+    try:
+        con.execute(
+            "COPY (SELECT uuid()::VARCHAR AS event_id, 'MeterValues' AS event_type,"
+            " '1.0' AS schema_version, TIMESTAMPTZ '2026-01-01 00:00:00+00'"
+            " + to_microseconds(range * 60000000) AS event_time,"
+            " 'CP-' || (range % 500)::VARCHAR AS charge_point_id, 'ES-MD' AS region,"
+            " 1 AS connector_id, DATE '2026-01-01' AS event_date, uuid()::VARCHAR AS session_id,"
+            " $2 AS driver_pseudo_id, range AS meter_wh, random() * 22000 AS power_w,"
+            " 230 + random() AS voltage_v, random() * 32 AS current_a, random() * 100 AS soc_pct,"
+            " 20 + random() * 10 AS temperature_c FROM range($3)) TO $1 (FORMAT parquet)",
+            [str(path), HOLDER_A, MANY_READINGS],
+        )
+    finally:
+        con.close()
+    return replace(SOURCES, silver={**SOURCES.silver, RecordType.meter_values: str(path)})
+
+
+def tight_pool() -> DuckPool:
+    def connect() -> duckdb.DuckDBPyConnection:
+        con = duck.connect()
+        con.execute("SET memory_limit = ?", [TIGHT_MEMORY])
+        con.execute("SET threads = 1")
+        con.execute("SET temp_directory = ''")
+        return con
+
+    return DuckPool(connect, 1)
+
+
+class Signalling(LocalExportObjects):
+    """Local objects that say when an attempt's objects have been deleted: the last thing the
+    worker does with a job that failed."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.discarded = threading.Event()
+
+    def delete_under(self, prefix: str) -> int:
+        deleted = super().delete_under(prefix)
+        self.discarded.set()
+        return deleted
+
+
+def test_an_export_that_does_not_fit_in_memory_fails_with_a_line_the_holder_understands(
+    many_readings: DataSources, clock: FakeClock, tmp_path: Path
+) -> None:
+    """The one limit known: the holder reads what happened and what to do, the log its kind, and
+    the thread goes on. The test reads the queue once the worker is stopped: its one database
+    connection is for one thread at a time."""
+    engine = thread_safe_engine()
+    store = ExportJobStore(engine, AuditLog(clock), clock)
+    job = requested(store, types=["meter_values"])
+    objects = Signalling(tmp_path / "exports")
+    pool = tight_pool()
+    work = partial(
+        run_pending,
+        store,
+        pool,
+        many_readings,
+        objects,
+        clock=clock,
+        settle_seconds=0,
+        retention_days=7,
+        max_jobs=1,
+    )
+    worker = ExportWorker(work, pool, poll_seconds=60)
+    try:
+        with capture_logs() as logs:
+            worker.start()
+            assert objects.discarded.wait(60), "the export did not fail"
+            assert worker.alive  # the thread goes on, waiting for its next round
+            assert worker.stop() is True
+        failed = store.get(job.id, HOLDER_A)
+    finally:
+        worker.stop()
+        engine.dispose()
+
+    assert failed is not None
+    assert (failed.status, failed.error) == ("failed", f"ExportTooLarge: {TOO_LARGE}")
+    assert objects.deleted == [objects.prefix(HOLDER_A, job.id, 1)]
+    [line] = [log for log in logs if log["event"] == "export_failed"]
+    assert line["error"] == "OutOfMemoryException"

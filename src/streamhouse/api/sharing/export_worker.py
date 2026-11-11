@@ -54,6 +54,8 @@ from streamhouse.logging import get_logger
 
 #: The name of the manifest, beside the files it describes.
 MANIFEST = "manifest.json"
+#: What the holder reads of an export that does not fit in the memory of the worker's DuckDB.
+TOO_LARGE = "the export does not fit in the memory of the service: ask for fewer types at a time"
 #: Seconds the worker waits before each new try of a completion that the database refused (the
 #: lock of the audit chain held a while, a database back within seconds): four tries in 7 s.
 COMPLETE_RETRY_WAITS: tuple[float, ...] = (1.0, 2.0, 4.0)
@@ -155,11 +157,12 @@ def run_pending(
 
     Each cuts ``settle_seconds`` before the time it starts, so it holds settled data alone, and
     expires ``retention_days`` after it is completed. A job whose files cannot be written is failed
-    with the error (the store keeps a line of it without places, which its holder reads) and the
-    files of its attempt are deleted. A completion that the database refuses is tried again after
-    each of ``complete_waits`` (the waits through ``clock``); if it is never recorded, the job is
-    left running with its files, never failed: the completion may have been committed with its
-    answer lost, and if not, the job is taken back later as stale. An error of the database while
+    with the error (the store keeps a line of it without places, which its holder reads; for one
+    that did not fit in the memory of ``pool``, :data:`TOO_LARGE`, while the log keeps DuckDB's
+    error) and the files of its attempt are deleted. A completion that the database refuses is
+    tried again after each of ``complete_waits`` (the waits through ``clock``); if it is never
+    recorded, the job is left running with its files, never failed: the completion may have been
+    committed with its answer lost, and if not, the job is taken back later as stale. An error of the database while
     claiming ends the run: it is raised, and the jobs already run keep their outcome. Before each
     claim, the run ends if no job waits, without opening ``pool``, or if the store does not answer
     the question the routes ask before they read
@@ -185,7 +188,7 @@ def run_pending(
         except Exception as error:
             failed += 1
             _log.error("export_failed", **_about(job), **log_fields(error, *known))
-            _record_failure(store, job, error)
+            _record_failure(store, job, _for_the_holder(error))
             _discard(objects, job, prefix)  # nothing was completed: the files are no one's
             continue
         expires_at = clock.now() + timedelta(days=retention_days)
@@ -315,6 +318,18 @@ def _store_answers(pool: DuckPool, sources: DataSources) -> bool:
         _log.warning("export_store_unavailable", **log_fields(error, sources.sessions))
         return False
     return True
+
+
+class ExportTooLarge(Exception):
+    """An export that does not fit in the memory of the worker's DuckDB."""
+
+
+def _for_the_holder(error: Exception) -> Exception:
+    """The failure its holder reads of ``error``: DuckDB's own words for the one limit known, an
+    export larger than the memory of the worker, give way to :data:`TOO_LARGE`."""
+    if isinstance(error, duckdb.OutOfMemoryException):
+        return ExportTooLarge(TOO_LARGE)
+    return error
 
 
 def _record_failure(store: ExportJobStore, job: ExportJob, error: Exception) -> bool | None:
