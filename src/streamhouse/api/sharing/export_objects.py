@@ -6,7 +6,8 @@ same objects. DuckDB writes the data files there itself (``COPY ... TO``); the r
 :class:`ExportObjects`: the manifest written beside them, the digest of each file read back from
 the store, and the objects of an attempt deleted when the attempt is of no use, with the uploads
 it left unfinished. (A ``COPY`` that fails half way completes its upload: what it wrote stays as
-an object. Only a writer that dies leaves an upload unfinished.)
+an object. A writer that dies, or a store that stops answering half way and never gets the
+completion, leaves an upload unfinished.)
 :class:`S3ExportObjects` is the store's, through boto3, and touches the exports bucket alone. An
 object is named by its URI, ``s3://<bucket>/<key>``.
 """

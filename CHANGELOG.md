@@ -105,13 +105,14 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   ni de un cambio de hora. Revocar una concesión vigente la termina en el acto; una concesión termina una sola vez,
   revocada o caducada, y su caducidad se audita una vez (`grant.expired`), aunque coincidan dos barridos, sin tocar la
   fila. Una concesión siempre se busca con su dueño: el titular encuentra las suyas en cualquier estado y la
-  organización solo las vigentes hechas a ella. La tabla `export_jobs` es la cola de exportaciones (Parquet o CSV,
-  como mucho 3 pendientes o en curso por titular, también con peticiones simultáneas), que se reclaman con `FOR UPDATE
-  SKIP LOCKED`; solo el intento vigente puede terminar o fallar su trabajo, y uno que lleva demasiado tiempo en curso
-  vuelve a la cola o, tras su último intento, falla. Una exportación fallida guarda el tipo y la primera línea del
-  error, sin ubicaciones. Los ficheros de las caducadas y las fallidas quedan pendientes de borrar hasta que se anota
-  el borrado (`files_deleted_at`), así que un borrado que falla se repite. Cada cambio de estado se audita en su misma
-  transacción. `audit_log` gana índices por `actor_key_id`, `holder` y `grant_id`; lo que hashea la cadena no cambia.
+  organización solo las vigentes hechas a ella. La tabla `export_jobs` es la cola de exportaciones (Parquet o CSV, como
+  mucho 3 pendientes o en curso por titular por defecto, `STREAMHOUSE_API_MAX_OPEN_EXPORTS`, también con peticiones
+  simultáneas), que se reclaman con `FOR UPDATE SKIP LOCKED`; solo el intento vigente puede terminar o fallar su
+  trabajo, y uno que lleva demasiado tiempo en curso vuelve a la cola o, tras su último intento, falla. Una exportación
+  fallida guarda el tipo y la primera línea del error, sin ubicaciones. Los ficheros de las caducadas y las fallidas
+  quedan pendientes de borrar hasta que se anota el borrado (`files_deleted_at`), así que un borrado que falla se
+  repite. Cada cambio de estado se audita en su misma transacción. `audit_log` gana índices por `actor_key_id`, `holder`
+  y `grant_id`; lo que hashea la cadena no cambia.
 - El detalle de la sonda `postgres` de `/ready` se describe en el OpenAPI sin números de revisión (`revision <base>`,
   `… ahead of code <código>`…), y `docs/api.md` deja de dar la `0001` como la revisión del código.
 - Fase 4, acceso del titular a sus datos (PR 14;

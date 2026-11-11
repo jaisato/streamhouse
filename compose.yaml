@@ -456,8 +456,9 @@ services:
         limits:
           # Dos DuckDB: el de las consultas (sus 4 huecos son cursores de una sola instancia, con
           # un único memory_limit de 256MB, en el que las páginas se leen y se escriben) y el del
-          # trabajador de exportaciones (otros 256MB). Fuera de los dos, los búferes de Arrow, de
-          # las subidas al almacén y el proceso de Python. Medido en docs/api.md.
+          # trabajador de exportaciones (otros 256MB, con los búferes de sus subidas al almacén
+          # dentro). Fuera de los dos, la memoria de Arrow y el proceso de Python. Las consultas
+          # están medidas en docs/api.md; el trabajador, aún no.
           memory: 1024M
     healthcheck:
       # /health no pregunta a la base ni al almacén: dice que el proceso responde (/ready dice el resto).

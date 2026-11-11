@@ -62,7 +62,9 @@ from streamhouse.logging import get_logger
 #: The name of the manifest, beside the files it describes.
 MANIFEST = "manifest.json"
 #: What the holder reads of an export that does not fit in the memory of the worker's DuckDB.
-TOO_LARGE = "the export does not fit in the memory of the service: ask for fewer types at a time"
+TOO_LARGE = (
+    "the export does not fit in the memory of the service: ask for it with fewer types, or in CSV"
+)
 #: Seconds the worker waits before each new try of a completion refused while the database is not
 #: available (the lock of the audit chain held a while, a database back within seconds): four
 #: tries in 7 s.
