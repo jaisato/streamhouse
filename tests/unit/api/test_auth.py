@@ -18,6 +18,7 @@ from streamhouse.api.db import audit_log
 from streamhouse.api.security import generate_key
 from tests.unit.api.conftest import START, FakeClock
 from tests.unit.api.support import (
+    LockNotAvailable,
     api_context,
     bearer,
     holder_key,
@@ -180,12 +181,32 @@ def fork_the_chain(engine: Engine) -> None:
         conn.execute(insert(audit_log).values(id=999, prev_hash=head, row_hash=b"\x0b" * 32, **row))
 
 
+def time_out_on_the_chain_lock(engine: Engine) -> None:
+    """Make every append fail as Postgres does when another transaction holds the chain's lock
+    past the deadline (on SQLite there is no lock: the read of the head stands in for it)."""
+
+    @event.listens_for(engine, "do_execute")
+    def _fail(cursor: Any, statement: str, parameters: Any, context: Any) -> None:
+        if statement.startswith("SELECT audit_log.row_hash"):
+            raise LockNotAvailable("canceling statement due to lock timeout")
+
+
 @pytest.mark.parametrize(
-    ("break_the_audit", "error"),
-    [(fail_audit_inserts, "OperationalError"), (fork_the_chain, "IntegrityError")],
+    ("break_the_audit", "error", "cause", "sqlstate"),
+    [
+        (fail_audit_inserts, "OperationalError", "OperationalError", None),
+        (fork_the_chain, "IntegrityError", "IntegrityError", None),
+        (time_out_on_the_chain_lock, "OperationalError", "LockNotAvailable", "55P03"),
+    ],
+    ids=["database_gone", "forked_chain", "chain_lock_timeout"],
 )
 def test_a_denial_that_cannot_be_audited_is_refused_as_unavailable(
-    client: TestClient, ctx: ApiContext, break_the_audit: Callable[[Engine], None], error: str
+    client: TestClient,
+    ctx: ApiContext,
+    break_the_audit: Callable[[Engine], None],
+    error: str,
+    cause: str,
+    sqlstate: str | None,
 ) -> None:
     """Neither a 403 left unaudited nor a 500 with a trace: a 503 the client may retry."""
     key = holder_key(ctx)
@@ -201,7 +222,10 @@ def test_a_denial_that_cannot_be_audited_is_refused_as_unavailable(
     assert "Error" not in response.text
     assert audit_rows(ctx.engine) == rows_before
     [failed] = [log for log in logs if log["event"] == "audit_append_failed"]
-    assert (failed["action"], failed["error"]) == ("access.denied", error)
+    assert (failed["action"], failed["error"], failed["cause"]) == ("access.denied", error, cause)
+    assert failed.get("sqlstate") == sqlstate
+    for text in ("disk I/O", "UNIQUE", "lock timeout"):  # the driver's text stays out of the log
+        assert text not in str(failed)
 
 
 # --- the rate limit ---------------------------------------------------------------------------

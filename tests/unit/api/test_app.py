@@ -12,7 +12,13 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import create_engine
-from sqlalchemy.exc import IntegrityError, InterfaceError, ProgrammingError, SQLAlchemyError
+from sqlalchemy.exc import (
+    IntegrityError,
+    InterfaceError,
+    OperationalError,
+    ProgrammingError,
+    SQLAlchemyError,
+)
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from structlog.testing import capture_logs
 
@@ -34,6 +40,7 @@ from tests.unit.api.support import (
     HOLDER,
     ORGANISATION,
     FakeProbe,
+    LockNotAvailable,
     api_context,
     bearer,
     holder_key,
@@ -288,11 +295,54 @@ def test_a_database_that_does_not_answer_is_unavailable_even_to_authenticate(
     assert "db.internal" not in me.text
     assert "Error" not in me.text
     [unavailable] = [log for log in logs if log["event"] == "api_database_unavailable"]
-    assert (unavailable["error"], unavailable["request_id"]) == (
+    assert (unavailable["error"], unavailable["cause"], unavailable["request_id"]) == (
         "OperationalError",
+        "OperationalError",  # the driver's own: sqlite3's here, psycopg's in production
         me.headers["x-request-id"],
     )
+    assert "sqlstate" not in unavailable  # SQLite's errors have none
+    assert "db.internal" not in str(unavailable)
     assert health.status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("error", "fields"),
+    [
+        (
+            OperationalError(
+                "SELECT pg_advisory_xact_lock(7243)",
+                {},
+                LockNotAvailable("canceling statement due to lock timeout"),
+            ),
+            {"error": "OperationalError", "cause": "LockNotAvailable", "sqlstate": "55P03"},
+        ),
+        (
+            PoolTimeoutError("QueuePool limit of size 5 overflow 10 reached"),
+            {"error": "TimeoutError"},
+        ),
+    ],
+    ids=["lock_timeout", "pool_timeout"],
+)
+def test_the_log_of_an_unavailable_database_tells_the_causes_apart_without_their_text(
+    ctx: ApiContext, error: SQLAlchemyError, fields: dict[str, str]
+) -> None:
+    """A wrong password, a DNS failure, a connect timeout and a held lock are one 503 to the
+    client; the log line tells them apart by the driver's type and SQLSTATE."""
+    app = create_app(ctx)
+
+    @app.get("/query")
+    def query() -> None:
+        raise error
+
+    with capture_logs() as logs:
+        response = TestClient(app).get("/query")
+
+    assert response.status_code == 503
+    [unavailable] = [log for log in logs if log["event"] == "api_database_unavailable"]
+    told = {key: unavailable[key] for key in ("error", "cause", "sqlstate") if key in unavailable}
+    assert told == fields
+    for text in ("lock timeout", "QueuePool", "pg_advisory"):
+        assert text not in str(unavailable)
 
 
 @pytest.mark.parametrize(

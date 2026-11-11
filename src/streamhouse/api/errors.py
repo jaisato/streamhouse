@@ -155,6 +155,24 @@ def error_responses(*codes: str) -> dict[int | str, dict[str, Any]]:
     return responses
 
 
+def database_error_fields(error: SQLAlchemyError) -> dict[str, str]:
+    """The fields of a log line that tell one database error from another, without its text.
+
+    ``error`` is the type SQLAlchemy raised; ``cause`` the type of the driver's error under it
+    (``ConnectionTimeout``, ``LockNotAvailable``...) and ``sqlstate`` its SQLSTATE code, each
+    only if there is one (an empty pool raises with no driver error under it). Never the text:
+    a driver's message can name the host, the user or a value.
+    """
+    fields = {"error": type(error).__name__}
+    cause = getattr(error, "orig", None)
+    if cause is not None:
+        fields["cause"] = type(cause).__name__
+        sqlstate = getattr(cause, "sqlstate", None)
+        if sqlstate is not None:
+            fields["sqlstate"] = str(sqlstate)
+    return fields
+
+
 def install_error_handlers(app: FastAPI) -> None:
     """Make ``app`` answer every error in the shape of :func:`error_response`."""
     app.exception_handler(ApiError)(_api_error)
@@ -187,9 +205,14 @@ async def _http_error(request: Request, error: StarletteHTTPException) -> JSONRe
 
 
 async def _database_unavailable(request: Request, error: SQLAlchemyError) -> JSONResponse:
-    """503 with ``Retry-After``: the database did not answer. The error's type goes to the log."""
+    """503 with ``Retry-After``: the database did not answer.
+
+    The log gets what tells the causes apart (:func:`database_error_fields`), not the text.
+    """
     _log.error(
-        "api_database_unavailable", request_id=request_id_of(request), error=type(error).__name__
+        "api_database_unavailable",
+        request_id=request_id_of(request),
+        **database_error_fields(error),
     )
     return error_response(
         503,

@@ -90,8 +90,26 @@ def test_other_databases_get_no_postgres_only_statements() -> None:
 
 
 def test_the_chain_lock_is_a_transaction_advisory_lock_that_only_postgres_takes() -> None:
-    assert chain_lock_sql("postgresql") == ["SELECT pg_advisory_xact_lock(7243)"]
+    """Waited for five seconds at most, and only while taking it: the rest of the transaction
+    keeps the session's own lock_timeout."""
+    assert chain_lock_sql("postgresql") == [
+        "SET LOCAL lock_timeout = '5000ms'",
+        "SELECT pg_advisory_xact_lock(7243)",
+        "SET LOCAL lock_timeout = DEFAULT",
+    ]
     assert chain_lock_sql("sqlite") == []
+
+
+def test_the_wait_for_the_chain_lock_can_be_shortened() -> None:
+    assert chain_lock_sql("postgresql", timeout_ms=250)[0] == "SET LOCAL lock_timeout = '250ms'"
+
+
+@pytest.mark.parametrize("dialect", ["postgresql", "sqlite"])
+@pytest.mark.parametrize("timeout_ms", [0, -1])
+def test_the_wait_for_the_chain_lock_always_ends(dialect: str, timeout_ms: int) -> None:
+    """A lock_timeout of 0 is no deadline at all in Postgres: refused on every dialect alike."""
+    with pytest.raises(ValueError, match="at least 1 ms"):
+        chain_lock_sql(dialect, timeout_ms=timeout_ms)
 
 
 # --- constraints of the tables ----------------------------------------------------------------
@@ -173,6 +191,11 @@ def test_the_engine_reaches_postgres_through_psycopg_with_a_pool_of_five() -> No
     assert engine.url.password == settings.password.get_secret_value()
     assert engine.pool.size() == 5  # type: ignore[attr-defined]
     assert settings.password.get_secret_value() not in repr(engine)
+
+
+def test_the_errors_of_the_engine_hide_the_parameters_of_their_statement() -> None:
+    """A failed INSERT INTO api_keys would otherwise print the secret's HMAC and the subject."""
+    assert make_engine(a_database()).hide_parameters is True
 
 
 def test_a_request_waits_five_seconds_at_most_for_a_connection_from_a_full_pool() -> None:

@@ -21,7 +21,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from streamhouse.api.audit import AuditAction, AuditEntry, JsonValue
 from streamhouse.api.context import ApiContext, Ctx
-from streamhouse.api.errors import ApiError
+from streamhouse.api.errors import ApiError, database_error_fields
 from streamhouse.api.keys import Role
 from streamhouse.api.middleware import request_id_of, route_template
 from streamhouse.logging import get_logger
@@ -118,15 +118,16 @@ def require_role(*roles: Role) -> Callable[..., Principal]:
 def audit_or_refuse(ctx: ApiContext, entry: AuditEntry) -> None:
     """Append ``entry`` to the audit log in a transaction of its own, or refuse the request.
 
-    An error of the database (it is down, or the chain refused a row after a stale head) means
-    the access cannot be audited, and an access that cannot be audited is not made: 503
-    ``audit_unavailable`` with ``Retry-After``, the error's type in the log.
+    An error of the database (it is down, the chain's lock was not granted in time, or the chain
+    refused a row after a stale head) means the access cannot be audited, and an access that
+    cannot be audited is not made: 503 ``audit_unavailable`` with ``Retry-After``, the error's
+    types and SQLSTATE in the log (:func:`~streamhouse.api.errors.database_error_fields`).
     """
     try:
         with ctx.engine.begin() as conn:
             ctx.audit.append(conn, entry)
     except SQLAlchemyError as error:
-        _log.error("audit_append_failed", action=entry.action, error=type(error).__name__)
+        _log.error("audit_append_failed", action=entry.action, **database_error_fields(error))
         raise ApiError(
             503,
             "audit_unavailable",

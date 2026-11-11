@@ -19,7 +19,7 @@ from uuid import UUID
 from sqlalchemy import Connection, Engine, Row, insert, select, update
 from uuid_utils.compat import uuid7
 
-from streamhouse.api.audit import AuditAction, AuditLog
+from streamhouse.api.audit import AuditAction, AuditLog, JsonValue
 from streamhouse.api.db import api_keys, as_utc
 from streamhouse.api.security import (
     ApiKey,
@@ -153,12 +153,20 @@ class KeyStore:
         return True
 
     def _audit_change(self, conn: Connection, action: AuditAction, record: KeyRecord) -> None:
-        """Audit a change to ``record`` in ``conn``; the store does not know who asked for it."""
+        """Audit a change to ``record`` in ``conn``; the store does not know who asked for it.
+
+        The row says whose key it was, as the subject of the table can be edited later: a
+        holder's ``driver_pseudo_id`` goes in the ``holder`` column, an organisation (not personal
+        data) in the details.
+        """
+        details: dict[str, JsonValue] = {"key_id": record.key_id, "role": record.role}
+        if record.role == "third_party":
+            details["subject"] = record.subject
         entry = self._audit.entry(
             action,
             "allowed",
             holder=record.subject if record.role == "holder" else None,
-            details={"key_id": record.key_id, "role": record.role},
+            details=details,
         )
         self._audit.append(conn, entry)
 

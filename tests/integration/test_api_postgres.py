@@ -19,13 +19,13 @@ from alembic.autogenerate import compare_metadata
 from alembic.runtime.migration import MigrationContext
 from psycopg import sql
 from sqlalchemy import Engine, func, select, text
-from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from streamhouse.api.audit import AuditAction, AuditEntry, AuditLog
 from streamhouse.api.db import audit_log, make_engine, metadata
 from streamhouse.api.keys import KeyStore
-from streamhouse.api.migrate import HEAD, current_revision, upgrade
+from streamhouse.api.migrate import AUDIT_CHAIN_LOCK, HEAD, current_revision, upgrade
 from streamhouse.clock import SystemClock
 from streamhouse.config import DatabaseSettings
 
@@ -211,6 +211,29 @@ def test_a_transaction_that_reads_a_stale_head_cannot_fork_the_chain(pg_engine: 
 
     result = AuditLog(CLOCK).verify(pg_engine)
     assert (result.ok, result.rows) == (True, 2)
+
+
+def test_an_append_gives_up_on_a_chain_lock_held_too_long_and_the_chain_goes_on(
+    pg_engine: Engine, db_settings: DatabaseSettings
+) -> None:
+    """A transaction that takes the chain's lock and never ends must not hang every audited
+    request: the append fails within its deadline, which the API answers with a 503."""
+    dsn = db_settings.model_copy(update={"name": pg_engine.url.database}).dsn()
+    with psycopg.connect(dsn) as holder:  # an advisory lock belongs to its database
+        holder.execute("SELECT pg_advisory_xact_lock(%s)", [AUDIT_CHAIN_LOCK])  # and keeps it
+        started = time.monotonic()
+        with pytest.raises(OperationalError) as refused, pg_engine.begin() as conn:
+            AuditLog(CLOCK, lock_timeout_ms=200).append(conn, an_entry(1))
+        waited = time.monotonic() - started
+        holder.rollback()  # the lock is free again
+
+    appended = append(pg_engine, 2)
+
+    assert isinstance(refused.value.orig, psycopg.errors.LockNotAvailable)
+    assert waited < 3
+    assert appended > 0
+    result = AuditLog(CLOCK).verify(pg_engine)
+    assert (result.ok, result.rows) == (True, 1)
 
 
 def test_an_append_rolled_back_leaves_a_gap_in_the_ids_but_not_in_the_chain(

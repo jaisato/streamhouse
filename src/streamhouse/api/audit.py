@@ -33,7 +33,7 @@ from uuid import UUID
 from sqlalchemy import Connection, Engine, Row, insert, select, text
 
 from streamhouse.api.db import as_utc, audit_log
-from streamhouse.api.migrate import chain_lock_sql
+from streamhouse.api.migrate import CHAIN_LOCK_TIMEOUT_MS, chain_lock_sql
 from streamhouse.clock import Clock
 
 #: The ``prev_hash`` of the first row.
@@ -136,10 +136,12 @@ class AuditLog:
 
     ``clock`` stamps the entries :meth:`entry` builds, which is how the code of the service
     builds them; an :class:`AuditEntry` made by hand is for the tests and for :meth:`verify`.
+    ``lock_timeout_ms`` is how long :meth:`append` waits for the chain's lock in Postgres.
     """
 
-    def __init__(self, clock: Clock) -> None:
+    def __init__(self, clock: Clock, *, lock_timeout_ms: int = CHAIN_LOCK_TIMEOUT_MS) -> None:
         self.clock = clock
+        self.lock_timeout_ms = lock_timeout_ms
 
     def entry(
         self,
@@ -173,8 +175,10 @@ class AuditLog:
         """Chain ``entry`` to the head of the log in the transaction of ``conn``; return its id.
 
         The row is only there once the caller commits, and goes away if the caller rolls back.
+        A chain lock still held by another transaction after ``lock_timeout_ms`` raises an
+        :class:`~sqlalchemy.exc.OperationalError` and writes nothing.
         """
-        for statement in chain_lock_sql(conn.dialect.name):
+        for statement in chain_lock_sql(conn.dialect.name, self.lock_timeout_ms):
             conn.execute(text(statement))
         head = conn.execute(
             select(audit_log.c.row_hash).order_by(audit_log.c.id.desc()).limit(1)

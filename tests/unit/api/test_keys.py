@@ -249,15 +249,25 @@ def test_creating_a_key_audits_key_created_at_the_time_of_the_clock(
     assert row["details"] == {"key_id": key.key_id, "role": "holder"}
 
 
-def test_a_key_of_a_third_party_names_no_holder_in_the_audit(
+def test_a_key_of_a_third_party_names_its_organisation_but_no_holder_in_the_audit(
     engine: Engine, store: KeyStore
 ) -> None:
-    store.create("third_party", "acme-fleet", "partner")
+    """The subject of the table can be edited; the row of the chain keeps whose key it was.
 
-    [row] = AuditLog(FakeClock()).recent(engine, 10)
+    An organisation is not personal data; a holder's subject goes in the ``holder`` column.
+    """
+    _, record = store.create("third_party", "acme-fleet", "partner")
+    store.revoke(record.key_id)
 
-    assert row["holder"] is None
-    assert row["details"]["role"] == "third_party"
+    revoked, created = AuditLog(FakeClock()).recent(engine, 10)
+
+    for row in (created, revoked):
+        assert row["holder"] is None
+        assert row["details"] == {
+            "key_id": record.key_id,
+            "role": "third_party",
+            "subject": "acme-fleet",
+        }
 
 
 def test_revoking_a_key_audits_key_revoked(

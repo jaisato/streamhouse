@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import secrets
+import sqlite3
 import threading
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -96,6 +97,15 @@ def operator_key(ctx: ApiContext) -> ApiKey:
 def bearer(key: ApiKey | str) -> dict[str, str]:
     """The headers of a request that presents ``key``."""
     return {"Authorization": f"Bearer {key}"}
+
+
+class LockNotAvailable(sqlite3.OperationalError):
+    """A driver error with a SQLSTATE, as psycopg raises them: a lock not granted in time.
+
+    A SQLite error underneath, so SQLAlchemy wraps it as it wraps psycopg's on Postgres.
+    """
+
+    sqlstate = "55P03"
 
 
 @dataclass

@@ -234,10 +234,10 @@ def test_append_takes_the_chain_lock_before_it_reads_the_head(
     engine: Engine, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The real lock is Postgres's (see the integration tests); here a stand-in shows the order."""
-    asked: list[str] = []
+    asked: list[tuple[str, int]] = []
 
-    def lock_sql(dialect: str) -> list[str]:
-        asked.append(dialect)
+    def lock_sql(dialect: str, timeout_ms: int) -> list[str]:
+        asked.append((dialect, timeout_ms))
         return ["SELECT 'chain lock'"]
 
     monkeypatch.setattr(audit_module, "chain_lock_sql", lock_sql)
@@ -247,10 +247,20 @@ def test_append_takes_the_chain_lock_before_it_reads_the_head(
     with engine.begin() as conn:
         AuditLog(clock).append(conn, an_entry(clock, 0))
 
-    assert asked == ["sqlite"]
+    assert asked == [("sqlite", 5_000)]  # five seconds to get the lock, unless told otherwise
     assert [statement.split()[0] for statement in statements] == ["SELECT", "SELECT", "INSERT"]
     assert statements[0] == "SELECT 'chain lock'"
     assert "row_hash" in statements[1]
+
+
+def test_the_log_waits_for_the_chain_lock_as_long_as_it_is_told(
+    engine: Engine, clock: FakeClock
+) -> None:
+    """The wait is the log's own, so the tests can shorten it; it can never be no deadline."""
+    with pytest.raises(ValueError, match="at least 1 ms"), engine.begin() as conn:
+        AuditLog(clock, lock_timeout_ms=0).append(conn, an_entry(clock, 0))
+
+    assert AuditLog(clock).verify(engine).rows == 0
 
 
 def test_an_entry_with_a_float_is_refused_before_anything_is_written(

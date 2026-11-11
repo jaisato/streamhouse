@@ -22,6 +22,9 @@ SCRIPT_LOCATION = "streamhouse.api:migrations"
 _VERSION = table("alembic_version", column("version_num"))
 #: The key of the transaction advisory lock that serialises the appends to the audit chain.
 AUDIT_CHAIN_LOCK = 7243
+#: How long an append waits for that lock before it gives up, in milliseconds: a transaction that
+#: holds the lock and does not end fails each audited request in seconds instead of hanging it.
+CHAIN_LOCK_TIMEOUT_MS = 5_000
 
 _APPEND_ONLY_MESSAGE = "audit_log is append-only"
 
@@ -82,15 +85,26 @@ def postgres_only_ddl(dialect: str) -> list[str]:
     return [_APPEND_ONLY_FUNCTION, _APPEND_ONLY_ROWS, _APPEND_ONLY_TRUNCATE]
 
 
-def chain_lock_sql(dialect: str) -> list[str]:
+def chain_lock_sql(dialect: str, timeout_ms: int = CHAIN_LOCK_TIMEOUT_MS) -> list[str]:
     """Return the statements that take the audit chain's lock; none for another dialect.
 
     ``pg_advisory_xact_lock`` waits for the lock and holds it until the transaction ends, so the
     appends of concurrent transactions read the head of the chain one after another, as long as
     each statement reads what was committed before it (``READ COMMITTED``, which
     :func:`streamhouse.api.db.make_engine` sets; the unique ``prev_hash`` refuses a fork if not).
-    SQLite gets none: it only serves tests that append from a single thread.
+    The wait lasts ``timeout_ms`` at most: past it Postgres cancels the statement with
+    ``LockNotAvailable`` (SQLSTATE ``55P03``), an operational error, and the transaction rolls
+    back. The deadline covers taking the lock alone; the rest of the transaction gets the default
+    ``lock_timeout`` back (the server's, the database's or the role's). SQLite gets none: it only
+    serves tests that append from a single thread. :class:`ValueError` if ``timeout_ms`` is below
+    1, on any dialect: a ``lock_timeout`` of 0 means no deadline at all.
     """
+    if timeout_ms < 1:
+        raise ValueError(f"the wait for the chain lock is at least 1 ms, not {timeout_ms}")
     if dialect != "postgresql":
         return []
-    return [f"SELECT pg_advisory_xact_lock({AUDIT_CHAIN_LOCK})"]
+    return [
+        f"SET LOCAL lock_timeout = '{int(timeout_ms)}ms'",
+        f"SELECT pg_advisory_xact_lock({AUDIT_CHAIN_LOCK})",
+        "SET LOCAL lock_timeout = DEFAULT",
+    ]

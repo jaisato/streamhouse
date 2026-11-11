@@ -104,6 +104,9 @@ def make_engine(settings: DatabaseSettings) -> Engine:
     an idle timeout) before handing it out. Opening a connection gives up after
     :data:`CONNECT_TIMEOUT_S` and waiting for one from a full pool after :data:`POOL_TIMEOUT_S`,
     so a database that does not answer fails a request in seconds instead of holding its thread.
+    An error of a statement never shows its parameters (``hide_parameters``): those of the key
+    store carry the HMAC of a secret, a subject and a label, and the text of an error reaches
+    tracebacks and logs.
     """
     url = make_url(settings.dsn()).set(drivername="postgresql+psycopg")
     return create_engine(
@@ -112,6 +115,7 @@ def make_engine(settings: DatabaseSettings) -> Engine:
         pool_timeout=POOL_TIMEOUT_S,
         pool_pre_ping=True,
         isolation_level="READ COMMITTED",
+        hide_parameters=True,
         connect_args={"options": "-c TimeZone=UTC", "connect_timeout": CONNECT_TIMEOUT_S},
     )
 
