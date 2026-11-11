@@ -142,9 +142,12 @@ class ExportJobStore:
         self._audit = audit
         self._clock = clock
 
-    def request(self, holder: str, req: ExportRequest, actor: Principal) -> ExportJob:
+    def request(
+        self, holder: str, req: ExportRequest, actor: Principal, *, request_id: str | None = None
+    ) -> ExportJob:
         """Queue an export of ``holder`` as ``req`` asks and audit ``export.requested``.
 
+        The audit row carries ``request_id``, the id of the request that asked, if there is one.
         :class:`TooManyExports`, and nothing written, if ``holder`` already has
         :data:`MAX_OPEN_EXPORTS` open. In Postgres the requests of one holder count and write one
         after another (:func:`export_requests_lock_sql`, waited for as long as the audit chain's
@@ -173,6 +176,7 @@ class ExportJobStore:
         entry = self._audit.entry(
             AuditAction.EXPORT_REQUESTED,
             "allowed",
+            request_id=request_id,
             actor_key_id=actor.key_id,
             actor_role=actor.role,
             holder=holder,

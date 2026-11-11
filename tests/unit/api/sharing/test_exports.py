@@ -147,6 +147,16 @@ def test_requesting_an_export_is_audited_with_who_whose_and_what(
         "format": "parquet",
         "types": ["meter_values", "sessions"],
     }
+    assert row["request_id"] is None
+
+
+def test_the_request_of_an_export_is_audited_with_the_id_of_the_request_that_asked(
+    store: ExportJobStore, engine: Engine
+) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR, request_id="req-7f3a")
+
+    [row] = audit_rows(engine)
+    assert (row["action"], row["request_id"]) == ("export.requested", "req-7f3a")
 
 
 def test_the_fourth_open_export_of_a_holder_is_refused_and_leaves_no_trail(

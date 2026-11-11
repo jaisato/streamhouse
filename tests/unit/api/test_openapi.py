@@ -53,6 +53,9 @@ OPERATION_IDS = {
     ("get", "/grants"): "list_received_grants",
     ("get", "/grants/{grant_id}/data"): "list_granted_records",
     ("get", "/grants/{grant_id}/sessions"): "list_granted_sessions",
+    ("post", "/me/exports"): "request_export",
+    ("get", "/me/exports"): "list_my_exports",
+    ("get", "/me/exports/{export_id}"): "get_my_export",
     ("get", "/admin/audit"): "list_audit_entries",
     ("post", "/admin/audit/verify"): "verify_audit_chain",
 }
@@ -62,6 +65,8 @@ DATA_BASIS = ["Data Act Art. 4(1)", "GDPR Art. 15", "GDPR Art. 20(1)"]
 #: Of a third party's access under a grant, and of a holder's grants (which name the holder).
 GRANTED_BASIS = ["Data Act Art. 5(1)", "Data Act Art. 6(1)", "GDPR Art. 20(2)"]
 GRANTING_BASIS = ["Data Act Art. 5(1)", "GDPR Art. 7(3)"]
+#: Of a holder's exports, which name the holder: the copy they take away, to port it.
+EXPORTS_BASIS = ["Data Act Art. 4(1)", "GDPR Art. 20(1)"]
 WITH_PERSONAL_DATA = {
     ("get", "/me"): ["GDPR Art. 15(1)"],
     ("get", "/me/data"): DATA_BASIS,
@@ -71,6 +76,9 @@ WITH_PERSONAL_DATA = {
     ("get", "/grants"): ["Data Act Art. 5(1)"],
     ("get", "/grants/{grant_id}/data"): GRANTED_BASIS,
     ("get", "/grants/{grant_id}/sessions"): GRANTED_BASIS,
+    ("post", "/me/exports"): EXPORTS_BASIS,
+    ("get", "/me/exports"): EXPORTS_BASIS,
+    ("get", "/me/exports/{export_id}"): EXPORTS_BASIS,
     ("get", "/admin/audit"): ["GDPR Art. 5(2)"],
 }
 #: The legal basis of the operations that answer with no personal data but state the basis of
@@ -144,6 +152,11 @@ ERRORS: dict[tuple[str, str], dict[str, set[str]]] = {
     ("get", "/grants"): ROLE_ERRORS,
     ("get", "/grants/{grant_id}/data"): GRANTED_PAGE_ERRORS,
     ("get", "/grants/{grant_id}/sessions"): GRANTED_PAGE_ERRORS,
+    ("post", "/me/exports"): ROLE_ERRORS
+    | {"409": {"too_many_exports"}, "422": {"invalid_request"}},
+    ("get", "/me/exports"): ROLE_ERRORS,
+    ("get", "/me/exports/{export_id}"): ROLE_ERRORS
+    | {"404": {"not_found"}, "410": {"export_expired"}, "422": {"invalid_request"}},
     ("get", "/admin/audit"): ROLE_ERRORS | {"422": {"invalid_request"}},
     ("post", "/admin/audit/verify"): {
         "401": {"unauthorized"},
@@ -160,6 +173,8 @@ HEADERS = {
     "403": set(),
     "404": set(),
     "406": set(),
+    "409": set(),
+    "410": set(),
     "422": set(),
     "429": {"Retry-After", "X-RateLimit-Remaining"},
     "503": {"Retry-After"},

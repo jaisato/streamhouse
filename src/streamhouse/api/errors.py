@@ -121,14 +121,23 @@ _ERRORS: dict[str, _ErrorDoc] = {
     ),
     "not_found": _ErrorDoc(
         404,
-        "no hay ninguna concesión tuya con ese identificador; para el tercero, ninguna vigente"
-        " hecha a él. La respuesta es la misma si es de otro, si se revocó, si caducó o si no"
-        " existe: no dice cuál.",
+        "no hay ninguna concesión ni exportación tuya con ese identificador; para el tercero,"
+        " ninguna concesión vigente hecha a él. La respuesta es la misma si es de otro, si no"
+        " existe o, una concesión, si se revocó o caducó: no dice cuál.",
     ),
     "not_acceptable": _ErrorDoc(
         406,
         "ninguno de los cuatro formatos cabe en la cabecera `Accept`; `detail.available` da cada"
         " formato con su tipo de medio. El parámetro `format` elige uno sin negociar.",
+    ),
+    "too_many_exports": _ErrorDoc(
+        409,
+        "ya tienes el máximo de exportaciones pendientes o en curso; pide otra cuando termine"
+        " alguna.",
+    ),
+    "export_expired": _ErrorDoc(
+        410,
+        "la exportación caducó y sus ficheros se borran: ya no se puede descargar. Pide otra.",
     ),
     "invalid_request": _ErrorDoc(
         422, "un parámetro no vale; `detail` es la lista de problemas, sin los valores recibidos."

@@ -302,6 +302,222 @@
         "title": "ErrorResponse",
         "type": "object"
       },
+      "ExportBody": {
+        "additionalProperties": false,
+        "description": "Lo que exporta el titular: en qué formato y qué tipos.",
+        "properties": {
+          "format": {
+            "default": "parquet",
+            "description": "El formato de los ficheros: `parquet` (por defecto, comprimido con zstd) o `csv` (RFC 4180, con cabecera, en UTF-8).",
+            "enum": [
+              "parquet",
+              "csv"
+            ],
+            "title": "Format",
+            "type": "string"
+          },
+          "types": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "meter_values",
+                    "session_started",
+                    "session_ended",
+                    "payment_receipts",
+                    "sessions"
+                  ],
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array",
+                "uniqueItems": true
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Qué exportar, cada cosa una vez y al menos una: tipos de registro de `/me/data` y, con `sessions`, las sesiones. Sin él, todo.",
+            "title": "Types"
+          }
+        },
+        "title": "ExportBody",
+        "type": "object"
+      },
+      "ExportView": {
+        "description": "Una exportación de un titular, con su estado en el momento de la respuesta.",
+        "properties": {
+          "created_at": {
+            "description": "Cuándo se pidió, en UTC.",
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Por qué falló, en una línea y sin ubicaciones; `null` si no ha fallado.",
+            "title": "Error"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Cuándo caduca, en UTC: en ese mismo instante deja de poder descargarse. `null` hasta que termina bien.",
+            "title": "Expires At"
+          },
+          "files": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "propertyNames": {
+                  "enum": [
+                    "meter_values",
+                    "session_started",
+                    "session_ended",
+                    "payment_receipts",
+                    "sessions"
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "El enlace de descarga firmado del fichero de cada tipo. Solo en `GET /me/exports/{export_id}` de una exportación lista para descargar; `null` en lo demás.",
+            "title": "Files"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Cuándo terminó, bien o mal, en UTC; `null` si no ha terminado.",
+            "title": "Finished At"
+          },
+          "format": {
+            "description": "El formato de los ficheros: `parquet` o `csv`.",
+            "enum": [
+              "parquet",
+              "csv"
+            ],
+            "title": "Format",
+            "type": "string"
+          },
+          "holder": {
+            "description": "El `driver_pseudo_id` del titular que la pidió: de quién son los datos.",
+            "title": "Holder",
+            "type": "string"
+          },
+          "id": {
+            "description": "El identificador de la exportación: el `export_id` de su ruta.",
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "manifest": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Manifest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "El manifiesto, con `files`; `null` sin ellos."
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Cuándo empezó a escribirse su último intento, en UTC; `null` si aún no.",
+            "title": "Started At"
+          },
+          "status": {
+            "description": "Su estado al responder: `pending` (en la cola), `running` (escribiéndose), `succeeded` (lista para descargar), `failed` (fallida) o `expired` (caducada: sus ficheros se borran).",
+            "enum": [
+              "pending",
+              "running",
+              "succeeded",
+              "failed",
+              "expired"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "types": {
+            "description": "Lo que exporta, en el orden en que se pidió.",
+            "items": {
+              "enum": [
+                "meter_values",
+                "session_started",
+                "session_ended",
+                "payment_receipts",
+                "sessions"
+              ],
+              "type": "string"
+            },
+            "title": "Types",
+            "type": "array"
+          },
+          "url_expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Hasta cuándo valen los enlaces de `files`, en UTC; `null` sin ellos.",
+            "title": "Url Expires At"
+          }
+        },
+        "required": [
+          "id",
+          "holder",
+          "format",
+          "types",
+          "status",
+          "created_at",
+          "started_at",
+          "finished_at",
+          "expires_at",
+          "error",
+          "files",
+          "url_expires_at",
+          "manifest"
+        ],
+        "title": "ExportView",
+        "type": "object"
+      },
       "GrantBody": {
         "additionalProperties": false,
         "description": "Lo que concede el titular: a qué organización, qué, para qué, hasta cuándo y desde qué día.",
@@ -494,6 +710,90 @@
           "version"
         ],
         "title": "Health",
+        "type": "object"
+      },
+      "Manifest": {
+        "description": "El manifiesto de la exportación: lo mismo que su `manifest.json`.",
+        "properties": {
+          "as_of": {
+            "description": "El corte, en UTC: los ficheros traen lo anterior a este instante (el inicio, para las sesiones; las sesiones sin inicio, siempre).",
+            "format": "date-time",
+            "title": "As Of",
+            "type": "string"
+          },
+          "export_id": {
+            "description": "El identificador de la exportación.",
+            "format": "uuid",
+            "title": "Export Id",
+            "type": "string"
+          },
+          "format": {
+            "description": "El formato de los ficheros.",
+            "enum": [
+              "parquet",
+              "csv"
+            ],
+            "title": "Format",
+            "type": "string"
+          },
+          "schema_version": {
+            "description": "La versión de la forma de los datos: la del `$id` de los esquemas de `/me/data/schema`.",
+            "title": "Schema Version",
+            "type": "string"
+          },
+          "types": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ManifestFile"
+            },
+            "description": "El fichero de cada tipo, en el orden en que se pidieron.",
+            "propertyNames": {
+              "enum": [
+                "meter_values",
+                "session_started",
+                "session_ended",
+                "payment_receipts",
+                "sessions"
+              ]
+            },
+            "title": "Types",
+            "type": "object"
+          }
+        },
+        "required": [
+          "export_id",
+          "format",
+          "as_of",
+          "schema_version",
+          "types"
+        ],
+        "title": "Manifest",
+        "type": "object"
+      },
+      "ManifestFile": {
+        "description": "Un fichero de la exportación: el de un tipo.",
+        "properties": {
+          "object": {
+            "description": "El nombre del fichero, junto al manifiesto.",
+            "title": "Object",
+            "type": "string"
+          },
+          "rows": {
+            "description": "Cuántas filas tiene.",
+            "title": "Rows",
+            "type": "integer"
+          },
+          "sha256": {
+            "description": "El SHA-256 del fichero tal como lo guarda el almacén, en hexadecimal: el de lo que se descarga.",
+            "title": "Sha256",
+            "type": "string"
+          }
+        },
+        "required": [
+          "object",
+          "rows",
+          "sha256"
+        ],
+        "title": "ManifestFile",
         "type": "object"
       },
       "Me": {
@@ -1409,7 +1709,7 @@
                 }
               }
             },
-            "description": "- `not_found`: no hay ninguna concesión tuya con ese identificador; para el tercero, ninguna vigente hecha a él. La respuesta es la misma si es de otro, si se revocó, si caducó o si no existe: no dice cuál.",
+            "description": "- `not_found`: no hay ninguna concesión ni exportación tuya con ese identificador; para el tercero, ninguna concesión vigente hecha a él. La respuesta es la misma si es de otro, si no existe o, una concesión, si se revocó o caducó: no dice cuál.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/X-Request-ID"
@@ -1772,7 +2072,7 @@
                 }
               }
             },
-            "description": "- `not_found`: no hay ninguna concesión tuya con ese identificador; para el tercero, ninguna vigente hecha a él. La respuesta es la misma si es de otro, si se revocó, si caducó o si no existe: no dice cuál.",
+            "description": "- `not_found`: no hay ninguna concesión ni exportación tuya con ese identificador; para el tercero, ninguna concesión vigente hecha a él. La respuesta es la misma si es de otro, si no existe o, una concesión, si se revocó o caducó: no dice cuál.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/X-Request-ID"
@@ -2515,6 +2815,479 @@
         ]
       }
     },
+    "/me/exports": {
+      "get": {
+        "description": "Todas las exportaciones que has pedido, también las fallidas y las caducadas, de la más nueva a la más antigua, cada una con su estado en el momento de la respuesta. No trae enlaces de descarga: los da `GET /me/exports/{export_id}`. El titular es siempre el de la clave. Solo para el rol `holder`.",
+        "operationId": "list_my_exports",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ExportView"
+                  },
+                  "title": "Response List My Exports",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Tus exportaciones, de la más nueva a la más antigua.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `unauthorized`: no hay una clave de API válida. La respuesta es la misma sea cual sea el problema: sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Siempre `Bearer`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `forbidden`: el rol de la clave no puede usar esta ruta; la negativa queda en la auditoría.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Las peticiones que le quedan a la clave: ninguna.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.\n- `audit_unavailable`: no se ha podido auditar el acceso, así que no se ha hecho; vuelve a intentarlo pasado `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Listar tus exportaciones",
+        "tags": [
+          "exports"
+        ],
+        "x-legal-basis": [
+          "Data Act Art. 4(1)",
+          "GDPR Art. 20(1)"
+        ],
+        "x-personal-data": true
+      },
+      "post": {
+        "description": "Pide una copia de tus datos en ficheros: uno por cada tipo de `types` (sin él, todos los tipos de registro y las sesiones), en Parquet o en CSV. La exportación espera en una cola hasta que la API la escribe, con un `manifest.json` que da las filas de cada fichero y su SHA-256; consulta su estado con `GET /me/exports/{export_id}`. Cada fichero trae lo mismo que darían `/me/data` y `/me/sessions` con `freshness=settled` en el momento en que se escribe, en el mismo orden: en CSV, el mismo texto. Puedes tener como mucho 3 pendientes o en curso; la petición queda en la auditoría y, si no puede auditarse, no se hace. El titular es siempre el de la clave. Solo para el rol `holder`.",
+        "operationId": "request_export",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExportBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportView"
+                }
+              }
+            },
+            "description": "La exportación pedida, pendiente.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `unauthorized`: no hay una clave de API válida. La respuesta es la misma sea cual sea el problema: sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Siempre `Bearer`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `forbidden`: el rol de la clave no puede usar esta ruta; la negativa queda en la auditoría.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `too_many_exports`: ya tienes el máximo de exportaciones pendientes o en curso; pide otra cuando termine alguna.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `invalid_request`: un parámetro no vale; `detail` es la lista de problemas, sin los valores recibidos.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Las peticiones que le quedan a la clave: ninguna.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.\n- `audit_unavailable`: no se ha podido auditar el acceso, así que no se ha hecho; vuelve a intentarlo pasado `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Pedir una exportación de tus datos",
+        "tags": [
+          "exports"
+        ],
+        "x-legal-basis": [
+          "Data Act Art. 4(1)",
+          "GDPR Art. 20(1)"
+        ],
+        "x-personal-data": true
+      }
+    },
+    "/me/exports/{export_id}": {
+      "get": {
+        "description": "El estado de tu exportación `export_id`. Si terminó bien y no ha caducado, trae también su manifiesto y un enlace de descarga firmado para el fichero de cada tipo (`files`), que vale hasta `url_expires_at` (15 minutos por defecto, nunca más allá de la caducidad de la exportación): vuelve a consultarla para tener enlaces nuevos. Cada entrega de enlaces queda en la auditoría antes de responder; si no puede auditarse, no se dan. Si falló, `error` dice por qué, sin ubicaciones. Una caducada responde 410 `export_expired`, y una que no es tuya, 404, como una que no existe. El titular es siempre el de la clave. Solo para el rol `holder`.",
+        "operationId": "get_my_export",
+        "parameters": [
+          {
+            "description": "El identificador de tu exportación, tal como lo dan `POST /me/exports` y `GET /me/exports`.",
+            "in": "path",
+            "name": "export_id",
+            "required": true,
+            "schema": {
+              "description": "El identificador de tu exportación, tal como lo dan `POST /me/exports` y `GET /me/exports`.",
+              "format": "uuid",
+              "title": "Export Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportView"
+                }
+              }
+            },
+            "description": "Tu exportación y, si está lista, los enlaces a sus ficheros.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `unauthorized`: no hay una clave de API válida. La respuesta es la misma sea cual sea el problema: sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Siempre `Bearer`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `forbidden`: el rol de la clave no puede usar esta ruta; la negativa queda en la auditoría.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `not_found`: no hay ninguna concesión ni exportación tuya con ese identificador; para el tercero, ninguna concesión vigente hecha a él. La respuesta es la misma si es de otro, si no existe o, una concesión, si se revocó o caducó: no dice cuál.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `export_expired`: la exportación caducó y sus ficheros se borran: ya no se puede descargar. Pide otra.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `invalid_request`: un parámetro no vale; `detail` es la lista de problemas, sin los valores recibidos.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Las peticiones que le quedan a la clave: ninguna.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.\n- `audit_unavailable`: no se ha podido auditar el acceso, así que no se ha hecho; vuelve a intentarlo pasado `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Consultar una exportación y descargar sus ficheros",
+        "tags": [
+          "exports"
+        ],
+        "x-legal-basis": [
+          "Data Act Art. 4(1)",
+          "GDPR Art. 20(1)"
+        ],
+        "x-personal-data": true
+      }
+    },
     "/me/grants": {
       "get": {
         "description": "Todas las concesiones que has hecho, también las revocadas y las caducadas, de la más nueva a la más antigua, cada una con su estado en el momento de la respuesta. Solo para el rol `holder`.",
@@ -2860,7 +3633,7 @@
                 }
               }
             },
-            "description": "- `not_found`: no hay ninguna concesión tuya con ese identificador; para el tercero, ninguna vigente hecha a él. La respuesta es la misma si es de otro, si se revocó, si caducó o si no existe: no dice cuál.",
+            "description": "- `not_found`: no hay ninguna concesión ni exportación tuya con ese identificador; para el tercero, ninguna concesión vigente hecha a él. La respuesta es la misma si es de otro, si no existe o, una concesión, si se revocó o caducó: no dice cuál.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/X-Request-ID"

@@ -40,6 +40,7 @@ from streamhouse.api.sharing.export_objects import S3ExportObjects
 from streamhouse.api.sharing.export_worker import ExportWorker, run_pending
 from streamhouse.api.sharing.exports import ExportJobStore
 from streamhouse.api.sharing.grants import GrantStore
+from streamhouse.api.sharing.presign import Presigner
 from streamhouse.clock import Clock, SystemClock
 from streamhouse.config import ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings
 from streamhouse.lakehouse.duck import connect
@@ -55,11 +56,11 @@ class ApiContext:
     (:class:`~streamhouse.api.health.ProbeRunner`). ``duck`` is the one DuckDB connection of the
     process and the bound on the queries in flight on it, the lakehouse probe's included;
     ``sources`` says where each holder's data are read from. ``grants`` keeps the holders' grants
-    to third parties and ``exports`` the queue of their exports, both audited in ``audit``.
-    ``export_worker`` runs that queue in a thread that the app starts and stops with itself;
-    ``None`` when the process runs none. ``verifying`` is held by the
-    verification of the audit chain that ``POST /admin/audit/verify`` runs, one at a time for the
-    process.
+    to third parties and ``exports`` the queue of their exports, both audited in ``audit``;
+    ``presigner`` signs the links to the files of an export. ``export_worker`` runs that queue in
+    a thread that the app starts and stops with itself; ``None`` when the process runs none.
+    ``verifying`` is held by the verification of the audit chain that ``POST /admin/audit/verify``
+    runs, one at a time for the process.
     """
 
     settings: ApiSettings
@@ -68,6 +69,7 @@ class ApiContext:
     audit: AuditLog
     grants: GrantStore
     exports: ExportJobStore
+    presigner: Presigner
     limiter: TokenBucketLimiter
     clock: Clock
     probes: Sequence[Probe]
@@ -107,8 +109,10 @@ def assemble_context(
     ``rate_limit_per_minute``, and the keys, the audit log, the grants, the exports and the
     limiter all read ``clock``. The grants and the exports live in ``engine`` and are audited in
     the same log as the rest. The holders' data are read from ``sources`` through ``duck``;
-    ``monotonic`` times the probes. With an ``export_pool``, a worker runs the exports on it, one
-    at a time: each cuts ``settle_seconds`` back (settled data alone), expires after
+    ``monotonic`` times the probes. The links to the files of an export are signed with the
+    credentials of ``s3`` for ``public_s3_endpoint`` (or else the store's own) and live
+    ``export_url_ttl_seconds`` at most. With an ``export_pool``, a worker runs the exports on it,
+    one at a time: each cuts ``settle_seconds`` back (settled data alone), expires after
     ``export_retention_days`` and is written to the exports bucket of ``s3``; it looks for the
     next every ``export_poll_seconds`` while there is none. :func:`build_context` gives it the
     service's parts; the offline app of the OpenAPI document and the tests give it theirs.
@@ -136,6 +140,7 @@ def assemble_context(
         audit=audit,
         grants=GrantStore(engine, audit, clock),
         exports=exports,
+        presigner=Presigner(s3, settings.public_s3_endpoint, settings.export_url_ttl_seconds),
         limiter=TokenBucketLimiter(
             settings.rate_limit_per_minute, settings.rate_limit_burst, clock
         ),
@@ -167,9 +172,7 @@ def build_context(
     pool = DuckPool(duckdb_factory(settings, s3), settings.max_concurrent_queries)
     sources = DataSources.from_settings(location)
     export_pool = (
-        DuckPool(export_duckdb_factory(settings, s3), 1)
-        if settings.export_worker_enabled
-        else None
+        DuckPool(export_duckdb_factory(settings, s3), 1) if settings.export_worker_enabled else None
     )
     return assemble_context(
         settings,

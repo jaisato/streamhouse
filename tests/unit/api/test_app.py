@@ -109,6 +109,9 @@ def test_the_schema_declares_bearer_keys_on_the_routes_that_need_one(client: Tes
         ("/grants", "get"),
         ("/grants/{grant_id}/data", "get"),
         ("/grants/{grant_id}/sessions", "get"),
+        ("/me/exports", "get"),
+        ("/me/exports", "post"),
+        ("/me/exports/{export_id}", "get"),
         ("/admin/audit", "get"),
         ("/admin/audit/verify", "post"),
     }
@@ -141,6 +144,12 @@ def test_every_route_with_personal_data_answers_no_store_and_no_other_route_does
         Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER),
     )
     new_grant = {"grantee": ORGANISATION, "scope": ["sessions"], "purpose": "Gestión de la flota"}
+    export = ctx.exports.request(
+        HOLDER,
+        ExportRequest(types=["sessions"]),
+        Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER),
+    )
+    bodies = {("POST", "/me/grants"): new_grant, ("POST", "/me/exports"): {}}
     personal = {
         ("GET", "/me"): ("/me", holder),
         ("GET", "/me/data"): ("/me/data?type=meter_values", holder),
@@ -149,14 +158,15 @@ def test_every_route_with_personal_data_answers_no_store_and_no_other_route_does
         ("POST", "/me/grants"): ("/me/grants", holder),
         ("GET", "/grants"): ("/grants", third_party),
         ("GET", "/grants/{grant_id}/sessions"): (f"/grants/{grant.id}/sessions", third_party),
+        ("GET", "/me/exports"): ("/me/exports", holder),
+        ("POST", "/me/exports"): ("/me/exports", holder),
+        ("GET", "/me/exports/{export_id}"): (f"/me/exports/{export.id}", holder),
         ("GET", "/admin/audit"): ("/admin/audit", operator),
     }
 
     with TestClient(app) as client:
         answers = {
-            key: client.request(
-                key[0], url, headers=headers, json=new_grant if key[0] == "POST" else None
-            )
+            key: client.request(key[0], url, headers=headers, json=bodies.get(key))
             for key, (url, headers) in personal.items()
         }
         granted_records = client.get(
@@ -174,7 +184,7 @@ def test_every_route_with_personal_data_answers_no_store_and_no_other_route_does
 
     assert {*personal, ("GET", "/grants/{grant_id}/data")} == marked
     for key, answer in answers.items():
-        assert answer.status_code in {200, 201}, key
+        assert answer.status_code in {200, 201, 202}, key
         assert answer.headers.get("cache-control") == "no-store", key
     assert [answer.status_code for answer in others] == [200, 200, 200, 200, 204, 401, 403]
     assert [answer.headers.get("cache-control") for answer in others] == [None] * 7
