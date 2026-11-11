@@ -27,13 +27,15 @@ import duckdb
 import pyarrow.parquet as pq
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import Engine, event
 from structlog.testing import capture_logs
 
 from streamhouse.api.app import create_app
 from streamhouse.api.auth import Principal
-from streamhouse.api.context import ApiContext
+from streamhouse.api.context import ApiContext, duckdb_factory
 from streamhouse.api.errors import ApiError
+from streamhouse.api.health import lakehouse_probe
 from streamhouse.api.portability.cursor import Cursor, encode
 from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.records import RECORD_SPECS, SESSIONS, RecordType
@@ -42,12 +44,14 @@ from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.routes import data as data_module
 from streamhouse.api.routes.data import PageParams, serve_records
 from streamhouse.api.security import ApiKey
+from streamhouse.config import ApiSettings, S3Settings
 from streamhouse.lakehouse import duck
 from streamhouse.lakehouse.specs import CHARGING_SESSIONS
 from tests.unit.api.support import (
     LAKEHOUSE_FIXTURES,
     ORGANISATION,
     FakeClock,
+    WithoutHttpfs,
     api_context,
     bearer,
     operator_key,
@@ -691,35 +695,25 @@ def _without_data_files(root: Path) -> DataSources:
     return DataSources.from_root(root)
 
 
-#: Where the first connection of the pool could not load an extension: its text names a URL.
-_NO_EXTENSION = 'Failed to download extension "httpfs" from "http://extensions.duckdb.org/x.gz"'
-
-
-def _no_connection() -> duckdb.DuckDBPyConnection:
-    raise duckdb.IOException(_NO_EXTENSION)
-
-
 @pytest.mark.parametrize(
     ("path", "params"),
     [("/me/data", {"type": "meter_values"}), ("/me/sessions", {})],
     ids=["data", "sessions"],
 )
-@pytest.mark.parametrize("failure", ["no-table", "data-files-gone", "no-connection"])
+@pytest.mark.parametrize("failure", ["no-table", "data-files-gone"])
 def test_a_lakehouse_that_does_not_answer_is_unavailable_never_an_empty_page(
     clock: FakeClock, tmp_path: Path, failure: str, path: str, params: dict[str, str]
 ) -> None:
-    """A deployment half made (no table yet), a read that fails half way (the files the log names
-    are gone) or a connection that cannot be made: 503 with Retry-After, nothing audited, and a
-    log line with the type and the first line of the error, without where it was reading."""
-    sources = None
+    """A deployment half made (no table yet) or a read that fails half way (the files the log
+    names are gone): 503 with Retry-After, nothing audited, and a log line with the type and the
+    first line of the error, without where it was reading."""
     if failure == "no-table":
         sources = DataSources.from_root(tmp_path)
-    elif failure == "data-files-gone":
+    else:
         sources = _without_data_files(tmp_path)
-    pool = DuckPool(_no_connection, max_concurrent=1) if failure == "no-connection" else None
     with (
         capture_logs() as logs,
-        api_context(clock, sources=sources, pool=pool) as ctx,
+        api_context(clock, sources=sources) as ctx,
         TestClient(create_app(ctx)) as client,
     ):
         response = client.get(path, params=params, headers=bearer(key_of(ctx, HOLDER_A)))
@@ -736,8 +730,102 @@ def test_a_lakehouse_that_does_not_answer_is_unavailable_never_an_empty_page(
     assert (line["error"], line["log_level"]) == ("IOException", "error")
     assert line["request_id"] == response.headers["x-request-id"]
     assert line["message"]
-    for place in (str(tmp_path), "fixtures", "http://", "extensions.duckdb.org"):
+    assert str(tmp_path) not in str(line)
+
+
+#: The store of the service's pool in the tests of a connection that cannot be set up.
+STORE_HOST = "store.internal.example"
+
+
+@pytest.fixture
+def unprepared_pool(monkeypatch: pytest.MonkeyPatch) -> Iterator[DuckPool]:
+    """The service's own pool (``duckdb_factory`` over ``duck.connect`` and a store) on a DuckDB
+    that cannot install ``httpfs``: its first connection fails inside DuckDB, as without network."""
+    real = duckdb.connect
+    monkeypatch.setattr(duck.duckdb, "connect", lambda: WithoutHttpfs(real))
+    store = S3Settings(
+        endpoint=f"http://{STORE_HOST}:8333",
+        access_key=SecretStr(secrets.token_hex(8)),
+        secret_key=SecretStr(secrets.token_hex(16)),
+    )
+    settings = ApiSettings(key_pepper=SecretStr(secrets.token_hex(24)))
+    pool = DuckPool(duckdb_factory(settings, store), max_concurrent=1)
+    yield pool
+    pool.close()
+
+
+@pytest.mark.parametrize(
+    ("path", "params"),
+    [("/me/data", {"type": "meter_values"}), ("/me/sessions", {})],
+    ids=["data", "sessions"],
+)
+def test_a_connection_that_cannot_be_set_up_is_unavailable_and_never_names_the_store(
+    clock: FakeClock, unprepared_pool: DuckPool, path: str, params: dict[str, str]
+) -> None:
+    """``duck.connect`` turns the failure into a ``DuckDBSetupError`` whose text names the store:
+    the log line keeps its type and that of DuckDB's error under it, never that text."""
+    with (
+        capture_logs() as logs,
+        api_context(clock, pool=unprepared_pool) as ctx,
+        TestClient(create_app(ctx)) as client,
+    ):
+        response = client.get(path, params=params, headers=bearer(key_of(ctx, HOLDER_A)))
+        audited = reads(ctx)
+
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "5"
+    assert response.json()["error"] == "lakehouse_unavailable"
+    assert audited == []
+    (line,) = [log for log in logs if log["event"] == "api_lakehouse_unavailable"]
+    assert (line["error"], line["cause"], line["log_level"]) == (
+        "DuckDBSetupError",
+        "IOException",
+        "error",
+    )
+    assert "message" not in line
+    for place in (STORE_HOST, "http://", "extensions.duckdb.org"):
         assert place not in str(line), place
+        assert place not in response.text, place
+
+
+def test_a_value_error_of_the_pool_s_factory_is_a_bug_not_an_unavailable_lakehouse(
+    clock: FakeClock,
+) -> None:
+    """Only DuckDB's errors and a connection that could not be set up are the lakehouse's."""
+
+    def misconfigured() -> duckdb.DuckDBPyConnection:
+        raise ValueError("max_concurrent must be at least 1")
+
+    pool = DuckPool(misconfigured, max_concurrent=1)
+    with (
+        api_context(clock, pool=pool) as ctx,
+        TestClient(create_app(ctx), raise_server_exceptions=False) as client,
+    ):
+        response = client.get("/me/sessions", headers=bearer(key_of(ctx, HOLDER_A)))
+        audited = reads(ctx)
+
+    assert (response.status_code, response.json()["error"]) == (500, "internal_error")
+    assert audited == []
+
+
+def test_ready_reports_the_lakehouse_down_when_its_connection_cannot_be_set_up(
+    clock: FakeClock, unprepared_pool: DuckPool
+) -> None:
+    """The lakehouse probe reads through the same pool: down, with the type alone as detail."""
+    probe = lakehouse_probe(unprepared_pool, str(LAKEHOUSE_FIXTURES / CHARGING_SESSIONS.path))
+    with (
+        capture_logs(),
+        api_context(clock, pool=unprepared_pool, probes=[probe]) as ctx,
+        TestClient(create_app(ctx)) as client,
+    ):
+        response = client.get("/ready")
+
+    assert response.status_code == 503
+    assert response.json()["detail"]["checks"]["lakehouse"] == {
+        "ok": False,
+        "detail": "DuckDBSetupError",
+    }
+    assert STORE_HOST not in response.text
 
 
 # --- the schema -------------------------------------------------------------------------------

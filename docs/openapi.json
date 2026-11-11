@@ -2,7 +2,7 @@
   "components": {
     "headers": {
       "Cache-Control": {
-        "description": "Siempre `no-store`: la operación trata datos personales (su base legal está en `x-legal-basis`) y ninguna caché debe guardar su respuesta.",
+        "description": "Siempre `no-store`: ninguna caché, compartida ni privada, debe guardar la respuesta.",
         "schema": {
           "enum": [
             "no-store"

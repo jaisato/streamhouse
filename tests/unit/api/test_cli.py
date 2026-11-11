@@ -48,7 +48,7 @@ from streamhouse.cli import app
 from streamhouse.clock import SystemClock
 from streamhouse.config import DatabaseSettings, S3Settings
 from streamhouse.lakehouse import duck
-from tests.unit.api.support import HOLDER, LAKEHOUSE_FIXTURES, ORGANISATION
+from tests.unit.api.support import HOLDER, LAKEHOUSE_FIXTURES, ORGANISATION, WithoutHttpfs
 
 #: The driver with most sessions in the fixtures of the lakehouse (three; B has two, others one).
 HOLDER_A = json.loads((LAKEHOUSE_FIXTURES / "holders.json").read_text(encoding="utf-8"))["HOLDER_A"]
@@ -452,6 +452,28 @@ def test_keys_demo_without_sessions_to_choose_from_exits_1_and_creates_nothing(
     assert result.exit_code == 1
     assert "no sessions" in _message(result.output)
     assert "--holder" in _message(result.output)
+    assert _store(migrated, pepper).list() == []
+
+
+def test_keys_demo_whose_duckdb_cannot_be_set_up_exits_1_with_one_line(
+    migrated: Database, pepper: SecretStr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The API's own connection (``duckdb_factory`` over ``duck.connect``) on a DuckDB that cannot
+    install ``httpfs``: one line naming the store, exit 1, no traceback and no key."""
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", secrets.token_hex(16))
+    monkeypatch.setenv("STREAMHOUSE_S3_ENDPOINT", "http://store.internal.example:8333")
+    real = duckdb.connect
+    monkeypatch.setattr(duck.duckdb, "connect", lambda: WithoutHttpfs(real))
+
+    result = runner.invoke(app, ["api", "keys", "demo"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)  # an exit of its own, not a traceback
+    assert result.output.strip().splitlines() == [
+        "the sessions could not be read: DuckDBSetupError: DuckDB could not be set up for"
+        " store.internal.example:8333: IOException"
+    ]
     assert _store(migrated, pepper).list() == []
 
 

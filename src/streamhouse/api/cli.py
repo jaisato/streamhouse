@@ -412,15 +412,16 @@ def _busiest_holder(
 ) -> str:
     """The driver with most sessions in the streaming bucket of ``location``.
 
-    The sessions are read as the API reads them (its DuckDB settings, in UTC). A read that fails
-    ends the command with one line (the type and the first line of DuckDB's error), and so do no
-    sessions at all.
+    The sessions are read as the API reads them (its DuckDB settings, in UTC). A read that fails,
+    or a connection that cannot be set up, ends the command with one line (the type and the first
+    line of the error), and so do no sessions at all.
     """
     import duckdb
 
     from streamhouse.api.context import duckdb_factory
     from streamhouse.api.portability.query import busiest_holder
     from streamhouse.api.portability.sources import DataSources, relation_sql
+    from streamhouse.lakehouse.duck import DuckDBSetupError
 
     uri = DataSources.from_settings(location).sessions
     try:
@@ -429,7 +430,7 @@ def _busiest_holder(
             holder = busiest_holder(con, relation_sql(uri), [uri])
         finally:
             con.close()
-    except duckdb.Error as error:
+    except (duckdb.Error, DuckDBSetupError) as error:
         lines = str(error).strip().splitlines()
         first = lines[0] if lines else ""
         _fail([f"the sessions could not be read: {type(error).__name__}: {first}"])

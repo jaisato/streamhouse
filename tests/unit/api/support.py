@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import duckdb
 from pydantic import SecretStr
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.pool import StaticPool
@@ -152,6 +153,32 @@ class LockNotAvailable(sqlite3.OperationalError):
     """
 
     sqlstate = "55P03"
+
+
+class WithoutHttpfs:
+    """A real DuckDB connection whose ``INSTALL httpfs`` fails, as with no network and no cache.
+
+    Put in place of ``duckdb.connect`` (``monkeypatch.setattr(duck.duckdb, "connect", ...)``, given
+    the real one), it makes :func:`streamhouse.lakehouse.duck.connect` fail inside DuckDB for a
+    store, the way the service's first connection does; ``delta`` still installs and loads.
+    """
+
+    #: DuckDB's own words for it, which name the URL it could not reach.
+    ERROR = (
+        'Failed to download extension "httpfs" at URL'
+        ' "http://extensions.duckdb.org/v1.5.6/linux_amd64/httpfs.duckdb_extension.gz"'
+    )
+
+    def __init__(self, connect: Callable[[], duckdb.DuckDBPyConnection]) -> None:
+        self._con = connect()
+
+    def execute(self, sql: str, params: object = None) -> object:
+        if sql == "INSTALL httpfs":
+            raise duckdb.IOException(self.ERROR)
+        return self._con.execute(sql) if params is None else self._con.execute(sql, params)
+
+    def close(self) -> None:
+        self._con.close()
 
 
 @dataclass

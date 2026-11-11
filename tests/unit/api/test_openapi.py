@@ -280,6 +280,8 @@ def test_every_operation_states_its_legal_basis_and_forbids_caching_or_has_no_pe
             assert operation["x-legal-basis"] == LEGAL_BASES[key], key
             assert len(cache) == len(successes) >= 1, key
             assert all("`no-store`" in header["description"] for header in cache), key
+            # One text for every marked operation, /me/data/schema too, which holds no such data.
+            assert all("datos personales" not in header["description"] for header in cache), key
 
 
 def test_a_page_of_data_comes_in_four_formats_with_the_headers_of_its_cut(

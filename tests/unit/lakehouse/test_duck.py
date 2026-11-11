@@ -112,11 +112,12 @@ def test_a_duckdb_failure_names_the_endpoint_and_no_credential(
 
     with (
         capture_logs() as logs,
-        pytest.raises(RuntimeError, match=r"store\.example\.test:9000") as error,
+        pytest.raises(duck.DuckDBSetupError, match=r"store\.example\.test:9000") as error,
     ):
         duck.connect(settings)
 
     assert "InvalidInputException" in str(error.value)  # the kind of failure, never its text
+    assert error.value.duckdb_error == "InvalidInputException"
     assert access not in str(error.value)
     assert secret not in str(error.value)
     assert error.value.__cause__ is None
@@ -143,10 +144,12 @@ def test_an_extension_that_cannot_load_names_the_error_type_and_logs_its_text_at
     broken = BrokenConnection(duckdb.IOException("Failed to download extension delta: no network"))
     monkeypatch.setattr(duck.duckdb, "connect", lambda: broken)
 
-    with capture_logs() as logs, pytest.raises(RuntimeError) as error:
+    with capture_logs() as logs, pytest.raises(duck.DuckDBSetupError) as error:
         duck.connect()
 
     assert str(error.value) == "DuckDB could not be set up for local: IOException"
+    assert isinstance(error.value, RuntimeError)  # what callers caught before keeps catching it
+    assert error.value.duckdb_error == "IOException"
     assert broken.closed
     [entry] = [entry for entry in logs if entry["event"] == "duckdb_setup_failed"]
     assert entry["log_level"] == "debug"

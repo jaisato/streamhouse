@@ -40,6 +40,19 @@ EXTENSION_DIRECTORY_ENV = "STREAMHOUSE_DUCKDB_EXTENSION_DIRECTORY"
 SECRET_NAME = "streamhouse_s3"  # noqa: S105 - the name of the DuckDB secret, not a credential
 
 
+class DuckDBSetupError(RuntimeError):
+    """A connection could not be set up: an extension would not install or load, or the S3 secret
+    could not be made.
+
+    The text names the endpoint and the type of DuckDB's error; ``duckdb_error`` is that type
+    alone, for whoever must say what failed without naming where (the API's log).
+    """
+
+    def __init__(self, where: str, duckdb_error: str) -> None:
+        super().__init__(f"DuckDB could not be set up for {where}: {duckdb_error}")
+        self.duckdb_error = duckdb_error
+
+
 def delta_uri(uri: str) -> str:
     """The URI DuckDB understands: ``s3a://`` (Spark) becomes ``s3://``; others are unchanged."""
     return "s3://" + uri.removeprefix("s3a://") if uri.startswith("s3a://") else uri
@@ -79,9 +92,9 @@ def connect(
     ``extension_directory`` (or, without one, a non-empty :data:`EXTENSION_DIRECTORY_ENV`) the
     connection first sets DuckDB's ``extension_directory`` to it, so ``INSTALL`` finds there what
     was installed before (no download) and ``LOAD`` reads from there; otherwise DuckDB keeps its
-    default, ``~/.duckdb/extensions``. Errors name the endpoint and the type of the DuckDB error.
-    The text of an ``INSTALL`` or ``LOAD`` error is logged at DEBUG; that of the secret's
-    creation never is, as it could echo the credentials.
+    default, ``~/.duckdb/extensions``. A failure is a :class:`DuckDBSetupError`, which names the
+    endpoint and the type of the DuckDB error. The text of an ``INSTALL`` or ``LOAD`` error is
+    logged at DEBUG; that of the secret's creation never is, as it could echo the credentials.
     """
     where = urlsplit(s3.endpoint).netloc if s3 is not None else "local"
     directory = extension_directory or os.environ.get(EXTENSION_DIRECTORY_ENV) or None
@@ -97,17 +110,13 @@ def connect(
     except duckdb.Error as error:
         con.close()
         _log.debug("duckdb_setup_failed", where=where, error=str(error))
-        raise RuntimeError(
-            f"DuckDB could not be set up for {where}: {type(error).__name__}"
-        ) from None
+        raise DuckDBSetupError(where, type(error).__name__) from None
     if s3 is not None:
         try:
             _create_secret(con, s3)
         except duckdb.Error as error:
             con.close()
-            raise RuntimeError(
-                f"DuckDB could not be set up for {where}: {type(error).__name__}"
-            ) from None
+            raise DuckDBSetupError(where, type(error).__name__) from None
     return con
 
 

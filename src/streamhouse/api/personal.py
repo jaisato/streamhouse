@@ -25,8 +25,8 @@ CACHE_CONTROL = "Cache-Control"
 NO_STORE = "no-store"
 #: What the document says of the header (the app points each marked response to it).
 CACHE_CONTROL_DOC: dict[str, Any] = {
-    "description": "Siempre `no-store`: la operación trata datos personales (su base legal está en"
-    " `x-legal-basis`) y ninguna caché debe guardar su respuesta.",
+    "description": "Siempre `no-store`: ninguna caché, compartida ni privada, debe guardar la"
+    " respuesta.",
     "schema": {"type": "string", "enum": [NO_STORE]},
 }
 

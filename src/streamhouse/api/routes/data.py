@@ -11,9 +11,10 @@ page cuts at ``as_of``: the clock minus the settling time when settled, the cloc
 the cursor's on every page after the first, so a walk never moves its cut (ruling R2). Each page
 is read on a slot of the DuckDB pool, given back before anything else is done; with every slot
 taken for the pool's wait, 503 ``busy``, never a queue, and with a lakehouse that does not answer
-(no table yet, a file gone, no connection), 503 ``lakehouse_unavailable``, never an empty page
-(ruling R38). Then the page is written, then the read is audited (``data.read``,
-``sessions.read`` or, under a grant, ``grant.data.read``) with its exact number of rows, and only
+(no table yet, a file gone, a connection that cannot be set up), 503 ``lakehouse_unavailable``,
+never an empty page (ruling R38); any other error is a bug, a 500. Then the page is written,
+then the read is audited (``data.read``, ``sessions.read`` or, under a grant,
+``grant.data.read``) with its exact number of rows, and only
 then is the answer sent: a page that cannot be audited is refused with 503 and no data, and one
 that cannot be written leaves no row. Every route here is marked as one with personal data
 (:mod:`streamhouse.api.personal`), so no cache keeps its answers.
@@ -59,6 +60,7 @@ from streamhouse.api.portability.sources import relation_sql
 from streamhouse.api.portability.utc import utc_text
 from streamhouse.api.routes import data_docs as docs
 from streamhouse.api.security import LABEL_CURSOR, derive_subkey
+from streamhouse.lakehouse.duck import DuckDBSetupError
 from streamhouse.logging import get_logger
 
 #: Seconds a client is told to wait when every slot of DuckDB stayed taken.
@@ -131,7 +133,9 @@ def serve_records(
     ``limit`` below 1 or above ``max_page_size`` or a ``since`` after ``until``, and 400
     ``invalid_cursor`` for a cursor not issued for this record type and freshness. Then 503
     ``busy`` if no slot of DuckDB frees up within the pool's wait, 503 ``lakehouse_unavailable``
-    if the read fails, and 503 ``audit_unavailable`` if the page cannot be audited.
+    if DuckDB fails or its connection cannot be set up
+    (:class:`~streamhouse.lakehouse.duck.DuckDBSetupError`), and 503 ``audit_unavailable`` if the
+    page cannot be audited.
 
     It waits up to the pool's wait (2 s) for a slot and runs the query in the calling thread: call
     it from a synchronous (``def``) route, which Starlette runs in its pool of threads, never from
@@ -179,7 +183,7 @@ def serve_records(
             "every query slot of the lakehouse stayed taken; try again later",
             headers={"Retry-After": str(BUSY_RETRY_AFTER_S)},
         ) from None
-    except duckdb.Error as error:
+    except (duckdb.Error, DuckDBSetupError) as error:
         _log.error(
             "api_lakehouse_unavailable",
             request_id=params.request_id,
@@ -299,11 +303,15 @@ def _read(
     )
 
 
-def _error_fields(error: duckdb.Error, uri: str) -> dict[str, str]:
-    """The type and first line of ``error`` for the log, without where it was reading.
+def _error_fields(error: duckdb.Error | DuckDBSetupError, uri: str) -> dict[str, str]:
+    """What tells ``error`` apart in the log, without where it was reading.
 
-    The URI, any quoted path and any URL in the line are cut out: they name buckets and files.
+    A connection that could not be set up gives its type and that of DuckDB's error under it:
+    its text names the store. Any other gives its type and first line, with the URI, any quoted
+    path and any URL cut out: they name buckets and files.
     """
+    if isinstance(error, DuckDBSetupError):
+        return {"error": type(error).__name__, "cause": error.duckdb_error}
     lines = str(error).strip().splitlines()
     first = (lines[0] if lines else "").replace(uri, "<source>")
     return {
