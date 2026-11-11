@@ -2,7 +2,7 @@
   "components": {
     "headers": {
       "X-Request-ID": {
-        "description": "Identificador de la petici\u00f3n: el `X-Request-ID` que mandaste si casa entero con `^[A-Za-z0-9-]{8,64}$`; si no, uno nuevo (UUIDv7). Es el mismo que llevan los logs y la auditor\u00eda de la petici\u00f3n.",
+        "description": "Identificador de la petición: el `X-Request-ID` que mandaste si casa entero con `^[A-Za-z0-9-]{8,64}$`; si no, uno nuevo (UUIDv7). Es el mismo que llevan los logs y la auditoría de la petición.",
         "schema": {
           "type": "string"
         }
@@ -10,10 +10,10 @@
     },
     "schemas": {
       "AuditRow": {
-        "description": "Una fila del registro de auditor\u00eda.",
+        "description": "Una fila del registro de auditoría.",
         "properties": {
           "action": {
-            "description": "Qu\u00e9 se hizo: `key.created`, `access.denied`\u2026",
+            "description": "Qué se hizo: `key.created`, `access.denied`…",
             "title": "Action",
             "type": "string"
           },
@@ -26,28 +26,23 @@
                 "type": "null"
               }
             ],
-            "description": "El identificador de la clave que actu\u00f3; `null` si no actu\u00f3 ninguna (la CLI).",
+            "description": "El identificador de la clave que actuó; `null` si no actuó ninguna (la CLI).",
             "title": "Actor Key Id"
           },
           "actor_role": {
             "anyOf": [
               {
-                "enum": [
-                  "holder",
-                  "third_party",
-                  "operator"
-                ],
                 "type": "string"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "El rol de esa clave; `null` si no actu\u00f3 ninguna.",
+            "description": "El rol de esa clave: `holder`, `third_party` u `operator`; `null` si no actuó ninguna (las acciones de la CLI). Es texto y no un enumerado porque la tabla no lo restringe: una fila editada a mano puede traer otro valor.",
             "title": "Actor Role"
           },
           "details": {
-            "description": "Los detalles de la acci\u00f3n, en JSON.",
+            "description": "Los detalles de la acción, en JSON.",
             "title": "Details"
           },
           "grant_id": {
@@ -59,7 +54,7 @@
                 "type": "null"
               }
             ],
-            "description": "La concesi\u00f3n con la que actu\u00f3 un tercero; `null` si no hubo ninguna.",
+            "description": "La concesión con la que actuó un tercero; `null` si no hubo ninguna.",
             "title": "Grant Id"
           },
           "holder": {
@@ -71,22 +66,22 @@
                 "type": "null"
               }
             ],
-            "description": "El `driver_pseudo_id` del titular cuyos datos toca la acci\u00f3n; `null` si no toca los de ninguno.",
+            "description": "El `driver_pseudo_id` del titular cuyos datos toca la acción; `null` si no toca los de ninguno.",
             "title": "Holder"
           },
           "id": {
-            "description": "El n\u00famero de la fila, que crece en el orden de la cadena.",
+            "description": "El número de la fila, que crece en el orden de la cadena.",
             "title": "Id",
             "type": "integer"
           },
           "occurred_at": {
-            "description": "Cu\u00e1ndo ocurri\u00f3, en UTC.",
+            "description": "Cuándo ocurrió, en UTC.",
             "format": "date-time",
             "title": "Occurred At",
             "type": "string"
           },
           "outcome": {
-            "description": "C\u00f3mo acab\u00f3: `allowed` (se hizo), `denied` (se neg\u00f3) o `error` (fall\u00f3).",
+            "description": "Cómo acabó: `allowed` (se hizo), `denied` (se negó) o `error` (falló).",
             "enum": [
               "allowed",
               "denied",
@@ -109,7 +104,7 @@
                 "type": "null"
               }
             ],
-            "description": "El `X-Request-ID` de la petici\u00f3n que la escribi\u00f3; `null` si no la escribi\u00f3 una petici\u00f3n (la CLI).",
+            "description": "El `X-Request-ID` de la petición que la escribió; `null` si no la escribió una petición (la CLI).",
             "title": "Request Id"
           },
           "row_hash": {
@@ -136,7 +131,7 @@
         "type": "object"
       },
       "AuditVerification": {
-        "description": "Lo que ha encontrado la verificaci\u00f3n de la cadena.",
+        "description": "Lo que ha encontrado la verificación de la cadena.",
         "properties": {
           "first_broken_id": {
             "anyOf": [
@@ -147,7 +142,7 @@
                 "type": "null"
               }
             ],
-            "description": "La primera fila que no sigue a la anterior; `null` si la cadena est\u00e1 entera.",
+            "description": "La primera fila que no sigue a la anterior; `null` si la cadena está entera.",
             "title": "First Broken Id"
           },
           "head_hash": {
@@ -159,11 +154,11 @@
                 "type": "null"
               }
             ],
-            "description": "El `row_hash` de la \u00faltima fila intacta, en hexadecimal; `null` si no hay ninguna. Guardado fuera de la base junto con `rows`, delata las filas quitadas del final, que la cadena no puede mostrar.",
+            "description": "El `row_hash` de la última fila intacta, en hexadecimal; `null` si no hay ninguna. Guardado fuera de la base junto con `rows`, delata las filas quitadas del final, que la cadena no puede mostrar.",
             "title": "Head Hash"
           },
           "ok": {
-            "description": "Si la cadena est\u00e1 entera.",
+            "description": "Si la cadena está entera.",
             "title": "Ok",
             "type": "boolean"
           },
@@ -180,11 +175,11 @@
                 "type": "null"
               }
             ],
-            "description": "Por qu\u00e9 se rompe ah\u00ed: `prev_hash_mismatch` (se quit\u00f3 o se edit\u00f3 una fila anterior) o `row_hash_mismatch` (se edit\u00f3 esa misma fila); `null` si la cadena est\u00e1 entera.",
+            "description": "Por qué se rompe ahí: `prev_hash_mismatch` (se quitó o se editó una fila anterior) o `row_hash_mismatch` (se editó esa misma fila); `null` si la cadena está entera.",
             "title": "Reason"
           },
           "rows": {
-            "description": "Las filas intactas desde el principio de la cadena: todas, si est\u00e1 entera.",
+            "description": "Las filas intactas desde el principio de la cadena: todas, si está entera.",
             "title": "Rows",
             "type": "integer"
           }
@@ -200,15 +195,15 @@
         "type": "object"
       },
       "Check": {
-        "description": "El resultado de una comprobaci\u00f3n.",
+        "description": "El resultado de una comprobación.",
         "properties": {
           "detail": {
-            "description": "Lo que ha visto: la revisi\u00f3n de la base de datos (`revision 0001`) o la versi\u00f3n de la tabla de sesiones (`version 3`); `timeout` si no acab\u00f3 a tiempo, o el tipo del error si fall\u00f3.",
+            "description": "Lo que ha visto: la revisión de la base de datos (`revision 0001`) o la versión de la tabla de sesiones (`version 3`); `timeout` si no acabó a tiempo, o el tipo del error si falló.",
             "title": "Detail",
             "type": "string"
           },
           "ok": {
-            "description": "Si la comprobaci\u00f3n ha pasado dentro de su plazo.",
+            "description": "Si la comprobación ha pasado dentro de su plazo.",
             "title": "Ok",
             "type": "boolean"
           }
@@ -221,14 +216,14 @@
         "type": "object"
       },
       "ErrorResponse": {
-        "description": "El cuerpo de todo error: un c\u00f3digo estable con el que decidir y lo que haya que a\u00f1adir.",
+        "description": "El cuerpo de todo error: un código estable con el que decidir y lo que haya que añadir.",
         "properties": {
           "detail": {
-            "description": "Lo que haya que a\u00f1adir sobre el error, o `null`.",
+            "description": "Lo que haya que añadir sobre el error, o `null`.",
             "title": "Detail"
           },
           "error": {
-            "description": "Un c\u00f3digo estable en snake_case con el que decidir, por ejemplo `unauthorized`.",
+            "description": "Un código estable en snake_case con el que decidir, por ejemplo `unauthorized`.",
             "title": "Error",
             "type": "string"
           }
@@ -241,7 +236,7 @@
         "type": "object"
       },
       "Health": {
-        "description": "El proceso est\u00e1 en marcha.",
+        "description": "El proceso está en marcha.",
         "properties": {
           "status": {
             "const": "ok",
@@ -250,7 +245,7 @@
             "type": "string"
           },
           "version": {
-            "description": "La versi\u00f3n de la API que responde.",
+            "description": "La versión de la API que responde.",
             "title": "Version",
             "type": "string"
           }
@@ -266,13 +261,13 @@
         "description": "La clave con la que llamas.",
         "properties": {
           "key_id": {
-            "description": "El identificador p\u00fablico de la clave: 16 hexadecimales.",
+            "description": "El identificador público de la clave: 16 hexadecimales.",
             "title": "Key Id",
             "type": "string"
           },
           "rate_limit": {
             "$ref": "#/components/schemas/RateLimit",
-            "description": "El l\u00edmite de peticiones al que est\u00e1 sujeta."
+            "description": "El límite de peticiones al que está sujeta."
           },
           "role": {
             "description": "El rol de la clave.",
@@ -293,7 +288,7 @@
                 "type": "null"
               }
             ],
-            "description": "De qui\u00e9n es la clave: el `driver_pseudo_id` del titular, el identificador de la organizaci\u00f3n del tercero o `null` para un operador.",
+            "description": "De quién es la clave: el `driver_pseudo_id` del titular, el identificador de la organización del tercero o `null` para un operador.",
             "title": "Subject"
           }
         },
@@ -307,7 +302,7 @@
         "type": "object"
       },
       "RateLimit": {
-        "description": "El l\u00edmite de peticiones, igual para todas las claves.",
+        "description": "El límite de peticiones, igual para todas las claves.",
         "properties": {
           "burst": {
             "description": "Peticiones que la clave puede hacer seguidas, como mucho.",
@@ -328,13 +323,13 @@
         "type": "object"
       },
       "Ready": {
-        "description": "Todas las dependencias est\u00e1n listas.",
+        "description": "Todas las dependencias están listas.",
         "properties": {
           "checks": {
             "additionalProperties": {
               "$ref": "#/components/schemas/Check"
             },
-            "description": "El resultado de cada comprobaci\u00f3n, por su nombre: `postgres` y `lakehouse`.",
+            "description": "El resultado de cada comprobación, por su nombre: `postgres` y `lakehouse`.",
             "title": "Checks",
             "type": "object"
           },
@@ -369,17 +364,17 @@
   "paths": {
     "/admin/audit": {
       "get": {
-        "description": "Las `limit` filas m\u00e1s recientes del registro de auditor\u00eda, de la m\u00e1s nueva a la m\u00e1s antigua, con los hashes en hexadecimal. No filtra. Solo para el rol `operator`.",
+        "description": "Las `limit` filas más recientes del registro de auditoría, de la más nueva a la más antigua, con los hashes en hexadecimal. No filtra. Solo para el rol `operator`.",
         "operationId": "list_audit_entries",
         "parameters": [
           {
-            "description": "Cu\u00e1ntas filas devolver.",
+            "description": "Cuántas filas devolver.",
             "in": "query",
             "name": "limit",
             "required": false,
             "schema": {
               "default": 100,
-              "description": "Cu\u00e1ntas filas devolver.",
+              "description": "Cuántas filas devolver.",
               "maximum": 500,
               "minimum": 1,
               "title": "Limit",
@@ -400,7 +395,7 @@
                 }
               }
             },
-            "description": "Las filas, de la m\u00e1s nueva a la m\u00e1s antigua.",
+            "description": "Las filas, de la más nueva a la más antigua.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/X-Request-ID"
@@ -415,7 +410,7 @@
                 }
               }
             },
-            "description": "- `unauthorized`: no hay una clave de API v\u00e1lida. La respuesta es la misma sea cual sea el problema: sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
+            "description": "- `unauthorized`: no hay una clave de API válida. La respuesta es la misma sea cual sea el problema: sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
             "headers": {
               "WWW-Authenticate": {
                 "description": "Siempre `Bearer`.",
@@ -436,7 +431,7 @@
                 }
               }
             },
-            "description": "- `forbidden`: el rol de la clave no puede usar esta ruta; la negativa queda en la auditor\u00eda.",
+            "description": "- `forbidden`: el rol de la clave no puede usar esta ruta; la negativa queda en la auditoría.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/X-Request-ID"
@@ -451,7 +446,7 @@
                 }
               }
             },
-            "description": "- `invalid_request`: un par\u00e1metro no vale; `detail` es la lista de problemas, sin los valores recibidos.",
+            "description": "- `invalid_request`: un parámetro no vale; `detail` es la lista de problemas, sin los valores recibidos.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/X-Request-ID"
@@ -493,7 +488,7 @@
                 }
               }
             },
-            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.\n- `audit_unavailable`: no se ha podido auditar el acceso, as\u00ed que no se ha hecho; vuelve a intentarlo pasado `Retry-After`.",
+            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.\n- `audit_unavailable`: no se ha podido auditar el acceso, así que no se ha hecho; vuelve a intentarlo pasado `Retry-After`.",
             "headers": {
               "Retry-After": {
                 "description": "Segundos que esperar antes de volver a intentarlo.",
@@ -512,7 +507,7 @@
             "HTTPBearer": []
           }
         ],
-        "summary": "Leer las filas m\u00e1s recientes de la auditor\u00eda",
+        "summary": "Leer las filas más recientes de la auditoría",
         "tags": [
           "admin"
         ]
@@ -520,7 +515,7 @@
     },
     "/admin/audit/verify": {
       "post": {
-        "description": "Recorre la cadena entera desde la primera fila y dice cu\u00e1ntas filas siguen intactas desde el principio y, si se rompe, d\u00f3nde y por qu\u00e9. Va una verificaci\u00f3n a la vez: otra pedida mientras tanto recibe 503 `busy`. Solo para el rol `operator`.",
+        "description": "Recorre la cadena entera desde la primera fila y dice cuántas filas siguen intactas desde el principio y, si se rompe, dónde y por qué. Va una verificación a la vez: otra pedida mientras tanto recibe 503 `busy`. Solo para el rol `operator`.",
         "operationId": "verify_audit_chain",
         "responses": {
           "200": {
@@ -531,7 +526,7 @@
                 }
               }
             },
-            "description": "Lo que ha encontrado la verificaci\u00f3n, est\u00e9 la cadena entera o rota.",
+            "description": "Lo que ha encontrado la verificación, esté la cadena entera o rota.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/X-Request-ID"
@@ -546,7 +541,7 @@
                 }
               }
             },
-            "description": "- `unauthorized`: no hay una clave de API v\u00e1lida. La respuesta es la misma sea cual sea el problema: sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
+            "description": "- `unauthorized`: no hay una clave de API válida. La respuesta es la misma sea cual sea el problema: sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
             "headers": {
               "WWW-Authenticate": {
                 "description": "Siempre `Bearer`.",
@@ -567,7 +562,7 @@
                 }
               }
             },
-            "description": "- `forbidden`: el rol de la clave no puede usar esta ruta; la negativa queda en la auditor\u00eda.",
+            "description": "- `forbidden`: el rol de la clave no puede usar esta ruta; la negativa queda en la auditoría.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/X-Request-ID"
@@ -609,7 +604,7 @@
                 }
               }
             },
-            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.\n- `audit_unavailable`: no se ha podido auditar el acceso, as\u00ed que no se ha hecho; vuelve a intentarlo pasado `Retry-After`.\n- `busy`: ya hay otra verificaci\u00f3n de la cadena en marcha, y va una a la vez; vuelve a intentarlo pasado `Retry-After`.",
+            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.\n- `audit_unavailable`: no se ha podido auditar el acceso, así que no se ha hecho; vuelve a intentarlo pasado `Retry-After`.\n- `busy`: ya hay otra verificación de la cadena en marcha, y va una a la vez; vuelve a intentarlo pasado `Retry-After`.",
             "headers": {
               "Retry-After": {
                 "description": "Segundos que esperar antes de volver a intentarlo.",
@@ -628,7 +623,7 @@
             "HTTPBearer": []
           }
         ],
-        "summary": "Verificar la cadena de auditor\u00eda",
+        "summary": "Verificar la cadena de auditoría",
         "tags": [
           "admin"
         ]
@@ -636,7 +631,7 @@
     },
     "/health": {
       "get": {
-        "description": "200 mientras el proceso de la API est\u00e1 en marcha, con su versi\u00f3n. No consulta la base de datos ni el almac\u00e9n, as\u00ed que responde aunque no est\u00e9n disponibles: para saber si lo est\u00e1n, usa `/ready`. `HEAD` da la misma respuesta sin cuerpo. No pide clave ni gasta l\u00edmite.",
+        "description": "200 mientras el proceso de la API está en marcha, con su versión. No consulta la base de datos ni el almacén, así que responde aunque no estén disponibles: para saber si lo están, usa `/ready`. `HEAD` da la misma respuesta sin cuerpo. No pide clave ni gasta límite.",
         "operationId": "get_health",
         "responses": {
           "200": {
@@ -647,7 +642,7 @@
                 }
               }
             },
-            "description": "El proceso est\u00e1 en marcha.",
+            "description": "El proceso está en marcha.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/X-Request-ID"
@@ -663,7 +658,7 @@
     },
     "/me": {
       "get": {
-        "description": "El identificador, el rol y el sujeto de la clave con la que llamas, y el l\u00edmite de peticiones al que est\u00e1 sujeta. Cada clave ve solo su propio sujeto. La puede usar cualquier rol.",
+        "description": "El identificador, el rol y el sujeto de la clave con la que llamas, y el límite de peticiones al que está sujeta. Cada clave ve solo su propio sujeto. La puede usar cualquier rol.",
         "operationId": "get_me",
         "responses": {
           "200": {
@@ -689,7 +684,7 @@
                 }
               }
             },
-            "description": "- `unauthorized`: no hay una clave de API v\u00e1lida. La respuesta es la misma sea cual sea el problema: sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
+            "description": "- `unauthorized`: no hay una clave de API válida. La respuesta es la misma sea cual sea el problema: sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
             "headers": {
               "WWW-Authenticate": {
                 "description": "Siempre `Bearer`.",
@@ -764,7 +759,7 @@
     },
     "/ready": {
       "get": {
-        "description": "200 si todas las comprobaciones han pasado dentro de su plazo: `postgres` (la base de datos responde y est\u00e1 en su revisi\u00f3n) y `lakehouse` (la tabla de sesiones se puede leer). Si no, 503 `not_ready` con el resultado de cada una en `detail.checks`. Las llamadas que llegan a la vez comparten una misma ejecuci\u00f3n de cada comprobaci\u00f3n. No pide clave ni gasta l\u00edmite.",
+        "description": "200 si todas las comprobaciones han pasado dentro de su plazo: `postgres` (la base de datos responde y está en su revisión) y `lakehouse` (la tabla de sesiones se puede leer). Si no, 503 `not_ready` con el resultado de cada una en `detail.checks`. Las llamadas que llegan a la vez comparten una misma ejecución de cada comprobación. No pide clave ni gasta límite.",
         "operationId": "get_ready",
         "responses": {
           "200": {
@@ -775,7 +770,7 @@
                 }
               }
             },
-            "description": "Todas las dependencias est\u00e1n listas.",
+            "description": "Todas las dependencias están listas.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/X-Request-ID"
@@ -790,7 +785,7 @@
                 }
               }
             },
-            "description": "- `not_ready`: una dependencia no est\u00e1 lista: `detail.checks` dice cu\u00e1l.",
+            "description": "- `not_ready`: una dependencia no está lista: `detail.checks` dice cuál.",
             "headers": {
               "Retry-After": {
                 "description": "Segundos que esperar antes de volver a intentarlo.",
@@ -804,7 +799,7 @@
             }
           }
         },
-        "summary": "Comprobar que las dependencias est\u00e1n listas",
+        "summary": "Comprobar que las dependencias están listas",
         "tags": [
           "health"
         ]

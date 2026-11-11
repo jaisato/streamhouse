@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import time
+from typing import Any
 
 import structlog
 from starlette.datastructures import Headers, MutableHeaders
@@ -23,6 +24,14 @@ from streamhouse.logging import get_logger
 REQUEST_ID_HEADER = "X-Request-ID"
 #: A request id of the client is kept if it is this, whole: anything else could forge log lines.
 _CLIENT_REQUEST_ID = re.compile(r"[A-Za-z0-9-]{8,64}")
+#: What the OpenAPI document says of the request id every response carries (the app points every
+#: response to it), made from the pattern above so that the two cannot disagree.
+REQUEST_ID_DOC: dict[str, Any] = {
+    "description": "Identificador de la petición: el `X-Request-ID` que mandaste si casa entero"
+    f" con `^{_CLIENT_REQUEST_ID.pattern}$`; si no, uno nuevo (UUIDv7). Es el mismo que llevan los"
+    " logs y la auditoría de la petición.",
+    "schema": {"type": "string"},
+}
 #: What the client gets when the app raises before it answers.
 _INTERNAL_ERROR = 500
 

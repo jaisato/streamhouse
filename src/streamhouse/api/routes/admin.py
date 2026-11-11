@@ -11,7 +11,6 @@ from streamhouse.api.audit import BreakReason, Outcome
 from streamhouse.api.auth import ROLE_ERRORS, Principal, require_role
 from streamhouse.api.context import Ctx
 from streamhouse.api.errors import ApiError, error_responses
-from streamhouse.api.keys import Role
 
 #: How many rows ``GET /admin/audit`` returns at most, and by default.
 MAX_AUDIT_ROWS = 500
@@ -26,10 +25,9 @@ router = APIRouter(prefix="/admin", tags=["admin"])
 
 Operator = Annotated[Principal, Depends(require_role("operator"))]
 
-#: The schemas the document gives ``actor_role`` and ``outcome``: the values the service writes.
-#: The model takes any text in them, so a row is shown as the table holds it, one edited by hand
-#: too (no constraint holds ``actor_role``), as ``details`` takes any JSON.
-_ROLE_OR_NULL = WithJsonSchema(TypeAdapter[Role | None](Role | None).json_schema())
+#: The schema the document gives ``outcome``: the values the table's CHECK allows, so true of every
+#: row. The model takes any text in it all the same, so a row is shown as the table holds it, as
+#: ``details`` takes any JSON. ``actor_role`` has no such constraint, so the document calls it text.
 _OUTCOME = WithJsonSchema(TypeAdapter[Outcome](Outcome).json_schema())
 
 
@@ -51,8 +49,10 @@ class AuditRow(BaseModel):
     actor_key_id: str | None = Field(
         description="El identificador de la clave que actuó; `null` si no actuó ninguna (la CLI)."
     )
-    actor_role: Annotated[str | None, _ROLE_OR_NULL] = Field(
-        description="El rol de esa clave; `null` si no actuó ninguna."
+    actor_role: str | None = Field(
+        description="El rol de esa clave: `holder`, `third_party` u `operator`; `null` si no actuó"
+        " ninguna (las acciones de la CLI). Es texto y no un enumerado porque la tabla no lo"
+        " restringe: una fila editada a mano puede traer otro valor."
     )
     action: str = Field(description="Qué se hizo: `key.created`, `access.denied`…")
     holder: str | None = Field(

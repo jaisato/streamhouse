@@ -27,25 +27,19 @@ from starlette.routing import BaseRoute
 import streamhouse
 from streamhouse.api.context import ApiContext
 from streamhouse.api.errors import install_error_handlers
-from streamhouse.api.middleware import REQUEST_ID_HEADER, RequestContextMiddleware
+from streamhouse.api.middleware import REQUEST_ID_DOC, REQUEST_ID_HEADER, RequestContextMiddleware
 from streamhouse.api.routes import admin, health, me
-
-#: What the document says of the request id, once, for every response to point to.
-_REQUEST_ID_DOC: dict[str, Any] = {
-    "description": (
-        "Identificador de la petición: el `X-Request-ID` que mandaste si casa entero con"
-        " `^[A-Za-z0-9-]{8,64}$`; si no, uno nuevo (UUIDv7). Es el mismo que llevan los logs y la"
-        " auditoría de la petición."
-    ),
-    "schema": {"type": "string"},
-}
 
 
 class _Api(FastAPI):
     """FastAPI with the OpenAPI document of this API (see the module's docstring)."""
 
     def openapi(self) -> dict[str, Any]:
-        """The document, made on the first call with FastAPI's own arguments; kept after."""
+        """The document, made on the first call with FastAPI's own arguments; kept after.
+
+        They are those of ``FastAPI.openapi()``, one by one: a test compares them with the
+        parameters of ``get_openapi``, so an upgrade that adds one fails it.
+        """
         if not self.openapi_schema:
             document = get_openapi(
                 title=self.title,
@@ -83,7 +77,7 @@ def _without_head(route: BaseRoute) -> BaseRoute:
 def _with_request_id(document: dict[str, Any]) -> dict[str, Any]:
     """``document`` with the request id among the headers of each of its responses."""
     headers = document.setdefault("components", {}).setdefault("headers", {})
-    headers[REQUEST_ID_HEADER] = copy.deepcopy(_REQUEST_ID_DOC)
+    headers[REQUEST_ID_HEADER] = copy.deepcopy(REQUEST_ID_DOC)
     reference = f"#/components/headers/{REQUEST_ID_HEADER}"
     for operations in document["paths"].values():
         for operation in operations.values():

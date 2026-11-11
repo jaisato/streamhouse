@@ -12,6 +12,8 @@ import os
 import re
 import secrets
 import sqlite3
+import subprocess
+import sys
 import typing
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
@@ -554,6 +556,59 @@ def test_openapi_writes_docs_openapi_json_by_default_and_needs_no_setting(tmp_pa
     assert (tmp_path / "docs" / "openapi.json").read_text(encoding="utf-8") == render(offline_app())
 
 
+def _as_rendered(document: dict[str, Any]) -> str:
+    """``document`` as :func:`~streamhouse.api.openapi.render` writes one."""
+    return json.dumps(document, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+
+
+def test_openapi_writes_and_checks_the_document_in_utf_8_whatever_the_locale(
+    tmp_path: Path,
+) -> None:
+    """The document keeps its Spanish text unescaped: under an ASCII locale, as in a bare
+    container, the command still writes and reads UTF-8, and a stale copy is a diff, not a crash."""
+    ascii_locale = {
+        **os.environ,
+        "LC_ALL": "C",
+        "LANG": "C",
+        "PYTHONUTF8": "0",
+        "PYTHONCOERCECLOCALE": "0",
+    }
+    encoding = subprocess.run(
+        [sys.executable, "-c", "import locale; print(locale.getencoding())"],
+        env=ascii_locale,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert "utf" not in encoding.lower()  # the locale really is not UTF-8
+    command = [sys.executable, "-c", "from streamhouse.cli import app; app()", "api", "openapi"]
+    out = tmp_path / "openapi.json"
+
+    def run(*options: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [*command, *options, "--out", str(out)],
+            env=ascii_locale,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    written = run()
+    raw = out.read_bytes()
+    checked = run("--check")
+    out.write_text(raw.decode("utf-8").replace("petición", "peticion"), encoding="utf-8")
+    stale = run("--check")
+
+    assert written.returncode == 0, written.stderr
+    assert raw == render(offline_app()).encode("utf-8")
+    assert "petición".encode() in raw
+    assert checked.returncode == 0, checked.stderr
+    assert checked.stdout.strip() == f"{out} is up to date"
+    assert stale.returncode == 1
+    assert stale.stderr.splitlines()[-1] == f"{out} is stale: run `make openapi`"
+    assert "Traceback" not in stale.stderr
+
+
 def test_openapi_check_accepts_the_document_of_the_repository() -> None:
     out = ROOT / "docs" / "openapi.json"
 
@@ -569,7 +624,7 @@ def test_openapi_check_shows_a_short_diff_of_a_stale_document_and_leaves_it_alon
     document = json.loads(render(offline_app()))
     del document["paths"]
     stale = tmp_path / "openapi.json"
-    stale.write_text(json.dumps(document, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    stale.write_text(_as_rendered(document), encoding="utf-8")
     before = stale.read_text(encoding="utf-8")
 
     result = runner.invoke(app, ["api", "openapi", "--check", "--out", str(stale)])
@@ -587,7 +642,7 @@ def test_openapi_check_shows_the_whole_diff_when_it_is_short(tmp_path: Path) -> 
     document = json.loads(render(offline_app()))
     document["info"]["version"] = "0.0.0"
     stale = tmp_path / "openapi.json"
-    stale.write_text(json.dumps(document, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    stale.write_text(_as_rendered(document), encoding="utf-8")
 
     result = runner.invoke(app, ["api", "openapi", "--check", "--out", str(stale)])
 

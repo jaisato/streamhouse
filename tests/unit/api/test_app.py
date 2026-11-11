@@ -254,8 +254,8 @@ def test_a_row_edited_so_that_its_details_are_no_object_is_still_shown(
 def test_a_row_edited_so_that_its_actor_role_is_no_role_is_still_shown(
     client: TestClient, ctx: ApiContext
 ) -> None:
-    """The document lists the roles the service writes, but the column takes any text (no
-    constraint holds it, unlike ``outcome``): a row edited by hand is still shown as it is."""
+    """The column takes any text (no constraint holds it, unlike ``outcome``), and so do the model
+    and the document: a row edited by hand is still shown as it is."""
     key = operator_key(ctx)
     with ctx.engine.begin() as conn:
         conn.exec_driver_sql("UPDATE audit_log SET actor_role = 'root'")
@@ -370,13 +370,16 @@ def test_a_path_with_a_trailing_slash_is_not_found_rather_than_redirected(
     assert "location" not in response.headers
 
 
-def test_a_method_the_route_lacks_is_not_allowed(client: TestClient) -> None:
-    # /health, which answers HEAD too, has a test of its own in test_openapi.py.
-    response = client.delete("/ready")
+@pytest.mark.parametrize(("path", "allowed"), [("/ready", {"GET"}), ("/health", {"GET", "HEAD"})])
+def test_a_method_the_route_lacks_is_not_allowed(
+    client: TestClient, path: str, allowed: set[str]
+) -> None:
+    """The 405 lists every method the route takes: /health takes HEAD too (RFC 9110)."""
+    response = client.delete(path)
 
     assert response.status_code == 405
     assert response.json() == {"error": "method_not_allowed", "detail": None}
-    assert response.headers["allow"] == "GET"
+    assert {method.strip() for method in response.headers["allow"].split(",")} == allowed
 
 
 def test_an_http_exception_keeps_a_detail_of_its_own(ctx: ApiContext) -> None:

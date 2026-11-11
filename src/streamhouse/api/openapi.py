@@ -25,11 +25,13 @@ def render(app: FastAPI) -> str:
     """The OpenAPI document of ``app`` as JSON with sorted keys, indented by two, ending in ``\\n``.
 
     The same routes always give the same bytes. ``servers`` is left out: where the API is served
-    belongs to a deployment, not to its contract.
+    belongs to a deployment, not to its contract. Text is kept as it is, not escaped
+    (``ensure_ascii=False``): the descriptions are in Spanish, and whoever writes or reads the
+    document does it in UTF-8 (``streamhouse api openapi``).
     """
     document = dict(app.openapi())
     document.pop("servers", None)
-    return json.dumps(document, sort_keys=True, indent=2) + "\n"
+    return json.dumps(document, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
 
 
 def offline_app() -> FastAPI:

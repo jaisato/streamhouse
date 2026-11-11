@@ -19,10 +19,12 @@ from typing import Any, get_args
 
 import pytest
 from fastapi import FastAPI
+from fastapi.openapi.utils import get_openapi
 from fastapi.routing import APIRoute
-from fastapi.testclient import TestClient
 from fastapi.utils import generate_unique_id
 
+from streamhouse.api import app as app_module
+from streamhouse.api import middleware as middleware_module
 from streamhouse.api.app import create_app
 from streamhouse.api.audit import Outcome
 from streamhouse.api.context import ApiContext
@@ -136,8 +138,35 @@ def test_the_app_of_the_cli_renders_the_same_document(rendered: str) -> None:
 
 
 def test_render_sorts_the_keys_indents_by_two_and_ends_with_a_newline(rendered: str) -> None:
-    assert rendered == json.dumps(json.loads(rendered), sort_keys=True, indent=2) + "\n"
+    expected = json.dumps(json.loads(rendered), sort_keys=True, indent=2, ensure_ascii=False)
+    assert rendered == expected + "\n"
     assert not rendered.endswith("\n\n")
+
+
+def test_render_keeps_the_text_as_it_is_without_escaping_it(rendered: str) -> None:
+    # The descriptions are in Spanish: the repository's copy reads as such, not as \u00f3.
+    assert "petición" in rendered
+    assert "\\u00" not in rendered
+
+
+def test_the_document_is_made_with_every_argument_get_openapi_takes(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The app makes the document itself, to leave HEAD out, passing what FastAPI passes: an
+    upgrade of FastAPI that adds an argument fails here rather than losing it in silence."""
+    given: dict[str, Any] = {}
+
+    def spy(**arguments: Any) -> dict[str, Any]:
+        given.update(arguments)
+        return get_openapi(**arguments)
+
+    monkeypatch.setattr(app_module, "get_openapi", spy)
+    app.openapi()
+
+    takes = set(inspect.signature(get_openapi).parameters)
+    missing = sorted(takes - given.keys())
+    assert missing == [], f"_Api.openapi() does not pass {missing} to get_openapi: add them"
+    assert given.keys() == takes
 
 
 def test_render_leaves_out_where_the_api_is_served(app: FastAPI) -> None:
@@ -186,20 +215,10 @@ def test_each_operation_id_names_what_the_operation_does(document: dict[str, Any
     assert operation_ids == OPERATION_IDS
 
 
-def test_health_is_one_operation_that_answers_get_and_head(
-    document: dict[str, Any], client: TestClient
-) -> None:
-    """HEAD is GET without the body (RFC 9110), so it is no operation of its own; it is still
-    answered, and a 405 at /health lists both methods."""
+def test_health_is_documented_by_its_get_alone(document: dict[str, Any]) -> None:
+    """HEAD is GET without the body (RFC 9110), so it is no operation of its own; test_app.py
+    checks that it is answered, and that a 405 at /health lists both methods."""
     assert document["paths"]["/health"].keys() == {"get"}
-
-    head = client.head("/health")
-    refused = client.delete("/health")
-
-    assert (head.status_code, head.content) == (200, b"")
-    assert refused.status_code == 405
-    assert refused.json() == {"error": "method_not_allowed", "detail": None}
-    assert {method.strip() for method in refused.headers["allow"].split(",")} == {"GET", "HEAD"}
 
 
 # --- descriptions and types -------------------------------------------------------------------
@@ -232,9 +251,12 @@ def test_every_operation_parameter_schema_and_property_is_described(
             assert subschema.get("description"), (name, field)
 
 
-def test_times_are_date_times_and_closed_sets_of_values_are_enumerations(
+def test_times_are_date_times_and_only_what_the_table_holds_to_is_an_enumeration(
     document: dict[str, Any],
 ) -> None:
+    """``outcome`` has a CHECK in the table, so its enumeration is true of every row. ``actor_role``
+    has none: a row edited by hand may hold any text, so the document says text, and names the
+    usual values in its description."""
     schemas = document["components"]["schemas"]
     times = {
         (name, field): subschema
@@ -248,17 +270,17 @@ def test_times_are_date_times_and_closed_sets_of_values_are_enumerations(
     for key, subschema in times.items():
         assert (subschema["type"], subschema["format"]) == ("string", "date-time"), key
     assert row["outcome"]["enum"] == list(get_args(Outcome))
-    assert row["actor_role"]["anyOf"] == [
-        {"enum": list(get_args(Role)), "type": "string"},
-        {"type": "null"},
-    ]
+    assert row["actor_role"]["anyOf"] == [{"type": "string"}, {"type": "null"}]
+    described = row["actor_role"]["description"]
+    assert [role for role in get_args(Role) if f"`{role}`" not in described] == []
 
 
 def test_every_response_documents_the_request_id_it_carries(document: dict[str, Any]) -> None:
     header = document["components"]["headers"][REQUEST_ID]
 
     assert header["schema"] == {"type": "string"}
-    assert header["description"]
+    # The pattern the middleware keeps a client's request id by, not a copy of it.
+    assert f"`^{middleware_module._CLIENT_REQUEST_ID.pattern}$`" in header["description"]
     for key, operation in _operations(document).items():
         for status, response in operation["responses"].items():
             assert response["headers"][REQUEST_ID] == {
