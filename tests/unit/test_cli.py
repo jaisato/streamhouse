@@ -108,7 +108,8 @@ def test_importing_the_cli_loads_none_of_the_optional_extras() -> None:
     # `streamhouse --help` and `config show` must work with only the core dependencies installed.
     code = (
         "import sys, streamhouse.cli\n"
-        "loaded = {'confluent_kafka', 'pyarrow', 'yaml', 'pyspark', 'delta', 'duckdb', 'dbt'}"
+        "loaded = {'confluent_kafka', 'pyarrow', 'yaml', 'pyspark', 'delta', 'duckdb', 'dbt',"
+        " 'fastapi', 'starlette', 'uvicorn', 'sqlalchemy', 'alembic', 'psycopg'}"
         " & set(sys.modules)\n"
         "assert not loaded, loaded\n"
     )
@@ -1004,6 +1005,35 @@ def test_the_quality_help_imports_neither_great_expectations_nor_duckdb(
         f"plain = re.sub({_ANSI.pattern!r}, '', result.output)\n"
         "assert 'quality' in plain or 'streamhouse' in plain, plain\n"
         "loaded = {'great_expectations', 'duckdb', 'pandas', 'pyarrow'} & set(sys.modules)\n"
+        "assert not loaded, loaded\n"
+    )
+
+    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
+
+
+def test_the_api_help_imports_neither_fastapi_nor_sqlalchemy() -> None:
+    # The serving extra is optional: FastAPI, uvicorn, SQLAlchemy, Alembic and psycopg load when a
+    # command of `streamhouse api` runs, never for its help.
+    helps = [
+        ["--help"],
+        ["api", "--help"],
+        ["api", "serve", "--help"],
+        ["api", "keys", "create", "--help"],
+        ["api", "audit", "verify", "--help"],
+        ["api", "openapi", "--help"],
+    ]
+    code = (
+        "import re, sys\n"
+        "from typer.testing import CliRunner\n"
+        "from streamhouse.cli import app\n"
+        f"for arguments in {helps!r}:\n"
+        "    result = CliRunner().invoke(app, arguments)\n"
+        "    assert result.exit_code == 0, result.output\n"
+        # Typer forces colour on GitHub Actions and rich splits option names with ANSI codes.
+        f"    plain = re.sub({_ANSI.pattern!r}, '', result.output)\n"
+        "    assert 'api' in plain, plain\n"
+        "loaded = {'fastapi', 'starlette', 'uvicorn', 'sqlalchemy', 'alembic', 'psycopg',"
+        " 'duckdb'} & set(sys.modules)\n"
         "assert not loaded, loaded\n"
     )
 

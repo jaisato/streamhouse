@@ -80,11 +80,13 @@ jobs:
         run: uv run pytest -m integration tests/integration
 
       # Único sitio donde el CI construye la imagen: comprueba que el Dockerfile sigue construyendo y
-      # que el binario arranca (--version no necesita Kafka ni secretos).
+      # que el binario arranca (--version no necesita Kafka ni secretos). `api openapi` tampoco los
+      # necesita y, en unos 2 s, importa dentro de la imagen FastAPI, SQLAlchemy, Alembic y DuckDB.
       - name: Imagen de la aplicación (construir y arrancar)
         run: |
           docker build -t streamhouse-app:ci .
           docker run --rm streamhouse-app:ci --version
+          docker run --rm streamhouse-app:ci api openapi --out /tmp/openapi.json
 
       # Los jars de Kafka, S3A y Delta se hornean al construir (Ivy); dentro, la CLI arranca con el
       # Python del entorno virtual y spark-submit dice la versión de la distribución.

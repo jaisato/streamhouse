@@ -63,3 +63,18 @@ def test_handler_writes_to_the_current_stdout(monkeypatch: pytest.MonkeyPatch) -
     get_logger("streamhouse.test").info("after swap")
 
     assert json.loads(replacement.getvalue())["event"] == "after swap"
+
+
+def test_alembic_does_not_announce_its_plugins_but_still_tells_what_it_migrates(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Importing alembic logs one "setup plugin" line per plugin at INFO: seven lines of noise
+    # before the output of every `streamhouse api` command.
+    configure_logging(level="INFO", json_output=True)
+
+    logging.getLogger("alembic.runtime.plugins").info("setup plugin alembic.autogenerate.schemas")
+    logging.getLogger("alembic.runtime.migration").info("Running upgrade  -> 0001")
+
+    out = capsys.readouterr().out
+    assert "setup plugin" not in out
+    assert "Running upgrade" in out

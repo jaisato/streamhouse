@@ -40,6 +40,9 @@ make optimize                             # mantenimiento dentro del driver; tam
 
 make docker-build-airflow   # imagen de Airflow con los DAG horneados (streamhouse-airflow:local)
 COMPOSE_PROFILES=core,streaming,orchestration WAIT_TIMEOUT=600 make up   # además, Airflow en 127.0.0.1:8088
+
+COMPOSE_PROFILES=core,serving make up     # la API de portabilidad en 127.0.0.1:8000 (por ahora, su base)
+docker compose exec api streamhouse api keys create --role operator      # una clave, que se muestra una sola vez
 ```
 
 Puertos, perfiles, credenciales y solución de problemas de la plataforma local: [docs/local-dev.md](docs/local-dev.md).
@@ -57,6 +60,7 @@ final de esta README las pondrá al día. Método y condiciones: [docs/performan
 | Lote de Silver a 1 000 ev/s | 7,2 s de mediana (42,7 s antes de las optimizaciones de la fase 2) |
 | Caos (`make chaos`, 200 ev/s) | Worker, driver y broker tumbados con `SIGKILL`: 68 220 eventos, 0 perdidos y 0 duplicados; de vuelta en 6,0, 41,9 y 24,0 s |
 | Resistencia (45 minutos a 500 ev/s) | Latencia plana; el driver se queda en 2,1–2,65 GiB y el worker llega a 3,45 de 3,5 GB (pendiente) |
+| API base, 50 clientes a la vez sobre `/me` | 435–520 peticiones/s con p95 ≈ 136–155 ms y 131–143 MiB de memoria; 239 MiB de pico con `/ready` (límite, 512 MiB; [método](docs/api.md#memoria-y-rendimiento)) |
 
 Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md#garantías-y-límites).
 
@@ -74,6 +78,8 @@ Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md
   metodología y sus límites (sin valor de asesoramiento legal).
 - [Orquestación](docs/orchestration.md): Airflow, sus nueve DAG, los pools y el 409, el proxy del socket de Docker,
   los usuarios `admin` y `demo`, la memoria medida y qué hacer cuando un DAG se atasca.
+- [API de portabilidad](docs/api.md): la base de la API (claves con roles, errores, límite de peticiones y auditoría
+  encadenada con su verificación y sus límites), la memoria medida y su runbook.
 - [Runbook](docs/runbook.md): arrancar y parar, salud, recuperación de cada pieza, backfill, reinicios, mantenimiento,
   caos y rendimiento.
 - [Rendimiento](docs/performance.md): latencias, lotes, memoria y CPU medidos, y la proyección a ×10.
@@ -88,8 +94,8 @@ Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md
 | 0 Fundaciones: tooling y CI | hecha |
 | 1 Plataforma local, contratos de eventos y simulador | hecha |
 | 2 Streaming: Bronze, Silver, agregaciones, resiliencia | hecha (abierto: memoria del worker en ejecuciones largas) |
-| 3 Orquestación, modelado y calidad | en curso: Airflow con el backfill y el mantenimiento (PR 10), Gold con dbt tras cada backfill (PR 11) y calidad de datos con Great Expectations más el informe del Art. 10 (PR 12) |
-| 4 API de portabilidad y cuadro de mando | pendiente |
+| 3 Orquestación, modelado y calidad | hecha: Airflow con el backfill y el mantenimiento (PR 10), Gold con dbt tras cada backfill (PR 11) y calidad de datos con Great Expectations más el informe del Art. 10 (PR 12) |
+| 4 API de portabilidad y cuadro de mando | en curso: la base de la API, con claves, auditoría encadenada, `/health` y `/ready` (PR 13) |
 | 5 Producción: observabilidad, infraestructura, despliegue | pendiente |
 | 6 Databricks y cierre | pendiente |
 

@@ -8,8 +8,8 @@ COMPOSE ?= docker compose
 # Valores ficticios solo para validar la sintaxis de compose sin un .env real.
 COMPOSE_DUMMY_ENV := POSTGRES_PASSWORD=x STREAMHOUSE_DB_PASSWORD=x AIRFLOW_DB_PASSWORD=x \
 	STREAMHOUSE_S3_ACCESS_KEY=x STREAMHOUSE_S3_SECRET_KEY=x STREAMHOUSE_PRODUCER_PEPPER=x \
-	STREAMHOUSE_STREAMING_CONTROL_TOKEN=x AIRFLOW_FERNET_KEY=x AIRFLOW_JWT_SECRET=x \
-	AIRFLOW_API_SECRET_KEY=x AIRFLOW_ADMIN_PASSWORD=x AIRFLOW_DEMO_PASSWORD=x
+	STREAMHOUSE_STREAMING_CONTROL_TOKEN=x STREAMHOUSE_API_KEY_PEPPER=x AIRFLOW_FERNET_KEY=x \
+	AIRFLOW_JWT_SECRET=x AIRFLOW_API_SECRET_KEY=x AIRFLOW_ADMIN_PASSWORD=x AIRFLOW_DEMO_PASSWORD=x
 
 # Imagen de hadolint fijada por digest; la usan este Makefile y el job «Repositorio» del CI.
 HADOLINT_IMAGE := hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
@@ -29,7 +29,7 @@ PERF_RATES ?= 500,1000,2000
 SOAK ?= 0
 PERF_ARGS = --rates=$(PERF_RATES) --minutes $(MINUTES) --soak $(SOAK) --env-file $(ENV_FILE)
 
-.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf audit repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize vacuum retention backfill streaming-health chaos chaos-plan
+.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf audit repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize vacuum retention backfill streaming-health chaos chaos-plan api-serve api-migrate api-audit-verify openapi
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -56,6 +56,10 @@ typecheck: ## mypy estricto sobre src/ y los guiones de scripts/ que lista pypro
 schemas: ## Regenera schemas/*.v1.json desde los modelos de eventos (tras cambiar un modelo o actualizar pydantic)
 	$(UV) run streamhouse contracts export-schemas --out schemas
 
+# Sin ajustes ni base: el documento sale de las rutas. Un test unitario lo compara con lo que sirve la app.
+openapi: ## Regenera docs/openapi.json desde las rutas de la API (tras cambiar una ruta o sus errores)
+	$(UV) run streamhouse api openapi --out docs/openapi.json
+
 test: ## Tests unitarios con cobertura (mínimo 85 %)
 	$(UV) run pytest --cov --cov-report=term-missing
 
@@ -67,7 +71,7 @@ test-dags: ## Tests de los DAG de Airflow: integridad, horarios, pools y tareas 
 test-integration: ## Tests de integración con Kafka, SeaweedFS y Postgres reales en contenedores (requiere Docker)
 	$(UV) run pytest -m integration tests/integration
 
-bench: ## Micro-benchmarks (pytest-benchmark): decodificador, typed_payload y escritura de Silver
+bench: ## Micro-benchmarks (pytest-benchmark): decodificador, typed_payload, escritura de Silver y hash de la auditoría
 	$(UV) run pytest tests/perf --benchmark-only
 
 # El CI compara su resultado con esta referencia (scripts/bench_compare.py); se regenera en el runner.
@@ -197,6 +201,17 @@ chaos-plan: ## Imprime el guion de `make chaos` (instantes de cada caída y coma
 
 smoke: ## Comprueba que Kafka, el almacén S3 y Postgres responden (lee .env; requiere make up)
 	$(UV) run streamhouse ops smoke
+
+# API de portabilidad desde el host, contra el Postgres y el almacén de `make up` (perfil core). Con el perfil
+# serving levantado, el contenedor `api` ya ocupa 127.0.0.1:8000 y `api-migrate` ya migró la base.
+api-serve: ## Sirve la API en 127.0.0.1:8000 desde el host, un solo proceso (lee .env; requiere make up)
+	$(UV) run streamhouse api serve
+
+api-migrate: ## Lleva la base de la API a la última revisión de sus migraciones (lee .env; requiere make up)
+	$(UV) run streamhouse api migrate
+
+api-audit-verify: ## Recorre la cadena de auditoría de la API; sale con 1 en la primera fila rota (lee .env; requiere make up)
+	$(UV) run streamhouse api audit verify
 
 # PySpark, delta-spark y DuckDB vienen con el extra `streaming` (fase 2); `--with` los fija a las versiones
 # con las que se midió esta prueba (DuckDB 1.5.5; el extra pide 1.5.6 o posterior). La primera ejecución

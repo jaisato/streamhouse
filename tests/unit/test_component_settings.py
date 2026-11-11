@@ -9,6 +9,7 @@ from psycopg.conninfo import conninfo_to_dict
 from pydantic import ValidationError
 
 from streamhouse.config import (
+    ApiSettings,
     DatabaseSettings,
     KafkaSettings,
     ProducerSettings,
@@ -115,17 +116,15 @@ def test_s3_endpoint_error_does_not_echo_the_value(monkeypatch: pytest.MonkeyPat
 
 
 CREDENTIAL_PARTS = ("ana-admin", "t0p-s3cr3t-clave", "AKIAEJEMPLO")
+CREDENTIAL_ENDPOINTS = [
+    pytest.param("http://ana-admin:t0p-s3cr3t-clave@objectstore:8333", id="user_and_password"),
+    pytest.param("http://:t0p-s3cr3t-clave@objectstore:8333", id="password_only"),
+    pytest.param("http://ana-admin@objectstore:8333", id="user_only"),
+    pytest.param("https://AKIAEJEMPLO:t0p-s3cr3t-clave@s3.example.com", id="https_access_key"),
+]
 
 
-@pytest.mark.parametrize(
-    "endpoint",
-    [
-        pytest.param("http://ana-admin:t0p-s3cr3t-clave@objectstore:8333", id="user_and_password"),
-        pytest.param("http://:t0p-s3cr3t-clave@objectstore:8333", id="password_only"),
-        pytest.param("http://ana-admin@objectstore:8333", id="user_only"),
-        pytest.param("https://AKIAEJEMPLO:t0p-s3cr3t-clave@s3.example.com", id="https_access_key"),
-    ],
-)
+@pytest.mark.parametrize("endpoint", CREDENTIAL_ENDPOINTS)
 def test_s3_endpoint_with_credentials_is_rejected_without_echoing_them(
     monkeypatch: pytest.MonkeyPatch, endpoint: str
 ) -> None:
@@ -625,3 +624,174 @@ def test_streaming_settings_hide_the_token_in_their_repr(monkeypatch: pytest.Mon
 
     assert token not in repr(settings)
     assert token not in str(settings)
+
+
+# --- api --------------------------------------------------------------------------------------
+
+
+def test_api_settings_require_the_key_pepper_and_name_its_variable() -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        ApiSettings()
+
+    assert describe_settings_error(excinfo.value, ApiSettings) == [
+        "Falta la variable STREAMHOUSE_API_KEY_PEPPER"
+    ]
+
+
+def test_api_settings_defaults_and_a_pepper_kept_out_of_the_repr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pepper = secrets.token_hex(24)
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", pepper)
+
+    settings = ApiSettings()
+
+    assert settings.key_pepper.get_secret_value() == pepper
+    assert settings.model_dump(exclude={"key_pepper"}) == {
+        "bind_host": "127.0.0.1",
+        "port": 8000,
+        "rate_limit_per_minute": 120,
+        "rate_limit_burst": 30,
+        "default_page_size": 1000,
+        "max_page_size": 10_000,
+        "settle_seconds": 7200,
+        "max_concurrent_queries": 4,
+        "duckdb_memory_limit": "256MB",
+        "duckdb_threads": 2,
+        "gold_prefix": "gold",
+        "export_url_ttl_seconds": 900,
+        "export_retention_days": 7,
+        "max_open_exports": 3,
+        "public_s3_endpoint": None,
+    }
+    assert pepper not in repr(settings)
+    assert pepper not in str(settings)
+
+
+def test_api_settings_read_the_prefixed_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+    monkeypatch.setenv("STREAMHOUSE_API_BIND_HOST", "10.0.0.5")
+    monkeypatch.setenv("STREAMHOUSE_API_PORT", "9000")
+    monkeypatch.setenv("STREAMHOUSE_API_RATE_LIMIT_PER_MINUTE", "60")
+    monkeypatch.setenv("STREAMHOUSE_API_RATE_LIMIT_BURST", "5")
+    monkeypatch.setenv("STREAMHOUSE_API_GOLD_PREFIX", "oro")
+    monkeypatch.setenv("STREAMHOUSE_API_PUBLIC_S3_ENDPOINT", "https://s3.example.com")
+
+    settings = ApiSettings()
+
+    assert (settings.bind_host, settings.port) == ("10.0.0.5", 9000)
+    assert (settings.rate_limit_per_minute, settings.rate_limit_burst) == (60, 5)
+    assert settings.gold_prefix == "oro"
+    assert settings.public_s3_endpoint == "https://s3.example.com"
+
+
+@pytest.mark.parametrize("length", [0, 15], ids=["empty", "fifteen"])
+def test_a_short_api_key_pepper_gets_the_producers_message_without_its_value(
+    monkeypatch: pytest.MonkeyPatch, length: int
+) -> None:
+    pepper = secrets.token_hex(8)[:length]
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", pepper)
+    monkeypatch.setenv("STREAMHOUSE_PRODUCER_PEPPER", pepper)
+
+    with pytest.raises(ValidationError) as api_error:
+        ApiSettings()
+    with pytest.raises(ValidationError) as producer_error:
+        ProducerSettings()
+
+    [line] = describe_settings_error(api_error.value, ApiSettings)
+    [producer_line] = describe_settings_error(producer_error.value, ProducerSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_API_KEY_PEPPER: ")
+    assert line.split(": ", 1)[1] == producer_line.split(": ", 1)[1]
+    if pepper:
+        assert pepper not in f"{line}\n{api_error.value}\n{api_error.value!r}"
+
+
+def test_api_settings_accept_a_key_pepper_of_exactly_16_characters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pepper = secrets.token_hex(8)
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", pepper)
+
+    assert ApiSettings().key_pepper.get_secret_value() == pepper
+
+
+@pytest.mark.parametrize("value", ["", "   "], ids=["empty", "blank"])
+def test_an_empty_public_s3_endpoint_means_none(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    # Like the streaming driver's host: a variable set to nothing means none, not an invalid URL.
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+    monkeypatch.setenv("STREAMHOUSE_API_PUBLIC_S3_ENDPOINT", value)
+
+    assert ApiSettings().public_s3_endpoint is None
+
+
+@pytest.mark.parametrize("endpoint", ["localhost:8333", "ftp://objectstore:8333", "https:///b"])
+def test_a_public_s3_endpoint_without_http_scheme_or_host_is_reported_by_variable(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+    monkeypatch.setenv("STREAMHOUSE_API_PUBLIC_S3_ENDPOINT", endpoint)
+
+    with pytest.raises(ValidationError) as excinfo:
+        ApiSettings()
+
+    [line] = describe_settings_error(excinfo.value, ApiSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_API_PUBLIC_S3_ENDPOINT: ")
+    assert "http://" in line  # the same hint as STREAMHOUSE_S3_ENDPOINT's
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        *CREDENTIAL_ENDPOINTS,
+        # urlsplit itself refuses this netloc, and its message would quote it (see the S3 test).
+        pytest.param("http://ana-admin:t0p-s3cr3t-clave@exa\uff03mple.com", id="unparsable"),
+    ],
+)
+def test_a_public_s3_endpoint_with_credentials_is_rejected_without_echoing_them(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    # The presigned links carry this host to the clients: a user or a password must not ride along.
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+    monkeypatch.setenv("STREAMHOUSE_API_PUBLIC_S3_ENDPOINT", endpoint)
+
+    with pytest.raises(ValidationError) as excinfo:
+        ApiSettings()
+
+    [line] = describe_settings_error(excinfo.value, ApiSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_API_PUBLIC_S3_ENDPOINT: ")
+    everything = f"{line}\n{excinfo.value}\n{excinfo.value!r}"
+    assert [part for part in (*CREDENTIAL_PARTS, "exa\uff03mple") if part in everything] == []
+
+
+@pytest.mark.parametrize(
+    "field", ["rate_limit_per_minute", "rate_limit_burst", "export_url_ttl_seconds"]
+)
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_the_api_rate_limit_and_the_link_lifetime_must_be_positive(
+    monkeypatch: pytest.MonkeyPatch, field: str, value: str
+) -> None:
+    variable = f"STREAMHOUSE_API_{field.upper()}"
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+    monkeypatch.setenv(variable, value)
+
+    with pytest.raises(ValidationError) as excinfo:
+        ApiSettings()
+
+    [line] = describe_settings_error(excinfo.value, ApiSettings)
+    assert line.startswith(f"Valor no válido en {variable}: ")
+
+
+@pytest.mark.parametrize(("value", "valid"), [("604800", True), ("604801", False)])
+def test_an_export_link_lives_at_most_the_seven_days_sigv4_allows(
+    monkeypatch: pytest.MonkeyPatch, value: str, valid: bool
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+    monkeypatch.setenv("STREAMHOUSE_API_EXPORT_URL_TTL_SECONDS", value)
+
+    if valid:
+        assert ApiSettings().export_url_ttl_seconds == int(value)
+    else:
+        with pytest.raises(ValidationError, match="export_url_ttl_seconds"):
+            ApiSettings()

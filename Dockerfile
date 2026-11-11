@@ -1,6 +1,7 @@
-# Imagen de la aplicación (CLI `streamhouse`): la usan `topics-init` y `producer` en compose.yaml, y las
-# tareas Docker de Airflow (`lakehouse_reconcile` lee Silver con DuckDB: extra lakehouse; Gold con dbt y
-# el proyecto dbt/, y las validaciones con Great Expectations: extra quality).
+# Imagen de la aplicación (CLI `streamhouse`): la usan `topics-init` y `producer` en compose.yaml, `api-migrate`
+# y `api` en el perfil serving (FastAPI, uvicorn, SQLAlchemy y Alembic: extra serving), y las tareas Docker
+# de Airflow (`lakehouse_reconcile` lee Silver con DuckDB: extra lakehouse; Gold con dbt y el proyecto dbt/,
+# y las validaciones con Great Expectations: extra quality).
 # Dos etapas: la primera instala las dependencias con uv desde uv.lock; la segunda copia solo el
 # entorno virtual, sin uv, sin compiladores y sin caché. Sin JVM: Spark corre en su propia imagen.
 
@@ -37,7 +38,7 @@ FROM python:3.12-slim-bookworm
 
 LABEL org.opencontainers.image.source="https://github.com/jaisato/streamhouse" \
       org.opencontainers.image.title="streamhouse" \
-      org.opencontainers.image.description="CLI de streamhouse: simulador de la red de carga, topics de Kafka y productor"
+      org.opencontainers.image.description="CLI de streamhouse: simulador de la red de carga, topics de Kafka, productor y API de portabilidad"
 
 # Usuario de sistema sin shell ni directorio personal; el uid fijo permite fijarlo en Kubernetes.
 RUN useradd --system --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin streamhouse

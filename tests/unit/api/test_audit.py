@@ -1,0 +1,483 @@
+"""The audit log: canonical entries chained by SHA-256, appended in order, verified in batches."""
+
+import dataclasses
+import hashlib
+import json
+import uuid
+from datetime import UTC, datetime, timedelta, timezone
+from types import MappingProxyType
+from typing import Any
+
+import pytest
+from sqlalchemy import Engine, event, select, text
+
+from streamhouse.api import audit as audit_module
+from streamhouse.api.audit import (
+    GENESIS,
+    AuditAction,
+    AuditEntry,
+    AuditLog,
+    VerifyResult,
+    canonical_json,
+    chain_hash,
+)
+from streamhouse.api.db import audit_log
+from tests.unit.api.conftest import START, FakeClock
+
+HOLDER = "ab" * 32
+
+FIXED = AuditEntry(
+    occurred_at=datetime(2026, 11, 10, 12, 30, 5, 120, tzinfo=UTC),
+    request_id="req-42",
+    actor_key_id="0123456789abcdef",
+    actor_role="third_party",
+    action=AuditAction.GRANT_DATA_READ,
+    holder=HOLDER,
+    grant_id=uuid.UUID("01934a5e-8f00-7c2b-a1d4-5e6f708192a3"),
+    outcome="allowed",
+    details={
+        "rows": 3,
+        "región": "Cataluña",
+        "filters": {"to": None, "from": "2026-11-01", "partial": False},
+        "types": ["sessions", "b"],
+    },
+)
+
+#: canonical_json(FIXED), written out by hand: changing it changes every hash ever stored.
+SNAPSHOT = (
+    '{"action":"grant.data.read","actor_key_id":"0123456789abcdef","actor_role":"third_party",'
+    '"details":{"filters":{"from":"2026-11-01","partial":false,"to":null},'
+    '"región":"Cataluña","rows":3,"types":["sessions","b"]},'
+    '"grant_id":"01934a5e-8f00-7c2b-a1d4-5e6f708192a3",'
+    '"holder":"abababababababababababababababababababababababababababababababab",'
+    '"occurred_at":"2026-11-10T12:30:05.000120Z","outcome":"allowed","request_id":"req-42"}'
+).encode()
+
+
+def an_entry(clock: FakeClock, n: int) -> AuditEntry:
+    return AuditEntry(
+        occurred_at=clock.now(),
+        request_id=f"req-{n}",
+        actor_key_id="0123456789abcdef",
+        actor_role="holder",
+        action=AuditAction.DATA_READ,
+        holder=HOLDER,
+        grant_id=uuid.uuid4() if n % 2 else None,
+        outcome="allowed",
+        details={"n": n, "types": ["sessions"], "filters": {"from": "2026-11-01", "to": None}},
+    )
+
+
+def fill(engine: Engine, clock: FakeClock, count: int) -> list[int]:
+    """Append ``count`` entries, one transaction and one second apart each."""
+    log = AuditLog(clock)
+    ids = []
+    for n in range(count):
+        with engine.begin() as conn:
+            ids.append(log.append(conn, an_entry(clock, n)))
+        clock.advance(timedelta(seconds=1))
+    return ids
+
+
+def stored_hashes(engine: Engine) -> dict[int, bytes]:
+    with engine.connect() as conn:
+        rows = conn.execute(select(audit_log.c.id, audit_log.c.row_hash)).all()
+    return {row.id: row.row_hash for row in rows}
+
+
+def tamper(engine: Engine, statement: str, **params: Any) -> None:
+    """Change the table behind the log's back, as SQLite allows: it has no trigger."""
+    with engine.begin() as conn:
+        conn.execute(text(statement), params)
+
+
+# --- the canonical form -----------------------------------------------------------------------
+
+
+def test_genesis_is_thirty_two_zero_bytes() -> None:
+    assert GENESIS == b"\x00" * 32
+
+
+def test_the_canonical_form_of_an_entry_matches_the_snapshot_byte_for_byte() -> None:
+    assert canonical_json(FIXED) == SNAPSHOT
+
+
+def test_the_canonical_form_does_not_depend_on_the_offset_or_the_order_of_the_details() -> None:
+    plus_two = timezone(timedelta(hours=2))
+    same = dataclasses.replace(
+        FIXED,
+        occurred_at=FIXED.occurred_at.astimezone(plus_two),
+        details=dict(reversed(list(FIXED.details.items()))),
+    )
+
+    assert canonical_json(same) == SNAPSHOT
+
+
+def test_the_canonical_form_reads_a_naive_time_as_utc() -> None:
+    naive = dataclasses.replace(FIXED, occurred_at=FIXED.occurred_at.replace(tzinfo=None))
+
+    assert canonical_json(naive) == SNAPSHOT
+
+
+def test_the_canonical_form_keeps_text_as_utf8_without_escapes() -> None:
+    encoded = canonical_json(FIXED)
+
+    assert "Cataluña".encode() in encoded
+    assert b"\\u" not in encoded
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"ratio": 0.5},
+        {"outer": {"inner": [1, 2.0]}},
+        {"n": float("nan")},
+    ],
+    ids=["top_level", "nested", "nan"],
+)
+def test_details_with_a_float_anywhere_are_refused(details: dict[str, Any]) -> None:
+    entry = dataclasses.replace(FIXED, details=details)
+
+    with pytest.raises(TypeError, match="float"):
+        canonical_json(entry)
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"when": START},
+        {"pair": (1, 2)},
+        {"tags": {"a"}},
+        {"raw": b"x"},
+        {"nested": {1: "one"}},
+    ],
+    ids=["datetime", "tuple", "set", "bytes", "integer_key"],
+)
+def test_details_hold_nothing_that_json_does_not_give_back_as_written(
+    details: dict[str, Any],
+) -> None:
+    entry = dataclasses.replace(FIXED, details=details)
+
+    with pytest.raises(TypeError, match="details"):
+        canonical_json(entry)
+
+
+def test_details_take_text_integers_booleans_nulls_lists_and_any_mapping() -> None:
+    details = MappingProxyType(
+        {"big": 2**70, "yes": True, "none": None, "list": [], "map": MappingProxyType({"k": "v"})}
+    )
+
+    encoded = canonical_json(dataclasses.replace(FIXED, details=details))
+
+    assert json.loads(encoded)["details"] == {
+        "big": 2**70,
+        "yes": True,
+        "none": None,
+        "list": [],
+        "map": {"k": "v"},
+    }
+
+
+def test_the_chain_hash_is_the_sha256_of_the_previous_hash_and_the_canonical_form() -> None:
+    first = chain_hash(GENESIS, FIXED)
+
+    assert first == hashlib.sha256(GENESIS + SNAPSHOT).digest()
+    assert chain_hash(first, FIXED) == hashlib.sha256(first + SNAPSHOT).digest()
+    assert chain_hash(first, FIXED) != first
+
+
+def test_an_entry_cannot_be_changed() -> None:
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        FIXED.outcome = "denied"  # type: ignore[misc]
+
+
+def test_the_actions_the_api_audits() -> None:
+    assert {action.value for action in AuditAction} == {
+        "key.created",
+        "key.revoked",
+        "data.read",
+        "sessions.read",
+        "grant.created",
+        "grant.revoked",
+        "grant.expired",
+        "grant.data.read",
+        "export.requested",
+        "export.succeeded",
+        "export.failed",
+        "export.url_issued",
+        "export.expired",
+        "access.denied",
+    }
+
+
+# --- append -----------------------------------------------------------------------------------
+
+
+def test_each_appended_row_links_to_the_one_before(engine: Engine, clock: FakeClock) -> None:
+    entries = [an_entry(clock, n) for n in range(3)]
+    log = AuditLog(clock)
+    with engine.begin() as conn:
+        ids = [log.append(conn, entry) for entry in entries]
+
+    with engine.connect() as conn:
+        rows = conn.execute(select(audit_log).order_by(audit_log.c.id)).all()
+
+    assert ids == [row.id for row in rows] == sorted(ids)
+    previous = GENESIS
+    for row, entry in zip(rows, entries, strict=True):
+        assert row.prev_hash == previous
+        assert row.row_hash == chain_hash(previous, entry)
+        previous = row.row_hash
+
+
+def test_append_takes_the_chain_lock_before_it_reads_the_head(
+    engine: Engine, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real lock is Postgres's (see the integration tests); here a stand-in shows the order."""
+    asked: list[tuple[str, int]] = []
+
+    def lock_sql(dialect: str, timeout_ms: int) -> list[str]:
+        asked.append((dialect, timeout_ms))
+        return ["SELECT 'chain lock'"]
+
+    monkeypatch.setattr(audit_module, "chain_lock_sql", lock_sql)
+    statements: list[str] = []
+    event.listen(engine, "before_cursor_execute", lambda *args: statements.append(args[2]))
+
+    with engine.begin() as conn:
+        AuditLog(clock).append(conn, an_entry(clock, 0))
+
+    assert asked == [("sqlite", 5_000)]  # five seconds to get the lock, unless told otherwise
+    assert [statement.split()[0] for statement in statements] == ["SELECT", "SELECT", "INSERT"]
+    assert statements[0] == "SELECT 'chain lock'"
+    assert "row_hash" in statements[1]
+
+
+def test_the_log_waits_for_the_chain_lock_as_long_as_it_is_told(
+    engine: Engine, clock: FakeClock
+) -> None:
+    """The wait is the log's own, so the tests can shorten it; it can never be no deadline."""
+    with pytest.raises(ValueError, match="at least 1 ms"), engine.begin() as conn:
+        AuditLog(clock, lock_timeout_ms=0).append(conn, an_entry(clock, 0))
+
+    assert AuditLog(clock).verify(engine).rows == 0
+
+
+def test_an_entry_with_a_float_is_refused_before_anything_is_written(
+    engine: Engine, clock: FakeClock
+) -> None:
+    entry = dataclasses.replace(an_entry(clock, 0), details={"ratio": 0.5})
+
+    with pytest.raises(TypeError), engine.begin() as conn:
+        AuditLog(clock).append(conn, entry)
+
+    assert AuditLog(clock).verify(engine).rows == 0
+
+
+def test_an_append_rolled_back_with_its_transaction_leaves_the_chain_intact(
+    engine: Engine, clock: FakeClock
+) -> None:
+    log = AuditLog(clock)
+    fill(engine, clock, 2)
+    with engine.connect() as conn:
+        transaction = conn.begin()
+        log.append(conn, an_entry(clock, 2))
+        transaction.rollback()
+    fill(engine, clock, 1)
+
+    result = log.verify(engine)
+
+    assert (result.ok, result.rows) == (True, 3)
+
+
+# --- entries stamped by the log -----------------------------------------------------------------
+
+
+def test_an_entry_of_the_log_bears_the_time_of_its_clock(clock: FakeClock) -> None:
+    clock.set(datetime(2026, 11, 11, 8, 15, 0, 250, tzinfo=UTC))
+
+    entry = AuditLog(clock).entry(AuditAction.ACCESS_DENIED, "denied")
+
+    assert entry == AuditEntry(
+        occurred_at=datetime(2026, 11, 11, 8, 15, 0, 250, tzinfo=UTC),
+        request_id=None,
+        actor_key_id=None,
+        actor_role=None,
+        action=AuditAction.ACCESS_DENIED,
+        holder=None,
+        grant_id=None,
+        outcome="denied",
+        details={},
+    )
+
+
+def test_an_entry_of_the_log_carries_what_its_caller_gives(clock: FakeClock) -> None:
+    grant = uuid.uuid4()
+
+    entry = AuditLog(clock).entry(
+        AuditAction.GRANT_DATA_READ,
+        "allowed",
+        request_id="req-7",
+        actor_key_id="0123456789abcdef",
+        actor_role="third_party",
+        holder=HOLDER,
+        grant_id=grant,
+        details={"rows": 2},
+    )
+
+    assert entry == dataclasses.replace(
+        FIXED, occurred_at=START, request_id="req-7", grant_id=grant, details={"rows": 2}
+    )
+
+
+def test_each_entry_is_stamped_when_the_log_builds_it(engine: Engine, clock: FakeClock) -> None:
+    log = AuditLog(clock)
+    first = log.entry(AuditAction.DATA_READ, "allowed")
+    clock.advance(timedelta(minutes=1))
+    second = log.entry(AuditAction.DATA_READ, "error")
+    with engine.begin() as conn:
+        log.append(conn, first)
+        log.append(conn, second)
+
+    newest, oldest = log.recent(engine, 2)
+
+    assert oldest["occurred_at"] == "2026-11-10T12:00:00.000000Z"
+    assert newest["occurred_at"] == "2026-11-10T12:01:00.000000Z"
+    assert (oldest["details"], newest["details"]) == ({}, {})
+    assert log.verify(engine).ok
+
+
+# --- verify -----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("batch", [1, 7, 10_000])
+def test_an_intact_chain_verifies_and_reports_its_head(
+    engine: Engine, clock: FakeClock, batch: int
+) -> None:
+    ids = fill(engine, clock, 25)
+
+    result = AuditLog(clock).verify(engine, batch=batch)
+
+    assert result == VerifyResult(
+        ok=True,
+        rows=25,
+        head_hash=stored_hashes(engine)[ids[-1]].hex(),
+        first_broken_id=None,
+        reason=None,
+    )
+
+
+def test_an_empty_log_verifies_with_no_head(engine: Engine, clock: FakeClock) -> None:
+    assert AuditLog(clock).verify(engine) == VerifyResult(
+        ok=True, rows=0, head_hash=None, first_broken_id=None, reason=None
+    )
+
+
+@pytest.mark.parametrize("batch", [7, 10_000])
+def test_an_edited_row_breaks_the_chain_at_that_row(
+    engine: Engine, clock: FakeClock, batch: int
+) -> None:
+    fill(engine, clock, 25)
+    tamper(engine, "UPDATE audit_log SET details = :details WHERE id = 13", details='{"n": 99}')
+
+    result = AuditLog(clock).verify(engine, batch=batch)
+
+    assert result == VerifyResult(
+        ok=False,
+        rows=12,
+        head_hash=stored_hashes(engine)[12].hex(),
+        first_broken_id=13,
+        reason="row_hash_mismatch",
+    )
+
+
+@pytest.mark.parametrize("batch", [7, 10_000])
+def test_a_deleted_row_breaks_the_chain_at_the_next_one(
+    engine: Engine, clock: FakeClock, batch: int
+) -> None:
+    fill(engine, clock, 25)
+    tamper(engine, "DELETE FROM audit_log WHERE id = 10")
+
+    result = AuditLog(clock).verify(engine, batch=batch)
+
+    assert (result.ok, result.first_broken_id, result.reason) == (False, 11, "prev_hash_mismatch")
+    assert (result.rows, result.head_hash) == (9, stored_hashes(engine)[9].hex())
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "reason"),
+    [
+        ("occurred_at", "2030-01-01 00:00:00.000000", "row_hash_mismatch"),
+        ("request_id", "req-other", "row_hash_mismatch"),
+        ("actor_key_id", "fedcba9876543210", "row_hash_mismatch"),
+        ("actor_role", "operator", "row_hash_mismatch"),
+        ("action", "sessions.read", "row_hash_mismatch"),
+        ("holder", "cd" * 32, "row_hash_mismatch"),
+        ("grant_id", uuid.uuid4().hex, "row_hash_mismatch"),
+        ("outcome", "denied", "row_hash_mismatch"),
+        ("details", '{"n": 1.5}', "row_hash_mismatch"),  # a float append would have refused
+        ("row_hash", b"\x01" * 32, "row_hash_mismatch"),
+        ("prev_hash", b"\x01" * 32, "prev_hash_mismatch"),
+    ],
+)
+def test_a_change_to_any_column_of_a_row_is_found(
+    engine: Engine, clock: FakeClock, column: str, value: object, reason: str
+) -> None:
+    fill(engine, clock, 3)
+    statement = f"UPDATE audit_log SET {column} = :value WHERE id = 2"  # noqa: S608 (a test constant)
+    tamper(engine, statement, value=value)
+
+    result = AuditLog(clock).verify(engine)
+
+    assert (result.ok, result.rows, result.first_broken_id, result.reason) == (False, 1, 2, reason)
+
+
+def test_an_edited_first_row_leaves_no_intact_head(engine: Engine, clock: FakeClock) -> None:
+    fill(engine, clock, 3)
+    tamper(engine, "UPDATE audit_log SET outcome = 'error' WHERE id = 1")
+
+    result = AuditLog(clock).verify(engine)
+
+    assert (result.rows, result.head_hash, result.first_broken_id) == (0, None, 1)
+
+
+@pytest.mark.parametrize("batch", [0, -1])
+def test_verify_reads_at_least_one_row_per_batch(
+    engine: Engine, clock: FakeClock, batch: int
+) -> None:
+    with pytest.raises(ValueError, match="batch"):
+        AuditLog(clock).verify(engine, batch=batch)
+
+
+# --- recent -----------------------------------------------------------------------------------
+
+
+def test_recent_returns_the_newest_rows_first_ready_for_json(
+    engine: Engine, clock: FakeClock
+) -> None:
+    ids = fill(engine, clock, 5)
+
+    newest, older = AuditLog(clock).recent(engine, 2)
+
+    assert [newest["id"], older["id"]] == [ids[4], ids[3]]
+    assert newest["occurred_at"] == "2026-11-10T12:00:04.000000Z"
+    assert newest["prev_hash"] == older["row_hash"] == stored_hashes(engine)[ids[3]].hex()
+    assert (newest["action"], newest["outcome"], newest["holder"]) == (
+        "data.read",
+        "allowed",
+        HOLDER,
+    )
+    assert newest["details"] == {
+        "n": 4,
+        "types": ["sessions"],
+        "filters": {"from": "2026-11-01", "to": None},
+    }
+    assert newest["grant_id"] is None
+    assert uuid.UUID(older["grant_id"])
+    assert json.loads(json.dumps([newest, older])) == [newest, older]
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_recent_returns_at_least_one_row(engine: Engine, clock: FakeClock, limit: int) -> None:
+    with pytest.raises(ValueError, match="limit"):
+        AuditLog(clock).recent(engine, limit)

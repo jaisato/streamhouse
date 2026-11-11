@@ -98,13 +98,24 @@ def test_hadolint_has_no_silenced_rules_without_a_reason() -> None:
 
 
 def test_both_syncs_install_the_extras_the_image_runs() -> None:
-    """producer (simulator), serving (smoke), lakehouse (DuckDB: the Airflow reconcile task) and
-    quality (dbt and Great Expectations: the Gold build and the validations)."""
+    """producer (simulator), serving (smoke, and the API: the services api and api-migrate),
+    lakehouse (DuckDB: the Airflow reconcile task) and quality (dbt and Great Expectations: the
+    Gold build and the validations)."""
     syncs = [line for line in INSTRUCTIONS if "uv sync" in line]
 
     assert [set(re.findall(r"--extra (\S+)", line)) for line in syncs] == [
         {"producer", "serving", "lakehouse", "quality"}
     ] * 2
+
+
+def test_the_serving_extra_brings_what_the_api_commands_import() -> None:
+    # `api serve` runs FastAPI on uvicorn; `api migrate` runs Alembic; both SQLAlchemy on psycopg.
+    extras = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"][
+        "optional-dependencies"
+    ]
+    names = {re.split(r"[<>=\[ ]", requirement)[0] for requirement in extras["serving"]}
+
+    assert {"fastapi", "uvicorn", "sqlalchemy", "alembic", "psycopg"} <= names
 
 
 def test_the_quality_extra_pins_dbt_and_great_expectations_on_the_lakehouse_duckdb() -> None:

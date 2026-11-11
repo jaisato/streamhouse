@@ -60,6 +60,10 @@ OK     postgres       6 ms  postgres localhost:5432/streamhouse: PostgreSQL 17.1
 | `make gold-build` | `streamhouse gold build --target prod`: Gold desde el lakehouse de S3 a `s3://lakehouse/gold/`, con el `.env`. Necesita `make up` y el perfil `streaming` (o datos ya escritos). Es lo mismo que hace el DAG `silver_to_gold_dbt`. |
 | `make gx-validate DATE=<día>` | Great Expectations sobre las cuatro capas de ese día UTC (`streamhouse quality validate --layer all`), con el `.env`: resultados y Data Docs en `s3://quality/`. Sale con 1 si falla una expectativa `critical` y con 2 si no se puede leer una tabla o subir el resultado ([quality.md](quality.md)). Necesita `make up`. |
 | `make art10-report DATE=<día>` | Informe de representatividad y sesgos del Art. 10 de ese día frente a los 7 anteriores (`streamhouse quality art10-report`), en `s3://quality/art10/`. Ver [ai-act-art10-audit.md](ai-act-art10-audit.md). Necesita `make up`. |
+| `make api-migrate` | Lleva la base de la API a la última revisión de sus migraciones (`streamhouse api migrate`, con el `.env`). Es lo que hace el trabajo `api-migrate` del perfil `serving`. Necesita `make up`. |
+| `make api-serve` | Sirve la API desde el host en `127.0.0.1:8000`, un solo proceso (`streamhouse api serve`, con el `.env`), así que con el perfil `serving` parado. Ver [API](#api-perfil-serving). |
+| `make api-audit-verify` | Recorre la cadena de auditoría de la API y sale con 1 en la primera fila rota (`streamhouse api audit verify`). Necesita `make up`. |
+| `make openapi` | Regenera `docs/openapi.json` desde las rutas de la API, sin base ni ajustes. Un test falla si el fichero versionado no coincide. |
 | `make lakehouse-fixtures` | Regenera `tests/fixtures/lakehouse` con Spark local (Java 17 o 21): las tablas Delta y de referencia que lee `--target ci`. Los tests comparan una regeneración con lo versionado. |
 | `make lakehouse-show` | Lista las once tablas del lakehouse con sus filas, versión y protocolo (`streamhouse lakehouse show`, con DuckDB y el `.env`). Necesita `make up`. |
 | `make streaming-health` | Salud de cada query del driver de streaming y el último mantenimiento (`GET /health` del plano de control); sale con 1 si alguna no está sana. Necesita el perfil `streaming`. |
@@ -94,7 +98,7 @@ COMPOSE_PROFILES=core,ui make up    # core y Kafka UI
 | `ui` | `kafka-ui` | disponible |
 | `streaming` | `producer` (simulador de la red de carga), `spark-master`, `spark-worker` y `streaming` (el driver de Spark que escribe Bronze, Silver y los agregados) | disponible; ver [Simulador](#simulador-perfil-streaming) y [Streaming](#streaming-perfil-streaming) |
 | `orchestration` | `docker-socket-proxy`, `airflow-init` (trabajo de un solo uso), `airflow-apiserver`, `airflow-scheduler` y `airflow-dag-processor` | disponible; ver [Orquestación](#orquestación-perfil-orchestration) |
-| `serving` | API y cuadro de mando | llega en una fase posterior |
+| `serving` | `api-migrate` (trabajo de un solo uso que migra la base de la API) y `api` (la API de portabilidad) | disponible; ver [API](#api-perfil-serving). El cuadro de mando llega en la PR 16. |
 
 ## Simulador (perfil `streaming`)
 
@@ -227,12 +231,12 @@ registros y cabe sin problema.
 
 `make docker-build` construye `streamhouse-app:local` (`Dockerfile` en dos etapas: uv resuelve `uv.lock` con `--locked`
 y la imagen final solo lleva el entorno virtual, sin uv, sin compiladores y sin JVM). Lleva los extras `producer` (el
-simulador), `serving` (`ops smoke`) y `lakehouse` (DuckDB y PyArrow, sin Spark: `lakehouse show` y `reconcile`, que
-la tarea `lakehouse_reconcile` de Airflow ejecuta en esta imagen) y `quality` (dbt, Great Expectations, pandas y
-PyArrow), más el proyecto dbt (`/app/dbt`) y las extensiones `httpfs` y `delta` de DuckDB horneadas en
-`/app/duckdb-extensions`, para que las tareas de Airflow no necesiten red ni `$HOME`. Ocupa 1,65 GB: el extra
-`quality` añade cerca de 1 GB (las extensiones, 107 MB). El contexto de construcción lo
-cierra `.dockerignore`: ni `.env` ni `.git` entran en una capa. `make hadolint` comprueba el `Dockerfile`, y el CI lo
+simulador), `serving` (`ops smoke` y la API: FastAPI, uvicorn, SQLAlchemy, Alembic y psycopg) y `lakehouse` (DuckDB y
+PyArrow, sin Spark: `lakehouse show` y `reconcile`, que la tarea `lakehouse_reconcile` de Airflow ejecuta en esta
+imagen) y `quality` (dbt, Great Expectations, pandas y PyArrow), más el proyecto dbt (`/app/dbt`) y las extensiones
+`httpfs` y `delta` de DuckDB horneadas en `/app/duckdb-extensions`, para que las tareas de Airflow no necesiten red ni
+`$HOME`. Ocupa 1,70 GB: el extra `quality` añade cerca de 1 GB (las extensiones, 107 MB). El contexto de construcción
+lo cierra `.dockerignore`: ni `.env` ni `.git` entran en una capa. `make hadolint` comprueba el `Dockerfile`, y el CI lo
 hace en cada PR; la imagen solo se construye en `integration.yml`, al fusionar en `main`.
 
 ## Calidad de datos y Art. 10
@@ -369,6 +373,37 @@ Gold es el esquema en estrella que dbt construye con DuckDB sobre el lakehouse (
   tests que comprueban los marts (recuentos, idempotencia, una fixture rota). Si cambias un esquema de Silver o de
   los agregados, regenera las fixtures con `make lakehouse-fixtures`.
 
+## API (perfil `serving`)
+
+La API de portabilidad: por ahora, la base (claves con roles, auditoría encadenada, `/health`, `/ready`, `/me` y
+`/admin/audit`). Rutas, claves, errores, límites, auditoría, memoria medida y runbook: [api.md](api.md); las
+decisiones, en el [ADR-0011](adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md).
+
+```bash
+make docker-build
+COMPOSE_PROFILES=core,serving make up      # api-migrate termina con 0 y api queda healthy (27 s en un stack nuevo)
+KEY=$(docker compose exec -T api streamhouse api keys create --role operator --label "yo, en local")
+curl -s -H "Authorization: Bearer $KEY" http://127.0.0.1:8000/me
+curl -s http://127.0.0.1:8000/ready        # 503 hasta que el perfil streaming escriba las sesiones
+```
+
+- **La clave se muestra una vez.** `keys create` la escribe sola en stdout y el aviso (`key <key_id>: …`) en stderr; el
+  `-T` evita que `docker compose exec` mezcle las dos. Se guarda solo su HMAC: si la pierdes, revócala
+  (`keys revoke <key_id>`) y crea otra. `keys list` muestra todas, sin secretos.
+- **`/ready` responde 503 en un stack nuevo**: Postgres está bien, pero el lakehouse sale `no Delta table` hasta que el
+  driver de streaming escribe `aggregates/charging_sessions`. El healthcheck de `api` usa `/health`, que no depende de
+  nada: no pregunta a la base ni al almacén y no ocupa un hilo del pool, así que responde aunque `/ready` esté
+  esperando a sus sondas.
+- **Swagger UI**, en <http://localhost:8000/docs> (carga sus recursos de un CDN); el documento, en `/openapi.json` y
+  versionado en [openapi.json](openapi.json).
+- **Variable obligatoria nueva: `STREAMHOUSE_API_KEY_PEPPER`.** `make env` la genera en un `.env` nuevo. **Un `.env`
+  anterior a esta PR tiene que añadirla, o no arranca ningún perfil**, porque compose interpola todo `compose.yaml`:
+  `printf '\nSTREAMHOUSE_API_KEY_PEPPER=%s\n' "$(openssl rand -hex 24)" >> .env`. Cambiarla después invalida todas
+  las claves.
+- **Memoria.** Límites de 256 MiB (`api-migrate`) y 512 MiB (`api`). `api` ocupa 76 MiB recién arrancada, 124 MiB tras
+  el primer `/ready` y como mucho 239 MiB con 50 clientes a la vez ([medido](api.md#memoria-y-rendimiento)). Un
+  `docker compose exec api streamhouse …` cuenta en ese límite mientras corre.
+
 ## Puertos
 
 | Servicio | En el host | Perfil | Para qué |
@@ -382,6 +417,7 @@ Gold es el esquema en estrella que dbt construye con DuckDB sobre el lakehouse (
 | Driver de streaming | `127.0.0.1:4040` | `streaming` | UI de Spark del driver, solo con `STREAMHOUSE_STREAMING_UI=true`. |
 | Plano de control del driver | `127.0.0.1:8090` | `streaming` | API JSON con token: salud, mantenimiento y backfill (`make streaming-health`, `make optimize`…). Entre contenedores, `streaming:8090`. |
 | Airflow (UI y API) | `127.0.0.1:8088` | `orchestration` | UI web y API REST de Airflow, usuarios `admin` y `demo`. El proxy del socket de Docker y el scheduler no publican nada. |
+| API de portabilidad | `127.0.0.1:8000` | `serving` | `/health`, `/ready`, `/docs`, `/openapi.json` y las rutas con clave ([api.md](api.md)). Entre contenedores, `api:8000`. |
 
 Todos se publican solo en `127.0.0.1` (`compose.override.yaml`): no se alcanzan desde otras máquinas. Los demás
 puertos de los contenedores (el master, el servidor de volúmenes y el filer de SeaweedFS, y los listeners internos de
@@ -400,6 +436,7 @@ del proyecto; una variable del entorno tiene prioridad sobre el fichero.
 | `POSTGRES_PASSWORD` | El superusuario `postgres`. |
 | `STREAMHOUSE_DB_PASSWORD` y `AIRFLOW_DB_PASSWORD` | Los roles `streamhouse` y `airflow`, que crea `deploy/postgres/init/01-databases.sh`. |
 | `STREAMHOUSE_PRODUCER_PEPPER` | El secreto del HMAC que seudonimiza a los conductores en el simulador; `make env` lo genera. Ver [Simulador](#simulador-perfil-streaming). |
+| `STREAMHOUSE_API_KEY_PEPPER` | El secreto de los HMAC con que la API guarda sus claves; solo lo recibe el servicio `api`, y `make env` lo genera. Cambiarlo invalida todas las claves emitidas. Ver [API](#api-perfil-serving). |
 | `STREAMHOUSE_S3_BUCKETS` (opcional) | Los buckets que crea `objectstore-init`, separados por espacios. Por defecto, `lakehouse exports quality`. |
 | `STREAMHOUSE_S3_LAKEHOUSE_BUCKET`, `STREAMHOUSE_S3_EXPORTS_BUCKET` y `STREAMHOUSE_S3_QUALITY_BUCKET` (opcionales) | Los buckets que usan los clientes (`make smoke`, `make s3-compat` y, más adelante, Spark y la API). Por defecto, `lakehouse`, `exports` y `quality`. |
 
@@ -512,8 +549,9 @@ docker compose exec postgres psql -U streamhouse -d streamhouse
   libres, se quedaba sin huecos en el tercer bucket. Si aparece con este ajuste, el disco está casi lleno: libera
   espacio o mueve los datos de Docker.
 - **`Falta la variable STREAMHOUSE_S3_ACCESS_KEY`** (u otra): no hay `.env`. Ejecuta `make env`.
-- **`address already in use`** (o `port is already allocated`). Otro proceso tiene el 9092, el 8333, el 5432, el 8089
-  o, con el perfil `streaming`, el 8080, el 8081, el 4040 o el 8090 (`ss -ltnp | grep 5432` dice cuál). Páralo, o
+- **`address already in use`** (o `port is already allocated`). Otro proceso tiene el 9092, el 8333, el 5432, el 8089,
+  con el perfil `streaming`, el 8080, el 8081, el 4040 o el 8090, o con el perfil `serving`, el 8000 (por ejemplo, un
+  `make api-serve` en marcha; `ss -ltnp | grep 5432` dice cuál). Páralo, o
   cambia el puerto del host en `compose.override.yaml` y la variable del cliente que corresponda
   (`STREAMHOUSE_DB_PORT`, `STREAMHOUSE_S3_ENDPOINT`...). Para el 8090, la variable es
   `STREAMHOUSE_STREAMING_CONTROL_PORT` (por ejemplo, `127.0.0.1:18090:8090` en el override y
@@ -529,6 +567,11 @@ docker compose exec postgres psql -U streamhouse -d streamhouse
 - **`make up` con el perfil `streaming` dice `define STREAMHOUSE_PRODUCER_PEPPER`.** Tu `.env` es anterior a la variable: añádela (ver [El pepper](#el-pepper)).
 - **`make up` con el perfil `streaming` dice `define STREAMHOUSE_STREAMING_CONTROL_TOKEN`.** Lo mismo: añádela con
   `STREAMHOUSE_STREAMING_CONTROL_TOKEN=$(openssl rand -hex 24)`.
+- **`make up` con cualquier perfil dice `required variable STREAMHOUSE_API_KEY_PEPPER is missing a value`.** Tu `.env`
+  es anterior a la API; falla también sin el perfil `serving`, porque compose lee todo `compose.yaml`. Añádela con
+  `printf '\nSTREAMHOUSE_API_KEY_PEPPER=%s\n' "$(openssl rand -hex 24)" >> .env`.
+- **`/ready` de la API da 503.** En un stack nuevo es lo esperado (`lakehouse: no Delta table`); el resto de causas,
+  en el [runbook de la API](api.md#la-api-no-arranca-o-no-está-lista).
 - **`streaming` no llega a `healthy`.** `make streaming-logs` dice por qué: sin topics o sin buckets el driver reintenta
   y sale con 1 (compose lo reinicia); sin la referencia del productor, lo mismo con `service="Reference data"`
   ([streaming.md](streaming.md#las-tablas-de-referencia)); `heartbeat_withheld` repetido es una query que no progresa.

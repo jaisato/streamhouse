@@ -1,0 +1,628 @@
+"""The app: its assembly, its errors as JSON, /health, /me, the operator's audit and the context."""
+
+import json
+import secrets
+import sqlite3
+import threading
+from collections.abc import Callable, Iterator
+from dataclasses import asdict
+from typing import Any
+
+import anyio.to_thread
+import duckdb
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+from sqlalchemy import Engine, create_engine
+from sqlalchemy.exc import (
+    IntegrityError,
+    InterfaceError,
+    OperationalError,
+    ProgrammingError,
+    SQLAlchemyError,
+)
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+from structlog.testing import capture_logs
+
+import streamhouse
+from streamhouse.api import context as context_module
+from streamhouse.api import health
+from streamhouse.api.app import create_app
+from streamhouse.api.audit import AuditLog, VerifyResult
+from streamhouse.api.context import ApiContext, build_context
+from streamhouse.api.errors import ApiError
+from streamhouse.api.health import PROBE_TIMEOUT_S, ProbeResult
+from streamhouse.api.keys import KeyStore
+from streamhouse.api.migrate import HEAD
+from streamhouse.api.security import LABEL_API_KEY, derive_subkey, generate_key
+from streamhouse.clock import SystemClock
+from streamhouse.config import ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings
+from tests.unit.api.conftest import FakeClock
+from tests.unit.api.support import (
+    HOLDER,
+    ORGANISATION,
+    FakeProbe,
+    LockNotAvailable,
+    api_context,
+    bearer,
+    holder_key,
+    operator_key,
+    third_party_key,
+    thread_safe_engine,
+)
+
+
+@pytest.fixture
+def ctx(clock: FakeClock) -> Iterator[ApiContext]:
+    with api_context(clock) as ctx:
+        yield ctx
+
+
+@pytest.fixture
+def client(ctx: ApiContext) -> Iterator[TestClient]:
+    with TestClient(create_app(ctx)) as client:
+        yield client
+
+
+# --- the app ----------------------------------------------------------------------------------
+
+
+def test_the_app_is_named_versioned_and_holds_its_context(ctx: ApiContext) -> None:
+    app = create_app(ctx)
+
+    assert app.title == "streamhouse API"
+    assert app.version == streamhouse.__version__
+    assert app.state.ctx is ctx
+
+
+def test_the_docs_are_swagger_ui_without_redoc(client: TestClient) -> None:
+    docs = client.get("/docs")
+
+    assert docs.status_code == 200
+    assert "swagger-ui" in docs.text
+    assert client.get("/redoc").status_code == 404
+    assert client.get("/docs/oauth2-redirect").status_code == 404
+
+
+def test_the_schema_declares_bearer_keys_on_the_routes_that_need_one(client: TestClient) -> None:
+    response = client.get("/openapi.json")
+    schema = response.json()
+
+    assert "shk_" not in response.text
+    assert schema["info"] == {"title": "streamhouse API", "version": streamhouse.__version__}
+    assert schema["components"]["securitySchemes"]["HTTPBearer"]["scheme"] == "bearer"
+    secured = {
+        (path, method)
+        for path, operations in schema["paths"].items()
+        for method, operation in operations.items()
+        if operation.get("security")
+    }
+    assert secured == {("/me", "get"), ("/admin/audit", "get"), ("/admin/audit/verify", "post")}
+    assert {"/health", "/ready"} <= schema["paths"].keys()
+
+
+# --- /health ----------------------------------------------------------------------------------
+
+
+def test_health_answers_without_asking_the_database_or_the_probes(clock: FakeClock) -> None:
+    connections: list[None] = []
+
+    def refuse() -> sqlite3.Connection:
+        connections.append(None)
+        raise sqlite3.OperationalError("the database is down")
+
+    probe = FakeProbe("postgres", ok=False)
+    broken = create_engine("sqlite://", creator=refuse)
+    with (
+        api_context(clock, engine=broken, probes=[probe]) as ctx,
+        TestClient(create_app(ctx)) as client,
+    ):
+        response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "version": streamhouse.__version__}
+    assert connections == []
+    assert probe.calls == []
+
+
+def test_health_answers_head_with_its_status_and_no_body(client: TestClient) -> None:
+    """``curl -I`` and many monitors ask with HEAD."""
+    response = client.head("/health")
+
+    assert response.status_code == 200
+    assert response.content == b""
+
+
+def _one_thread_in_the_pool() -> None:
+    """Leave the pool of threads that runs the synchronous routes and dependencies one thread."""
+    anyio.to_thread.current_default_thread_limiter().total_tokens = 1
+
+
+def test_health_answers_while_the_pool_of_threads_is_busy(clock: FakeClock) -> None:
+    """/ready waits for its probes in a thread of the pool, as every synchronous route does;
+    /health takes none, so slow probes cannot make the healthcheck of compose time out."""
+    release = threading.Event()
+    held = FakeProbe("postgres", release=release)
+    answered: list[int] = []
+    with (
+        capture_logs(),
+        api_context(clock, probes=[held], probe_timeout_s=30) as ctx,
+        TestClient(create_app(ctx)) as client,
+    ):
+        assert client.portal is not None
+        client.portal.call(_one_thread_in_the_pool)
+        busy = threading.Thread(target=client.get, args=("/ready",))
+        busy.start()
+        try:
+            assert held.entered.wait(5)  # /ready holds the only thread of the pool
+            health = threading.Thread(
+                target=lambda: answered.append(client.get("/health").status_code)
+            )
+            health.start()
+            health.join(2)
+            waiting = health.is_alive()
+        finally:
+            release.set()
+            busy.join(10)
+            health.join(10)
+
+    assert waiting is False
+    assert answered == [200]
+
+
+# --- /me --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("key_of", "role", "subject"),
+    [
+        (holder_key, "holder", HOLDER),
+        (third_party_key, "third_party", ORGANISATION),
+        (operator_key, "operator", None),
+    ],
+)
+def test_me_describes_the_key_of_any_role_and_its_rate_limit(
+    client: TestClient,
+    ctx: ApiContext,
+    key_of: Callable[[ApiContext], Any],
+    role: str,
+    subject: str | None,
+) -> None:
+    key = key_of(ctx)
+
+    response = client.get("/me", headers=bearer(key))
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "key_id": key.key_id,
+        "role": role,
+        "subject": subject,
+        "rate_limit": {"per_minute": 120, "burst": 30},
+    }
+
+
+# --- /admin/audit -----------------------------------------------------------------------------
+
+
+def test_the_operator_reads_the_newest_audit_rows(client: TestClient, ctx: ApiContext) -> None:
+    holder_key(ctx)
+    third_party_key(ctx)
+    key = operator_key(ctx)  # three keys created: three rows
+
+    newest_two = client.get("/admin/audit", params={"limit": 2}, headers=bearer(key))
+    every_row = client.get("/admin/audit", headers=bearer(key))
+
+    assert newest_two.status_code == 200
+    assert newest_two.json() == ctx.audit.recent(ctx.engine, 2)
+    assert newest_two.json()[0]["details"] == {"key_id": key.key_id, "role": "operator"}
+    assert [row["id"] for row in every_row.json()] == [3, 2, 1]
+
+
+@pytest.mark.parametrize("limit", ["0", "501", "-7777", "999999", "lots-of-rows"])
+def test_an_audit_limit_out_of_range_is_an_invalid_request_that_does_not_echo_it(
+    client: TestClient, ctx: ApiContext, limit: str
+) -> None:
+    response = client.get(
+        "/admin/audit", params={"limit": limit}, headers=bearer(operator_key(ctx))
+    )
+
+    assert response.status_code == 422
+    body = response.json()
+    assert body["error"] == "invalid_request"
+    [problem] = body["detail"]
+    assert problem["loc"] == ["query", "limit"]
+    assert "input" not in problem
+    if len(limit) > 3:
+        assert limit not in response.text
+
+
+def test_the_operator_verifies_the_chain(client: TestClient, ctx: ApiContext) -> None:
+    holder_key(ctx)
+    key = operator_key(ctx)
+
+    response = client.post("/admin/audit/verify", headers=bearer(key))
+
+    assert response.status_code == 200
+    assert response.json() == asdict(ctx.audit.verify(ctx.engine))
+    assert (response.json()["ok"], response.json()["rows"]) == (True, 2)
+
+
+@pytest.mark.parametrize("tampered", ["[1, 2]", '"edited"', "7", "null"])
+def test_a_row_edited_so_that_its_details_are_no_object_is_still_shown(
+    client: TestClient, ctx: ApiContext, tampered: str
+) -> None:
+    """The operator reads the log when something is wrong with it: a row edited by hand must not
+    turn the read into a 500."""
+    key = operator_key(ctx)
+    with ctx.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE audit_log SET details = ?", (tampered,))
+
+    response = client.get("/admin/audit", headers=bearer(key))
+
+    assert response.status_code == 200
+    assert response.json()[0]["details"] == json.loads(tampered)
+
+
+def _spy_on_verify(ctx: ApiContext, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Record the batch of each verification of ``ctx``'s log, which still walks the chain."""
+    batches: list[int] = []
+    verify = ctx.audit.verify
+
+    def spy(engine: Engine, *, batch: int = 10_000) -> VerifyResult:
+        batches.append(batch)
+        return verify(engine, batch=batch)
+
+    monkeypatch.setattr(ctx.audit, "verify", spy)
+    return batches
+
+
+def test_the_verification_over_http_reads_a_thousand_rows_at_a_time(
+    client: TestClient, ctx: ApiContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tenth of the CLI's batch: about 3 MB at the peak instead of 33, in a 512M container."""
+    batches = _spy_on_verify(ctx, monkeypatch)
+
+    response = client.post("/admin/audit/verify", headers=bearer(operator_key(ctx)))
+
+    assert response.status_code == 200
+    assert batches == [1_000]
+
+
+def test_a_verification_while_another_runs_is_refused_as_busy(
+    client: TestClient, ctx: ApiContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One at a time: each holds a connection and memory for as long as the chain is long."""
+    headers = bearer(operator_key(ctx))
+    entered, release = threading.Event(), threading.Event()
+    verify = ctx.audit.verify
+
+    def slow_verify(engine: Engine, *, batch: int = 10_000) -> VerifyResult:
+        entered.set()
+        release.wait(5)
+        return verify(engine, batch=batch)
+
+    monkeypatch.setattr(ctx.audit, "verify", slow_verify)
+    first: list[int] = []
+    running = threading.Thread(
+        target=lambda: first.append(client.post("/admin/audit/verify", headers=headers).status_code)
+    )
+    running.start()
+    try:
+        assert entered.wait(5)
+        second = client.post("/admin/audit/verify", headers=headers)
+    finally:
+        release.set()
+        running.join(10)
+    after = client.post("/admin/audit/verify", headers=headers)
+
+    assert second.status_code == 503
+    assert second.headers["retry-after"] == "5"
+    assert second.json()["error"] == "busy"
+    assert first == [200]
+    assert after.status_code == 200  # the first let go of its turn
+
+
+def test_a_verification_that_fails_lets_go_of_its_turn(
+    client: TestClient, ctx: ApiContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = bearer(operator_key(ctx))
+    verify = ctx.audit.verify
+    calls: list[None] = []
+
+    def failing_once(engine: Engine, *, batch: int = 10_000) -> VerifyResult:
+        calls.append(None)
+        if len(calls) == 1:
+            raise PoolTimeoutError("QueuePool limit of size 5 overflow 10 reached")
+        return verify(engine, batch=batch)
+
+    monkeypatch.setattr(ctx.audit, "verify", failing_once)
+
+    with capture_logs():
+        failed = client.post("/admin/audit/verify", headers=headers)
+    again = client.post("/admin/audit/verify", headers=headers)
+
+    assert (failed.status_code, failed.json()["error"]) == (503, "database_unavailable")
+    assert again.status_code == 200
+
+
+# --- errors -----------------------------------------------------------------------------------
+
+
+def test_a_route_that_does_not_exist_is_not_found(client: TestClient) -> None:
+    response = client.get("/nowhere")
+
+    assert response.status_code == 404
+    assert response.json() == {"error": "not_found", "detail": None}
+
+
+def test_a_path_with_a_trailing_slash_is_not_found_rather_than_redirected(
+    client: TestClient, ctx: ApiContext
+) -> None:
+    """A redirect would come before authentication, without the API's error body, and behind a
+    misconfigured proxy would send the client to repeat its key over plain HTTP."""
+    response = client.get("/me/", headers=bearer(holder_key(ctx)), follow_redirects=False)
+
+    assert response.status_code == 404
+    assert response.json() == {"error": "not_found", "detail": None}
+    assert "location" not in response.headers
+
+
+def test_a_method_the_route_lacks_is_not_allowed(client: TestClient) -> None:
+    response = client.delete("/health")
+
+    assert response.status_code == 405
+    assert response.json() == {"error": "method_not_allowed", "detail": None}
+    assert response.headers["allow"] == "GET"
+
+
+def test_an_http_exception_keeps_a_detail_of_its_own(ctx: ApiContext) -> None:
+    app = create_app(ctx)
+
+    @app.get("/taken")
+    def taken() -> None:
+        raise HTTPException(409, detail="that name is taken")
+
+    response = TestClient(app).get("/taken")
+
+    assert response.status_code == 409
+    assert response.json() == {"error": "conflict", "detail": "that name is taken"}
+
+
+def test_an_api_error_answers_with_its_status_code_detail_and_headers(ctx: ApiContext) -> None:
+    app = create_app(ctx)
+
+    @app.get("/teapot")
+    def teapot() -> None:
+        raise ApiError(418, "teapot", {"brews": ["tea"]}, headers={"X-Brew": "tea"})
+
+    response = TestClient(app).get("/teapot")
+
+    assert response.status_code == 418
+    assert response.json() == {"error": "teapot", "detail": {"brews": ["tea"]}}
+    assert response.headers["x-brew"] == "tea"
+
+
+def test_an_unexpected_error_is_a_500_that_tells_nothing_but_the_request_id(
+    ctx: ApiContext,
+) -> None:
+    app = create_app(ctx)
+
+    @app.get("/boom")
+    def boom() -> None:
+        raise RuntimeError("secreto")
+
+    with capture_logs() as logs:
+        response = TestClient(app, raise_server_exceptions=False).get("/boom")
+
+    request_id = response.headers["x-request-id"]
+    assert response.status_code == 500
+    assert response.json() == {"error": "internal_error", "detail": {"request_id": request_id}}
+    assert "secreto" not in response.text
+    [error] = [log for log in logs if log["event"] == "api_internal_error"]
+    assert (error["request_id"], error["error"], error["log_level"]) == (
+        request_id,
+        "RuntimeError",
+        "error",
+    )
+    [line] = [log for log in logs if log["event"] == "api_request"]
+    assert (line["status"], line["request_id"]) == (500, request_id)
+
+
+# --- a database that does not answer ----------------------------------------------------------
+
+
+def test_a_database_that_does_not_answer_is_unavailable_even_to_authenticate(
+    clock: FakeClock,
+) -> None:
+    def refuse() -> sqlite3.Connection:
+        raise sqlite3.OperationalError("could not connect to db.internal:5432 as streamhouse")
+
+    broken = create_engine("sqlite://", creator=refuse)
+    with (
+        api_context(clock, engine=broken) as ctx,
+        TestClient(create_app(ctx)) as client,
+        capture_logs() as logs,
+    ):
+        me = client.get("/me", headers=bearer(generate_key()))
+        health = client.get("/health")
+
+    assert me.status_code == 503
+    assert me.headers["retry-after"] == "5"
+    assert me.json()["error"] == "database_unavailable"
+    assert "db.internal" not in me.text
+    assert "Error" not in me.text
+    [unavailable] = [log for log in logs if log["event"] == "api_database_unavailable"]
+    assert (unavailable["error"], unavailable["cause"], unavailable["request_id"]) == (
+        "OperationalError",
+        "OperationalError",  # the driver's own: sqlite3's here, psycopg's in production
+        me.headers["x-request-id"],
+    )
+    assert "sqlstate" not in unavailable  # SQLite's errors have none
+    assert "db.internal" not in str(unavailable)
+    assert health.status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("error", "fields"),
+    [
+        (
+            OperationalError(
+                "SELECT pg_advisory_xact_lock(7243)",
+                {},
+                LockNotAvailable("canceling statement due to lock timeout"),
+            ),
+            {"error": "OperationalError", "cause": "LockNotAvailable", "sqlstate": "55P03"},
+        ),
+        (
+            PoolTimeoutError("QueuePool limit of size 5 overflow 10 reached"),
+            {"error": "TimeoutError"},
+        ),
+    ],
+    ids=["lock_timeout", "pool_timeout"],
+)
+def test_the_log_of_an_unavailable_database_tells_the_causes_apart_without_their_text(
+    ctx: ApiContext, error: SQLAlchemyError, fields: dict[str, str]
+) -> None:
+    """A wrong password, a DNS failure, a connect timeout and a held lock are one 503 to the
+    client; the log line tells them apart by the driver's type and SQLSTATE."""
+    app = create_app(ctx)
+
+    @app.get("/query")
+    def query() -> None:
+        raise error
+
+    with capture_logs() as logs:
+        response = TestClient(app).get("/query")
+
+    assert response.status_code == 503
+    [unavailable] = [log for log in logs if log["event"] == "api_database_unavailable"]
+    told = {key: unavailable[key] for key in ("error", "cause", "sqlstate") if key in unavailable}
+    assert told == fields
+    for text in ("lock timeout", "QueuePool", "pg_advisory"):
+        assert text not in str(unavailable)
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "code"),
+    [
+        (
+            InterfaceError("SELECT 1", {}, Exception("connection already closed")),
+            503,
+            "database_unavailable",
+        ),
+        (
+            PoolTimeoutError("QueuePool limit of size 5 overflow 10 reached"),
+            503,
+            "database_unavailable",
+        ),
+        (
+            ProgrammingError("SELECT nope", {}, Exception("syntax error at nope")),
+            500,
+            "internal_error",
+        ),
+        (IntegrityError("INSERT", {}, Exception("duplicate key")), 500, "internal_error"),
+    ],
+    ids=["interface", "pool_timeout", "programming", "integrity"],
+)
+def test_only_the_errors_of_a_database_that_does_not_answer_are_unavailable(
+    ctx: ApiContext, error: SQLAlchemyError, status: int, code: str
+) -> None:
+    app = create_app(ctx)
+
+    @app.get("/query")
+    def query() -> None:
+        raise error
+
+    with capture_logs():
+        response = TestClient(app, raise_server_exceptions=False).get("/query")
+
+    assert response.status_code == status
+    assert response.json()["error"] == code
+    assert ("Retry-After" in response.headers) is (status == 503)
+    for text in ("connection already closed", "QueuePool", "syntax error", "duplicate key"):
+        assert text not in response.text
+
+
+# --- the context ------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def settings() -> tuple[ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings]:
+    return (
+        ApiSettings(
+            key_pepper=SecretStr(secrets.token_hex(24)),
+            rate_limit_per_minute=60,
+            rate_limit_burst=2,
+            duckdb_memory_limit="128MB",
+            duckdb_threads=1,
+        ),
+        DatabaseSettings(host="db.internal", password=SecretStr(secrets.token_hex(12))),
+        S3Settings(
+            access_key=SecretStr(secrets.token_hex(8)), secret_key=SecretStr(secrets.token_hex(16))
+        ),
+        StreamingLocationSettings(bucket="streaming-bucket"),
+    )
+
+
+def test_the_context_reaches_postgres_through_psycopg(
+    settings: tuple[ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings],
+) -> None:
+    ctx = build_context(*settings)
+    try:
+        assert ctx.engine.url.drivername == "postgresql+psycopg"
+        assert ctx.engine.url.host == "db.internal"
+    finally:
+        ctx.engine.dispose()
+
+
+def test_the_context_is_built_from_the_settings(
+    settings: tuple[ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api, db, s3, location = settings
+    engine = thread_safe_engine()
+    monkeypatch.setattr(
+        context_module, "make_engine", lambda given: engine if given is db else None
+    )
+    connected: list[S3Settings | None] = []
+    read: list[tuple[str, list[Any]]] = []
+
+    def connect(given: S3Settings | None = None) -> duckdb.DuckDBPyConnection:
+        connected.append(given)
+        return duckdb.connect()
+
+    def read_log(con: duckdb.DuckDBPyConnection, uri: str) -> None:
+        limits = (
+            "SELECT current_setting('TimeZone'), current_setting('memory_limit'),"
+            " current_setting('threads')"
+        )
+        read.append((uri, list(con.execute(limits).fetchone() or ())))
+
+    monkeypatch.setattr(context_module, "connect", connect)
+    monkeypatch.setattr(health, "read_log", read_log)
+
+    ctx = build_context(api, db, s3, location)
+
+    assert ctx.settings is api
+    assert ctx.engine is engine
+    assert isinstance(ctx.clock, SystemClock)
+    assert isinstance(ctx.audit, AuditLog)
+    assert ctx.audit.clock is ctx.clock
+    assert ctx.probe_timeout_s == PROBE_TIMEOUT_S
+    assert (ctx.readiness.probes, ctx.readiness.timeout_s) == (tuple(ctx.probes), PROBE_TIMEOUT_S)
+    # The keys are hashed with the subkey of the pepper, as the CLI's keys are.
+    key, record = ctx.keys.create("operator", None, "on call")
+    same_pepper = KeyStore(engine, derive_subkey(api.key_pepper, LABEL_API_KEY), ctx.clock)
+    assert same_pepper.authenticate(str(key)) == record
+    # The limiter follows the settings: a burst of 2.
+    assert [ctx.limiter.check("k").allowed for _ in range(3)] == [True, True, False]
+    # The probes: the database at the head revision, then the sessions in the streaming bucket.
+    assert [probe() for probe in ctx.probes] == [
+        ProbeResult("postgres", True, f"revision {HEAD}"),
+        ProbeResult("lakehouse", False, "no Delta table"),
+    ]
+    assert connected == [s3]
+    # In UTC and within the API's limits of DuckDB: 128MB is 122.0 MiB to DuckDB.
+    assert read == [("s3://streaming-bucket/aggregates/charging_sessions", ["UTC", "122.0 MiB", 1])]
+    engine.dispose()

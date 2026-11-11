@@ -369,6 +369,83 @@ services:
       retries: 24
       start_period: 10s
 
+  # Perfil serving (ADR-0011): la API de portabilidad, con la imagen de la aplicación. api-migrate es
+  # un trabajo de inicialización (como objectstore-init): lleva la base `streamhouse` a la última
+  # revisión de Alembic y termina con 0. Solo recibe la base: el pepper de las claves no le hace falta.
+  api-migrate:
+    image: ${STREAMHOUSE_IMAGE:-streamhouse-app}:${IMAGE_TAG:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: [serving]
+    command: ["api", "migrate"]
+    environment:
+      STREAMHOUSE_DB_HOST: postgres
+      STREAMHOUSE_DB_PASSWORD: ${STREAMHOUSE_DB_PASSWORD:?define STREAMHOUSE_DB_PASSWORD en .env (make env)}
+      STREAMHOUSE_LOG_LEVEL: ${STREAMHOUSE_LOG_LEVEL:-INFO}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    read_only: true
+    tmpfs: ["/tmp"]
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  # La API (FastAPI en un único proceso de uvicorn, puerto 8000; en local, 127.0.0.1:8000). Escucha en
+  # todas las interfaces del contenedor; el host solo la ve en 127.0.0.1 (compose.override.yaml). Lee
+  # Silver y los agregados del bucket de streaming y Gold del lakehouse con DuckDB, y solo escribe en
+  # Postgres y en el bucket de exportaciones. Es el único servicio que recibe el pepper de las claves.
+  # De solo lectura: DuckDB y boto3 buscan sus ficheros en $HOME, que apunta al tmpfs.
+  # STREAMHOUSE_API_PUBLIC_S3_ENDPOINT es la dirección del almacén que firman los enlaces de descarga:
+  # la que ve el cliente (en local, el puerto que publica el override), no la de la red de compose.
+  api:
+    <<: *restart
+    image: ${STREAMHOUSE_IMAGE:-streamhouse-app}:${IMAGE_TAG:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: [serving]
+    command: ["api", "serve"]
+    environment:
+      STREAMHOUSE_API_BIND_HOST: 0.0.0.0
+      # Las claves se guardan como HMAC con él: cambiarlo invalida todas las emitidas.
+      STREAMHOUSE_API_KEY_PEPPER: ${STREAMHOUSE_API_KEY_PEPPER:?define STREAMHOUSE_API_KEY_PEPPER en .env (make env)}
+      STREAMHOUSE_API_PUBLIC_S3_ENDPOINT: ${STREAMHOUSE_API_PUBLIC_S3_ENDPOINT:-http://localhost:8333}
+      STREAMHOUSE_DB_HOST: postgres
+      STREAMHOUSE_DB_PASSWORD: ${STREAMHOUSE_DB_PASSWORD:?define STREAMHOUSE_DB_PASSWORD en .env (make env)}
+      STREAMHOUSE_S3_ENDPOINT: http://objectstore:8333
+      STREAMHOUSE_S3_ACCESS_KEY: ${STREAMHOUSE_S3_ACCESS_KEY:?define STREAMHOUSE_S3_ACCESS_KEY en .env (make env)}
+      STREAMHOUSE_S3_SECRET_KEY: ${STREAMHOUSE_S3_SECRET_KEY:?define STREAMHOUSE_S3_SECRET_KEY en .env (make env)}
+      STREAMHOUSE_S3_REGION: ${STREAMHOUSE_S3_REGION:-us-east-1}
+      STREAMHOUSE_S3_LAKEHOUSE_BUCKET: ${STREAMHOUSE_S3_LAKEHOUSE_BUCKET:-lakehouse}
+      STREAMHOUSE_S3_EXPORTS_BUCKET: ${STREAMHOUSE_S3_EXPORTS_BUCKET:-exports}
+      STREAMHOUSE_STREAMING_BUCKET: ${STREAMHOUSE_STREAMING_BUCKET:-lakehouse}
+      STREAMHOUSE_LOG_LEVEL: ${STREAMHOUSE_LOG_LEVEL:-INFO}
+      HOME: /tmp
+    depends_on:
+      api-migrate:
+        condition: service_completed_successfully
+      objectstore-init:
+        condition: service_completed_successfully
+    read_only: true
+    tmpfs: ["/tmp"]
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    healthcheck:
+      # /health no pregunta a la base ni al almacén: dice que el proceso responde (/ready dice el resto).
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
   kafka-ui:
     <<: *restart
     image: ghcr.io/kafbat/kafka-ui:v1.5.0

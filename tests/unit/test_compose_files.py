@@ -4,10 +4,13 @@ Besides static checks, the objectstore healthcheck is run against a fake ``wget`
 and settings the integration tests use are compared with the ones compose declares.
 """
 
+import http.server
 import os
 import re
 import shlex
 import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -17,7 +20,12 @@ import typer.main
 import yaml
 
 from streamhouse.cli import app
-from streamhouse.config import S3Settings, StreamingLocationSettings, StreamingSettings
+from streamhouse.config import (
+    ApiSettings,
+    S3Settings,
+    StreamingLocationSettings,
+    StreamingSettings,
+)
 from streamhouse.orchestration import schedules
 from streamhouse.orchestration import versions as orchestration_versions
 from streamhouse.streaming import versions
@@ -33,6 +41,7 @@ SECRET_VARIABLES = (
     "STREAMHOUSE_S3_SECRET_KEY",
     "STREAMHOUSE_PRODUCER_PEPPER",
     "STREAMHOUSE_STREAMING_CONTROL_TOKEN",
+    "STREAMHOUSE_API_KEY_PEPPER",
     "AIRFLOW_FERNET_KEY",
     "AIRFLOW_JWT_SECRET",
     "AIRFLOW_API_SECRET_KEY",
@@ -307,7 +316,7 @@ def test_producer_reaches_kafka_and_the_object_store_through_the_compose_network
         assert environment[secret].startswith(f"${{{secret}:?"), f"{secret} debe ser obligatorio"
 
 
-@pytest.mark.parametrize("name", ["producer", "topics-init"])
+@pytest.mark.parametrize("name", ["producer", "topics-init", "api-migrate", "api"])
 def test_the_services_of_the_app_image_are_hardened(name: str) -> None:
     service = _load("compose.yaml")["services"][name]
 
@@ -1005,3 +1014,180 @@ def test_local_override_publishes_the_airflow_ui_on_localhost() -> None:
 
 def test_env_example_documents_that_dags_start_paused_by_default() -> None:
     assert re.search(r"^# AIRFLOW_DAGS_PAUSED=true$", (ROOT / ".env.example").read_text(), re.M)
+
+
+# --- Profile serving: the API and the migration of its database ---------------------------------
+
+SERVING_SERVICES = ("api-migrate", "api")
+APP_IMAGE = "${STREAMHOUSE_IMAGE:-streamhouse-app}:${IMAGE_TAG:-local}"
+API_PEPPER = "STREAMHOUSE_API_KEY_PEPPER"
+
+
+def test_the_serving_profile_holds_the_api_and_the_migration_of_its_database() -> None:
+    in_profile = {name for name, svc in _services().items() if "serving" in svc.get("profiles", [])}
+
+    assert in_profile == set(SERVING_SERVICES)
+    for name in SERVING_SERVICES:
+        assert _services()[name]["profiles"] == ["serving"]
+
+
+@pytest.mark.parametrize("name", SERVING_SERVICES)
+def test_the_serving_services_run_the_locally_built_app_image(name: str) -> None:
+    service = _services()[name]
+
+    assert service["image"] == APP_IMAGE
+    assert service["build"] == {"context": ".", "dockerfile": "Dockerfile"}
+
+
+def test_api_migrate_is_an_initialisation_job_that_waits_for_a_healthy_postgres() -> None:
+    service = _services()["api-migrate"]
+
+    assert service["command"] == ["api", "migrate"]
+    assert service["restart"] == "no"
+    assert "healthcheck" not in service, (
+        "con healthcheck, wait-for-stack.sh no lo trata como trabajo"
+    )
+    assert service["depends_on"] == {"postgres": {"condition": "service_healthy"}}
+
+
+def test_api_migrate_gets_the_database_and_nothing_else() -> None:
+    # `api migrate` reads DatabaseSettings only: no pepper, no object store.
+    environment = _environment("api-migrate")
+
+    assert environment.keys() == {
+        "STREAMHOUSE_DB_HOST",
+        "STREAMHOUSE_DB_PASSWORD",
+        "STREAMHOUSE_LOG_LEVEL",
+    }
+    assert environment["STREAMHOUSE_DB_HOST"] == "postgres"
+    assert environment["STREAMHOUSE_DB_PASSWORD"].startswith("${STREAMHOUSE_DB_PASSWORD:?")
+
+
+def test_only_the_api_gets_the_pepper_of_the_keys() -> None:
+    for name in _services():
+        assert (API_PEPPER in _environment(name)) is (name == "api"), name
+    assert (ROOT / "compose.yaml").read_text().count(f"${{{API_PEPPER}:?") == 1
+
+
+def test_the_api_serves_on_every_interface_of_its_container_and_reaches_its_dependencies() -> None:
+    service = _services()["api"]
+    environment = _environment("api")
+
+    assert service["command"] == ["api", "serve"]
+    assert service["restart"] == "unless-stopped"
+    # Inside the container only: the host sees the port on 127.0.0.1 (compose.override.yaml).
+    assert environment["STREAMHOUSE_API_BIND_HOST"] == "0.0.0.0"  # noqa: S104
+    assert environment["STREAMHOUSE_DB_HOST"] == "postgres"
+    assert environment["STREAMHOUSE_S3_ENDPOINT"] == "http://objectstore:8333"
+    for secret in (
+        API_PEPPER,
+        "STREAMHOUSE_DB_PASSWORD",
+        "STREAMHOUSE_S3_ACCESS_KEY",
+        "STREAMHOUSE_S3_SECRET_KEY",
+    ):
+        assert environment[secret].startswith(f"${{{secret}:?"), f"{secret} debe ser obligatorio"
+    # Read-only filesystem: DuckDB and boto3 look for their files under $HOME, the tmpfs.
+    assert environment["HOME"] == "/tmp"  # noqa: S108
+
+
+def test_the_forwarded_defaults_of_the_api_are_the_settings_defaults() -> None:
+    environment = _environment("api")
+    s3 = S3Settings(access_key="a", secret_key="b", _env_file=None)
+    defaults = {
+        f"STREAMHOUSE_S3_{field.upper()}": str(getattr(s3, field))
+        for field in ("region", "lakehouse_bucket", "exports_bucket")
+    }
+    defaults["STREAMHOUSE_STREAMING_BUCKET"] = str(
+        StreamingLocationSettings.model_fields["bucket"].default
+    )
+    defaults["STREAMHOUSE_LOG_LEVEL"] = "INFO"
+
+    for name, default in defaults.items():
+        assert environment[name] == f"${{{name}:-{default}}}", name
+    # The same knob as the driver writes with and the other readers read with.
+    assert (
+        environment["STREAMHOUSE_STREAMING_BUCKET"]
+        == _environment("streaming")["STREAMHOUSE_STREAMING_BUCKET"]
+    )
+
+
+def test_the_export_links_point_by_default_at_the_store_as_the_host_sees_it() -> None:
+    # A presigned URL signs its host: the default is the address the override publishes the
+    # object store on, the same .env.example gives the CLI of the host.
+    example = dict(
+        re.findall(r"^(STREAMHOUSE_\w+)=(.*)$", (ROOT / ".env.example").read_text(), re.M)
+    )
+    knob = "STREAMHOUSE_API_PUBLIC_S3_ENDPOINT"
+
+    assert _environment("api")[knob] == f"${{{knob}:-{example['STREAMHOUSE_S3_ENDPOINT']}}}"
+    assert _load("compose.override.yaml")["services"]["objectstore"]["ports"] == [
+        "127.0.0.1:8333:8333"
+    ]
+
+
+def test_the_api_starts_once_its_database_is_migrated_and_the_buckets_exist() -> None:
+    assert _services()["api"]["depends_on"] == {
+        "api-migrate": {"condition": "service_completed_successfully"},
+        "objectstore-init": {"condition": "service_completed_successfully"},
+    }
+
+
+@pytest.mark.parametrize(("name", "limit"), [("api", "512M"), ("api-migrate", "256M")])
+def test_the_serving_services_have_a_memory_limit(name: str, limit: str) -> None:
+    assert _services()[name]["deploy"]["resources"]["limits"]["memory"] == limit
+
+
+class _HealthEndpoint(http.server.BaseHTTPRequestHandler):
+    """Answers ``/health`` with :attr:`status`, as the API would."""
+
+    status = 200
+
+    def do_GET(self) -> None:
+        self.send_response(self.status if self.path == "/health" else 404)
+        self.end_headers()
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+
+@pytest.mark.parametrize(("status", "healthy"), [(200, True), (503, False)])
+def test_the_api_is_healthy_only_while_its_health_endpoint_answers(
+    status: int, healthy: bool
+) -> None:
+    check = _services()["api"]["healthcheck"]
+    command = check["test"]
+    url = f"http://127.0.0.1:{ApiSettings.model_fields['port'].default}/health"
+    assert command[:3] == ["CMD", "python", "-c"]
+    assert f"urlopen('{url}', timeout=3)" in command[3]
+    # The check gives up on its own (3 s) before docker kills it (5 s): a slow answer is unhealthy.
+    assert check["timeout"] == "5s"
+
+    handler = type("Handler", (_HealthEndpoint,), {"status": status})
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            code = command[3].replace(url, f"http://127.0.0.1:{server.server_port}/health")
+            result = subprocess.run(
+                [sys.executable, "-c", code], capture_output=True, check=False, timeout=30
+            )
+        finally:
+            server.shutdown()
+            thread.join()
+
+    assert (result.returncode == 0) is healthy
+
+
+def test_local_override_publishes_the_api_on_localhost_only() -> None:
+    services = _load("compose.override.yaml")["services"]
+
+    assert services["api"]["ports"] == ["127.0.0.1:8000:8000"]
+    assert "ports" not in services.get("api-migrate", {})
+
+
+def test_env_example_documents_the_public_address_of_the_store_commented_out() -> None:
+    assert re.search(
+        r"^# STREAMHOUSE_API_PUBLIC_S3_ENDPOINT=http://localhost:8333$",
+        (ROOT / ".env.example").read_text(),
+        re.M,
+    )
