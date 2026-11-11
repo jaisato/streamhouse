@@ -1,8 +1,9 @@
 """The JSON Schema of an exported record: the columns of its type, with the contract's spellings.
 
-Each row the fixtures hold for the holder A, written as the API's formats write it (``_as_json``:
-a decimal as text with its column's scale, a time in UTC with ``Z``, a date in ISO 8601), must
-validate against the schema of its type with ``jsonschema`` (Draft 2020-12); so must every row of
+Each row the fixtures hold for the holder A, written as the API's formats write it (``_as_json``,
+with the formats' own :func:`~streamhouse.api.portability.formats.to_json_value`: a decimal as text
+with its column's scale, a time in UTC with ``Z``, a date in ISO 8601), must validate against the
+schema of its type with ``jsonschema`` (Draft 2020-12); so must every row of
 ``charging_sessions`` against the sessions' schema, a receipt that arrived before its start
 included, with its ``is_complete`` derived by DuckDB from the one definition of ``records``. A time
 is UTC with a final ``Z`` in every schema (ruling R28): an offset, even ``+00:00``, does not
@@ -13,8 +14,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator, Sequence
-from datetime import UTC, date, datetime
-from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +21,7 @@ import duckdb
 import pytest
 from jsonschema import Draft202012Validator
 
+from streamhouse.api.portability.formats import to_json_value
 from streamhouse.api.portability.records import (
     RECORD_SPECS,
     SESSION_COLUMNS,
@@ -47,20 +47,9 @@ def con() -> Iterator[duckdb.DuckDBPyConnection]:
     connection.close()
 
 
-def _json_value(value: object) -> object:
-    """A value as the formats of the API write it in JSON (task 14.3's ``to_json_value``)."""
-    if isinstance(value, Decimal):
-        return format(value, "f")  # the scale of the column: 12.30 stays "12.30"
-    if isinstance(value, datetime):
-        return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
-    if isinstance(value, date):
-        return value.isoformat()
-    return value
-
-
 def _as_json(row: dict[str, Any]) -> dict[str, Any]:
     """A row as a client reads it from the JSON the API writes."""
-    loaded: dict[str, Any] = json.loads(json.dumps({k: _json_value(v) for k, v in row.items()}))
+    loaded: dict[str, Any] = json.loads(json.dumps({k: to_json_value(v) for k, v in row.items()}))
     return loaded
 
 
@@ -227,10 +216,13 @@ def test_no_time_of_any_schema_takes_an_offset(con: duckdb.DuckDBPyConnection) -
         assert columns, name
         assert validator.is_valid(row), name
         for column in columns:
-            utc = row[column].removesuffix("Z")
-            assert validator.is_valid({**row, column: f"{utc}.123456Z"}), (name, column)
-            for offset in ("+00:00", "+05:00"):
-                assert not validator.is_valid({**row, column: utc + offset}), (name, column)
+            assert row[column].endswith("Z"), (name, column)
+            whole = row[column].removesuffix("Z").partition(".")[0]  # to the second
+            for fraction in ("", ".1", ".123456"):
+                assert validator.is_valid({**row, column: f"{whole}{fraction}Z"}), (name, column)
+                for offset in ("+00:00", "+05:00"):
+                    wrong = f"{whole}{fraction}{offset}"
+                    assert not validator.is_valid({**row, column: wrong}), (name, column)
 
 
 def test_null_only_where_the_contract_allows_it(con: duckdb.DuckDBPyConnection) -> None:

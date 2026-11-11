@@ -2,6 +2,7 @@
 
 Which records are a holder's and with which columns (:mod:`.records`), and the JSON Schema of each
 record type as the API exports it (:mod:`.schema`); where they are read from (:mod:`.sources`),
-the keyset pages of one holder (:mod:`.query`) with their signed cursor (:mod:`.cursor`), and the
-semaphore that bounds the DuckDB queries in flight (:mod:`.duckpool`).
+the keyset pages of one holder (:mod:`.query`) with their signed cursor (:mod:`.cursor`), the
+semaphore that bounds the DuckDB queries in flight (:mod:`.duckpool`), and a page as JSON, NDJSON,
+CSV or Parquet, whichever the request accepts (:mod:`.formats`).
 """
