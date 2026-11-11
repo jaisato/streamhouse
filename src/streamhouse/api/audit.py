@@ -307,7 +307,8 @@ class AuditLog:
         Each row gets two checks, its link and its own hash (:class:`VerifyResult`), and the next
         row is linked to the ``row_hash`` this one keeps, broken or not: one break does not break
         every row after it, and the rest of the chain is still checked. An edited row fails one
-        check; an edited ``row_hash`` or ``prev_hash`` two; a run of removed rows, one (a single
+        check; an edited ``row_hash`` or ``prev_hash`` of a row in the middle two (the stored
+        ``row_hash`` of the last row, with no row after it to stop linking, one); a run of removed rows, one (a single
         gap); rows cut from the end, none. The order is that of the ids, never their count: a gap
         that a rolled back append left in the identity is not a break.
 

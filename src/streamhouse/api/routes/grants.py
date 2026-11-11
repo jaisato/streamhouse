@@ -10,10 +10,13 @@ The organisation (the subject of its ``third_party`` keys) lists the grants in f
 and reads, under one, the holder's records and sessions with the parameters, formats and cut of
 the holder's own routes, down the same path (:func:`.data.serve_records`). Every request reads the
 grant again, with the store's lookup that only finds it if it was made to that organisation and
-is in force, and looks for it once more after the page is written and before it is audited: a
-grant revoked or expired serves no page after, a walk under way or a page being read included, and
-one that is another's, revoked, expired or unknown is a 404, the four alike and unaudited, so the
-organisation learns nothing of a grant that is not its own. The holder of the page is the grant's.
+is in force, and looks for it once more after the page is written and before it is audited: the
+grant is checked right before each page is handed over, and a revocation holds from the moment it
+is committed. That last look is outside the transaction that audits the revocation, so a read
+whose check arrives while the revocation is being committed (a few milliseconds) still goes out,
+and its audit row comes after the revocation's. A grant that is another's, revoked, expired or
+unknown is a 404, the four alike and unaudited, so the organisation learns nothing of a grant that
+is not its own. The holder of the page is the grant's.
 A type the grant does not cover is a 403 ``out_of_scope``, audited as a refusal with the grant,
 its holder and the type asked for. The grant's ``data_since`` bounds every page of a walk, and the
 walk's cursors are good for that grant alone. Each page is audited as ``grant.data.read``.

@@ -72,8 +72,10 @@ RECEIVED_DESCRIPTION = (
 )
 _UNDER_A_GRANT = (
     " El titular es siempre el de la concesión, que se vuelve a leer en cada petición, y otra vez"
-    " antes de entregar la página: una concesión revocada o caducada no sirve ninguna página"
-    " después, ni la que se estaba leyendo ni la siguiente de un recorrido. Una concesión que no"
+    " justo antes de entregar cada página, y la revocación vale desde que se confirma: la"
+    " siguiente página de un recorrido ya no sale. Una lectura cuya segunda comprobación llega"
+    " mientras se confirma la revocación (unos milisegundos) todavía se entrega, y su fila de"
+    " auditoría queda detrás de la de la revocación. Una concesión que no"
     " es tuya, revocada, caducada o inexistente responde 404"
     " `not_found`, sin distinguir el motivo; lo que no está en su alcance, 403 `out_of_scope`, y"
     " la negativa queda en la auditoría. Si la concesión tiene `data_since`, ninguna página de un"

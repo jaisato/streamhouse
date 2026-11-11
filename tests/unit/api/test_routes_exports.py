@@ -199,12 +199,16 @@ def test_an_export_that_cannot_be_audited_is_not_queued(ctx: ApiContext) -> None
     key = holder_key(ctx)
     fail_audit_inserts(ctx.engine)
 
-    with TestClient(create_app(ctx)) as client:
+    with capture_logs() as logs, TestClient(create_app(ctx)) as client:
         response = client.post("/me/exports", json={}, headers=bearer(key))
 
     assert (response.status_code, response.json()["error"]) == (503, "audit_unavailable")
     assert response.headers["retry-after"] == "5"
     assert ctx.exports.for_holder(HOLDER_A) == []
+    failed = [log for log in logs if log["log_level"] == "error"]
+    assert [(log["event"], log["action"], log["error"]) for log in failed] == [
+        ("audited_change_failed", "export.requested", "OperationalError")
+    ]
 
 
 # --- listing them -----------------------------------------------------------------------------

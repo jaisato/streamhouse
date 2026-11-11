@@ -8,7 +8,8 @@ authenticated spends from the rate limit, so a stranger cannot make a bucket. A 
 audited (``access.denied``) before the 403 goes out, as is any other refusal of a key that
 authenticated (:func:`deny`), and :func:`audit_or_refuse` is how every audited access fails
 closed: if the row cannot be written, the request is refused with 503. A change audited in its own
-transaction (a grant made or revoked) fails closed the same way (:func:`refused_unless_audited`).
+transaction (a grant made or revoked, an export requested) fails closed the same way
+(:func:`refused_unless_audited`).
 """
 
 from __future__ import annotations
