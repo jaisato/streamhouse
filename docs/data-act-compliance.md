@@ -15,8 +15,8 @@ Todos los datos son de un simulador: una red de puntos de carga de vehículos el
 ([local-dev.md](local-dev.md#simulador-perfil-streaming)). Es una demostración técnica sobre datos ficticios.
 
 - **Titular**, en la API y en este documento, es el rol `holder`: el conductor que carga, identificado por su
-  `driver_pseudo_id`. En el Data Act es el **usuario**: quien posee el producto conectado, tiene derechos de uso sobre
-  él por contrato o recibe sus servicios relacionados (Art. 2(12)). En el RGPD es el **interesado**.
+  `driver_pseudo_id`. En el Data Act es el **usuario**: quien es propietario del producto conectado, tiene derechos de
+  uso sobre él por contrato o recibe sus servicios relacionados (Art. 2(12)). En el RGPD es el **interesado**.
 - **El titular de datos del Data Act** (Art. 2(13)) es el operador de la red, que trata los datos. No hay que
   confundirlo con el rol `holder`.
 - Que el conductor sea «usuario» de un punto de carga que no es suyo, por recibir el servicio de carga, es una lectura
@@ -63,32 +63,32 @@ desde el 12-09-2025, y septiembre de 2026 es solo la fecha del Art. 3(1).
 proceso (`topic`, `partition`, `offset`, `kafka_timestamp`, `ingested_at`, `processed_at` y `produced_at`). Lleva,
 además, `region` y `event_date` del lakehouse, y `schema_version`.
 
-**Decisiones que lo concretan** (las del controlador de la PR 14, recogidas en el ADR-0012):
+**Decisiones que lo concretan** (las razones y las alternativas están en el ADR-0012):
 
-- **R26**: `/me/sessions` tiene una sola forma de registro, las columnas del agregado más `is_complete`, y lee siempre
+- **Una sola forma de sesión**: `/me/sessions` da las columnas del agregado más `is_complete`, y lee siempre
   `aggregates/charging_sessions`, en los dos modos de frescura. La API no lee Gold.
-- **R9**: una sesión sin inicio (`started_at` nulo: el recibo llegó antes que el inicio) es del titular. Sale al
-  final, y con `since` o `until`, que son cotas sobre el inicio, queda fuera.
-- **R27**: `meter_values` lleva `driver_pseudo_id` sin `pepper_version`. La versión del pepper viaja en
-  `session_started` y en las sesiones, y cada lectura enlaza con ellas por `session_id`.
-- **R28**: toda hora sale en UTC con `Z` y seis decimales.
-- **R2**: la frescura `settled` (por defecto) corta en «ahora − 2 h»; `live` llega hasta ahora y marca `partial` y
+- **Las sesiones sin inicio** (`started_at` nulo: el recibo llegó antes que el inicio) son del titular. Salen al
+  final, y con `since` o `until`, que son cotas sobre el inicio, quedan fuera.
+- **Sin columnas derivadas en el dato bruto**: `meter_values` lleva `driver_pseudo_id` sin `pepper_version`. La
+  versión del pepper viaja en `session_started` y en las sesiones, y cada lectura enlaza con ellas por `session_id`.
+- **Horas en UTC**: toda hora sale con `Z` y seis decimales.
+- **Frescura**: `settled` (por defecto) corta en «ahora − 2 h»; `live` llega hasta ahora y marca `partial` y
   `complete_until`. El corte es estricto.
 
 ## Artículo, operación y evidencia
 
 | Artículo | Qué pide (resumen propio) | Dónde | Evidencia |
 |---|---|---|---|
-| Data Act, Art. 4(1) | Que el titular de datos ponga a disposición del usuario los datos fácilmente disponibles **sin demora indebida** | `GET /me/data`, `GET /me/sessions` | Responden en la misma petición. Medido: una página `live` de los últimos 3 minutos, 73–178 ms; una de 10 000 lecturas en Parquet, 79 ms ([api.md](api.md#memoria-y-rendimiento)). |
+| Data Act, Art. 4(1) | Que el titular de datos ponga a disposición del usuario los datos fácilmente disponibles **sin demora indebida** | `GET /me/data`, `GET /me/sessions` | Responden en la misma petición. Medido con el almacén sano: una página `live` de 1 000 lecturas, p50 de 66 ms y p95 de 85 ms; 200 páginas a 10 por segundo, p50 de 109 ms ([api.md](api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)). |
 | Data Act, Art. 4(1) | **De la misma calidad** que la que tiene el titular de datos | Silver | Silver es la tabla validada que usa el resto de la plataforma, con todas sus columnas salvo las del proceso. |
 | Data Act, Art. 4(1) | **Fácilmente y de forma segura** | Clave `Bearer` por rol | El titular sale siempre de su clave: ningún parámetro ni cursor lo cambia, y el cursor va firmado. Toda respuesta con datos personales lleva `Cache-Control: no-store`. TLS llega con el proxy de la PR 18. |
 | Data Act, Art. 4(1) | **Gratuitamente** | Todas | Sin coste. El límite de 120 peticiones por minuto y clave (ráfaga de 30) es técnico, no un precio. |
-| Data Act, Art. 4(1) | En un formato **completo, estructurado, de uso común y legible por máquina** | `format=json`, `ndjson`, `csv` o `parquet`, o la cabecera `Accept` | Los cuatro formatos dan los mismos valores; abiertos con DuckDB, las mismas 262 filas en los cuatro ([api.md](api.md#lo-verificado)). |
+| Data Act, Art. 4(1) | En un formato **completo, estructurado, de uso común y legible por máquina** | `format=json`, `ndjson`, `csv` o `parquet`, o la cabecera `Accept` | Los cuatro formatos dan los mismos valores: abiertos con DuckDB, las mismas filas en los cuatro (262 en una ronda y 395 en otra) ([api.md](api.md#lo-verificado-en-el-acceso-a-los-datos-pr-14)). |
 | Data Act, Art. 4(1) | Con los **metadatos necesarios para interpretar y usar** los datos | `GET /me/data/schema` | El JSON Schema (Draft 2020-12) de cada tipo, con un `$id` versionado, y la columna `schema_version` en cada registro. |
-| Data Act, Art. 4(1) | **De forma continua y en tiempo real**, cuando sea pertinente y técnicamente viable | `freshness=live` | Medido: la última lectura de una sesión en curso llega con 15–28 s de retraso (con la imagen final, 1,5–17 s). Excepción: el corte simulado de los dispositivos, que deja de emitir 270 s cada 10 minutos. |
+| Data Act, Art. 4(1) | **De forma continua y en tiempo real**, cuando sea pertinente y técnicamente viable | `freshness=live` | Medido: la última lectura de una sesión en curso llega con 15–28 s de retraso en una ronda y 1,5–17 s en otra, con 12 muestras cada una ([api.md](api.md#lo-verificado-en-el-acceso-a-los-datos-pr-14)). Excepción: el simulador deja de emitir 270 s cada 10 minutos, y durante ese corte `live` va hasta 4,5 minutos por detrás. |
 | Data Act, Art. 4(1) | **Por una solicitud sencilla y por medios electrónicos** | Una petición HTTP con la clave | Las claves las crea el operador con la CLI. La verificación de la identidad del conductor queda fuera del proyecto. |
 | RGPD, Art. 15(1) | Derecho de acceso del interesado a sus datos personales | `GET /me/data`, `GET /me/sessions`; `GET /me` para el sujeto de la propia clave | La información del Art. 15(1)(a)–(h) (fines, destinatarios, plazos…) no la da la API. |
-| RGPD, Art. 20(1) | Recibir sus datos en un formato estructurado, de uso común y de lectura mecánica | Los mismos cuatro formatos | Que los datos observados al usar el servicio cuenten como «facilitados» por el interesado es una lectura del proyecto. |
+| RGPD, Art. 20(1) | Recibir sus datos en un formato estructurado, de uso común y de lectura mecánica, cuando el tratamiento se basa en el consentimiento o en un contrato y se efectúa por medios automatizados | Los mismos cuatro formatos | Son lecturas del proyecto que el tratamiento se basa en el contrato del servicio de carga y que los datos observados al usarlo cuentan como «facilitados» por el interesado. |
 | RGPD, Art. 5(2) | Responsabilidad proactiva: poder demostrar el cumplimiento | La auditoría encadenada y `GET /admin/audit` | Cada página queda en la cadena antes de enviarse, con su número de filas. Si no se puede auditar, no se envía (503). |
 
 ### La base legal en el OpenAPI
@@ -108,11 +108,11 @@ responde con `Cache-Control: no-store`. Un test exige las dos cosas en cada oper
 ## Límites conocidos
 
 - **`settled` va dos horas por detrás**, y `live` puede completarse después: un registro tardío puede aparecer
-  detrás del cursor de un recorrido ya hecho. En la verificación, una lectura llegó a Silver 19 s después de su hora,
-  justo tras la última página de un recorrido `live`.
+  detrás del cursor de un recorrido ya hecho. En la verificación, DuckDB, consultado justo después de un recorrido
+  `live`, contó una lectura más que el recorrido (677 frente a 676).
 - **El CSV no neutraliza fórmulas**: la portabilidad debe el valor exacto. Una hoja de cálculo puede leer como
   fórmula un texto que empiece por `=`.
-- **La disponibilidad tiene límites medidos** ([api.md](api.md#memoria-y-rendimiento)):
+- **La disponibilidad tiene límites medidos** ([api.md](api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)):
   - el coste de una consulta crece con los ficheros sin compactar de la partición del día;
   - cuatro consultas a la vez, y el resto `busy`;
   - un almacén que cae después de la pregunta previa retiene un hueco cerca de un minuto;
@@ -127,6 +127,6 @@ responde con `Cache-Control: no-store`. Un test exige las dos cosas en cada oper
 |---|---|---|
 | Data Act, Art. 5 | Que el titular de datos ponga los datos a disposición de un tercero cuando el usuario lo pida | Concesiones del titular a una organización, con alcance, finalidad y caducidad, revocables; el tercero lee por `/grants/{grant_id}/…` |
 | Data Act, Art. 6 | Que el tercero trate esos datos solo para los fines y en las condiciones acordados con el usuario | La finalidad de cada concesión, visible en la auditoría (`grant.data.read`), y su alcance por tipo |
-| RGPD, Art. 20(2) | Que los datos se transmitan directamente de un responsable a otro cuando sea técnicamente posible | Las exportaciones con URL firmada y el acceso del tercero con su concesión |
+| RGPD, Art. 20(2) | Que los datos se transmitan directamente de un responsable a otro cuando sea técnicamente posible | El acceso del tercero con su concesión. Las exportaciones con URL firmada de la PR 15 son solo para el titular: no son una transmisión entre responsables |
 
 Además, la PR 15 trae el ancla diaria de la cadena de auditoría, fuera de la base.

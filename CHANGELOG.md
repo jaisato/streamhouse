@@ -46,11 +46,12 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   - **Benchmark**: «una página de un titular en un millón de filas» (primera e intermedia). Su referencia del runner
     llega en la PR siguiente. `tests/perf/baseline.json` pasa a la del CI de `main`, que ya trae los dos benchmarks
     de la auditoría.
-  - **Medido** ([docs/api.md](docs/api.md#el-acceso-a-los-datos-pr-14)):
+  - **Medido** ([docs/api.md](docs/api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)):
     - picos de 623–684 MiB con 40 clientes × 5 páginas de 10 000 filas (antes, con 512 MiB, el kernel mataba `api`);
     - 200 consultas a 10 por segundo sin ningún `lakehouse_unavailable` (antes se agotaban los puertos);
-    - `/ready` a 1 652 peticiones por segundo con 50 clientes;
-    - `live` con 15–28 s de retraso.
+    - `/ready` a unas 1 570 peticiones por segundo con 50 clientes;
+    - `live` con 15–28 s de retraso en una ronda y 1,5–17 s en otra, sin contar el corte de emisión del
+      simulador (270 s cada 10 minutos).
     - **El límite**: una consulta cuesta unos 0,7 ms por fichero sin compactar de la partición del día, que crece unos
       12 ficheros por minuto hasta el `OPTIMIZE` de las 02:30.
 - Fase 4, base de la API de portabilidad (perfil `serving`;

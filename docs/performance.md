@@ -256,7 +256,7 @@ con algo de ruido); el módulo entero tarda unos 40 s.
   ordenado por titular dentro del día, como lo deja el Z-order de Silver. Se lee con `read_parquet`, porque generar
   Delta exigiría Spark en el benchmark, y con un cursor de un pool con los límites de la API.
 - **Generarlo cuesta 2,8–4,5 s** por sesión, y el fichero entero suma unos 5–6 s en local.
-- **Las medias en local** son del portátil de la tabla de condiciones, en la Task 14.2.
+- **Las medias en local** son del portátil de la tabla de condiciones, de dos ejecuciones al escribir el benchmark.
 - **Las del runner** salen de la referencia: el artefacto `benchmark` del CI de `main` sobre `c34f86c` (la última ejecución en `main` antes de dejar de correr allí; las siguientes salen del CI de la PR, como explica [CONTRIBUTING.md](../CONTRIBUTING.md#ci-y-protección-de-main)), un Intel Xeon
   Platinum 8573C (la anterior era de un AMD EPYC 7763), sin las muestras de cada ronda (`stats.data`, 1,4 MB que
   `bench_compare.py` no lee y que el gancho `check-added-large-files`, a 512 KB, no admite).

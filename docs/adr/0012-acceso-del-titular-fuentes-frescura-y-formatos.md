@@ -22,13 +22,13 @@ contestar varias preguntas:
 - **Cómo lee la API el lakehouse.** DuckDB bloquea y gasta memoria, y `api` es un solo proceso. La sonda del
   lakehouse de la PR 13 abría una conexión nueva en cada ejecución.
 - **Qué pasa si el lakehouse no responde**, o la tabla aún no existe.
-- **Qué aguanta en el stack real.** La primera verificación (Task 14.5) encontró tres defectos que los tests no podían
-  ver:
+- **Qué aguanta en el stack real.** La primera verificación en un stack de compose encontró tres defectos que los
+  tests no podían ver:
   - el kernel mataba `api`, de 512 MiB, con 40 clientes pidiendo páginas de 10 000 filas;
   - cada consulta abría una conexión por fichero y agotaba los puertos del contenedor en un minuto;
   - con el almacén caído, el 503 tardaba casi un minuto.
 
-  Se arreglaron en la Task 14.4c, y sus decisiones (R41–R43) están aquí.
+  Se arreglaron en esta misma PR, y sus decisiones (memoria, conexiones y almacén caído) están aquí.
 
 Restricciones: un solo escritor Delta ([ADR-0005](0005-un-solo-escritor-delta-y-driver-unico.md)), así que la API solo
 lee; todo en UTC; el único identificador personal es `driver_pseudo_id`, el seudónimo HMAC del conductor (con
@@ -50,19 +50,19 @@ personales) y Gold.
 - **Columnas.** Cada registro lleva todas las columnas de su tabla menos las coordenadas de Kafka y las horas del
   proceso (`topic`, `partition`, `offset`, `kafka_timestamp`, `ingested_at`, `processed_at` y `produced_at`): lo que
   dice el evento, dónde y cuándo, más `region` y `event_date` del lakehouse. `schema_version` se exporta.
-  `meter_values` lleva `driver_pseudo_id` sin `pepper_version` (R27): no se añaden columnas derivadas al dato bruto. La
+  `meter_values` lleva `driver_pseudo_id` sin `pepper_version`: no se añaden columnas derivadas al dato bruto. La
   versión del pepper viaja en `session_started` y en las sesiones, y cada lectura enlaza con ellas por `session_id`.
-- **Fuentes (R26).** `/me/data` lee siempre Silver. `/me/sessions` lee siempre `aggregates/charging_sessions`, en los
+- **Fuentes.** `/me/data` lee siempre Silver. `/me/sessions` lee siempre `aggregates/charging_sessions`, en los
   dos modos de frescura. **La API no lee Gold**: no tiene telemetría por conductor, se reconstruye cada hora y daría a
   las sesiones otra forma según el modo. Las URI salen del bucket de streaming (`STREAMHOUSE_STREAMING_BUCKET`), donde
   viven Silver y los agregados.
-- **Una sola forma de sesión (R26).** Las columnas del agregado más `is_complete`, que es cierto cuando han llegado el
+- **Una sola forma de sesión.** Las columnas del agregado más `is_complete`, que es cierto cuando han llegado el
   inicio, el final y el recibo (`started_at`, `ended_at` y `receipt_id` no nulos). La expresión está definida una vez
   (`SESSION_DERIVED_COLUMNS`, en `api/portability/records.py`) y la usan la consulta y el esquema.
-- **Sesiones sin inicio (R9).** Una sesión con `started_at` nulo (el recibo llegó antes que el inicio) sigue siendo
+- **Sesiones sin inicio.** Una sesión con `started_at` nulo (el recibo llegó antes que el inicio) sigue siendo
   dato del titular: entra en el resultado, al final (`ORDER BY started_at NULLS LAST, session_id`), y el cursor puede
   llevar un instante nulo. Con `since` o `until`, que son cotas sobre el inicio, queda fuera.
-- **Frescura (R2).** El corte es estricto: una página trae lo anterior a `as_of` (`event_time < as_of`; en sesiones,
+- **Frescura.** El corte es estricto: una página trae lo anterior a `as_of` (`event_time < as_of`; en sesiones,
   `started_at`).
   - `freshness=settled`, por defecto: `as_of = ahora − settle_seconds` (7 200 s: la marca de agua de 1 hora más el
     backfill horario) y `complete_until = as_of`. Lo que devuelve ya no cambia: las páginas son estables.
@@ -84,19 +84,19 @@ personales) y Gold.
   - `ndjson` (`application/x-ndjson`), `csv` (`text/csv; charset=utf-8`, RFC 4180 con cabecera) y `parquet`
     (`application/vnd.apache.parquet`, zstd): el corte en las cabeceras `X-Next-Cursor`, `X-As-Of`, `X-Complete-Until`
     y `X-Partial`.
-  - Un `format` desconocido es 422 `invalid_request`, como cualquier parámetro que no vale (R31); el 406
+  - Un `format` desconocido es 422 `invalid_request`, como cualquier parámetro que no vale; el 406
     `not_acceptable` queda para un `Accept` que no admite ningún formato.
-  - Importes en JSON y CSV como texto exacto. Toda hora en UTC con seis decimales y `Z` (R28); en Parquet,
+  - Importes en JSON y CSV como texto exacto. Toda hora en UTC con seis decimales y `Z`; en Parquet,
     `timestamp[us, tz=UTC]`.
-  - El CSV no neutraliza fórmulas (R32): la portabilidad debe el valor exacto, y un importe negativo empieza por `-`.
+  - El CSV no neutraliza fórmulas: la portabilidad debe el valor exacto, y un importe negativo empieza por `-`.
   - La página pasa a Python en lotes de 1 000 filas, nunca entera. Ningún formato se envía por lotes: el cuerpo se
-    escribe entero dentro del hueco del semáforo (R41) y sale con `Content-Length`.
+    escribe entero dentro del hueco del semáforo y sale con `Content-Length`.
 - **DuckDB en la API**: una conexión por proceso (extensiones `httpfs` y `delta`, el secreto S3, `memory_limit` 256 MB y
   2 hilos) y un cursor por petición, que se pone en UTC al entregarse (un cursor no hereda el `SET TimeZone` de su
   conexión). Un semáforo de `max_concurrent_queries` (4) reparte los cursores. Una petición espera hueco 2 s como
   mucho; si no lo hay, 503 `busy` con `Retry-After: 2`, nunca una cola. Las rutas son síncronas (`def`): la espera
   ocurre en un hilo del pool de Starlette, no en el bucle de eventos.
-- **Memoria (R41)**:
+- **Memoria**:
   - En el hueco se lee la página **y se escribe su cuerpo**; las filas se sueltan antes de devolverlo. Las páginas que
     se leen o se escriben a la vez nunca son más que los huecos. Un cuerpo ya escrito vive hasta enviarse.
   - Los hilos de las rutas síncronas son un ajuste, `request_threads` (16 por defecto, de 4 a 64), que la app fija al
@@ -105,29 +105,29 @@ personales) y Gold.
   - `api` tiene **1 024 MiB** y Arrow escribe con **jemalloc** (`ARROW_DEFAULT_MEMORY_POOL=jemalloc`). El pool por
     defecto de Arrow, mimalloc, retenía en cada hilo lo que costaba escribir Parquet. La app registra al arrancar qué
     pool usa Arrow.
-- **Conexiones (R42)**: la conexión de DuckDB reutiliza sus conexiones con el almacén de un fichero al siguiente
+- **Conexiones**: la conexión de DuckDB reutiliza sus conexiones con el almacén de un fichero al siguiente
   (`SET GLOBAL httpfs_connection_caching`). Compose da a `api` `net.ipv4.tcp_tw_reuse = 1` y los puertos efímeros
   de 1024 a 65535. No se activa ninguna caché de metadatos ni de contenido de HTTP: la sonda lee por httpfs
   `_last_checkpoint`, que cambia.
-- **Un lakehouse que no responde (R38)**: un error de DuckDB al leer (la tabla aún no existe, un fichero que falta, el
+- **Un lakehouse que no responde**: un error de DuckDB al leer (la tabla aún no existe, un fichero que falta, el
   almacén caído) o una conexión que no llega a prepararse es 503 `lakehouse_unavailable` con `Retry-After: 5`, nunca
   una página vacía, que diría que el titular no tiene datos. No se audita. El log lo registra sin la ubicación.
-- **En segundos (R43)**: delta-kernel, que lee el log para `delta_scan`, reintenta durante cerca de un minuto y no
+- **En segundos**: delta-kernel, que lee el log para `delta_scan`, reintenta durante cerca de un minuto y no
   respeta ni los ajustes de httpfs ni una interrupción.
   - La página pregunta antes al almacén por httpfs, con un listado de `_delta_log/_last_checkpoint*` dentro de su
     hueco. Una ruta sin comodín no llegaría al almacén.
   - La conexión fija `http_timeout = 3` y `http_retries = 1`.
-  - Compose da a `api` un único intento de 2 s para resolver nombres (`dns_opt`): con el contenedor del almacén
-    parado, cada resolución costaba unos 5 s.
+  - Compose da a `api` un único intento de 1 s para resolver nombres (`dns_opt`: `timeout:1 attempts:1`): con el
+    contenedor del almacén parado, cada resolución costaba unos 5 s.
   - **Ventana residual**: un almacén que cae después de la pregunta, o que lista pero no sirve los ficheros, sigue
     costando el minuto de delta-kernel, con el hueco retenido.
 - **`/ready`**: la sonda del lakehouse lee con la conexión compartida, en un hueco del semáforo como una consulta más;
   con todos ocupados durante la espera, sale en rojo con `busy`. Cada resultado se guarda 2 s, así que `/ready` no
-  compite sin fin por el semáforo. Lee por httpfs, así que los plazos de R43 también la acotan.
+  compite sin fin por el semáforo. Lee por httpfs, así que los plazos de httpfs también la acotan.
 - **Auditoría**: la página se escribe, después se audita (`data.read` o `sessions.read`, y `grant.data.read` bajo una
   concesión en la PR 15, con `type`, `format`, `freshness`, `rows` y `as_of`) y solo entonces se envía. Una página que
   no se puede auditar no sale (503 `audit_unavailable`); una que no se puede escribir no deja fila.
-- **Datos personales (R39)**: toda operación con un identificador personal lleva en el OpenAPI su base legal
+- **Datos personales**: toda operación con un identificador personal lleva en el OpenAPI su base legal
   (`x-legal-basis`) y responde con `Cache-Control: no-store`, por un mecanismo común (`api/personal.py`): `/me/data` y
   `/me/sessions` (`Data Act Art. 4(1)`, `GDPR Art. 15`, `GDPR Art. 20(1)`), `/me/data/schema` (`Data Act Art. 4(1)`, los
   metadatos necesarios para interpretar los datos), `/me` (`GDPR Art. 15(1)`) y `GET /admin/audit` (`GDPR Art. 5(2)`).
@@ -178,22 +178,33 @@ personales) y Gold.
   volvió a los 59,9 s.
 - **Un cortacircuitos.** La pregunta previa ya da el 503 en segundos; un cortacircuitos solo tendría sentido para la
   ventana residual.
+- **Un intento de 2 s para resolver nombres**, la primera versión. Con el almacén parado, el p95 del 503 fue de 6–10 s
+  en cinco tandas, frente a 4 s con 1 s.
 
 ## Consecuencias
 
 - **`settled` va 2 horas por detrás.** Es el precio de unas páginas que no cambian. Quien necesita lo último usa
   `live`, sabiendo que lo más reciente puede completarse después (`partial`, `complete_until`).
 - **Cambiar el pepper invalida los cursores**, además de las claves: un recorrido a medias vuelve a empezar.
-- **Cuatro consultas a la vez.** La quinta espera hasta 2 s y después recibe 503 `busy`, y `/ready` puede decir
-  `busy` mientras tanto. Las cifras están en [docs/api.md](../api.md#memoria-y-rendimiento).
+- **Cuatro consultas a la vez.** Una quinta espera hueco hasta 2 s, y solo si ninguno se libera recibe 503 `busy`.
+  Medido: 4, 5 y 8 descargas Parquet de 10 000 filas a la vez dieron todas 200, porque cada consulta suelta el hueco en
+  una fracción de segundo; `busy` solo aparece con carga sostenida (1–6 de 200 con 40 clientes JSON). `/ready` espera
+  igual su hueco: tardó hasta 2,4 s con el semáforo lleno, sin llegar a `busy`. Las cifras están en
+  [docs/api.md](../api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14).
 - **El coste de una consulta crece con los ficheros sin compactar** de la partición del día: unos 0,7 ms por fichero
   (280 ms con 688 y 516 ms con 1 020). La partición crece unos 12 ficheros por minuto, y `OPTIMIZE` solo corre a las
   02:30. A lo largo del día, cada consulta cuesta más y los 4 huecos sirven menos. Compactar cada hora queda para la
   fase siguiente.
-- **Memoria medida**: picos de 629–684 MiB del cgroup con 40 clientes × 5 páginas de 10 000 filas, en JSON y en
+- **Memoria medida**: picos de 623–684 MiB del cgroup con 40 clientes × 5 páginas de 10 000 filas, en JSON y en
   Parquet, sobre 1 024 MiB. Tras la carga quedan 424–530 MiB.
-- **La auditoría bajo carga.** Con 16 hilos escribiendo JSON, el bloqueo de la cadena pudo tardar más de 5 s: 1
-  petición de 200 recibió 503 `audit_unavailable` en dos de cuatro tandas.
+- **Un cliente que no lee retiene memoria.** Un cuerpo ya escrito vive hasta que el cliente lo lee. Un cliente con
+  clave que pida páginas grandes y no lea las respuestas, o las lea despacio, retiene esos cuerpos, y no hay tope de
+  conexiones ni de peticiones en vuelo por clave: el límite de peticiones (120 por minuto) acota el ritmo, no la memoria
+  retenida. Hoy la API solo escucha en local; el tope de conexiones llega con la exposición a Internet, en la fase de
+  producción.
+- **La auditoría bajo carga.** Con 16 hilos escribiendo JSON, el bloqueo de la cadena pudo tardar más de 5 s: en cinco
+  tandas JSON de 200 peticiones, 2 de las 1 000 recibieron 503 `audit_unavailable` (una en cada una de dos tandas); en
+  cinco tandas Parquet, ninguna.
 - **Un CSV abierto en una hoja de cálculo** puede interpretar como fórmula un texto que empiece por `=`. Es el dato
   exacto: la protección es cosa del programa que lo abre.
 - **Las horas en Parquet** son `timestamp[us, tz=UTC]` y en los formatos de texto llevan siempre seis decimales; un

@@ -10,8 +10,11 @@ The holder is always the subject of the key that asks: no parameter and no curso
 page cuts at ``as_of``: the clock minus the settling time when settled, the clock when live, and
 the cursor's on every page after the first, so a walk never moves its cut (ruling R2). Each page
 is read and written whole on a slot of the DuckDB pool, and its rows are let go before the slot
-is (ruling R41): the rows being read and the bodies being written are never more than the slots;
-a body written stays until it is sent, in at most ``request_threads`` threads. With every slot
+is (ruling R41): the rows being read and the bodies being written are never more than the slots.
+A body written waits for its audit in its thread, so at most ``request_threads`` of them, and is
+then sent by the event loop once the route has returned it: bodies waiting to be sent to slow
+clients are bounded by the open connections (uvicorn sets no ``limit_concurrency``), not by the
+threads. With every slot
 taken for the pool's wait, 503 ``busy``, never a queue, and with a lakehouse that does not answer
 (no table yet, a file gone, a connection that cannot be set up), 503 ``lakehouse_unavailable``,
 never an empty page (ruling R38). The store is asked first through httpfs, which gives up within

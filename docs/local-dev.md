@@ -407,9 +407,10 @@ curl -s -H "Authorization: Bearer $HOLDER" "http://127.0.0.1:8000/me/data?type=m
   anterior a esta PR tiene que añadirla, o no arranca ningún perfil**, porque compose interpola todo `compose.yaml`:
   `printf '\nSTREAMHOUSE_API_KEY_PEPPER=%s\n' "$(openssl rand -hex 24)" >> .env`. Cambiarla después invalida todas
   las claves.
-- **Memoria.** Límites de 256 MiB (`api-migrate`) y 1 024 MiB (`api`). `api` ocupa unos 89 MiB recién arrancada y
-  llega a 623–684 MiB con 40 clientes pidiendo páginas de 10 000 filas ([medido](api.md#el-acceso-a-los-datos-pr-14)).
-  Un `docker compose exec api streamhouse …` cuenta en ese límite mientras corre.
+- **Memoria.** Límites de 256 MiB (`api-migrate`) y 1 024 MiB (`api`). `api` ocupa unos 89 MiB recién arrancada y llega
+  a 623–684 MiB con 40 clientes pidiendo páginas de 10 000 filas
+  ([medido](api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)). Un `docker compose exec api streamhouse …`
+  cuenta en ese límite mientras corre.
 - **Las páginas tardan más a lo largo del día.** Una consulta lee los ficheros sin compactar de la partición del día:
   unos 0,7 ms por fichero, y Silver escribe unos 12 por minuto hasta el `OPTIMIZE` de las 02:30 (o un `make optimize`).
 

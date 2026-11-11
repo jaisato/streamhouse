@@ -1,8 +1,9 @@
 """The FastAPI application of the data portability API.
 
 Its endpoints are synchronous: DuckDB and psycopg block, and Starlette runs such endpoints in its
-pool of threads, ``request_threads`` of them (ruling R41: each may hold a page, so their number
-bounds the memory); only ``/health``, which blocks on nothing, runs on the event loop. One uvicorn
+pool of threads, ``request_threads`` of them (ruling R41: they bound the pages waiting for their
+audit, not those waiting to be sent, which the event loop sends once a route has returned its
+answer); only ``/health``, which blocks on nothing, runs on the event loop. One uvicorn
 process serves it (ADR-0011), which is what lets the rate limit live in memory. ``/docs`` is the
 Swagger UI FastAPI ships (its assets come from a CDN); there is no ReDoc. ``/health``, ``/ready``,
 ``/docs`` and ``/openapi.json`` need no key, so no rate limit. A path with a trailing slash is not

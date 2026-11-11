@@ -73,7 +73,15 @@ rendimiento a propósito (o la referencia se queda vieja tras cambiar de tipo de
 
 1. Descarga el artefacto de la primera ejecución del CI de la PR:
    `gh run download <run-id> -n benchmark -D /tmp/bench` (el id sale de `gh run list --branch <rama>`).
-2. Cópialo como referencia y haz commit en la misma PR: `cp /tmp/bench/benchmark.json tests/perf/baseline.json`.
+2. Guárdalo como referencia sin las muestras de cada ronda (`stats.data`) y haz commit en la misma PR:
+
+   ```bash
+   uv run python -c "import json, sys; d = json.load(open(sys.argv[1])); [b['stats'].pop('data', None) for b in d['benchmarks']]; open(sys.argv[2], 'w').write(json.dumps(d, indent=4) + '\n')" /tmp/bench/benchmark.json tests/perf/baseline.json
+   ```
+
+   Las muestras no hacen falta: `scripts/bench_compare.py` solo lee `stats.mean`. Con ellas, el artefacto pasa de 1 MB
+   (los benchmarks de la auditoría guardan unas 17 000 muestras cada uno), y el gancho `check-added-large-files` de
+   pre-commit corta en 512 KB.
 3. Explica el cambio de números en la descripción de la PR.
 
 `make bench-save` genera el mismo fichero en local; sirve para mirar los números, no para hacer commit de ellos

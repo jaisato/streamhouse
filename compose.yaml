@@ -428,7 +428,7 @@ services:
       HOME: /tmp
       # El pool por defecto de Arrow (mimalloc) retenía en cada hilo lo que costaba escribir sus
       # páginas Parquet: 40 × 5 páginas de 10 000 filas llegaban a unos 800 MiB, y con jemalloc a
-      # unos 670 MiB (R41). Solo la variable llega al pool por defecto del C++ de Arrow.
+      # unos 670 MiB. Solo la variable llega al pool por defecto del C++ de Arrow.
       ARROW_DEFAULT_MEMORY_POOL: jemalloc
     depends_on:
       api-migrate:
@@ -439,18 +439,18 @@ services:
     tmpfs: ["/tmp"]
     security_opt: ["no-new-privileges:true"]
     # Cada conexión cerrada al almacén espera un minuto en TIME_WAIT: con los 28 232 puertos por
-    # defecto, un minuto de lecturas seguidas los agotaba (R42). Reutilizarlos y tener más.
+    # defecto, un minuto de lecturas seguidas los agotaba. Reutilizarlos y tener más.
     sysctls:
       net.ipv4.tcp_tw_reuse: 1
       net.ipv4.ip_local_port_range: "1024 65535"
     # Con el almacén parado, resolver su nombre costaba unos 5 s por intento, dos por cada intento
-    # de httpfs: una página tardaba 10–12 s en dar el 503. Un intento de 1 s como mucho (R43): el
+    # de httpfs: una página tardaba 10–12 s en dar el 503. Un intento de 1 s como mucho: el
     # 503 llega en 2–4 s. Los nombres del stack se resuelven en milisegundos.
     dns_opt: ["timeout:1", "attempts:1"]
     deploy:
       resources:
         limits:
-          # Las páginas se leen y se escriben dentro de los huecos del semáforo de DuckDB (R41):
+          # Las páginas se leen y se escriben dentro de los huecos del semáforo de DuckDB:
           # 4 a la vez con memory_limit 256MB, más el proceso. Medido en docs/api.md.
           memory: 1024M
     healthcheck:

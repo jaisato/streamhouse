@@ -208,7 +208,7 @@ curl -s -H "Authorization: Bearer $HOLDER" "http://127.0.0.1:8000/me/data/schema
 
 ### Frescura y corte
 
-Una página trae lo anterior a su `as_of`, con un corte estricto (`event_time < as_of`). Las decisiones R2 y R9 están en
+Una página trae lo anterior a su `as_of`, con un corte estricto (`event_time < as_of`). Las razones están en
 el [ADR-0012](adr/0012-acceso-del-titular-fuentes-frescura-y-formatos.md).
 
 | | `as_of` | `complete_until` | `partial` |
@@ -219,9 +219,9 @@ el [ADR-0012](adr/0012-acceso-del-titular-fuentes-frescura-y-formatos.md).
 - **`settled`** solo trae lo asentado: la marca de agua de Silver es de 1 hora, y el backfill horario recupera lo que
   llega más tarde. Las páginas de un recorrido no cambian.
 - **`live`** llega hasta el último micro-lote de Silver. Medido con un titular cargando en ese momento: su última
-  lectura llega con 15–28 s de retraso (1,5–17 s con la imagen final); son 10 s entre lecturas más el retraso de
-  Silver. Lo tardío puede aparecer después, detrás del cursor: en la verificación, una lectura llegó a Silver 19 s
-  después de su hora, justo tras la última página de un recorrido.
+  lectura llega con 15–28 s de retraso en una ronda y 1,5–17 s en otra (12 muestras cada una, fuera del corte de abajo);
+  son hasta 10 s entre lecturas más el retraso de Silver. Lo tardío puede aparecer después, detrás del cursor: en la
+  verificación, DuckDB, consultado justo después de un recorrido `live`, contó una lectura más que el recorrido.
 - **El simulador corta la emisión 270 s de cada 10 minutos** (la ráfaga de `config/faults.yaml`: los dispositivos
   retienen lo suyo y lo reenvían de golpe). Durante el corte, `live` va hasta 4,5 minutos por detrás: es el
   dispositivo, no la API.
@@ -253,9 +253,9 @@ admite ninguno es 406 `not_acceptable`, con los cuatro tipos de medio en `detail
   en Parquet, `timestamp[us, tz=UTC]`. Los importes van en JSON y CSV como texto exacto (`"2.97"`); en Parquet, como
   `decimal128`. En CSV, un nulo es un campo vacío y un booleano, `true` o `false`.
 - **Al leer el CSV, declara los importes como decimales**: la detección automática de DuckDB los lee como `DOUBLE`.
-- **El CSV no neutraliza fórmulas** (R32): un texto que empieza por `=`, `+`, `-` o `@` va tal cual, y una hoja de
+- **El CSV no neutraliza fórmulas**: un texto que empieza por `=`, `+`, `-` o `@` va tal cual, y una hoja de
   cálculo puede leerlo como fórmula.
-- **El cuerpo se escribe entero antes de responder**, dentro del hueco del semáforo (R41), y sale con
+- **El cuerpo se escribe entero antes de responder**, dentro del hueco del semáforo, y sale con
   `Content-Length`. Ningún formato se envía por lotes.
 - **Toda respuesta con datos personales** lleva `Cache-Control: no-store`, y su base legal está en el OpenAPI
   (`x-legal-basis`).
@@ -431,7 +431,7 @@ SeaweedFS sobre su propio filer.
 
 ## Memoria y rendimiento
 
-### La base (PR 13)
+### Memoria y rendimiento de la base (PR 13)
 
 Medido el 11-11-2026 en el portátil de referencia (WSL 2, 12 núcleos lógicos), en un proyecto de compose aislado con
 los perfiles `core` y `serving`, con `docker stats` cada 2–5 s y el pico del cgroup (`memory.peak`). La carga la
@@ -453,7 +453,8 @@ persistente:
 
 - **El pico del cgroup fue de 239 MiB, un 47 % del límite de 512 MiB**, y el límite no cambió en la PR 13. Incluye el
   `python` del healthcheck, que cada 10 s suma unos 10–14 MiB durante un instante (de ahí muestras sueltas de 141–144
-  MiB en reposo). Las páginas de datos de la PR 14 lo llevaron a 1 024 MiB ([abajo](#el-acceso-a-los-datos-pr-14)).
+  MiB en reposo). Las páginas de datos de la PR 14 lo llevaron a 1 024 MiB
+  ([abajo](#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)).
 - **`/me` casi no mueve la memoria.** Con 50 clientes, ninguna petición dio 503: el pool de Postgres (5 conexiones y
   10 de desborde) bastó.
 - **`/ready` es la ruta cara.** Cada ejecución de la sonda del lakehouse abre una conexión DuckDB nueva (extensiones
@@ -466,7 +467,7 @@ persistente:
   la PR 14, la sonda del lakehouse usa la conexión DuckDB compartida y guarda su resultado 2 s: las cifras nuevas,
   abajo.
 
-### El acceso a los datos (PR 14)
+### Memoria y rendimiento del acceso a los datos (PR 14)
 
 Medido el 11-11-2026 en el mismo portátil y en un proyecto de compose aislado (`streamhouse-verify-pr14`), con los
 perfiles `core`, `streaming` y `serving`:
@@ -480,7 +481,7 @@ perfiles `core`, `streaming` y `serving`:
 
 **Memoria.** La primera verificación (512 MiB) acabó con el kernel matando `api` (`oom-kill`, `anon-rss` de 508 MB)
 con 40 clientes × 5 páginas Parquet de 10 000 filas: el semáforo acotaba las consultas, pero la página se escribía
-después de soltar el hueco, en hasta 40 hilos. Ahora (R41):
+después de soltar el hueco, en hasta 40 hilos. Ahora:
 
 - la página se lee y se escribe dentro del hueco, y sus filas se sueltan antes de devolverlo;
 - los hilos son 16 (`request_threads`);
@@ -493,14 +494,16 @@ después de soltar el hueco, en hasta 40 hilos. Ahora (R41):
 | Parquet (0,7 MB por página) | 647–684 MiB | 499–530 MiB |
 
 - **Ningún OOM** en diez tandas (`memory.events` sin `max` ni `oom_kill`) y ningún `lakehouse_unavailable`: el
-  pico queda en el 61–67 % de 1 024 MiB. Recién arrancada, `api` ocupa 89 MiB; tras el primer `/ready`, unos 128; tras
-  la primera página, unos 230.
+  pico queda en el 61–67 % de 1 024 MiB. Recién arrancada, `api` ocupa 88–89 MiB; tras el primer `/ready`, 127; tras
+  el primer `/ready` y una primera página pequeña, 229–235.
 - **Por número de páginas Parquet a la vez** (32 en total): 1 → 266 MiB, 4 → 364, 8 → 455 y 16 → 609 (en la primera
-  verificación: 283, 419, 512 y, en la repetición, el OOM).
-- **Por qué jemalloc en Arrow.** Con el pool por defecto, mimalloc, cada hilo guardaba lo que le había costado
-  escribir su Parquet: el pico era de 798–813 MiB. Con jemalloc, de 660–685 MiB. Solo vale la variable de entorno
-  (`ARROW_DEFAULT_MEMORY_POOL`): `pyarrow.set_memory_pool` no llega al escritor de Parquet (764 MiB). La app escribe al
-  arrancar qué pool usa (`api_arrow_memory_pool`).
+  verificación: 283, 419, 512 y, en la repetición, el OOM). Con 4 y con 8 a la vez, las 32 dieron 200; también cinco
+  a la vez en la primera verificación: cada consulta suelta su hueco en una fracción de segundo, así que la quinta no
+  espera 2 s.
+- **Por qué jemalloc en Arrow.** Con el pool por defecto, mimalloc, cada hilo guardaba lo que le había costado escribir
+  su Parquet: el pico era de 798–813 MiB. Con jemalloc, de 660–685 MiB. Solo vale la variable de entorno
+  (`ARROW_DEFAULT_MEMORY_POOL`): `pyarrow.set_memory_pool` no llega al escritor de Parquet (764 y 748 MiB). La app
+  escribe al arrancar qué pool usa (`api_arrow_memory_pool`).
 - **Lo que no sirvió**:
   - `MALLOC_ARENA_MAX=2`: 786–842 MiB, y con JSON tocó el límite;
   - 2 o 3 consultas a la vez en vez de 4: 783 y 813 MiB;
@@ -508,20 +511,20 @@ después de soltar el hueco, en hasta 40 hilos. Ahora (R41):
 - **La latencia con 40 clientes** es la de esperar un hilo o un hueco: en Parquet, p50 de 0,9–1,3 s; en JSON, que se
   escribe en Python, p50 de 6–7 s, con 1–6 `busy` de 200.
 
-**`/ready`**, con 50 clientes y la tabla de sesiones: 30 000 peticiones en 18 s, **1 652 por segundo**, p50 de 29 ms y
-p95 de 41 ms, con 101–135 % de CPU y la memoria plana (173–185 MiB). En la PR 13 eran 557–605 por segundo, con un p95 de
-139–147 ms y 480–615 % de CPU. Cada ejecución de la sonda tarda ahora 19–26 ms sobre la conexión compartida, frente a
-60–70 ms abriendo una nueva.
+**`/ready`**, con 50 clientes y la tabla de sesiones de las fixtures, como en la PR 13: 30 000 peticiones en 19 s,
+**unas 1 570 por segundo**, p50 de 31 ms y p95 de 38 ms, con 81–118 % de CPU y la memoria plana (130–133 MiB). En la
+PR 13 eran 557–605 por segundo, con un p95 de 139–147 ms y 480–615 % de CPU. La sonda se ejecuta como mucho cada 2 s,
+y cada ejecución tarda 8–14 ms sobre la conexión compartida, frente a 60–70 ms abriendo una nueva.
 
-**Conexiones (R42).** Cada consulta leía cada fichero de su tabla que no podía podar, por una conexión nueva:
+**Conexiones.** Cada consulta leía cada fichero de su tabla que no podía podar, por una conexión nueva:
 
 - 690 conexiones con 688 ficheros en la partición del día;
-- tras unas 126 consultas en 14 s, 28 231 sockets en `TIME_WAIT` agotaron los puertos y las lecturas dieron 503
-  `lakehouse_unavailable` durante un minuto;
+- en la primera verificación, tras unas 126 consultas en 14 s, las lecturas del minuto siguiente dieron 503
+  `lakehouse_unavailable`: se habían agotado los puertos efímeros;
 - ahora la conexión de DuckDB reutiliza las suyas (`httpfs_connection_caching`), y `api` reutiliza los puertos en
   `TIME_WAIT` y tiene de 1024 a 65535;
-- 200 consultas a 10 por segundo: antes, 28 `lakehouse_unavailable`; ahora, ninguno, con 1 408–2 517 sockets en
-  `TIME_WAIT`.
+- 200 consultas a 10 por segundo: antes, 28 `lakehouse_unavailable` y 28 231 sockets en `TIME_WAIT` (todos los
+  puertos); ahora, ninguno, con 1 408–2 517 sockets en `TIME_WAIT`.
 
 **El límite: los ficheros sin compactar de la partición del día.** Una consulta lee todos los ficheros del día que no
 puede podar, y Silver escribe uno por micro-lote:
@@ -536,11 +539,11 @@ puede podar, y Silver escribe uno por micro-lote:
 - La partición crece unos **12 ficheros por minuto** con el tráfico del simulador.
 - `OPTIMIZE` solo corre a las 02:30 ([orchestration.md](orchestration.md)).
 - Con 1 020 ficheros, 4 huecos sirven unas 8 consultas por segundo: de 200 a 10 por segundo, 73 recibieron `busy`.
-  Con la partición recién empezada, las 200 dieron 200, con p50 de 109 ms.
+  En otra tanda, sobre una partición cuyos ficheros no se contaron, las 200 dieron 200, con p50 de 109 ms.
 - Al final de un día, unos 17 000 ficheros: extrapolando, varios segundos por consulta. **Compactar cada hora la
   partición del día queda para la fase siguiente.**
 
-**Almacén caído (R43).**
+**Almacén caído.**
 
 - **Antes**: el 503 tardaba 53–59 s, porque delta-kernel reintenta durante un minuto y no respeta los ajustes de
   httpfs ni una interrupción.
@@ -552,17 +555,25 @@ puede podar, y Silver escribe uno por micro-lote:
   - la sonda no retiene el hueco más allá.
 - **Al volver el almacén**, la primera lectura funciona sin reiniciar `api` (200 en 0,1–3,9 s). Tras 5 y 15 minutos
   sin tráfico, o tras reiniciar el almacén, ninguna lectura falla por una conexión que el almacén ya cerró.
-- **La pregunta cuesta** unos 1,4 ms (p95 de 1,9 ms) en una página de 66 ms.
+- **La pregunta cuesta** unos 1,4 ms (p95 de 1,9 ms) en una página `live` de 1 000 lecturas, que tarda 66 ms (p95 de
+  85 ms).
 - **Ventana residual**: un almacén que cae después de la pregunta, o que lista pero no sirve los ficheros, sigue
   costando el minuto de delta-kernel, con el hueco retenido; cuatro así dejan las lecturas en `busy` ese minuto.
 
-**La auditoría bajo carga.** El bloqueo de la cadena se espera 5 s como mucho. Con 40 clientes pidiendo páginas JSON
-de 10 000 filas, en dos de cuatro tandas una petición de 200 no lo consiguió a tiempo: 503 `audit_unavailable`
-(`LockNotAvailable` en el log), sin datos, como manda auditar antes de responder. En otras cuatro tandas no pasó.
+**La auditoría bajo carga.** El bloqueo de la cadena se espera 5 s como mucho. Con 40 clientes × 5 páginas de 10 000
+filas, en cinco tandas JSON (1 000 peticiones) 2 recibieron 503 `audit_unavailable` (`LockNotAvailable` en el log),
+una en cada una de dos tandas, sin datos, como manda auditar antes de responder. En cinco tandas Parquet (otras 1 000),
+ninguna.
+
+**Un cliente que no lee retiene memoria.** Un cuerpo ya escrito vive hasta que el cliente lo lee. Un cliente con clave
+que pida páginas grandes y no lea las respuestas, o las lea despacio, retiene esos cuerpos, y hoy no hay tope de
+conexiones ni de peticiones en vuelo por clave: el límite de peticiones (120 por minuto y clave) acota el ritmo, no la
+memoria retenida. Hoy la API solo escucha en local; el tope de conexiones llega con la exposición a Internet, en la
+fase de producción.
 
 ## Lo verificado
 
-### La base (PR 13)
+### Lo verificado en la base (PR 13)
 
 El 11-11-2026, en un proyecto de compose aislado (`streamhouse-verify-pr13`, sin `compose.override.yaml` ni puertos en
 el host, con su propia red y sus volúmenes, borrado al terminar), con la imagen construida en esta rama. Las peticiones
@@ -590,7 +601,7 @@ Los arreglos de la revisión final de la rama (el plazo del bloqueo de la cadena
 verificación: los comprueban los tests unitarios y los de integración con Postgres real, no el stack de compose. La
 imagen que construye el CI de integración genera además el OpenAPI dentro de ella (`api openapi`).
 
-### El acceso a los datos (PR 14)
+### Lo verificado en el acceso a los datos (PR 14)
 
 El 11-11-2026, en un proyecto de compose aislado (`streamhouse-verify-pr14`), con los perfiles `core`, `streaming` y
 `serving`:
@@ -604,16 +615,17 @@ El 11-11-2026, en un proyecto de compose aislado (`streamhouse-verify-pr14`), co
 
 | Comprobación | Resultado |
 |---|---|
-| `live` con una sesión en curso | La última lectura llega con 14,8–28,3 s de retraso (12 muestras); con la imagen final, 1,5–16,9 s. `partial: true` y `complete_until` = `as_of` − 2 h. |
-| Recorrer todas las páginas en NDJSON y comparar con DuckDB | Con `settled`, 262 lecturas en 6 páginas, y en la ronda final 393 en 8, iguales a DuckDB con el mismo `as_of`; inicios, finales, recibos y sesiones, también. Un solo `as_of` por recorrido, en orden, sin duplicados y solo filas del titular. Con `live`, iguales salvo una lectura que llegó a Silver 19 s después de su hora, justo tras la última página (`partial`). |
+| `live` con una sesión en curso | La última lectura llega con 14,8–28,3 s de retraso (12 muestras); con la imagen final, 1,5–16,9 s (otras 12, fuera del corte de emisión del simulador). `partial: true` y `complete_until` = `as_of` − 2 h. |
+| Recorrer todas las páginas en NDJSON y comparar con DuckDB | Con `settled`, 262 lecturas en 6 páginas, y en la ronda final 393 en 8, iguales a DuckDB con el mismo `as_of`; inicios, finales, recibos y sesiones, también. Un solo `as_of` por recorrido, en orden, sin duplicados y solo filas del titular. Con `live`, iguales salvo en una: DuckDB, consultado justo después, contó 677 lecturas y el recorrido 676 (`partial`: lo reciente puede completarse después). |
 | Descargas abiertas con DuckDB | Parquet (zstd, `TIMESTAMP WITH TIME ZONE`), CSV, NDJSON y JSON con las mismas filas (262; 395 en la ronda final); Parquet frente a CSV, `EXCEPT` en los dos sentidos: 0. Todas con `Content-Length` y `no-store`. |
 | Errores | 422 para `format=xml`, `format=JSON`, sin `type`, `type=heartbeats`, `limit=10001` y `0`, `since` posterior a `until` o sin zona, y `freshness=now`. 406 para un `Accept` imposible. 400 `invalid_cursor` para un cursor alterado, de otro tipo, de otra frescura, de registros en `/me/sessions`, basura o de 600 caracteres. Ninguno deja fila de auditoría. |
 | Esquema y roles | El índice con sus cinco `$id`; el esquema en `application/schema+json` con `no-store`; una clave `operator` en `/me/data`, 403. |
+| Descargas Parquet de 10 000 filas a la vez | Cinco a la vez: las cinco dieron 200. Con 4 y con 8 a la vez (32 en total), todas 200, con picos de 364 y 455 MiB. Una quinta solo recibe `busy` si ningún hueco se libera en 2 s: con carga sostenida, 1–6 de 200 con 40 clientes JSON. `/ready`, con el semáforo lleno, tardó hasta 2,4 s y siempre dio 200, sin llegar a `busy`. |
 | Auditoría | Una fila `data.read` o `sessions.read` por página, con su número exacto de filas; la segunda página de un recorrido lleva el `as_of` del cursor. `audit verify` sale con 0. |
-| Conexión compartida | La API lee del almacén real con el secreto y las extensiones de la conexión del pool; la sonda, en 19–26 ms. |
-| Almacén parado y vuelto a arrancar | Ver [Memoria y rendimiento](#el-acceso-a-los-datos-pr-14): 503 `lakehouse_unavailable` en 2–4 s y recuperación sin reiniciar `api`. |
+| Conexión compartida | La API lee del almacén real con el secreto y las extensiones de la conexión del pool. |
+| Almacén parado y vuelto a arrancar | Ver [Memoria y rendimiento](#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14): 503 `lakehouse_unavailable` en 2–4 s y recuperación sin reiniciar `api`. |
 | Logs | En unas 34 000 líneas de todos los servicios, ninguna clave, ningún `shk_` ni query string. |
-| **Defectos encontrados y arreglados** (Task 14.4c) | (1) El kernel mataba `api` (512 MiB) con 40 clientes × 5 páginas de 10 000 filas. (2) Cada consulta abría una conexión por fichero, y en un minuto se agotaban los puertos (503 durante un minuto). (3) Con el almacén caído, el 503 tardaba 53–59 s y retenía los huecos. Las cifras de antes y después, en [Memoria y rendimiento](#el-acceso-a-los-datos-pr-14). |
+| **Defectos encontrados y arreglados** en esta PR | (1) El kernel mataba `api` (512 MiB) con 40 clientes × 5 páginas de 10 000 filas. (2) Cada consulta abría una conexión por fichero, y en un minuto se agotaban los puertos (503 durante un minuto). (3) Con el almacén caído, el 503 tardaba 53–59 s y retenía los huecos. Las cifras de antes y después, en [Memoria y rendimiento](#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14). |
 
 ## Runbook
 
@@ -686,19 +698,19 @@ la fila N, porque no hay orden para «reparar» la cadena: reescribirla es justo
   consulta no basta: el bloqueo dura hasta que acaba la transacción). Las peticiones vuelven a auditarse en cuanto se
   suelta.
   Un 503 suelto así con mucha carga de páginas JSON grandes es esperable ([La auditoría bajo
-  carga](#el-acceso-a-los-datos-pr-14)): el cliente repite tras `Retry-After`.
+  carga](#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)): el cliente repite tras `Retry-After`.
 
 ### Las lecturas de datos fallan o tardan
 
 - **503 `busy` en `/me/data` o `/me/sessions`**: los 4 huecos de DuckDB siguieron ocupados 2 s. Con poca carga y muchos
-  `busy`, mira cuánto tarda una página. La causa habitual es el número de ficheros sin compactar de la partición del
-  día ([el límite](#el-acceso-a-los-datos-pr-14)). `make optimize` compacta en el driver; el DAG de mantenimiento
-  lo hace a las 02:30.
+  `busy`, mira cuánto tarda una página. La causa habitual es el número de ficheros sin compactar de la partición del día
+  ([el límite](#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)). `make optimize` compacta en el driver; el DAG de
+  mantenimiento lo hace a las 02:30.
 - **503 `lakehouse_unavailable`**: la línea `api_lakehouse_unavailable` dice el tipo del error.
   - `Could not resolve hostname` o `Could not connect`: el almacén no responde (`make ps`, `make logs
     SERVICE=objectstore`). La API se recupera sola cuando vuelve: no hace falta reiniciarla.
   - Un error de Delta con la tabla: aún no existe (stack nuevo sin el perfil `streaming`) o le faltan ficheros.
-- **Todo `busy` durante un minuto con el almacén caído a ratos**: es la ventana residual de R43. Las páginas que ya
-  habían preguntado retienen su hueco el minuto de reintentos de delta-kernel. Pasa sola.
+- **Todo `busy` durante un minuto con el almacén caído a ratos**: es la ventana residual del almacén caído. Las páginas
+  que ya habían preguntado retienen su hueco el minuto de reintentos de delta-kernel. Pasa sola.
 - **La memoria de `api` sube más de lo medido**: mira `api_arrow_memory_pool` al arrancar (`make logs SERVICE=api`).
   Si no dice `jemalloc`, el pyarrow de la imagen no lo trae, y Arrow ha vuelto a mimalloc.

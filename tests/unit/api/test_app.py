@@ -736,7 +736,9 @@ def test_a_connection_of_the_pool_sees_a_new_commit_on_its_next_query(tmp_path: 
     on the same connection of the pool reads them. The table is local, so neither
     ``httpfs_connection_caching`` (ruling R42) nor any cache of HTTP takes part: this only guards
     against a cache of a table's snapshot in DuckDB or delta-kernel. That the store's new files are
-    read on the next query is shown by the measure in the stack (docs/api.md)."""
+    read on the next query is shown by the measure in the stack: docs/api.md, «Lo verificado en el
+    acceso a los datos (PR 14)», row «`live` con una sesión en curso» (12 samples with the final
+    image, 1.5-16.9 s)."""
     source = LAKEHOUSE_FIXTURES / "silver" / "meter_values"
     table = tmp_path / "meter_values"
     shutil.copytree(source, table)
