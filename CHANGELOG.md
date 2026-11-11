@@ -34,8 +34,9 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     `complete_until`), con un corte estricto que un recorrido nunca mueve. En las sesiones el corte acota el inicio y
     cada sesión sale con su estado actual: `is_complete` dice si todavía puede cambiar.
   - **Auditoría**: cada página queda en la cadena antes de enviarse (`data.read`, `sessions.read`), con su número de
-    filas. Toda operación con un identificador personal lleva `x-legal-basis` en el OpenAPI y `Cache-Control:
-    no-store`, también `/me` (`GDPR Art. 15(1)`) y `GET /admin/audit` (`GDPR Art. 5(2)`).
+    filas. Toda operación con un identificador personal lleva `x-legal-basis` y `x-personal-data` en el OpenAPI y
+    `Cache-Control: no-store`, también `/me` (`GDPR Art. 15(1)`) y `GET /admin/audit` (`GDPR Art. 5(2)`).
+    `/me/data/schema` declara su base legal sin `no-store`: no lleva datos personales.
   - **DuckDB en la API**: una conexión por proceso y 4 huecos (`busy` con `Retry-After: 2` si no hay hueco en 2 s). La
     página se lee y se escribe dentro del hueco. Hay 16 hilos para las rutas síncronas (nuevo ajuste
     `STREAMHOUSE_API_REQUEST_THREADS`) y conexiones con el almacén reutilizadas.

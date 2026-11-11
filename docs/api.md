@@ -274,8 +274,9 @@ admite ninguno es 406 `not_acceptable`, con los cuatro tipos de medio en `detail
   cálculo puede leerlo como fórmula.
 - **El cuerpo se escribe entero antes de responder**, dentro del hueco del semáforo, y sale con
   `Content-Length`. Ningún formato se envía por lotes.
-- **Toda respuesta con datos personales** lleva `Cache-Control: no-store`, y su base legal está en el OpenAPI
-  (`x-legal-basis`).
+- **Toda respuesta con datos personales** lleva `Cache-Control: no-store`, y en el OpenAPI su base legal
+  (`x-legal-basis`) y la marca `x-personal-data`. El esquema (`/me/data/schema`) declara su base legal, pero no lleva
+  datos personales: va sin `no-store`, y una caché puede guardarlo.
 
 ### Cuatro consultas a la vez
 
@@ -638,7 +639,7 @@ El 11-11-2026, en un proyecto de compose aislado (`streamhouse-verify-pr14`), co
 | Recorrer todas las páginas en NDJSON y comparar con DuckDB | Con `settled`, 262 lecturas en 6 páginas, y en la ronda final 393 en 8, iguales a DuckDB con el mismo `as_of`; inicios, finales, recibos y sesiones, también. Un solo `as_of` por recorrido, en orden, sin duplicados y solo filas del titular. Con `live`, iguales salvo en una: DuckDB, consultado justo después, contó 677 lecturas y el recorrido 676 (`partial`: lo reciente puede completarse después). |
 | Descargas abiertas con DuckDB | Parquet (zstd, `TIMESTAMP WITH TIME ZONE`), CSV, NDJSON y JSON con las mismas filas (262; 395 en la ronda final); Parquet frente a CSV, `EXCEPT` en los dos sentidos: 0. Todas con `Content-Length` y `no-store`. |
 | Errores | 422 para `format=xml`, `format=JSON`, sin `type`, `type=heartbeats`, `limit=10001` y `0`, `since` posterior a `until` o sin zona, y `freshness=now`. 406 para un `Accept` imposible. 400 `invalid_cursor` para un cursor alterado, de otro tipo, de otra frescura, de registros en `/me/sessions`, basura o de 600 caracteres. Ninguno deja fila de auditoría. |
-| Esquema y roles | El índice con sus cinco `$id`; el esquema en `application/schema+json` con `no-store`; una clave `operator` en `/me/data`, 403. |
+| Esquema y roles | El índice con sus cinco `$id`; el esquema en `application/schema+json`; una clave `operator` en `/me/data`, 403. |
 | Descargas Parquet de 10 000 filas a la vez | Cinco a la vez: las cinco dieron 200. Con 4 y con 8 a la vez (32 en total), todas 200, con picos de 364 y 455 MiB. Una quinta solo recibe `busy` si ningún hueco se libera en 2 s: con carga sostenida, 1–6 de 200 con 40 clientes JSON. `/ready`, con el semáforo lleno, tardó hasta 2,4 s y siempre dio 200, sin llegar a `busy`. |
 | Auditoría | Una fila `data.read` o `sessions.read` por página, con su número exacto de filas; la segunda página de un recorrido lleva el `as_of` del cursor. `audit verify` sale con 0. |
 | Conexión compartida | La API lee del almacén real con el secreto y las extensiones de la conexión del pool. |

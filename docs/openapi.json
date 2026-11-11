@@ -616,7 +616,8 @@
         ],
         "x-legal-basis": [
           "GDPR Art. 5(2)"
-        ]
+        ],
+        "x-personal-data": true
       }
     },
     "/admin/audit/verify": {
@@ -866,7 +867,8 @@
         ],
         "x-legal-basis": [
           "GDPR Art. 15(1)"
-        ]
+        ],
+        "x-personal-data": true
       }
     },
     "/me/data": {
@@ -1218,7 +1220,8 @@
           "Data Act Art. 4(1)",
           "GDPR Art. 15",
           "GDPR Art. 20(1)"
-        ]
+        ],
+        "x-personal-data": true
       }
     },
     "/me/data/schema": {
@@ -1269,9 +1272,6 @@
             },
             "description": "El esquema del tipo pedido o, sin `type`, la lista de los tipos.",
             "headers": {
-              "Cache-Control": {
-                "$ref": "#/components/headers/Cache-Control"
-              },
               "X-Request-ID": {
                 "$ref": "#/components/headers/X-Request-ID"
               }
@@ -1708,7 +1708,8 @@
           "Data Act Art. 4(1)",
           "GDPR Art. 15",
           "GDPR Art. 20(1)"
-        ]
+        ],
+        "x-personal-data": true
       }
     },
     "/ready": {

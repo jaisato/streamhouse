@@ -137,9 +137,11 @@ personales) y Gold.
   concesión en la PR 15, con `type`, `format`, `freshness`, `rows` y `as_of`) y solo entonces se envía. Una página que
   no se puede auditar no sale (503 `audit_unavailable`); una que no se puede escribir no deja fila.
 - **Datos personales**: toda operación con un identificador personal lleva en el OpenAPI su base legal
-  (`x-legal-basis`) y responde con `Cache-Control: no-store`, por un mecanismo común (`api/personal.py`): `/me/data` y
-  `/me/sessions` (`Data Act Art. 4(1)`, `GDPR Art. 15`, `GDPR Art. 20(1)`), `/me/data/schema` (`Data Act Art. 4(1)`, los
-  metadatos necesarios para interpretar los datos), `/me` (`GDPR Art. 15(1)`) y `GET /admin/audit` (`GDPR Art. 5(2)`).
+  (`x-legal-basis`) y la marca `x-personal-data`, y responde con `Cache-Control: no-store`, por un mecanismo común
+  (`api/personal.py`): `/me/data` y `/me/sessions` (`Data Act Art. 4(1)`, `GDPR Art. 15`, `GDPR Art. 20(1)`), `/me`
+  (`GDPR Art. 15(1)`) y `GET /admin/audit` (`GDPR Art. 5(2)`). Declarar una base legal no es responder con datos
+  personales: `/me/data/schema` declara la suya (`Data Act Art. 4(1)`, los metadatos necesarios para interpretar los
+  datos), pero es un esquema estático, sin `x-personal-data` ni `no-store`, que una caché puede guardar.
 - **Demo**: `streamhouse api keys demo` (`make api-keys`) crea una clave por rol para el conductor con más sesiones del
   agregado (empate: el seudónimo menor) y las escribe una vez en stdout; si falla una, revoca las ya creadas.
 - **Rendimiento**: un micro-benchmark mide `fetch_page` sobre un millón de lecturas con la disposición de Silver

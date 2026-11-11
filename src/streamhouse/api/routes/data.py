@@ -24,8 +24,9 @@ still holds the slot for that minute. Any other error is a bug, a 500. Once the 
 back, the read is audited
 (``data.read``, ``sessions.read`` or, under a grant, ``grant.data.read``) with its exact number
 of rows, and only then is the answer sent: a page that cannot be audited is refused with 503 and
-no data, and one that cannot be written leaves no row. Every route here is marked as one with
-personal data (:mod:`streamhouse.api.personal`), so no cache keeps its answers.
+no data, and one that cannot be written leaves no row. The two routes of pages are marked as ones
+with personal data (:mod:`streamhouse.api.personal`), so no cache keeps their answers; the schema
+holds none and only states the legal basis of what it gives.
 
 :func:`serve_records` is that whole path for any reader: the holder's routes here, and a third
 party's under a grant.
@@ -57,7 +58,7 @@ from streamhouse.api.context import ApiContext, Ctx
 from streamhouse.api.error_text import log_fields
 from streamhouse.api.errors import ApiError, error_responses
 from streamhouse.api.middleware import request_id_of
-from streamhouse.api.personal import personal_data
+from streamhouse.api.personal import legal_basis_only, personal_data
 from streamhouse.api.portability.cursor import Freshness, InvalidCursor, decode
 from streamhouse.api.portability.duckpool import PoolBusy
 from streamhouse.api.portability.formats import Format, negotiate, render
@@ -432,7 +433,7 @@ def my_sessions(
         200: docs.schema_response(),
         **error_responses(*KEY_ERRORS, "invalid_request"),
     },
-    openapi_extra=personal_data(*docs.SCHEMA_LEGAL_BASIS),
+    openapi_extra=legal_basis_only(*docs.SCHEMA_LEGAL_BASIS),
 )
 def record_type_schema(
     record_type: Annotated[

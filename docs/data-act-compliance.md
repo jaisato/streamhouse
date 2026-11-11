@@ -95,16 +95,19 @@ además, `region` y `event_date` del lakehouse, y `schema_version`.
 ### La base legal en el OpenAPI
 
 Toda operación que trata un identificador personal lleva su base legal en `x-legal-basis` (`docs/openapi.json`) y
-responde con `Cache-Control: no-store`. Un test exige las dos cosas en cada operación.
+la marca `x-personal-data`, y responde con `Cache-Control: no-store`. Declarar una base legal no es responder con
+datos personales: `/me/data/schema` declara la suya, pero es un esquema estático sin datos personales, así que va sin
+`x-personal-data` ni `no-store`. Un test pone cada operación en exactamente una de las tres clases.
 
-| Operación | `x-legal-basis` |
-|---|---|
-| `GET /me/data`, `GET /me/sessions` | `Data Act Art. 4(1)`, `GDPR Art. 15`, `GDPR Art. 20(1)` |
-| `GET /me/data/schema` | `Data Act Art. 4(1) (metadatos necesarios para interpretar los datos)` |
-| `GET /me` | `GDPR Art. 15(1)` |
-| `GET /admin/audit` | `GDPR Art. 5(2)` |
+| Operación | `x-legal-basis` | Datos personales (`x-personal-data`, `no-store`) |
+|---|---|---|
+| `GET /me/data`, `GET /me/sessions` | `Data Act Art. 4(1)`, `GDPR Art. 15`, `GDPR Art. 20(1)` | Sí |
+| `GET /me` | `GDPR Art. 15(1)` | Sí |
+| `GET /admin/audit` | `GDPR Art. 5(2)` | Sí |
+| `GET /me/data/schema` | `Data Act Art. 4(1) (metadatos necesarios para interpretar los datos)` | No |
 
-`/health`, `/ready` y `POST /admin/audit/verify` no tratan datos personales y no llevan ninguna de las dos.
+`/health`, `/ready` y `POST /admin/audit/verify` no tratan datos personales ni declaran base legal: no llevan
+ninguna de las tres cosas.
 
 ## Límites conocidos
 

@@ -51,21 +51,24 @@ OPERATION_IDS = {
     ("post", "/admin/audit/verify"): "verify_audit_chain",
 }
 #: The legal basis (``x-legal-basis``) of every operation that answers with personal data: an
-#: identifier of a holder (``driver_pseudo_id``) or their data. ``/me/data/schema`` holds none,
-#: but states the basis of the metadata a holder needs to read theirs.
+#: identifier of a holder (``driver_pseudo_id``) or their data.
 DATA_BASIS = ["Data Act Art. 4(1)", "GDPR Art. 15", "GDPR Art. 20(1)"]
-LEGAL_BASES = {
+WITH_PERSONAL_DATA = {
     ("get", "/me"): ["GDPR Art. 15(1)"],
     ("get", "/me/data"): DATA_BASIS,
     ("get", "/me/sessions"): DATA_BASIS,
+    ("get", "/admin/audit"): ["GDPR Art. 5(2)"],
+}
+#: The legal basis of the operations that answer with no personal data but state the basis of
+#: what they give: the metadata a holder needs to read their data.
+WITH_A_LEGAL_BASIS_ONLY = {
     ("get", "/me/data/schema"): [
         "Data Act Art. 4(1) (metadatos necesarios para interpretar los datos)"
     ],
-    ("get", "/admin/audit"): ["GDPR Art. 5(2)"],
 }
-#: The operations that answer with no personal data at all. Every operation is in one of the two:
-#: a new one fails the tests until it is classified.
-WITHOUT_PERSONAL_DATA = {("get", "/health"), ("get", "/ready"), ("post", "/admin/audit/verify")}
+#: The operations with neither. Every operation is in exactly one of the three classes: a new one
+#: fails the tests until it is classified.
+WITH_NEITHER = {("get", "/health"), ("get", "/ready"), ("post", "/admin/audit/verify")}
 #: The operations that answer with a page of a holder's data.
 PAGES = {("get", "/me/data"), ("get", "/me/sessions")}
 #: What a docstring would bring into a description: reST roles and literals, and the code's names.
@@ -258,15 +261,17 @@ def test_each_operation_id_names_what_the_operation_does(document: dict[str, Any
     assert operation_ids == OPERATION_IDS
 
 
-def test_every_operation_states_its_legal_basis_and_forbids_caching_or_has_no_personal_data(
+def test_every_operation_is_in_one_class_of_personal_data_and_only_its_answers_go_uncached(
     document: dict[str, Any],
 ) -> None:
-    """Each operation is classified: with personal data, its legal basis and ``no-store`` on every
-    successful answer (test_app.py checks the real answers); without, neither."""
+    """With personal data: its legal basis, ``x-personal-data`` and ``no-store`` on every
+    successful answer (test_app.py checks the real answers). Without personal data but with a
+    legal basis (the schema): the basis alone, so a cache may keep it. With neither: none."""
     operations = _operations(document)
+    classes = (WITH_PERSONAL_DATA.keys(), WITH_A_LEGAL_BASIS_ONLY.keys(), WITH_NEITHER)
 
-    assert operations.keys() == LEGAL_BASES.keys() | WITHOUT_PERSONAL_DATA, "classify it"
-    assert LEGAL_BASES.keys().isdisjoint(WITHOUT_PERSONAL_DATA)
+    assert operations.keys() == set().union(*classes), "classify it"
+    assert sum(len(each) for each in classes) == len(operations), "in exactly one class"
     for key, operation in operations.items():
         successes = [r for status, r in operation["responses"].items() if status.startswith("2")]
         cache = [
@@ -274,14 +279,15 @@ def test_every_operation_states_its_legal_basis_and_forbids_caching_or_has_no_pe
             for response in successes
             if "Cache-Control" in response.get("headers", {})
         ]
-        if key in WITHOUT_PERSONAL_DATA:
-            assert ("x-legal-basis" not in operation, cache) == (True, []), key
-        else:
-            assert operation["x-legal-basis"] == LEGAL_BASES[key], key
+        marks = (operation.get("x-legal-basis"), operation.get("x-personal-data"))
+        if key in WITH_PERSONAL_DATA:
+            assert marks == (WITH_PERSONAL_DATA[key], True), key
             assert len(cache) == len(successes) >= 1, key
             assert all("`no-store`" in header["description"] for header in cache), key
-            # One text for every marked operation, /me/data/schema too, which holds no such data.
-            assert all("datos personales" not in header["description"] for header in cache), key
+        elif key in WITH_A_LEGAL_BASIS_ONLY:
+            assert (marks, cache) == ((WITH_A_LEGAL_BASIS_ONLY[key], None), []), key
+        else:
+            assert (marks, cache) == ((None, None), []), key
 
 
 def test_a_page_of_data_comes_in_four_formats_with_the_headers_of_its_cut(
