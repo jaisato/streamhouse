@@ -134,10 +134,13 @@ class Anchor:
     ``head_hash`` (hex). ``date`` is the day in UTC it anchors and ``written_at`` the time it was
     taken (:meth:`AuditLog.anchor`). A chain holds it while that row is there with that hash and
     that many rows go up to it: rows cut from the end, the row itself among them, no longer do.
+    Anchors only go forward: a new one is written only over a chain that holds the one before
+    (:func:`~streamhouse.api.audit_anchors.write_anchor`), so a cut stays seen once an anchor
+    covered the rows it took.
 
-    What it cannot show: a cut made by whoever can also rewrite the anchor, and a cut of the rows
-    written after it, the tail not anchored yet (up to the interval of the sweep that writes the
-    anchors: an hour).
+    What it cannot show: a cut made by whoever can also rewrite the anchors, and a cut of the rows
+    written after the newest one, the tail not anchored yet (up to the interval of the sweep that
+    writes the anchors: an hour).
     """
 
     date: date

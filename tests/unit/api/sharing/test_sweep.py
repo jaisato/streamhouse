@@ -21,6 +21,7 @@ from structlog.testing import capture_logs
 from streamhouse.api.audit import AuditLog
 from streamhouse.api.audit_anchors import write_anchor
 from streamhouse.api.auth import Principal
+from streamhouse.api.db import audit_log
 from streamhouse.api.migrate import upgrade
 from streamhouse.api.sharing.export_objects import object_prefix, split_uri
 from streamhouse.api.sharing.exports import GAVE_UP, ExportJob, ExportJobStore, ExportRequest
@@ -244,6 +245,35 @@ def test_an_empty_chain_is_not_anchored_and_that_is_no_failure(world: World) -> 
 
     assert (summary.anchor, summary.ok) == (None, True)
     assert world.anchors.written == []
+
+
+def test_a_sweep_after_the_tail_of_the_chain_was_cut_writes_no_anchor_and_fails(
+    world: World,
+) -> None:
+    """The anchor before stays as it was, so verify still sees the cut: every sweep after it
+    fails until someone looks."""
+    granted(world, lasts=timedelta(days=30))
+    granted(world, lasts=timedelta(days=30), holder=OTHER_HOLDER)
+    first = world.sweep().anchor
+    assert first is not None
+    assert first.rows == 2
+    granted(world, lasts=timedelta(days=30))
+    with world.engine.begin() as conn:
+        conn.execute(audit_log.delete().where(audit_log.c.id >= first.head_id))
+    world.clock.advance(timedelta(hours=1))
+
+    with capture_logs() as logs:
+        summary = world.sweep()
+
+    assert (summary.failed, summary.anchor, summary.ok) == (("audit_anchor",), None, False)
+    assert world.anchors.written == [first]
+    [logged] = logs
+    assert (logged["event"], logged["step"], logged["error"]) == (
+        "sweep_step_failed",
+        "audit_anchor",
+        "AnchorNotHeld",
+    )
+    assert world.audit.verify(world.engine, anchors=world.anchors).reason == "anchor_mismatch"
 
 
 def test_a_second_sweep_finds_nothing_left_to_do(world: World) -> None:

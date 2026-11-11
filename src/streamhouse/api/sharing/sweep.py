@@ -15,8 +15,9 @@
    (:meth:`~streamhouse.api.sharing.exports.ExportJobStore.mark_files_deleted`). A deletion that
    fails is not recorded, so the next sweep tries it again: these are personal data to be gone
    by their time;
-5. **the audit chain anchored**, last, so the anchor holds the rows that this very sweep wrote
-   (:mod:`streamhouse.api.audit_anchors`).
+5. **the audit chain anchored**, last, so the anchor holds the rows that this very sweep wrote,
+   and only over a chain that holds the anchor before: one cut fails the step, each hour, and
+   leaves the anchor that shows the cut (:func:`~streamhouse.api.audit_anchors.write_anchor`).
 
 A step that fails stops none of the others: it is logged, without any place of the store or the
 statement of the database, and the summary names it. Each step can be taken again: a sweep never

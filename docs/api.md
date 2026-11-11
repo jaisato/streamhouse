@@ -483,7 +483,8 @@ audit chain broken at row 20 (row_hash_mismatch), 2 breaks in all: 19 rows whole
 
 La cadena no ve un recorte del final, así que el [barrido](#el-barrido) guarda fuera de la base un ancla al día, en el
 bucket de calidad (`STREAMHOUSE_S3_QUALITY_BUCKET`, `quality`): `audit/anchors/<AAAA-MM-DD>.json`, con la fecha en
-UTC. Cada barrido de ese día la sobrescribe con la cadena tal como la deja; con la cadena vacía no escribe nada.
+UTC. Cada barrido de ese día la sobrescribe con la cadena tal como la deja, pero solo si la cadena cumple el ancla
+más reciente, la de antes (las anclas solo avanzan: abajo); con la cadena vacía y sin ancla anterior no escribe nada.
 
 ```json
 {"date": "2026-11-18", "head_hash": "9c1e…77b0", "head_id": 58, "rows": 56, "written_at": "2026-11-18T10:15:02.123456Z"}
@@ -513,9 +514,16 @@ audit chain whole but not as its anchor of 2026-11-18 says (anchor_mismatch): 55
 audit chain whole but its anchor of 2026-11-18 cannot be read (anchor_unreadable): 58 rows, head 9c1e…77b0
 ```
 
-Lo que el ancla no ve: el recorte hecho por quien también puede reescribirla (quien escribe en el bucket de calidad), y
-el de las filas escritas desde la última, que no cubre ninguna: entre dos anclas hay hasta una hora de cola sin anclar,
-el intervalo del barrido.
+**Las anclas solo avanzan.** Antes de escribir una, el barrido lee la más reciente (sin tolerar errores) y comprueba
+que la cadena actual la cumple, igual que `verify`. Si no la cumple, no escribe nada: el paso del ancla falla
+(`AnchorNotHeld`), el barrido sale con 1 y el ancla anterior se queda como estaba, así que `audit verify` sigue dando
+`anchor_mismatch`. Tampoco escribe si no puede leer la anterior (el almacén falla) o si lo que hay en su clave no es un
+ancla: sin comprobar la de antes no pone otra encima. Así, el barrido de cada hora es además un detector de recortes,
+y uno que ya se vio no se da por bueno a la hora siguiente ([El barrido no escribe el ancla](#el-barrido-no-escribe-el-ancla)).
+
+Lo que el ancla no ve: el recorte hecho por quien también puede reescribirla (quien escribe en el bucket de calidad),
+y el de las filas escritas desde la última, que no cubre ninguna: entre dos anclas hay hasta una hora de cola sin
+anclar, el intervalo del barrido.
 
 ### Lo que la cadena no detecta
 
@@ -547,8 +555,8 @@ para correr cada hora. Da cinco pasos, en este orden:
    hayan borrado (`s3://<exports>/holders/<titular>/<trabajo>/`, con todos sus intentos y sus subidas multiparte a
    medias), y solo después anota el borrado. Si el borrado o su anotación fallan, el trabajo vuelve a salir en el
    barrido siguiente: son datos personales que deben desaparecer a su plazo.
-5. **Ancla de la auditoría**, al final, para que recoja las filas que acaba de escribir el propio barrido
-   ([El ancla diaria](#el-ancla-diaria)).
+5. **Ancla de la auditoría**, al final, para que recoja las filas que acaba de escribir el propio barrido, y solo
+   si la cadena cumple el ancla anterior ([El ancla diaria](#el-ancla-diaria)).
 
 Un paso que falla no impide los siguientes: queda en el log y el resumen lo nombra. El comando lee solo la base y el
 almacén, nunca el pepper. Imprime una línea, o un objeto JSON con `--json`, y sale con 0 si todos los pasos fueron
@@ -858,8 +866,35 @@ para delatar. Como `verify` recorre la cadena entera y mira las dos comprobacion
 no queda oculta tras la rotura conocida, tampoco en la misma fila N. Para saber si la hay, anota `breaks`,
 `first_broken_id` y `reason` de cada verificación y compáralos con los de la anterior: cualquier cambio es un incidente
 nuevo. Dos límites: una racha de filas borradas seguidas suma 1 aunque fueran varias, y un recorte del final de la
-cadena no suma nada: solo lo delata comparar con una copia de la cabeza guardada fuera de la base
+cadena no suma nada: lo delata el ancla (`anchor_mismatch`, abajo), salvo en la cola escrita desde la última
 ([Lo que la cadena no detecta](#lo-que-la-cadena-no-detecta)).
+
+### El barrido no escribe el ancla
+
+`api sweep` sale con 1 con `audit_anchor` entre los pasos fallidos, y el log dice por qué en `sweep_step_failed`
+(`step: audit_anchor`):
+
+- **`AnchorNotHeld`**: la cadena no cumple el ancla más reciente. Faltan filas hasta su cabeza, o se reescribieron.
+  `audit verify` da `anchor_mismatch` con su fecha. Es la cadena rota del apartado anterior: trátalo como un incidente
+  y **no toques las anclas**, que son la prueba de cuántas filas había. Cada barrido seguirá fallando, y es lo
+  esperado: el ancla anterior no se sustituye mientras la cadena no la cumpla.
+- **`UnreadableAnchor`**: el objeto del ancla más reciente no es un ancla (`audit verify` da `anchor_unreadable`). Mira
+  quién lo escribió: el barrido solo escribe anclas que se leen. Mientras siga ahí, el barrido no escribe otra.
+- **Un error del almacén** (`ClientError`, `EndpointConnectionError`…): no se pudo leer la anterior. El barrido
+  siguiente lo vuelve a intentar; si persiste, revisa el bucket de calidad y las credenciales del almacén.
+
+**Tras restaurar la base desde una copia.** La cadena restaurada es la de la copia: le faltan las filas escritas
+después, así que es más corta que las anclas de esos días, y el barrido fallará con `AnchorNotHeld` hasta que un
+operador, a sabiendas, las aparte. Hazlo así:
+
+1. Guarda constancia de la restauración y de las anclas que apartas: son el registro de cuántas filas se perdieron.
+2. Aparta las anclas posteriores a la copia, de la más reciente hacia atrás, fuera del prefijo que se lee (por ejemplo,
+   a `audit/anchors-set-aside/`), hasta que `audit verify` dé `anchor_ok: true` con la más reciente que quede (o no
+   quede ninguna):
+   `aws --endpoint-url http://localhost:8333 s3 mv s3://quality/audit/anchors/2026-11-18.json s3://quality/audit/anchors-set-aside/2026-11-18.json`.
+3. El barrido siguiente vuelve a escribir el ancla del día, sobre la cadena restaurada.
+
+No borres las apartadas ni escribas un ancla a mano: el barrido es el único que las escribe.
 
 ### La API no arranca o no está lista
 

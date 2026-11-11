@@ -7,20 +7,21 @@ import io
 import json
 import secrets
 from collections.abc import Iterator
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any
 
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError
 from botocore.response import StreamingBody
 from botocore.stub import Stubber
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
 from structlog.testing import capture_logs
 
 from streamhouse.api import audit_anchors
 from streamhouse.api.audit import Anchor, AuditLog, UnreadableAnchor
 from streamhouse.api.audit_anchors import (
     ANCHOR_PREFIX,
+    AnchorNotHeld,
     S3AuditAnchors,
     anchor_body,
     anchor_key,
@@ -375,3 +376,95 @@ def test_an_empty_chain_writes_no_anchor(engine: Engine, clock: FakeClock) -> No
 
     assert write_anchor(AuditLog(clock), engine, kept, clock.now()) is None
     assert kept.written == []
+
+
+def test_a_new_anchor_is_written_over_a_chain_that_holds_the_one_before(
+    engine: Engine, clock: FakeClock
+) -> None:
+    log = AuditLog(clock)
+    fill(engine, clock, 3)
+    first = write_anchor(log, engine, KeptAnchors(), clock.now())
+    assert first is not None
+    kept = KeptAnchors(first)
+    fill(engine, clock, 2)
+
+    second = write_anchor(log, engine, kept, clock.now())
+
+    assert second is not None
+    assert (second.rows, kept.written) == (5, [first, second])
+
+
+@pytest.mark.parametrize(
+    "cut",
+    ["DELETE FROM audit_log WHERE id > 3", "DELETE FROM audit_log"],
+    ids=["its-tail", "all-of-it"],
+)
+def test_no_anchor_is_written_over_a_chain_that_does_not_hold_the_one_before(
+    engine: Engine, clock: FakeClock, cut: str
+) -> None:
+    """Anchors only go forward: the next sweep must not anchor a chain already cut, or verify
+    would take it for whole again from then on."""
+    log = AuditLog(clock)
+    fill(engine, clock, 5)
+    kept = KeptAnchors()
+    before = write_anchor(log, engine, kept, clock.now())
+    assert before is not None
+    with engine.begin() as conn:
+        conn.execute(text(cut))
+
+    with pytest.raises(AnchorNotHeld) as raised:
+        write_anchor(log, engine, kept, clock.now())
+
+    assert raised.value.anchor == before
+    assert str(raised.value) == (
+        "the audit chain does not hold its anchor of 2026-11-10: no new anchor is written over it"
+    )
+    assert kept.written == [before]
+    assert log.verify(engine, anchors=kept).reason == "anchor_mismatch"
+
+
+def test_no_anchor_is_written_while_the_one_before_holds_no_anchor(
+    engine: Engine, clock: FakeClock
+) -> None:
+    fill(engine, clock, 2)
+    kept = KeptAnchors()
+    kept.unreadable = clock.now().date()
+
+    with pytest.raises(UnreadableAnchor):
+        write_anchor(AuditLog(clock), engine, kept, clock.now())
+
+    assert kept.written == []
+
+
+def test_no_anchor_is_written_while_the_one_before_cannot_be_read(
+    engine: Engine, clock: FakeClock
+) -> None:
+    """Without the anchor before checked, none is written over it."""
+
+    class Unreadable(KeptAnchors):
+        def newest(self, today: date) -> Anchor | None:
+            raise EndpointConnectionError(endpoint_url="http://objectstore:8333/calidad")
+
+    fill(engine, clock, 2)
+    kept = Unreadable()
+
+    with pytest.raises(EndpointConnectionError):
+        write_anchor(AuditLog(clock), engine, kept, clock.now())
+
+    assert kept.written == []
+
+
+def test_the_anchor_before_is_the_newest_up_to_the_day_of_now_in_utc(
+    engine: Engine, clock: FakeClock
+) -> None:
+    """One of a later day (a clock that ran ahead) is not the one a new anchor goes over."""
+    log = AuditLog(clock)
+    fill(engine, clock, 2)
+    ahead = dataclasses.replace(ANCHOR, date=date(2026, 11, 11), head_id=99, rows=99)
+    kept = KeptAnchors(ahead)
+    now = datetime(2026, 11, 11, 0, 30, tzinfo=timezone(timedelta(hours=2)))  # the 10th in UTC
+
+    anchor = write_anchor(log, engine, kept, now)
+
+    assert anchor is not None
+    assert kept.written == [ahead, anchor]

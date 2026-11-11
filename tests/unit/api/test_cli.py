@@ -1530,6 +1530,32 @@ def test_sweep_cleans_the_files_of_an_ended_export_and_anchors_the_chain(
     assert AuditLog(clock).verify(migrated.engine, anchors=anchors.kept).anchor_ok is True
 
 
+def test_sweep_after_a_cut_of_the_tail_writes_no_anchor_exits_1_and_verify_still_sees_it(
+    migrated: Database, anchors: Anchors
+) -> None:
+    store = _store(migrated)
+    for label in ("first", "second"):
+        store.create("operator", None, label)
+    before = _anchor(migrated, anchors)
+    with migrated.engine.begin() as conn:
+        conn.execute(audit_log.delete().where(audit_log.c.id == before.head_id))
+
+    swept = runner.invoke(app, ["api", "sweep", "--json"])
+    verified = runner.invoke(app, ["api", "audit", "verify", "--json"])
+
+    assert swept.exit_code == 1
+    assert isinstance(swept.exception, SystemExit)  # an exit of its own, not a traceback
+    *logged, said = swept.stdout.splitlines()
+    assert [json.loads(line)["error"] for line in logged] == ["AnchorNotHeld"]
+    assert (json.loads(said)["failed"], json.loads(said)["anchor"]) == (["audit_anchor"], None)
+    assert swept.stderr.strip().splitlines() == [
+        "the sweep did not finish audit_anchor: the next one tries them again"
+    ]
+    assert anchors.kept.written == [before]
+    assert verified.exit_code == 1
+    assert json.loads(verified.stdout)["reason"] == "anchor_mismatch"
+
+
 def test_sweep_without_the_store_s_settings_exits_1_naming_them_before_the_database(
     migrated: Database,
 ) -> None:

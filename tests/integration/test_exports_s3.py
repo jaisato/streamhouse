@@ -376,8 +376,13 @@ def test_the_sweep_deletes_an_expired_export_from_the_store_and_anchors_what_ver
     assert done.status == "expired"
     assert done.files_deleted_at is not None
     # The anchor: the day of the sweep in UTC, the chain up to the row the sweep itself wrote.
-    day = ahead.now().date().isoformat()
-    kept = make_s3_client(s3_settings).get_object(Bucket=quality, Key=f"audit/anchors/{day}.json")
+    day = summary["anchor"]["date"]  # the sweep's own: the clock may cross midnight meanwhile
+    assert day in {
+        ahead.now().date().isoformat(),
+        (ahead.now() - timedelta(hours=1)).date().isoformat(),
+    }
+    key = f"audit/anchors/{day}.json"
+    kept = make_s3_client(s3_settings).get_object(Bucket=quality, Key=key)
     anchor = json.loads(kept["Body"].read())
     assert anchor == summary["anchor"]
     [newest] = AuditLog(CLOCK).recent(pg_engine, 1)
@@ -411,3 +416,19 @@ def test_the_sweep_deletes_an_expired_export_from_the_store_and_anchors_what_ver
         None,
         False,
     )
+
+    # The next sweep does not anchor the chain it finds cut: it fails, and the cut stays seen.
+    ahead.ahead += timedelta(hours=1)
+    again = CliRunner().invoke(app, ["api", "sweep", "--json"])
+
+    assert again.exit_code == 1
+    *logged, said = again.stdout.splitlines()
+    assert [json.loads(line)["error"] for line in logged] == ["AnchorNotHeld"]
+    assert (json.loads(said)["failed"], json.loads(said)["anchor"]) == (["audit_anchor"], None)
+    still = make_s3_client(s3_settings).get_object(Bucket=quality, Key=key)
+    assert json.loads(still["Body"].read()) == anchor
+    keys = make_s3_client(s3_settings).list_objects_v2(Bucket=quality, Prefix="audit/anchors/")
+    assert [obj["Key"] for obj in keys["Contents"]] == [key]
+    after = CliRunner().invoke(app, ["api", "audit", "verify", "--json"])
+    assert after.exit_code == 1
+    assert json.loads(after.stdout)["reason"] == "anchor_mismatch"

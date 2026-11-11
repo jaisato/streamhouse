@@ -97,7 +97,9 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   `anchor_date` y `anchor_ok`, `ok` exige que el ancla cuadre, y una cadena entera a la que le falta el final da
   `reason: anchor_mismatch` sin `first_broken_id`; un objeto de ancla que no es un ancla (otra forma, un objeto ajeno,
   otra fecha dentro) da `anchor_ok: false` con `reason: anchor_unreadable`. Una clave con fecha posterior a hoy no
-  cuenta. Sin ancla, o con el almacén sin responder, se verifica la cadena sola, como antes. La línea de `audit verify`
+  cuenta. Las anclas solo avanzan: el barrido no escribe una nueva si la cadena no cumple la anterior (o no puede
+  leerla), y entonces falla y sale con 1, así que un recorte ya anclado no se da por bueno a la hora siguiente. Sin
+  ancla, o con el almacén sin responder, se verifica la cadena sola, como antes. La línea de `audit verify`
   termina en `; no anchor` o `; anchor of <día> holds` (o `does not hold`), y `docs/openapi.json` cambia con el modelo
   de la respuesta. Entre dos anclas queda hasta una hora de cola sin anclar.
 - **Concesiones y cola de exportaciones en la base de la API** (revisión `0002`; las rutas llegan después). La tabla

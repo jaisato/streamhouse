@@ -6,7 +6,9 @@ its last row, with its hash) kept outside the database shows that too, to whoeve
 database and not the bucket. The sweep writes one a day (:func:`write_anchor`), over the day's
 own as it runs again, at ``audit/anchors/<YYYY-MM-DD>.json`` in the quality bucket
 (:class:`S3AuditAnchors`); ``audit verify`` and ``POST /admin/audit/verify`` check the chain
-against the newest (:meth:`~streamhouse.api.audit.AuditLog.verify`).
+against the newest (:meth:`~streamhouse.api.audit.AuditLog.verify`). Anchors only go forward: a
+new one is written only over a chain that holds the newest before it, so the sweep after a cut
+does not make the cut chain whole again; it fails, each hour, until someone looks.
 
 What it cannot show: a cut made by whoever can also rewrite the anchors, and a cut of the rows
 written since the newest anchor, a tail of up to the interval of the sweep (an hour) that no
@@ -25,6 +27,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationErro
 from sqlalchemy import Engine
 
 from streamhouse.api.audit import Anchor, AnchorSource, AuditLog, UnreadableAnchor
+from streamhouse.api.db import as_utc
 from streamhouse.api.error_text import log_fields
 from streamhouse.api.portability.utc import utc_text
 from streamhouse.config import S3Settings
@@ -187,14 +190,35 @@ def _day_of(key: str) -> dt.date | None:
         return None
 
 
+class AnchorNotHeld(Exception):
+    """The chain does not hold its newest ``anchor``, so no new one is written over it."""
+
+    def __init__(self, anchor: Anchor) -> None:
+        super().__init__(
+            f"the audit chain does not hold its anchor of {anchor.date.isoformat()}:"
+            " no new anchor is written over it"
+        )
+        self.anchor = anchor
+
+
 def write_anchor(
     audit: AuditLog, engine: Engine, anchors: AnchorStore, now: dt.datetime
 ) -> Anchor | None:
     """Take the anchor of the chain in ``engine`` at ``now`` and keep it in ``anchors``; return it.
 
-    An empty chain has none, and nothing is written. An error of the database or of the store is
-    raised, with nothing written if it came first.
+    Anchors only go forward. First the newest one kept up to the day of ``now`` in UTC is read,
+    strictly (:meth:`AnchorStore.newest`), and the chain must hold it
+    (:meth:`~streamhouse.api.audit.AuditLog.holds`): over a chain cut or rewritten up to its head
+    a new anchor would make that chain whole again for ``verify``, so :class:`AnchorNotHeld` is
+    raised instead and nothing is written; the anchor before stays, and so does what it shows.
+    Nor is anything written over an anchor that could not be read: an error of the store, or
+    :class:`~streamhouse.api.audit.UnreadableAnchor`, is raised as it comes. An empty chain has no
+    anchor of its own, and with none before nothing is written. An error of the database is
+    raised too.
     """
+    before = anchors.newest(as_utc(now).date())
+    if before is not None and not audit.holds(engine, before):
+        raise AnchorNotHeld(before)
     anchor = audit.anchor(engine, now)
     if anchor is not None:
         anchors.write(anchor)
