@@ -1,0 +1,362 @@
+"""Exports: a holder's data written as files to download (Data Act Art. 4, GDPR Art. 20).
+
+A holder asks for an export (:meth:`ExportJobStore.request`) in Parquet or CSV, of some record
+types and the sessions or of all of them, and the job waits in ``export_jobs`` until a worker
+claims it (:meth:`~ExportJobStore.claim_next`), writes the files and completes it or fails it. A
+job is ``pending``, ``running``, ``succeeded`` (its files kept until ``expires_at``), ``failed``
+or ``expired`` (its files due to be deleted). A holder has :data:`MAX_OPEN_EXPORTS` jobs pending
+or running at most. A job left running too long, as when its worker died, is taken back
+(:meth:`~ExportJobStore.requeue_stale`): to the queue again, or failed once it has had its
+attempts. Requesting, completing, failing and expiring a job are audited in the transaction that
+writes them; claiming it and putting it back in the queue are not.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, field_validator
+from sqlalchemy import ColumnElement, Connection, Engine, Row, func, insert, select, update
+from uuid_utils.compat import uuid7
+
+from streamhouse.api.audit import AuditAction, AuditLog
+from streamhouse.api.db import as_utc, export_jobs
+from streamhouse.api.error_text import MAX_ERROR_TEXT, log_fields
+from streamhouse.api.portability.records import GRANT_SCOPES
+from streamhouse.api.portability.utc import utc_text
+from streamhouse.api.sharing.grants import check_scope
+from streamhouse.clock import Clock
+
+if TYPE_CHECKING:
+    # Only a type: ``auth`` brings the web layer (FastAPI, the API context) that a store needs not.
+    from streamhouse.api.auth import Principal
+
+#: How many exports a holder may have pending or running at once.
+MAX_OPEN_EXPORTS = 3
+#: The error of an export taken back stale after its last attempt (its ``attempts`` say how many).
+GAVE_UP = "the export did not finish in any of its attempts"
+
+ExportFormat = Literal["parquet", "csv"]
+ExportStatus = Literal["pending", "running", "succeeded", "failed", "expired"]
+
+_OPEN: tuple[ExportStatus, ...] = ("pending", "running")
+
+
+class TooManyExports(Exception):
+    """The holder already has :data:`MAX_OPEN_EXPORTS` exports pending or running."""
+
+
+class ExportRequest(BaseModel):
+    """What a holder asks to export: the format, and the record types (none: every one of them).
+
+    ``types`` names some of :data:`~streamhouse.api.portability.records.GRANT_SCOPES`, each once.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    format: ExportFormat = "parquet"
+    types: list[str] | None = None
+
+    @field_validator("types")
+    @classmethod
+    def _known_types_each_once(cls, types: list[str] | None) -> list[str] | None:
+        if types is not None:
+            check_scope(types)
+        return types
+
+
+@dataclass(frozen=True, slots=True)
+class ExportJob:
+    """An export as the queue keeps it; every time is in UTC.
+
+    ``requested_by`` is the key that asked for it, ``record_types`` what it holds and
+    ``attempts`` how many times a worker claimed it. ``object_prefix``, ``manifest`` and
+    ``expires_at`` come once it succeeds; ``error`` once it fails, in one line that the holder
+    may read.
+    """
+
+    id: UUID
+    holder: str
+    requested_by: str
+    format: ExportFormat
+    record_types: tuple[str, ...]
+    status: ExportStatus
+    attempts: int
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    expires_at: datetime | None
+    object_prefix: str | None
+    manifest: dict[str, Any] | None
+    error: str | None
+
+
+class ExportJobStore:
+    """The queue of exports in the ``export_jobs`` table: requested, claimed, finished, expired.
+
+    The store does not decide who may do what: the routes do, and hand it the holder and the
+    principal that asked, which the audit rows name. Completing and failing a job only change
+    one that is running, so a worker that took too long cannot overwrite what came after.
+    """
+
+    def __init__(self, engine: Engine, audit: AuditLog, clock: Clock) -> None:
+        self._engine = engine
+        self._audit = audit
+        self._clock = clock
+
+    def request(self, holder: str, req: ExportRequest, actor: Principal) -> ExportJob:
+        """Queue an export of ``holder`` as ``req`` asks and audit ``export.requested``.
+
+        :class:`TooManyExports`, and nothing written, if ``holder`` already has
+        :data:`MAX_OPEN_EXPORTS` open. The count and the new row are not serialised: two
+        requests at the same instant may both pass, which the limit tolerates, as it bounds the
+        work one holder queues and guards nothing else.
+        """
+        job = ExportJob(
+            id=uuid7(),
+            holder=holder,
+            requested_by=actor.key_id,
+            format=req.format,
+            record_types=GRANT_SCOPES if req.types is None else tuple(req.types),
+            status="pending",
+            attempts=0,
+            created_at=self._clock.now(),
+            started_at=None,
+            finished_at=None,
+            expires_at=None,
+            object_prefix=None,
+            manifest=None,
+            error=None,
+        )
+        entry = self._audit.entry(
+            AuditAction.EXPORT_REQUESTED,
+            "allowed",
+            actor_key_id=actor.key_id,
+            actor_role=actor.role,
+            holder=holder,
+            details={
+                "export_id": str(job.id),
+                "format": job.format,
+                "types": [*job.record_types],
+            },
+        )
+        with self._engine.begin() as conn:
+            open_jobs = conn.execute(
+                select(func.count())
+                .select_from(export_jobs)
+                .where(export_jobs.c.holder == holder, export_jobs.c.status.in_(_OPEN))
+            ).scalar_one()
+            if open_jobs >= MAX_OPEN_EXPORTS:
+                raise TooManyExports(
+                    f"a holder has {MAX_OPEN_EXPORTS} exports pending or running at most:"
+                    " wait until one of them finishes"
+                )
+            conn.execute(
+                insert(export_jobs).values(
+                    id=job.id,
+                    holder=job.holder,
+                    requested_by=job.requested_by,
+                    format=job.format,
+                    record_types=[*job.record_types],
+                    status=job.status,
+                    attempts=job.attempts,
+                    created_at=job.created_at,
+                )
+            )
+            self._audit.append(conn, entry)
+        return job
+
+    def get(self, job_id: UUID, holder: str) -> ExportJob | None:
+        """Return the export ``job_id`` of ``holder``; ``None`` if they have none with that id."""
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                select(export_jobs).where(
+                    export_jobs.c.id == job_id, export_jobs.c.holder == holder
+                )
+            ).first()
+        return None if row is None else _job(row)
+
+    def for_holder(self, holder: str) -> list[ExportJob]:
+        """Return every export of ``holder``, finished ones too, newest first."""
+        with self._engine.connect() as conn:
+            rows = conn.execute(
+                select(export_jobs)
+                .where(export_jobs.c.holder == holder)
+                .order_by(export_jobs.c.created_at.desc(), export_jobs.c.id.desc())
+            ).all()
+        return [_job(row) for row in rows]
+
+    def claim_next(self) -> ExportJob | None:
+        """Take the oldest pending export: mark it running, one attempt more; ``None`` if none.
+
+        In Postgres the pending row is locked with ``FOR UPDATE SKIP LOCKED``, so workers that
+        claim at once each take a different job, and none waits for another.
+        """
+        with self._engine.begin() as conn:
+            job_id = conn.execute(
+                select(export_jobs.c.id)
+                .where(export_jobs.c.status == "pending")
+                .order_by(export_jobs.c.created_at, export_jobs.c.id)
+                .limit(1)
+                .with_for_update(skip_locked=True)
+            ).scalar()
+            if job_id is None:
+                return None
+            row = conn.execute(
+                update(export_jobs)
+                .where(export_jobs.c.id == job_id)
+                .values(
+                    status="running",
+                    attempts=export_jobs.c.attempts + 1,
+                    started_at=self._clock.now(),
+                )
+                .returning(*export_jobs.c)
+            ).one()
+        return _job(row)
+
+    def complete(
+        self, job_id: UUID, prefix: str, manifest: Mapping[str, Any], expires_at: datetime
+    ) -> ExportJob | None:
+        """Mark the running export ``job_id`` succeeded and audit ``export.succeeded``.
+
+        Its files are under ``prefix``, described by ``manifest``, until ``expires_at``. Returns
+        the job as it is afterwards; ``None``, and nothing written, if it is not running.
+        """
+        with self._engine.begin() as conn:
+            row = conn.execute(
+                update(export_jobs)
+                .where(export_jobs.c.id == job_id, export_jobs.c.status == "running")
+                .values(
+                    status="succeeded",
+                    finished_at=self._clock.now(),
+                    object_prefix=prefix,
+                    manifest=dict(manifest),
+                    expires_at=as_utc(expires_at),
+                )
+                .returning(*export_jobs.c)
+            ).first()
+            if row is None:
+                return None
+            done = _job(row)
+            entry = self._audit.entry(
+                AuditAction.EXPORT_SUCCEEDED,
+                "allowed",
+                holder=done.holder,
+                details={"export_id": str(done.id), "expires_at": utc_text(as_utc(expires_at))},
+            )
+            self._audit.append(conn, entry)
+        return done
+
+    def fail(self, job_id: UUID, error: BaseException) -> ExportJob | None:
+        """Mark the running export ``job_id`` failed and audit ``export.failed``.
+
+        What it keeps of ``error``, which its holder reads, is its type and the first line of its
+        text without any place it names (no URL, credentials, host or quoted path), bounded at
+        :data:`~streamhouse.api.error_text.MAX_ERROR_TEXT` characters. Returns the job as it is
+        afterwards; ``None``, and nothing written, if it is not running.
+        """
+        running = (export_jobs.c.id == job_id, export_jobs.c.status == "running")
+        with self._engine.begin() as conn:
+            failed = self._fail(conn, _shown(error), *running)
+        return failed[0] if failed else None
+
+    def requeue_stale(self, now: datetime, older_than: timedelta, max_attempts: int = 3) -> int:
+        """Take back each export running since more than ``older_than`` before ``now``.
+
+        One that has had fewer than ``max_attempts`` goes back to the queue, to be claimed again;
+        one that has had them all fails with :data:`GAVE_UP` (audited ``export.failed``). Returns
+        how many it took back, both kinds.
+        """
+        stale = (
+            export_jobs.c.status == "running",
+            export_jobs.c.started_at < as_utc(now) - older_than,
+        )
+        with self._engine.begin() as conn:
+            requeued = conn.execute(
+                update(export_jobs)
+                .where(*stale, export_jobs.c.attempts < max_attempts)
+                .values(status="pending", started_at=None)
+            ).rowcount
+        with self._engine.begin() as conn:
+            failed = self._fail(conn, GAVE_UP, *stale, export_jobs.c.attempts >= max_attempts)
+        return requeued + len(failed)
+
+    def expire_due(self, now: datetime) -> list[ExportJob]:
+        """Mark expired each succeeded export past its expiry and audit ``export.expired``.
+
+        An export is past its expiry at ``expires_at`` itself too. Once expired it is no longer
+        due, so a second call does not return it again. Returns them as they are afterwards, by
+        their expiry, to have their files deleted.
+        """
+        with self._engine.begin() as conn:
+            rows = conn.execute(
+                update(export_jobs)
+                .where(export_jobs.c.status == "succeeded", export_jobs.c.expires_at <= as_utc(now))
+                .values(status="expired")
+                .returning(*export_jobs.c)
+            ).all()
+            expired = [_job(row) for row in sorted(rows, key=lambda row: (row.expires_at, row.id))]
+            for job in expired:
+                entry = self._audit.entry(
+                    AuditAction.EXPORT_EXPIRED,
+                    "allowed",
+                    holder=job.holder,
+                    details={"export_id": str(job.id)},
+                )
+                self._audit.append(conn, entry)
+        return expired
+
+    def _fail(
+        self, conn: Connection, error: str, *conditions: ColumnElement[bool]
+    ) -> list[ExportJob]:
+        """Fail the exports that meet ``conditions`` with ``error``; return them as they are then.
+
+        Their ``export.failed`` rows go last in ``conn``, in the order of the exports' ids.
+        """
+        rows = conn.execute(
+            update(export_jobs)
+            .where(*conditions)
+            .values(status="failed", finished_at=self._clock.now(), error=error)
+            .returning(*export_jobs.c)
+        ).all()
+        failed = [_job(row) for row in sorted(rows, key=lambda row: row.id)]
+        for job in failed:
+            entry = self._audit.entry(
+                AuditAction.EXPORT_FAILED,
+                "error",
+                holder=job.holder,
+                details={"export_id": str(job.id), "attempts": job.attempts, "error": error},
+            )
+            self._audit.append(conn, entry)
+        return failed
+
+
+def _shown(error: BaseException) -> str:
+    """``<type>: <first line>`` of ``error`` without the places it names, bounded; built from
+    :func:`~streamhouse.api.error_text.log_fields`, which drops the places before it cuts."""
+    fields = log_fields(error)
+    text = fields.get("message") or fields.get("cause")
+    return (f"{fields['error']}: {text}" if text else fields["error"])[:MAX_ERROR_TEXT]
+
+
+def _job(row: Row[Any]) -> ExportJob:
+    return ExportJob(
+        id=row.id,
+        holder=row.holder,
+        requested_by=row.requested_by,
+        format=row.format,
+        record_types=tuple(row.record_types),
+        status=row.status,
+        attempts=row.attempts,
+        created_at=as_utc(row.created_at),
+        started_at=None if row.started_at is None else as_utc(row.started_at),
+        finished_at=None if row.finished_at is None else as_utc(row.finished_at),
+        expires_at=None if row.expires_at is None else as_utc(row.expires_at),
+        object_prefix=row.object_prefix,
+        manifest=row.manifest,
+        error=row.error,
+    )

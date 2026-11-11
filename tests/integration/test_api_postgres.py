@@ -2,7 +2,9 @@
 
 Each test gets a database of its own in the shared container, created with a random name and
 migrated to the head revision, so no test sees the rows of another. The walk of a holder through
-their data keeps its keys and audit rows there and reads the fixtures of the lakehouse.
+their data keeps its keys and audit rows there and reads the fixtures of the lakehouse. The grants
+and the queue of exports are checked where only Postgres decides: the 90-day check of a grant and
+the lock that hands each pending export to one worker.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -24,20 +27,24 @@ from alembic.runtime.migration import MigrationContext
 from fastapi.testclient import TestClient
 from psycopg import sql
 from pydantic import SecretStr
-from sqlalchemy import Engine, func, select, text
+from sqlalchemy import Engine, func, insert, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from typer.testing import CliRunner
 
 from streamhouse.api.app import create_app
 from streamhouse.api.audit import AuditAction, AuditEntry, AuditLog
+from streamhouse.api.auth import Principal
 from streamhouse.api.context import assemble_context
-from streamhouse.api.db import audit_log, make_engine, metadata
+from streamhouse.api.db import audit_log, export_jobs, grants, make_engine, metadata
 from streamhouse.api.health import lakehouse_probe, postgres_probe
 from streamhouse.api.keys import KeyStore
 from streamhouse.api.migrate import AUDIT_CHAIN_LOCK, HEAD, current_revision, upgrade
 from streamhouse.api.portability.duckpool import DuckPool
+from streamhouse.api.portability.records import GRANT_SCOPES
 from streamhouse.api.portability.sources import DataSources
+from streamhouse.api.sharing.exports import ExportJobStore, ExportRequest
+from streamhouse.api.sharing.grants import GrantRequest, GrantStore
 from streamhouse.cli import app
 from streamhouse.clock import SystemClock
 from streamhouse.config import ApiSettings, DatabaseSettings
@@ -175,6 +182,27 @@ def test_upgrading_again_changes_nothing(pg_engine: Engine) -> None:
 
     assert current_revision(pg_engine) == HEAD
     assert AuditLog(CLOCK).verify(pg_engine).rows == 1
+
+
+def test_a_database_at_0001_migrates_to_0002_with_its_chain_intact(
+    new_database: DatabaseSettings,
+) -> None:
+    """The second revision only adds: the rows of the first stay, and so does their chain."""
+    engine = make_engine(new_database)
+    try:
+        upgrade(engine, "0001")
+        append(engine, 0)
+        append(engine, 1)
+
+        upgrade(engine)
+
+        assert current_revision(engine) == "0002"
+        with engine.connect() as conn:
+            assert compare_metadata(MigrationContext.configure(conn), metadata) == []
+        result = AuditLog(CLOCK).verify(engine)
+        assert (result.ok, result.rows) == (True, 2)
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize(
@@ -359,6 +387,178 @@ def test_the_newest_audit_rows_page_backwards_and_filter_on_postgres(pg_engine: 
     assert [row["details"]["key_id"] for row in created] == [second.key_id, first.key_id]
     assert [row["details"]["key_id"] for row in older] == [first.key_id]
     assert [row["action"] for row in about_the_holder] == ["key.revoked", "key.created"]
+
+
+# --- grants and exports -----------------------------------------------------------------------
+
+
+def a_holder() -> tuple[str, Principal]:
+    """A driver_pseudo_id and the principal of a key of theirs."""
+    holder = secrets.token_hex(32)
+    return holder, Principal(key_id=secrets.token_hex(8), role="holder", subject=holder)
+
+
+def insert_grant(engine: Engine, created_at: datetime, expires_at: datetime) -> None:
+    """Write a grant straight into the table, past the store and its checks."""
+    with engine.begin() as conn:
+        conn.execute(
+            insert(grants).values(
+                id=uuid.uuid4(),
+                holder=secrets.token_hex(32),
+                grantee="acme-fleet",
+                scope=["sessions"],
+                purpose="Gestión de la flota",
+                created_at=created_at,
+                expires_at=expires_at,
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "lasts",
+    [
+        timedelta(days=90, seconds=1),
+        timedelta(days=90, microseconds=1),
+        timedelta(0),
+        timedelta(seconds=-1),
+    ],
+    ids=["a_second_past_ninety_days", "a_microsecond_past_ninety_days", "no_time", "backwards"],
+)
+def test_postgres_refuses_a_grant_that_does_not_end_within_ninety_days_of_being_made(
+    pg_engine: Engine, lasts: timedelta
+) -> None:
+    made = CLOCK.now()
+
+    with pytest.raises(IntegrityError, match="grants_expires_at_check"):
+        insert_grant(pg_engine, made, made + lasts)
+
+    with pg_engine.connect() as conn:
+        assert conn.execute(select(func.count()).select_from(grants)).scalar_one() == 0
+
+
+def test_ninety_days_are_ninety_times_24_hours_whatever_the_server_time_zone(
+    pg_engine: Engine, db_settings: DatabaseSettings
+) -> None:
+    """Madrid moves its clocks on 29 March: 90 days of its calendar from 1 March are an hour
+    fewer than the store's 90 days of 24 hours. Each session runs in UTC, so both agree."""
+    set_database_default(db_settings, pg_engine, "timezone", "Europe/Madrid")
+    made = datetime(2026, 3, 1, 12, 0, tzinfo=UTC)
+
+    insert_grant(pg_engine, made, made + timedelta(days=90))
+
+    with pg_engine.connect() as conn:
+        assert conn.execute(select(func.count()).select_from(grants)).scalar_one() == 1
+
+
+def test_a_grant_lives_and_ends_in_postgres_with_its_audit_trail(pg_engine: Engine) -> None:
+    log = AuditLog(CLOCK)
+    store = GrantStore(pg_engine, log, CLOCK)
+    holder, actor = a_holder()
+    request = GrantRequest(
+        grantee="acme-fleet",
+        scope=["sessions", "meter_values"],
+        purpose="Gestión de la flota de Cataluña",
+        expires_at=CLOCK.now() + timedelta(days=1),
+        data_since=date(2026, 11, 1),
+    )
+    expiring = store.create(holder, request, actor)
+    revoked = store.create(holder, request, actor)
+
+    assert store.get(expiring.id) == expiring
+    assert store.for_grantee("acme-fleet") == store.for_holder(holder) == [revoked, expiring]
+    assert store.revoke(revoked.id, holder, actor) is not None
+    later = CLOCK.now() + timedelta(days=2)
+    assert store.expire_due(later) == [expiring.id]
+    assert store.expire_due(later) == []
+
+    rows = log.recent(pg_engine, 10)
+    assert [(row["action"], row["grant_id"]) for row in rows] == [
+        ("grant.expired", str(expiring.id)),
+        ("grant.revoked", str(revoked.id)),
+        ("grant.created", str(revoked.id)),
+        ("grant.created", str(expiring.id)),
+    ]
+    assert rows[-1]["details"]["scope"] == ["sessions", "meter_values"]
+    assert log.verify(pg_engine).ok
+
+
+def test_two_workers_claiming_the_only_pending_export_get_it_once(pg_engine: Engine) -> None:
+    store = ExportJobStore(pg_engine, AuditLog(CLOCK), CLOCK)
+
+    def claim(start: threading.Barrier) -> uuid.UUID | None:
+        start.wait()
+        claimed = store.claim_next()
+        return None if claimed is None else claimed.id
+
+    for _ in range(10):
+        holder, actor = a_holder()
+        job = store.request(holder, ExportRequest(), actor)
+        start = threading.Barrier(2)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            claims = list(pool.map(claim, [start, start]))
+
+        assert sorted(claims, key=lambda claimed: claimed is not None) == [None, job.id]
+
+
+def test_a_claim_skips_an_export_another_transaction_holds_instead_of_waiting(
+    pg_engine: Engine, db_settings: DatabaseSettings
+) -> None:
+    """A claim that waited for the lock would fail after the database's lock_timeout."""
+    set_database_default(db_settings, pg_engine, "lock_timeout", "2s")
+    store = ExportJobStore(pg_engine, AuditLog(CLOCK), CLOCK)
+    holder, actor = a_holder()
+    job = store.request(holder, ExportRequest(), actor)
+
+    with pg_engine.connect() as other, other.begin():
+        other.execute(select(export_jobs.c.id).with_for_update())
+        assert store.claim_next() is None
+
+    claimed = store.claim_next()
+    assert claimed is not None
+    assert (claimed.id, claimed.status, claimed.attempts) == (job.id, "running", 1)
+
+
+def test_an_export_goes_through_the_queue_in_postgres_with_its_audit_trail(
+    pg_engine: Engine,
+) -> None:
+    log = AuditLog(CLOCK)
+    store = ExportJobStore(pg_engine, log, CLOCK)
+    holder, actor = a_holder()
+    manifest = {"types": {"sessions": {"rows": 2, "sha256": "ab" * 32}}, "schema_version": 1}
+    done = store.request(holder, ExportRequest(format="csv"), actor)
+    stale = store.request(holder, ExportRequest(types=["sessions"]), actor)
+    claims = [store.claim_next(), store.claim_next()]
+    assert [claimed.id for claimed in claims if claimed is not None] == [done.id, stale.id]
+
+    finished = store.complete(
+        done.id, f"s3://exports/holders/{holder}/{done.id}/", manifest, CLOCK.now()
+    )
+
+    assert finished is not None
+    assert finished == store.get(done.id, holder)
+    assert (finished.status, finished.record_types, finished.manifest) == (
+        "succeeded",
+        GRANT_SCOPES,
+        manifest,
+    )
+    hour = CLOCK.now() + timedelta(hours=1)
+    assert store.requeue_stale(hour, timedelta(minutes=30), max_attempts=1) == 1
+    assert [job.id for job in store.expire_due(hour)] == [done.id]
+    assert [(job.id, job.status) for job in store.for_holder(holder)] == [
+        (stale.id, "failed"),
+        (done.id, "expired"),
+    ]
+
+    actions = [row["action"] for row in reversed(log.recent(pg_engine, 10))]
+    assert actions == [
+        "export.requested",
+        "export.requested",
+        "export.succeeded",
+        "export.failed",
+        "export.expired",
+    ]
+    assert log.verify(pg_engine).ok
 
 
 def _walk(client: TestClient, path: str, key: str, **params: Any) -> list[dict[str, Any]]:

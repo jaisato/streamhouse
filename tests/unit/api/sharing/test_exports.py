@@ -1,0 +1,539 @@
+"""The queue of exports: three open per holder, claimed once, taken back when stale, expired."""
+
+import secrets
+from dataclasses import replace
+from datetime import timedelta
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from pydantic import ValidationError
+from sqlalchemy import Engine, func, select
+
+from streamhouse.api.audit import AuditLog
+from streamhouse.api.auth import Principal
+from streamhouse.api.db import export_jobs
+from streamhouse.api.error_text import MAX_ERROR_TEXT
+from streamhouse.api.portability.records import GRANT_SCOPES
+from streamhouse.api.sharing.exports import (
+    GAVE_UP,
+    MAX_OPEN_EXPORTS,
+    ExportJob,
+    ExportJobStore,
+    ExportRequest,
+    TooManyExports,
+)
+from streamhouse.lakehouse.duck import DuckDBSetupError
+from tests.unit.api.support import HOLDER, START, FakeClock
+
+OTHER_HOLDER = secrets.token_hex(32)
+ACTOR = Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER)
+OTHER_ACTOR = Principal(key_id="fedcba9876543210", role="holder", subject=OTHER_HOLDER)
+STALE = timedelta(minutes=30)
+MANIFEST = {"types": {"sessions": {"rows": 2, "sha256": "ab" * 32}}, "schema_version": 1}
+
+
+@pytest.fixture
+def store(engine: Engine, clock: FakeClock) -> ExportJobStore:
+    return ExportJobStore(engine, AuditLog(clock), clock)
+
+
+def audit_rows(engine: Engine) -> list[dict[str, Any]]:
+    """Every audit row, oldest first."""
+    return list(reversed(AuditLog(FakeClock()).recent(engine, 100)))
+
+
+def actions(engine: Engine) -> list[str]:
+    return [row["action"] for row in audit_rows(engine)]
+
+
+def prefix_of(job: ExportJob) -> str:
+    return f"s3://exports/holders/{job.holder}/{job.id}/"
+
+
+def claimed(store: ExportJobStore) -> ExportJob:
+    job = store.claim_next()
+    assert job is not None
+    return job
+
+
+# --- what a holder asks for -------------------------------------------------------------------
+
+
+def test_an_export_is_parquet_of_everything_unless_asked_otherwise() -> None:
+    request = ExportRequest()
+
+    assert (request.format, request.types) == ("parquet", None)
+    assert ExportRequest(types=None) == request
+
+
+@pytest.mark.parametrize("types", [["sessions"], ["meter_values", "payment_receipts"]])
+def test_an_export_may_name_some_record_types_or_the_sessions(types: list[str]) -> None:
+    assert ExportRequest(format="csv", types=types).types == types
+
+
+@pytest.mark.parametrize(
+    "types",
+    [[], ["sessions", "sessions"], ["status_notifications"], ["heartbeats"]],
+    ids=["empty", "repeated", "status_notifications", "heartbeats"],
+)
+def test_an_export_names_record_types_or_the_sessions_each_once(types: list[str]) -> None:
+    with pytest.raises(ValidationError, match="types"):
+        ExportRequest(types=types)
+
+
+@pytest.mark.parametrize("export_format", ["json", "ndjson", "PARQUET", ""])
+def test_an_export_is_parquet_or_csv(export_format: str) -> None:
+    with pytest.raises(ValidationError, match="format"):
+        ExportRequest(format=export_format)  # type: ignore[arg-type]
+
+
+def test_the_request_takes_no_field_it_does_not_know() -> None:
+    with pytest.raises(ValidationError, match="holder"):
+        ExportRequest(holder=OTHER_HOLDER)  # type: ignore[call-arg]
+
+
+# --- requesting -------------------------------------------------------------------------------
+
+
+def test_a_requested_export_waits_in_the_queue(store: ExportJobStore) -> None:
+    job = store.request(HOLDER, ExportRequest(format="csv", types=["sessions"]), ACTOR)
+
+    assert job == ExportJob(
+        id=job.id,
+        holder=HOLDER,
+        requested_by=ACTOR.key_id,
+        format="csv",
+        record_types=("sessions",),
+        status="pending",
+        attempts=0,
+        created_at=START,
+        started_at=None,
+        finished_at=None,
+        expires_at=None,
+        object_prefix=None,
+        manifest=None,
+        error=None,
+    )
+    assert store.get(job.id, HOLDER) == job
+
+
+def test_an_export_that_names_no_type_covers_every_record_type_and_the_sessions(
+    store: ExportJobStore,
+) -> None:
+    job = store.request(HOLDER, ExportRequest(), ACTOR)
+
+    assert job.record_types == GRANT_SCOPES
+    assert store.get(job.id, HOLDER) == job
+
+
+def test_requesting_an_export_is_audited_with_who_whose_and_what(
+    store: ExportJobStore, engine: Engine
+) -> None:
+    job = store.request(HOLDER, ExportRequest(types=["meter_values", "sessions"]), ACTOR)
+
+    [row] = audit_rows(engine)
+    assert (row["action"], row["outcome"]) == ("export.requested", "allowed")
+    assert (row["actor_key_id"], row["actor_role"]) == (ACTOR.key_id, "holder")
+    assert (row["holder"], row["grant_id"]) == (HOLDER, None)
+    assert row["details"] == {
+        "export_id": str(job.id),
+        "format": "parquet",
+        "types": ["meter_values", "sessions"],
+    }
+
+
+def test_the_fourth_open_export_of_a_holder_is_refused_and_leaves_no_trail(
+    store: ExportJobStore, engine: Engine
+) -> None:
+    for _ in range(3):
+        store.request(HOLDER, ExportRequest(), ACTOR)
+
+    with pytest.raises(TooManyExports, match="3 exports"):
+        store.request(HOLDER, ExportRequest(), ACTOR)
+
+    assert MAX_OPEN_EXPORTS == 3
+    with engine.connect() as conn:
+        assert conn.execute(select(func.count()).select_from(export_jobs)).scalar_one() == 3
+    assert actions(engine) == ["export.requested"] * 3
+
+
+def test_a_running_export_is_still_open_and_a_finished_one_is_not(
+    store: ExportJobStore,
+) -> None:
+    for _ in range(3):
+        store.request(HOLDER, ExportRequest(), ACTOR)
+    running = claimed(store)
+    with pytest.raises(TooManyExports):
+        store.request(HOLDER, ExportRequest(), ACTOR)
+
+    store.complete(running.id, prefix_of(running), MANIFEST, START + timedelta(days=7))
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    store.fail(claimed(store).id, RuntimeError("the lakehouse is down"))
+    store.request(HOLDER, ExportRequest(), ACTOR)
+
+    with pytest.raises(TooManyExports):
+        store.request(HOLDER, ExportRequest(), ACTOR)
+
+
+def test_the_open_exports_of_another_holder_do_not_count(store: ExportJobStore) -> None:
+    for _ in range(3):
+        store.request(OTHER_HOLDER, ExportRequest(), OTHER_ACTOR)
+
+    assert store.request(HOLDER, ExportRequest(), ACTOR).holder == HOLDER
+
+
+# --- reading ----------------------------------------------------------------------------------
+
+
+def test_a_holder_reads_only_their_own_exports_newest_first(
+    store: ExportJobStore, clock: FakeClock
+) -> None:
+    first = store.request(HOLDER, ExportRequest(), ACTOR)
+    clock.advance(timedelta(seconds=1))
+    others = store.request(OTHER_HOLDER, ExportRequest(), OTHER_ACTOR)
+    clock.advance(timedelta(seconds=1))
+    second = store.request(HOLDER, ExportRequest(format="csv"), ACTOR)
+
+    assert store.for_holder(HOLDER) == [second, first]
+    assert store.for_holder(OTHER_HOLDER) == [others]
+    assert store.get(others.id, HOLDER) is None
+    assert store.get(first.id, OTHER_HOLDER) is None
+    assert store.get(uuid4(), HOLDER) is None
+    assert store.for_holder(secrets.token_hex(32)) == []
+
+
+# --- claiming ---------------------------------------------------------------------------------
+
+
+def test_a_claim_takes_the_oldest_pending_export_and_marks_it_running(
+    store: ExportJobStore, clock: FakeClock
+) -> None:
+    first = store.request(HOLDER, ExportRequest(), ACTOR)
+    clock.advance(timedelta(seconds=1))
+    store.request(OTHER_HOLDER, ExportRequest(), OTHER_ACTOR)
+    clock.advance(timedelta(minutes=1))
+
+    job = store.claim_next()
+
+    assert job == replace(first, status="running", attempts=1, started_at=clock.now())
+    assert store.get(first.id, HOLDER) == job
+
+
+def test_two_claims_in_a_row_never_take_the_same_export(store: ExportJobStore) -> None:
+    first = store.request(HOLDER, ExportRequest(), ACTOR)
+    second = store.request(OTHER_HOLDER, ExportRequest(), OTHER_ACTOR)
+
+    one, other = claimed(store), claimed(store)
+
+    assert [one.id, other.id] == [first.id, second.id]
+    assert store.claim_next() is None
+
+
+def test_a_claim_is_not_audited(store: ExportJobStore, engine: Engine) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR)
+
+    claimed(store)
+
+    assert actions(engine) == ["export.requested"]
+
+
+def test_an_empty_queue_gives_nothing_to_claim(store: ExportJobStore) -> None:
+    assert store.claim_next() is None
+
+
+# --- completing and failing -------------------------------------------------------------------
+
+
+def test_a_completed_export_keeps_where_its_files_are_and_until_when(
+    store: ExportJobStore, clock: FakeClock
+) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    job = claimed(store)
+    clock.advance(timedelta(minutes=2))
+
+    done = store.complete(job.id, prefix_of(job), MANIFEST, START + timedelta(days=7))
+
+    assert done == replace(
+        job,
+        status="succeeded",
+        finished_at=START + timedelta(minutes=2),
+        expires_at=START + timedelta(days=7),
+        object_prefix=prefix_of(job),
+        manifest=MANIFEST,
+    )
+    assert store.get(job.id, HOLDER) == done
+
+
+def test_a_completion_is_audited_with_whose_export_and_until_when(
+    store: ExportJobStore, engine: Engine
+) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    job = claimed(store)
+
+    store.complete(job.id, prefix_of(job), MANIFEST, START + timedelta(days=7))
+
+    row = audit_rows(engine)[-1]
+    assert (row["action"], row["outcome"]) == ("export.succeeded", "allowed")
+    assert (row["actor_key_id"], row["holder"]) == (None, HOLDER)
+    assert row["details"] == {"export_id": str(job.id), "expires_at": "2026-11-17T12:00:00.000000Z"}
+
+
+def test_a_failed_export_says_what_went_wrong_in_one_line_without_any_place(
+    store: ExportJobStore, clock: FakeClock
+) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    job = claimed(store)
+    clock.advance(timedelta(minutes=3))
+    error = OSError(
+        "could not write s3://key:secret@exports/holders/x/meter_values.parquet to 'exports'"
+        " at seaweedfs:8333 (10.0.0.7)\nthe second line of the error"
+    )
+
+    failed = store.fail(job.id, error)
+
+    assert failed == replace(
+        job,
+        status="failed",
+        finished_at=START + timedelta(minutes=3),
+        error="OSError: could not write <location> to <location> at <location> (<location>)",
+    )
+    assert store.get(job.id, HOLDER) == failed
+
+
+def test_the_error_of_a_failed_export_is_cut_short(store: ExportJobStore) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    job = claimed(store)
+
+    failed = store.fail(job.id, RuntimeError("x" * 1_000))
+
+    assert failed is not None
+    assert failed.error == ("RuntimeError: " + "x" * 1_000)[:MAX_ERROR_TEXT]
+
+
+@pytest.mark.parametrize(
+    ("error", "shown"),
+    [
+        (RuntimeError(), "RuntimeError"),
+        (
+            DuckDBSetupError("s3://exports at seaweedfs:8333", "IOException"),
+            "DuckDBSetupError: IOException",
+        ),
+    ],
+    ids=["without_text", "duckdb_setup"],
+)
+def test_an_error_without_text_or_one_that_names_the_store_shows_its_type(
+    store: ExportJobStore, error: Exception, shown: str
+) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR)
+
+    failed = store.fail(claimed(store).id, error)
+
+    assert failed is not None
+    assert failed.error == shown
+
+
+def test_a_failure_is_audited_as_an_error_with_what_went_wrong(
+    store: ExportJobStore, engine: Engine
+) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    job = claimed(store)
+
+    store.fail(job.id, RuntimeError("the lakehouse is down"))
+
+    row = audit_rows(engine)[-1]
+    assert (row["action"], row["outcome"]) == ("export.failed", "error")
+    assert (row["actor_key_id"], row["holder"]) == (None, HOLDER)
+    assert row["details"] == {
+        "export_id": str(job.id),
+        "attempts": 1,
+        "error": "RuntimeError: the lakehouse is down",
+    }
+
+
+def test_only_a_running_export_completes_or_fails(store: ExportJobStore, engine: Engine) -> None:
+    pending = store.request(HOLDER, ExportRequest(), ACTOR)
+
+    assert store.complete(pending.id, prefix_of(pending), MANIFEST, START) is None
+    assert store.fail(pending.id, RuntimeError("late")) is None
+    assert store.complete(uuid4(), "s3://exports/x/", MANIFEST, START) is None
+
+    assert store.get(pending.id, HOLDER) == pending
+    assert actions(engine) == ["export.requested"]
+
+
+def test_a_finished_export_neither_completes_nor_fails_again(store: ExportJobStore) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    job = claimed(store)
+    done = store.complete(job.id, prefix_of(job), MANIFEST, START + timedelta(days=7))
+
+    assert store.fail(job.id, RuntimeError("late")) is None
+    assert store.complete(job.id, "s3://exports/other/", {}, START) is None
+    assert store.get(job.id, HOLDER) == done
+
+
+# --- stale exports ----------------------------------------------------------------------------
+
+
+def test_an_export_running_too_long_goes_back_to_the_queue(
+    store: ExportJobStore, engine: Engine, clock: FakeClock
+) -> None:
+    pending = store.request(HOLDER, ExportRequest(), ACTOR)
+    claimed(store)
+    clock.advance(STALE + timedelta(seconds=1))
+
+    assert store.requeue_stale(clock.now(), STALE) == 1
+
+    assert store.get(pending.id, HOLDER) == replace(pending, attempts=1)
+    assert actions(engine) == ["export.requested"]
+    assert claimed(store).attempts == 2
+
+
+def test_an_export_stale_on_its_third_attempt_fails(
+    store: ExportJobStore, engine: Engine, clock: FakeClock
+) -> None:
+    pending = store.request(HOLDER, ExportRequest(), ACTOR)
+    for _ in range(2):
+        claimed(store)
+        clock.advance(timedelta(hours=1))
+        assert store.requeue_stale(clock.now(), STALE) == 1
+    job = claimed(store)
+    clock.advance(timedelta(hours=1))
+
+    assert store.requeue_stale(clock.now(), STALE) == 1
+
+    failed = store.get(pending.id, HOLDER)
+    assert failed == replace(job, status="failed", finished_at=clock.now(), error=GAVE_UP)
+    assert GAVE_UP == "the export did not finish in any of its attempts"
+    row = audit_rows(engine)[-1]
+    assert (row["action"], row["outcome"], row["holder"]) == ("export.failed", "error", HOLDER)
+    assert row["details"] == {"export_id": str(pending.id), "attempts": 3, "error": GAVE_UP}
+
+
+def test_the_attempts_an_export_gets_can_be_fewer(store: ExportJobStore, clock: FakeClock) -> None:
+    pending = store.request(HOLDER, ExportRequest(), ACTOR)
+    claimed(store)
+    clock.advance(timedelta(hours=1))
+
+    assert store.requeue_stale(clock.now(), STALE, max_attempts=1) == 1
+
+    failed = store.get(pending.id, HOLDER)
+    assert failed is not None
+    assert (failed.status, failed.attempts, failed.error) == ("failed", 1, GAVE_UP)
+
+
+def test_one_sweep_requeues_some_stale_exports_and_fails_others(
+    store: ExportJobStore, engine: Engine, clock: FakeClock
+) -> None:
+    first = store.request(HOLDER, ExportRequest(), ACTOR)
+    second = store.request(OTHER_HOLDER, ExportRequest(), OTHER_ACTOR)
+    claimed(store)
+    clock.advance(timedelta(hours=1))
+    store.requeue_stale(clock.now(), STALE)
+    assert [claimed(store).id, claimed(store).id] == [first.id, second.id]  # 2 and 1 attempts
+    clock.advance(timedelta(hours=1))
+
+    assert store.requeue_stale(clock.now(), STALE, max_attempts=2) == 2
+
+    after = [store.get(first.id, HOLDER), store.get(second.id, OTHER_HOLDER)]
+    assert [(job.status, job.attempts) for job in after if job is not None] == [
+        ("failed", 2),
+        ("pending", 1),
+    ]
+    assert actions(engine)[-1:] == ["export.failed"]
+
+
+def test_an_export_running_for_the_limit_and_no_longer_is_left_running(
+    store: ExportJobStore, clock: FakeClock
+) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    job = claimed(store)
+    clock.advance(STALE)
+
+    assert store.requeue_stale(clock.now(), STALE) == 0
+    assert store.get(job.id, HOLDER) == job
+
+
+def test_only_running_exports_are_taken_back(store: ExportJobStore, clock: FakeClock) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    waiting = store.request(OTHER_HOLDER, ExportRequest(), OTHER_ACTOR)
+    first = claimed(store)
+    done = store.complete(first.id, prefix_of(first), MANIFEST, START + timedelta(days=7))
+    failed = store.fail(claimed(store).id, RuntimeError("down"))
+    assert done is not None
+    assert failed is not None
+    clock.advance(timedelta(days=1))
+
+    assert store.requeue_stale(clock.now(), STALE) == 0
+    assert [store.get(job.id, job.holder) for job in (done, failed, waiting)] == [
+        done,
+        failed,
+        waiting,
+    ]
+
+
+# --- expired exports --------------------------------------------------------------------------
+
+
+def test_a_succeeded_export_past_its_expiry_is_expired_once(
+    store: ExportJobStore, clock: FakeClock
+) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    store.request(OTHER_HOLDER, ExportRequest(), OTHER_ACTOR)
+    first, second = claimed(store), claimed(store)
+    week = store.complete(first.id, prefix_of(first), MANIFEST, START + timedelta(days=7))
+    longer = store.complete(second.id, prefix_of(second), MANIFEST, START + timedelta(days=8))
+    assert week is not None
+    assert longer is not None
+
+    assert store.expire_due(START + timedelta(days=7) - timedelta(microseconds=1)) == []
+    assert store.expire_due(START + timedelta(days=7)) == [replace(week, status="expired")]
+    assert store.expire_due(START + timedelta(days=7, hours=1)) == []
+    assert store.get(week.id, HOLDER) == replace(week, status="expired")
+    assert store.get(longer.id, OTHER_HOLDER) == longer
+
+
+def test_the_exports_due_together_come_by_their_expiry_each_audited(
+    store: ExportJobStore, engine: Engine
+) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    store.request(OTHER_HOLDER, ExportRequest(), OTHER_ACTOR)
+    first, second = claimed(store), claimed(store)
+    store.complete(first.id, prefix_of(first), MANIFEST, START + timedelta(days=8))
+    store.complete(second.id, prefix_of(second), MANIFEST, START + timedelta(days=7))
+
+    expired = store.expire_due(START + timedelta(days=9))
+
+    assert [job.id for job in expired] == [second.id, first.id]
+    expiries = [row for row in audit_rows(engine) if row["action"] == "export.expired"]
+    assert [(row["holder"], row["details"]["export_id"]) for row in expiries] == [
+        (OTHER_HOLDER, str(second.id)),
+        (HOLDER, str(first.id)),
+    ]
+
+
+def test_an_expiry_is_audited_with_whose_export(
+    store: ExportJobStore, engine: Engine, clock: FakeClock
+) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    job = claimed(store)
+    store.complete(job.id, prefix_of(job), MANIFEST, START + timedelta(days=7))
+    clock.set(START + timedelta(days=8))
+
+    store.expire_due(clock.now())
+
+    row = audit_rows(engine)[-1]
+    assert (row["action"], row["outcome"]) == ("export.expired", "allowed")
+    assert (row["actor_key_id"], row["holder"]) == (None, HOLDER)
+    assert row["details"] == {"export_id": str(job.id)}
+    assert AuditLog(clock).verify(engine).ok
+
+
+def test_only_a_succeeded_export_expires(store: ExportJobStore, clock: FakeClock) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    store.fail(claimed(store).id, RuntimeError("down"))
+    clock.advance(timedelta(days=30))
+
+    assert store.expire_due(clock.now()) == []

@@ -28,9 +28,11 @@ from streamhouse.api.migrate import (
     chain_lock_sql,
     current_revision,
     postgres_ddl_0001,
+    postgres_ddl_0002,
     standing,
     upgrade,
 )
+from streamhouse.api.sharing.grants import MAX_GRANT_DAYS
 from streamhouse.config import DatabaseSettings
 from tests.unit.api.conftest import memory_engine
 
@@ -43,9 +45,55 @@ def test_upgrade_brings_an_empty_database_to_the_head_revision() -> None:
 
     upgrade(engine)
 
-    assert HEAD == "0001"
+    assert HEAD == "0002"
     assert current_revision(engine) == HEAD
-    assert {"api_keys", "audit_log"} <= set(inspect(engine).get_table_names())
+    assert {"api_keys", "audit_log", "grants", "export_jobs"} <= set(
+        inspect(engine).get_table_names()
+    )
+
+
+def test_upgrading_a_database_at_0001_keeps_its_rows_and_adds_the_tables_of_0002() -> None:
+    engine = memory_engine()
+    upgrade(engine, "0001")
+    with engine.begin() as conn:
+        conn.execute(text(_KEY_ROW), {"role": "operator", "subject": None})
+        conn.execute(text(_AUDIT_ROW), {"prev": bytes(32), "row": b"\x0a" * 32})
+
+    upgrade(engine)
+
+    assert current_revision(engine) == "0002"
+    assert {"grants", "export_jobs"} <= set(inspect(engine).get_table_names())
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT key_id FROM api_keys")).scalars().all() == [
+            "0123456789abcdef"
+        ]
+        assert conn.execute(text("SELECT action FROM audit_log")).scalars().all() == ["data.read"]
+
+
+def test_the_audit_log_grants_and_exports_are_indexed_by_what_they_are_looked_up_by(
+    engine: Engine,
+) -> None:
+    """Who acted, whose data, which grant; whose grants, granted to whom; whose exports, and the
+    queue of those waiting (an index of the pending ones only)."""
+    indexes = {
+        table: {
+            index["name"]: index["column_names"] for index in inspect(engine).get_indexes(table)
+        }
+        for table in ("audit_log", "grants", "export_jobs")
+    }
+
+    assert indexes == {
+        "audit_log": {
+            "audit_log_actor_key_id_idx": ["actor_key_id"],
+            "audit_log_holder_idx": ["holder"],
+            "audit_log_grant_id_idx": ["grant_id"],
+        },
+        "grants": {"grants_holder_idx": ["holder"], "grants_grantee_idx": ["grantee"]},
+        "export_jobs": {
+            "export_jobs_holder_idx": ["holder"],
+            "export_jobs_pending_idx": ["created_at"],
+        },
+    }
 
 
 def test_upgrading_a_database_at_the_head_changes_nothing(engine: Engine) -> None:
@@ -216,8 +264,21 @@ def test_on_postgres_revision_0001_makes_the_audit_log_append_only_with_triggers
     assert "FOR EACH STATEMENT EXECUTE FUNCTION audit_log_append_only()" in script
 
 
-def test_other_databases_get_no_postgres_only_statements() -> None:
-    assert postgres_ddl_0001("sqlite") == []
+def test_on_postgres_revision_0002_bounds_a_grant_to_ninety_days_after_it_was_made() -> None:
+    """The interval is written out in the revision, frozen with it, and is the store's limit."""
+    [statement] = postgres_ddl_0002("postgresql")
+
+    assert " ".join(statement.split()) == (
+        "ALTER TABLE grants ADD CONSTRAINT grants_expires_at_check"
+        f" CHECK (expires_at > created_at AND expires_at <= created_at + interval '{MAX_GRANT_DAYS}"
+        " days')"
+    )
+    assert MAX_GRANT_DAYS == 90
+
+
+@pytest.mark.parametrize("ddl", [postgres_ddl_0001, postgres_ddl_0002])
+def test_other_databases_get_no_postgres_only_statements(ddl: Any) -> None:
+    assert ddl("sqlite") == []
 
 
 # --- what each revision runs on Postgres ------------------------------------------------------
@@ -341,6 +402,40 @@ def test_the_audit_log_refuses_an_outcome_it_does_not_know(engine: Engine) -> No
                 " VALUES ('2026-11-10', 'data.read', 'maybe', '{}', x'00', x'01')"
             )
         )
+
+
+_EXPORT_ROW = (
+    "INSERT INTO export_jobs (id, holder, requested_by, format, record_types, status, attempts,"
+    " created_at) VALUES ('1', 'h', '0123456789abcdef', :format, '[]', :status, 0, '2026-11-10')"
+)
+
+
+@pytest.mark.parametrize(
+    ("export_format", "status"),
+    [
+        ("parquet", "pending"),
+        ("csv", "running"),
+        ("csv", "succeeded"),
+        ("parquet", "failed"),
+        ("parquet", "expired"),
+    ],
+)
+def test_an_export_is_parquet_or_csv_and_in_one_of_five_states(
+    engine: Engine, export_format: str, status: str
+) -> None:
+    with engine.begin() as conn:
+        conn.execute(text(_EXPORT_ROW), {"format": export_format, "status": status})
+
+
+@pytest.mark.parametrize(
+    ("export_format", "status"),
+    [("json", "pending"), ("PARQUET", "pending"), ("csv", "cancelled"), ("csv", "Pending")],
+)
+def test_the_table_refuses_an_export_format_or_state_it_does_not_know(
+    engine: Engine, export_format: str, status: str
+) -> None:
+    with pytest.raises(IntegrityError), engine.begin() as conn:
+        conn.execute(text(_EXPORT_ROW), {"format": export_format, "status": status})
 
 
 # --- the engine -------------------------------------------------------------------------------

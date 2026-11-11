@@ -26,7 +26,7 @@ from alembic.config import Config
 from sqlalchemy import Connection, Engine, column, inspect, select, table
 
 #: The newest revision of this code: ``/ready`` fails on a database behind it.
-HEAD = "0001"
+HEAD = "0002"
 SCRIPT_LOCATION = "streamhouse.api:migrations"
 #: Where Alembic keeps the revision of the database: its default table, one row per head.
 _VERSION = table("alembic_version", column("version_num"))
@@ -172,3 +172,22 @@ def postgres_ddl_0001(dialect: str) -> list[str]:
     if dialect != "postgresql":
         return []
     return [_APPEND_ONLY_FUNCTION, _APPEND_ONLY_ROWS, _APPEND_ONLY_TRUNCATE]
+
+
+_GRANT_EXPIRY_CHECK = """
+ALTER TABLE grants ADD CONSTRAINT grants_expires_at_check
+CHECK (expires_at > created_at AND expires_at <= created_at + interval '90 days')
+"""
+
+
+def postgres_ddl_0002(dialect: str) -> list[str]:
+    """Return the statements of revision 0002 that only Postgres runs; none for another dialect.
+
+    A grant ends after it was made and 90 days after it at most, in ``interval`` arithmetic that
+    SQLite does not have, so the grant store checks the same before it writes. A day of the
+    interval lasts 24 hours because every session of the API runs in UTC
+    (:func:`streamhouse.api.db.make_engine`).
+    """
+    if dialect != "postgresql":
+        return []
+    return [_GRANT_EXPIRY_CHECK]
