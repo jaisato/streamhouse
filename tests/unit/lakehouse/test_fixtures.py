@@ -1,17 +1,20 @@
 """tests/fixtures/lakehouse: the small lakehouse dbt's ``ci`` target and the GX tests read.
 
 The versioned copy must be what ``scripts/lakehouse_fixtures.py`` writes today: the Spark tests
-regenerate it into a temporary directory and compare every table, row by row, with DuckDB. Each
-Delta table keeps the legacy protocol (1, 2) and its spec's schema as DuckDB reads it, and each
-pinned case is where the module docstring says it is.
+regenerate it into a temporary directory and compare every table, row by row, with DuckDB (and
+``holders.json`` byte by byte). Each Delta table keeps the legacy protocol (1, 2) and its spec's
+schema as DuckDB reads it, and each pinned case, and the two holders of the portability tests, are
+where the module docstring says they are.
 """
 
 from __future__ import annotations
 
 import contextlib
 import io
+import json
+import re
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -129,6 +132,100 @@ def test_the_rejected_records_are_quarantined_with_a_reason(fixtures: ModuleType
     }
 
 
+# --- the two holders of the portability tests ----------------------------------------------------
+
+
+def _holders(fixtures: ModuleType) -> tuple[str, str]:
+    return fixtures.HOLDER_A, fixtures.HOLDER_B
+
+
+def _of_driver(events: Iterable[Any], pseudo: str | None) -> list[Any]:
+    return [e for e in events if getattr(e.payload, "driver_pseudo_id", None) == pseudo]
+
+
+def _sessions_of(events: Iterable[Any]) -> dict[str, Counter[EventType]]:
+    """The events of each session of ``events``, readings included, by session id."""
+    sessions: dict[str, Counter[EventType]] = {}
+    for event in events:
+        sessions.setdefault(str(event.payload.session_id), Counter())[event.event_type] += 1
+    return sessions
+
+
+def test_the_holders_have_fixed_pseudonyms_of_a_real_shape(fixtures: ModuleType) -> None:
+    holder_a, holder_b = _holders(fixtures)
+
+    assert holder_a == "a" * 64
+    assert holder_b == "b" * 64
+    assert all(re.fullmatch(r"[0-9a-f]{64}", holder) for holder in (holder_a, holder_b))
+
+
+def test_each_holder_has_two_complete_sessions_on_the_second_day(fixtures: ModuleType) -> None:
+    built = fixtures.build_fixtures()
+    complete = {
+        EventType.MeterValues: 40,
+        EventType.SessionStarted: 1,
+        EventType.SessionEnded: 1,
+        EventType.PaymentReceipt: 1,
+    }
+    for holder in _holders(fixtures):
+        events = _of_driver(built.events, holder)
+        sessions = _sessions_of(events)
+        starts = {
+            str(e.payload.session_id): e.event_time.date()
+            for e in events
+            if e.event_type is EventType.SessionStarted
+        }
+        second_day = [s for s, day in starts.items() if day == date(2026, 11, 2)]
+
+        assert set(starts) == set(sessions), holder  # every session of a holder has its start
+        assert len(second_day) == 2, holder
+        assert all(sessions[s] == complete for s in second_day), holder
+
+
+def test_a_session_of_the_holder_a_crosses_midnight(fixtures: ModuleType) -> None:
+    built = fixtures.build_fixtures()
+    holder_a, holder_b = _holders(fixtures)
+
+    def crossing(holder: str) -> list[Any]:
+        return [
+            e
+            for e in _of_driver(built.events, holder)
+            if e.event_type is EventType.SessionEnded
+            and e.payload.started_at.date() == date(2026, 11, 2)
+            and e.event_time.date() == date(2026, 11, 3)
+        ]
+
+    assert len(crossing(holder_a)) == 1
+    assert crossing(holder_b) == []
+
+
+def test_a_session_of_the_holder_b_ties_one_of_the_holder_a(fixtures: ModuleType) -> None:
+    built = fixtures.build_fixtures()
+    holder_a, holder_b = _holders(fixtures)
+    a_times = {e.event_time: e.event_id for e in _of_driver(built.events, holder_a)}
+    b_starts = {
+        e.event_time
+        for e in _of_driver(built.events, holder_b)
+        if e.event_type is EventType.SessionStarted
+    }
+    tied = [e for e in _of_driver(built.events, holder_b) if e.event_time in a_times]
+
+    assert b_starts & set(a_times)
+    assert len(tied) == 43  # the start, 40 readings, the end and the receipt
+    assert all(e.event_id != a_times[e.event_time] for e in tied)
+
+
+def test_five_readings_have_no_driver(fixtures: ModuleType) -> None:
+    built = fixtures.build_fixtures()
+    driverless = _of_driver(
+        (e for e in built.events if e.event_type is EventType.MeterValues), None
+    )
+
+    assert len(driverless) == 5
+    assert {e.payload.session_id for e in driverless} == {None}
+    assert {e.payload.power_w for e in driverless} == {0.0}
+
+
 # --- the versioned copy ------------------------------------------------------------------------
 
 
@@ -168,13 +265,13 @@ def test_main_prints_the_inventory_of_what_it_wrote(
         f"reference/{name}" for name in fixtures.REFERENCE_TABLES
     }
     sessions = tables["aggregates/charging_sessions"]
-    assert (sessions.rows, sessions.version) == (24, 2)
+    assert (sessions.rows, sessions.version) == (29, 2)
     metrics, charge_points = tables["aggregates/cp_metrics_1m"], tables["reference/charge_points"]
-    assert (metrics.rows, metrics.version) == (92, 1)
+    assert (metrics.rows, metrics.version) == (179, 1)
     assert (charge_points.rows, charge_points.version) == (48, None)
     assert all(table.size > 0 for table in tables.values())
     assert len(lines) == len(tables) + 1
-    assert lines[0].split()[:3] == ["bronze/events", "231", "rows"]
+    assert lines[0].split()[:3] == ["bronze/events", "418", "rows"]
     assert " v 1 " in lines[0]  # the version, right-aligned in two characters
     assert lines[-1].startswith("total ")
     assert lines[-1].endswith(f"bytes under {regeneration.out}")
@@ -227,6 +324,75 @@ def test_the_versioned_tree_has_no_stray_files(fixtures: ModuleType, regenerated
 
     assert not list(FIXTURES.rglob("*.crc"))
     assert tree(FIXTURES) == tree(regenerated)
+
+
+def test_the_versioned_holders_file_is_what_the_script_writes(
+    fixtures: ModuleType, regenerated: Path
+) -> None:
+    name = fixtures.HOLDERS_FILE
+
+    assert name == "holders.json"
+    assert (FIXTURES / name).read_bytes() == (regenerated / name).read_bytes()
+
+
+def test_the_holders_file_gives_the_holders_their_sessions_and_rows(
+    fixtures: ModuleType, con: duckdb.DuckDBPyConnection
+) -> None:
+    document = json.loads((FIXTURES / fixtures.HOLDERS_FILE).read_text(encoding="utf-8"))
+    sessions = _delta(FIXTURES, CHARGING_SESSIONS)
+    tables = {
+        f"silver/{name}" for holder in _holders(fixtures) for name in document["rows"][holder]
+    }
+
+    assert (document["HOLDER_A"], document["HOLDER_B"]) == _holders(fixtures)
+    assert tables == {
+        "silver/meter_values",
+        "silver/session_started",
+        "silver/session_ended",
+        "silver/payment_receipts",
+    }
+    for holder in _holders(fixtures):
+        listed = _rows(
+            con,
+            "SELECT session_id FROM delta_scan(?) WHERE driver_pseudo_id = ? ORDER BY started_at",
+            sessions,
+            holder,
+        )
+        assert [session_id for (session_id,) in listed] == document["sessions"][holder]
+        for name, count in document["rows"][holder].items():
+            sql = "SELECT count(*) FROM delta_scan(?) WHERE driver_pseudo_id = ?"
+            [(rows,)] = _rows(con, sql, str(FIXTURES / "silver" / name), holder)
+            assert rows == count, (holder, name)
+    [(driverless,)] = _rows(
+        con,
+        "SELECT count(*) FROM delta_scan(?) WHERE driver_pseudo_id IS NULL",
+        str(FIXTURES / "silver" / "meter_values"),
+    )
+    assert driverless == document["driverless_readings"] == 5
+    tied = _rows(
+        con,
+        "SELECT driver_pseudo_id FROM delta_scan(?) WHERE event_time = ?",
+        str(FIXTURES / "silver" / "session_started"),
+        datetime.fromisoformat(document["tied_event_time"]),
+    )
+    assert set(_holders(fixtures)) <= {driver for (driver,) in tied}
+
+
+def test_the_holder_a_has_more_sessions_than_any_other_driver(
+    fixtures: ModuleType, con: duckdb.DuckDBPyConnection
+) -> None:
+    holder_a, holder_b = _holders(fixtures)
+    counts = dict(
+        _rows(
+            con,
+            "SELECT driver_pseudo_id, count(*) FROM delta_scan(?) GROUP BY 1",
+            _delta(FIXTURES, CHARGING_SESSIONS),
+        )
+    )
+    others = [n for driver, n in counts.items() if driver != holder_a]
+
+    assert (counts[holder_a], counts[holder_b]) == (3, 2)
+    assert max(others) < counts[holder_a]  # `api keys demo` picks the driver with most sessions
 
 
 def test_the_fixtures_stay_small() -> None:

@@ -248,9 +248,10 @@ def test_a_session_without_start_is_loaded_only_on_the_day_of_its_last_update(
     con: duckdb.DuckDBPyConnection, gold: Gold
 ) -> None:
     previous = _load(con, gold, report_date=date(2026, 11, 2))
-    # 2026-11-02 holds seven sessions, one of them orphan_end with a start taken from its end; the
-    # receipt_first session arrived on 2026-11-02 but was last updated on 2026-11-03.
-    assert sum(previous.sessions_by_region.values()) == 7
+    # 2026-11-02 holds eleven sessions (four of them the holders'), one of them orphan_end with a
+    # start taken from its end; the receipt_first session arrived on 2026-11-02 but was last updated
+    # on 2026-11-03.
+    assert sum(previous.sessions_by_region.values()) == 11
     assert previous.sessions_by_region["SVQ"] == 1
 
 
@@ -292,10 +293,11 @@ def test_the_null_rates_are_over_the_days_sessions(
 def test_a_session_without_a_receipt_counts_as_missing(
     con: duckdb.DuckDBPyConnection, gold: Gold
 ) -> None:
-    # 2026-11-02 holds orphan_end: an end without a start, no receipt, so no energy and no price.
+    # 2026-11-02 holds orphan_end: an end without a start, no receipt, so no energy and no price;
+    # its ten other sessions are complete.
     inputs = _load(con, gold, report_date=date(2026, 11, 2))
-    assert inputs.null_rates["energy_kwh"] == pytest.approx((1 / 7, 7))
-    assert inputs.null_rates["price_total"] == pytest.approx((1 / 7, 7))
+    assert inputs.null_rates["energy_kwh"] == pytest.approx((1 / 11, 11))
+    assert inputs.null_rates["price_total"] == pytest.approx((1 / 11, 11))
 
 
 def test_a_day_without_sessions_has_empty_inputs(
@@ -316,9 +318,10 @@ def test_the_malformed_counts_are_quarantine_over_bronze_by_ingest_date(
     con: duckdb.DuckDBPyConnection, gold: Gold
 ) -> None:
     inputs = _load(con, gold)
-    assert inputs.malformed_current == (0, 90)
-    # 66 + 75 records in Bronze, one quarantined record on each of the two days.
-    assert inputs.malformed_reference == (2, 141)
+    # 90 records of the network and the 22 of the holder A's session that crosses midnight.
+    assert inputs.malformed_current == (0, 112)
+    # 76 + 230 records in Bronze, one quarantined record on each of the two days.
+    assert inputs.malformed_reference == (2, 306)
 
 
 def test_the_current_series_are_the_days_values_without_nulls(
@@ -333,7 +336,8 @@ def test_the_current_series_are_the_days_values_without_nulls(
     )
     # receipt_first has no duration: nine values, not ten.
     assert current["duration_min"] == pytest.approx([3.0] * 9)
-    assert len(current["avg_power_w"]) == 36
+    # 36 minutes of the day's sessions and 10 of the holder A's session that crosses midnight.
+    assert len(current["avg_power_w"]) == 46
     assert all(isinstance(value, float) for value in current["avg_power_w"])
 
 
@@ -341,11 +345,14 @@ def test_the_reference_series_are_the_windows_values_without_nulls(
     con: duckdb.DuckDBPyConnection, gold: Gold
 ) -> None:
     reference = _load(con, gold).reference
+    # 2026-11-01 and 2026-11-02: 14 sessions of the network (one without a receipt) and 5 of the
+    # holders, all complete; 56 minutes of the network's readings and 77 on the holders' charge
+    # points (3 of them of readings without a driver).
     assert {name: len(values) for name, values in reference.items()} == {
-        "energy_kwh": 13,
-        "duration_min": 14,
-        "price_total": 13,
-        "avg_power_w": 56,
+        "energy_kwh": 18,
+        "duration_min": 19,
+        "price_total": 18,
+        "avg_power_w": 133,
     }
 
 
@@ -390,7 +397,7 @@ def test_a_lakehouse_without_marts_has_no_sessions_but_keeps_the_rest(
     assert inputs.null_rates == {}
     assert inputs.marts_present is False
     assert inputs.reference_days == {"sessions": 0, "readings": 0, "bronze": 2}
-    assert inputs.malformed_current == (0, 90)
+    assert inputs.malformed_current == (0, 112)
     assert sum(inputs.connectors_by_region.values()) == 96
 
 
@@ -402,8 +409,9 @@ def test_a_lakehouse_without_marts_reports_insufficient_data(
     assert report.status == "insufficient_data"
     assert {metric.status for metric in report.metrics} == {"insufficient_data"}
     reasons = {metric.name: metric.detail["reason"] for metric in report.metrics}
-    # Every Gold metric says the marts are absent; the Bronze one reads its own source.
-    assert reasons.pop("malformed_rate") == "too_few_current_rows"
+    # Every Gold metric says the marts are absent; the Bronze one reads its own source, where the
+    # day has enough records (112) but the window too few (306, fewer than 500).
+    assert reasons.pop("malformed_rate") == "too_few_reference_rows"
     assert set(reasons.values()) == {"no_marts"}
     assert len(reasons) == 8
 

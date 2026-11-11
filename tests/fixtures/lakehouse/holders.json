@@ -1,0 +1,31 @@
+{
+  "HOLDER_A": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "HOLDER_B": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "driverless_readings": 5,
+  "rows": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "meter_values": 87,
+      "payment_receipts": 3,
+      "session_ended": 3,
+      "session_started": 3
+    },
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+      "meter_values": 80,
+      "payment_receipts": 2,
+      "session_ended": 2,
+      "session_started": 2
+    }
+  },
+  "sessions": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": [
+      "01a196c4-2780-7000-8000-5e5500000018",
+      "01a19bb3-9500-7000-8000-5e5500000019",
+      "01a19eab-7840-7000-8000-5e550000001a"
+    ],
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": [
+      "01a19bb3-9500-7000-8000-5e550000001b",
+      "01a19d6b-0900-7000-8000-5e550000001c"
+    ]
+  },
+  "tied_event_time": "2026-11-02T10:00:00Z"
+}

@@ -69,11 +69,11 @@ def test_a_layer_gives_a_frame_and_a_profile_per_suite(
 @pytest.mark.parametrize(
     ("layer", "suite", "column", "rows"),
     [
-        ("bronze", "bronze_events", "ingest_date", 75),
-        ("silver", "silver_meter_values", "event_date", 52),
+        ("bronze", "bronze_events", "ingest_date", 230),
+        ("silver", "silver_meter_values", "event_date", 197),
         ("silver", "silver_quarantine", "ingest_date", 1),
-        ("aggregates", "aggregates_cp_metrics_1m", "event_date", 30),
-        ("aggregates", "aggregates_charging_sessions", "start_date", 7),
+        ("aggregates", "aggregates_cp_metrics_1m", "event_date", 103),
+        ("aggregates", "aggregates_charging_sessions", "start_date", 11),
     ],
 )
 def test_only_the_partition_of_the_day_is_loaded(
@@ -133,7 +133,7 @@ def test_the_sample_respects_its_size_and_repeats_while_the_profile_counts_the_w
     assert len(first["silver_meter_values"]) == 10
     assert_frame_equal(first["silver_meter_values"], second["silver_meter_values"])
     assert first["silver_meter_values"]["event_id"].is_monotonic_increasing
-    assert first[f"silver_meter_values{PROFILE}"]["rows"].item() == 52
+    assert first[f"silver_meter_values{PROFILE}"]["rows"].item() == 197
 
 
 def test_a_key_seen_three_times_counts_as_one_duplicate_key(
@@ -148,7 +148,7 @@ def test_a_key_seen_three_times_counts_as_one_duplicate_key(
         con, "silver", lakehouse_uri=str(lakehouse), gold_root="/absent/gold", day=DAY
     )
     profile = loaded[f"silver_meter_values{PROFILE}"]
-    assert profile.to_dict("records") == [{"rows": 54, "duplicate_keys": 1}]
+    assert profile.to_dict("records") == [{"rows": 199, "duplicate_keys": 1}]
     assert loaded[f"silver_payment_receipts{PROFILE}"]["duplicate_keys"].item() == 0
     assert loaded[f"silver_quarantine{PROFILE}"]["duplicate_keys"].item() == 0
 
@@ -165,14 +165,14 @@ def test_rows_without_a_key_are_not_duplicates(
         con, "silver", lakehouse_uri=str(lakehouse), gold_root="/absent/gold", day=DAY
     )
     profile = loaded[f"silver_meter_values{PROFILE}"]
-    assert profile.to_dict("records") == [{"rows": 54, "duplicate_keys": 0}]
+    assert profile.to_dict("records") == [{"rows": 199, "duplicate_keys": 0}]
 
 
 def test_the_bronze_profile_counts_the_quarantined_records_of_the_day(
     con: duckdb.DuckDBPyConnection,
 ) -> None:
     profile = _load(con, "bronze")[f"bronze_events{PROFILE}"]
-    assert profile.to_dict("records") == [{"rows": 75, "duplicate_keys": 0, "quarantine_rows": 1}]
+    assert profile.to_dict("records") == [{"rows": 230, "duplicate_keys": 0, "quarantine_rows": 1}]
     clean_day = _load(con, "bronze", date(2026, 11, 3))[f"bronze_events{PROFILE}"]
     assert clean_day["quarantine_rows"].item() == 0
 
@@ -186,8 +186,8 @@ def test_the_quarantine_profile_has_the_rate_over_the_bronze_records_of_the_day(
             "rows": 1,
             "duplicate_keys": 0,
             "quarantine_rows": 1,
-            "bronze_rows": 75,
-            "quarantine_rate": pytest.approx(1 / 75),
+            "bronze_rows": 230,
+            "quarantine_rate": pytest.approx(1 / 230),
         }
     ]
 
@@ -360,7 +360,7 @@ def test_each_layer_reads_only_its_own_location(con: duckdb.DuckDBPyConnection, 
     golden = load_layer(
         con, "gold", lakehouse_uri="/absent/lakehouse", gold_root=str(gold.root), day=DAY
     )
-    assert len(silver["silver_meter_values"]) == 52
+    assert len(silver["silver_meter_values"]) == 197
     assert not golden["gold_fact_charging_session"].empty
 
 
@@ -390,7 +390,7 @@ def test_a_session_that_has_already_spilled_to_disk_can_load_another_layer(
     )
     with pytest.raises(duckdb.NotImplementedException, match="temporary directory"):
         con.execute(f"SET temp_directory = '{frames.TEMP_DIRECTORY}'")
-    assert len(_load(con, "aggregates")["aggregates_cp_metrics_1m"]) == 30
+    assert len(_load(con, "aggregates")["aggregates_cp_metrics_1m"]) == 103
 
 
 # --- unreadable sources --------------------------------------------------------------------------
