@@ -28,18 +28,21 @@ import pytest
 import typer.main
 import uvicorn
 from alembic.util import CommandError
+from botocore.exceptions import EndpointConnectionError
 from fastapi import FastAPI
 from pydantic import SecretStr
 from sqlalchemy import Engine, create_engine, event, select, update
 from sqlalchemy.exc import OperationalError
 from typer.testing import CliRunner
 
+from streamhouse.api import audit_anchors
 from streamhouse.api import cli as api_cli
 from streamhouse.api import context as context_module
 from streamhouse.api import db as db_module
 from streamhouse.api import keys as keys_module
 from streamhouse.api import migrate as migrate_module
-from streamhouse.api.audit import AuditLog
+from streamhouse.api.audit import Anchor, AuditLog
+from streamhouse.api.audit_anchors import write_anchor
 from streamhouse.api.auth import Principal
 from streamhouse.api.db import audit_log, export_jobs
 from streamhouse.api.keys import KeyStore
@@ -62,6 +65,7 @@ from tests.unit.api.support import (
     HOLDERS,
     LAKEHOUSE_FIXTURES,
     ORGANISATION,
+    KeptAnchors,
     LockNotAvailable,
     WithoutHttpfs,
 )
@@ -561,11 +565,13 @@ def test_audit_verify_names_the_first_broken_row_and_exits_1(migrated: Database)
         "first_broken_id": second,
         "reason": "row_hash_mismatch",
         "breaks": 1,
+        "anchor_date": None,
+        "anchor_ok": None,
     }
     assert as_text.exit_code == 1
     assert as_text.stdout.strip() == (
         f"audit chain broken at row {second} (row_hash_mismatch), 1 break in all:"
-        f" 1 rows whole before it, head {head.hex()}"
+        f" 1 rows whole before it, head {head.hex()}; no anchor"
     )
 
 
@@ -586,8 +592,157 @@ def test_audit_verify_counts_every_break_of_the_chain(migrated: Database) -> Non
     assert (walk["breaks"], walk["first_broken_id"], walk["rows"]) == (2, ids[0], 0)
     assert as_text.stdout.strip() == (
         f"audit chain broken at row {ids[0]} (row_hash_mismatch), 2 breaks in all:"
-        " 0 rows whole before it, head -"
+        " 0 rows whole before it, head -; no anchor"
     )
+
+
+@dataclass
+class Anchors:
+    """The anchors the commands read and write, kept in memory, and the settings of the store
+    each :class:`~streamhouse.api.audit_anchors.S3AuditAnchors` was made with."""
+
+    kept: KeptAnchors
+    made_with: list[S3Settings]
+
+
+@pytest.fixture
+def anchors(monkeypatch: pytest.MonkeyPatch) -> Anchors:
+    """The object store's settings in the environment, and its anchors in memory."""
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", secrets.token_hex(16))
+    monkeypatch.setenv("STREAMHOUSE_S3_QUALITY_BUCKET", "calidad")
+    anchors = Anchors(KeptAnchors(), [])
+
+    def make(s3: S3Settings) -> KeptAnchors:
+        anchors.made_with.append(s3)
+        return anchors.kept
+
+    monkeypatch.setattr(audit_anchors, "S3AuditAnchors", make)
+    return anchors
+
+
+def _anchor(database: Database, anchors: Anchors) -> Anchor:
+    """Write the anchor of the chain as it stands now."""
+    anchor = write_anchor(
+        AuditLog(SystemClock()), database.engine, anchors.kept, SystemClock().now()
+    )
+    assert anchor is not None
+    return anchor
+
+
+def test_audit_verify_checks_the_chain_against_its_anchor_in_the_quality_bucket(
+    migrated: Database, anchors: Anchors
+) -> None:
+    store = _store(migrated)
+    store.create("operator", None, "on call")
+    anchor = _anchor(migrated, anchors)
+    store.create("holder", HOLDER, "phone")  # after the anchor: the tail it does not cover
+    walk = AuditLog(SystemClock()).verify(migrated.engine)
+
+    as_text = runner.invoke(app, ["api", "audit", "verify"])
+    as_json = runner.invoke(app, ["api", "audit", "verify", "--json"])
+
+    assert as_text.exit_code == 0, as_text.output
+    assert as_text.stdout.strip() == (
+        f"audit chain whole: 2 rows, head {walk.head_hash}; anchor of {anchor.date} holds"
+    )
+    assert as_json.exit_code == 0, as_json.output
+    assert json.loads(as_json.stdout) == {
+        **asdict(walk),
+        "anchor_date": anchor.date.isoformat(),
+        "anchor_ok": True,
+    }
+    assert [s3.quality_bucket for s3 in anchors.made_with] == ["calidad", "calidad"]
+
+
+def test_audit_verify_of_a_chain_cut_from_its_end_past_its_anchor_exits_1(
+    migrated: Database, anchors: Anchors
+) -> None:
+    store = _store(migrated)
+    for label in ("first", "second"):
+        store.create("operator", None, label)
+    anchor = _anchor(migrated, anchors)
+    with migrated.engine.begin() as conn:
+        conn.execute(audit_log.delete().where(audit_log.c.id == anchor.head_id))
+    walk = AuditLog(SystemClock()).verify(migrated.engine)  # whole, one row shorter
+
+    as_text = runner.invoke(app, ["api", "audit", "verify"])
+    as_json = runner.invoke(app, ["api", "audit", "verify", "--json"])
+
+    assert as_text.exit_code == as_json.exit_code == 1
+    assert as_text.stdout.strip() == (
+        f"audit chain whole but not as its anchor of {anchor.date} says (anchor_mismatch):"
+        f" 1 rows, head {walk.head_hash}"
+    )
+    result = json.loads(as_json.stdout)
+    assert (result["ok"], result["reason"], result["first_broken_id"], result["breaks"]) == (
+        False,
+        "anchor_mismatch",
+        None,
+        0,
+    )
+    assert (result["anchor_date"], result["anchor_ok"]) == (anchor.date.isoformat(), False)
+
+
+@pytest.mark.parametrize(
+    ("column", "holds"),
+    [("outcome", "holds"), ("row_hash", "does not hold")],
+    ids=["content-edited", "hash-edited"],
+)
+def test_audit_verify_of_a_broken_chain_says_whether_it_holds_its_anchor_too(
+    migrated: Database, anchors: Anchors, column: str, holds: str
+) -> None:
+    _store(migrated).create("operator", None, "on call")
+    anchor = _anchor(migrated, anchors)
+    value = "denied" if column == "outcome" else b"\x01" * 32
+    with migrated.engine.begin() as conn:
+        conn.execute(update(audit_log).values({column: value}))
+
+    result = runner.invoke(app, ["api", "audit", "verify"])
+
+    assert result.exit_code == 1
+    assert result.stdout.strip() == (
+        f"audit chain broken at row {anchor.head_id} (row_hash_mismatch), 1 break in all:"
+        f" 0 rows whole before it, head -; anchor of {anchor.date} {holds}"
+    )
+
+
+def test_audit_verify_without_the_store_s_settings_checks_the_chain_alone_and_says_so(
+    migrated: Database,
+) -> None:
+    _store(migrated).create("operator", None, "on call")
+
+    result = runner.invoke(app, ["api", "audit", "verify"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.strip().endswith("; no anchor")
+    assert result.stderr.strip().splitlines() == [
+        "the chain is checked without its anchor:"
+        " Falta la variable STREAMHOUSE_S3_ACCESS_KEY;"
+        " Falta la variable STREAMHOUSE_S3_SECRET_KEY"
+    ]
+
+
+def test_audit_verify_with_the_store_unreachable_checks_the_chain_alone_without_a_traceback(
+    migrated: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", secrets.token_hex(16))
+
+    class Unreachable:
+        def get_paginator(self, operation: str) -> None:
+            raise EndpointConnectionError(endpoint_url="http://objectstore:8333/quality")
+
+    monkeypatch.setattr(audit_anchors, "make_s3_client", lambda given: Unreachable())
+    _store(migrated).create("operator", None, "on call")
+
+    result = runner.invoke(app, ["api", "audit", "verify", "--json"])
+
+    assert result.exit_code == 0, result.output
+    *logged, said = result.stdout.splitlines()  # the logs go to stdout, as in the containers
+    assert [json.loads(line)["event"] for line in logged] == ["audit_anchor_unreadable"]
+    assert (json.loads(said)["ok"], json.loads(said)["anchor_ok"]) == (True, None)
+    assert "objectstore" not in result.output
 
 
 # --- migrate ------------------------------------------------------------------------------------

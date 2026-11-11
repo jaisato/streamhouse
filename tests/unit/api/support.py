@@ -21,6 +21,7 @@ from pydantic import SecretStr
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.pool import StaticPool
 
+from streamhouse.api.audit import Anchor, AnchorSource
 from streamhouse.api.context import ApiContext, assemble_context
 from streamhouse.api.health import PROBE_TIMEOUT_S, Probe, ProbeResult
 from streamhouse.api.migrate import upgrade
@@ -109,6 +110,7 @@ def api_context(
     sources: DataSources | None = None,
     monotonic: Callable[[], float] = time.monotonic,
     export_pool: DuckPool | None = None,
+    anchors: AnchorSource | None = None,
 ) -> Iterator[ApiContext]:
     """A context assembled as the service's is, on test doubles; its engine and pool closed after.
 
@@ -118,7 +120,8 @@ def api_context(
     connections, which opens its connection on its first query only. ``monotonic`` is the clock
     of the probes' deadlines and of their results kept. The store is :data:`STORE` (presigning
     reaches no network). There is no export worker unless ``export_pool`` is given: the worker's
-    own pool, closed after with the rest.
+    own pool, closed after with the rest. The chain is verified against the anchors of
+    ``anchors`` (such as :class:`KeptAnchors`), and without an anchor if none is given.
     """
     settings = ApiSettings(
         key_pepper=SecretStr(secrets.token_hex(24)),
@@ -140,6 +143,7 @@ def api_context(
             sources=sources if sources is not None else DataSources.from_root(LAKEHOUSE_FIXTURES),
             s3=STORE,
             export_pool=export_pool,
+            anchors=anchors,
             probe_timeout_s=probe_timeout_s,
             monotonic=monotonic,
         )
@@ -207,6 +211,22 @@ class LocalExportObjects:
             for path in sorted(self.root.rglob("*"))
             if path.is_file()
         }
+
+
+class KeptAnchors:
+    """The anchors of the audit chain kept in memory, as the quality bucket keeps them.
+
+    ``written`` holds each anchor written, in order, and the latest is the last of them.
+    """
+
+    def __init__(self, *written: Anchor) -> None:
+        self.written = list(written)
+
+    def write(self, anchor: Anchor) -> None:
+        self.written.append(anchor)
+
+    def latest(self) -> Anchor | None:
+        return self.written[-1] if self.written else None
 
 
 class LockNotAvailable(sqlite3.OperationalError):

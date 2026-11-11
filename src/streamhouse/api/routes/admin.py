@@ -3,6 +3,7 @@ acted, about whom and what was done, page by page back through the log, and veri
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query
@@ -104,7 +105,10 @@ class AuditVerification(BaseModel):
         json_schema_extra={"description": "Lo que ha encontrado la verificación de la cadena."}
     )
 
-    ok: bool = Field(description="Si la cadena está entera: `breaks` es 0.")
+    ok: bool = Field(
+        description="Si la cadena está entera y cuadra con su ancla: `breaks` es 0 y `anchor_ok`"
+        " no es `false`."
+    )
     rows: int = Field(
         description="Las filas intactas desde el principio de la cadena hasta la primera rotura:"
         " todas, si está entera."
@@ -112,16 +116,18 @@ class AuditVerification(BaseModel):
     head_hash: str | None = Field(
         description="El `row_hash` de la última fila intacta, en hexadecimal; `null` si no hay"
         " ninguna. Guardado fuera de la base junto con `rows`, delata las filas quitadas del final,"
-        " que la cadena no puede mostrar."
+        " que la cadena no puede mostrar: es lo que guarda el ancla diaria."
     )
     first_broken_id: int | None = Field(
-        description="La fila de la primera comprobación que falla; `null` si la cadena está entera."
+        description="La fila de la primera comprobación que falla; `null` si ninguna fila falla"
+        " (también cuando solo falla el ancla)."
     )
     reason: BreakReason | None = Field(
         description="Qué comprobación falla ahí: `prev_hash_mismatch` (el enlace: se quitó una"
         " fila anterior o se editaron los hashes guardados) o `row_hash_mismatch` (el hash"
-        " propio: se editó esa misma fila); si fallan las dos, el enlace. `null` si la cadena"
-        " está entera."
+        " propio: se editó esa misma fila); si fallan las dos, el enlace. `anchor_mismatch` si"
+        " ninguna fila falla pero la cadena no cuadra con su ancla (se recortó el final). `null`"
+        " si la cadena está entera y cuadra."
     )
     breaks: int = Field(
         description="Cuántas comprobaciones fallan en toda la cadena. Cada fila tiene dos,"
@@ -129,8 +135,20 @@ class AuditVerification(BaseModel):
         " su hash propio (su `row_hash` es el hash de su `prev_hash` y su contenido). La"
         " verificación sigue tras cada rotura, enlazando con el `row_hash` que guarda la fila"
         " rota. Editar el contenido de una fila suma 1; editar su `row_hash` o su `prev_hash`,"
-        " 2; borrar una fila o una racha seguida, 1; recortar el final de la cadena, 0. 0 si la"
-        " cadena está entera."
+        " 2; borrar una fila o una racha seguida, 1; recortar el final de la cadena, 0 (lo dice"
+        " el ancla). 0 si la cadena está entera."
+    )
+    anchor_date: date | None = Field(
+        description="El día (UTC) del ancla con la que se comparó la cadena: la más reciente de"
+        " las que el barrido guarda fuera de la base, en el bucket de calidad. `null` si no hay"
+        " ninguna o no se pudo leer."
+    )
+    anchor_ok: bool | None = Field(
+        description="Si la cadena cuadra con esa ancla: la fila que el ancla guarda como cabeza"
+        " sigue ahí con su `row_hash`, y hasta ella hay tantas filas como dice. `false` delata"
+        " filas recortadas del final hasta esa cabeza; las escritas después del ancla (hasta una"
+        " hora, el intervalo del barrido) aún no las cubre ninguna. `null` sin ancla: sin ella"
+        " no falla nada y la verificación es la de la cadena sola."
     )
 
 
@@ -200,13 +218,15 @@ def audit(
     summary="Verificar la cadena de auditoría",
     description="Recorre la cadena entera desde la primera fila y dice cuántas filas siguen"
     " intactas desde el principio y, si se rompe, dónde se rompe por primera vez, por qué y"
-    " cuántas roturas hay en total. Va una verificación a la vez: otra pedida mientras tanto"
-    " recibe 503 `busy`. Solo para el rol `operator`.",
+    " cuántas roturas hay en total. Después la compara con su ancla más reciente, guardada fuera"
+    " de la base, que delata las filas recortadas del final. Va una verificación a la vez: otra"
+    " pedida mientras tanto recibe 503 `busy`. Solo para el rol `operator`.",
     response_description="Lo que ha encontrado la verificación, esté la cadena entera o rota.",
     responses=error_responses(*ROLE_ERRORS, "busy"),
 )
 def verify(ctx: Ctx, operator: Operator) -> AuditVerification:
-    """Walk the whole chain: the rows intact from its start, its first break and how many.
+    """Walk the whole chain: the rows intact from its start, its first break and how many; then
+    check it against its newest anchor, if the context reads any.
 
     One verification runs at a time: one asked for while another runs is refused (503 `busy`).
     """
@@ -220,7 +240,7 @@ def verify(ctx: Ctx, operator: Operator) -> AuditVerification:
             headers={"Retry-After": str(VERIFY_RETRY_AFTER_S)},
         )
     try:
-        result = ctx.audit.verify(ctx.engine, batch=VERIFY_BATCH)
+        result = ctx.audit.verify(ctx.engine, batch=VERIFY_BATCH, anchors=ctx.anchors)
     finally:
         ctx.verifying.release()
     return AuditVerification.model_validate(result, from_attributes=True)

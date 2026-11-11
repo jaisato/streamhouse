@@ -33,6 +33,7 @@ from streamhouse.api import context as context_module
 from streamhouse.api import health
 from streamhouse.api.app import create_app
 from streamhouse.api.audit import AuditAction, AuditLog, VerifyResult
+from streamhouse.api.audit_anchors import S3AuditAnchors, write_anchor
 from streamhouse.api.auth import Principal
 from streamhouse.api.context import ApiContext, build_context, duckdb_factory
 from streamhouse.api.db import audit_log
@@ -56,6 +57,7 @@ from tests.unit.api.support import (
     ORGANISATION,
     FakeClock,
     FakeProbe,
+    KeptAnchors,
     LockNotAvailable,
     api_context,
     bearer,
@@ -487,6 +489,51 @@ def test_the_operator_sees_every_break_of_the_chain(client: TestClient, ctx: Api
         "first_broken_id": first,
         "reason": "row_hash_mismatch",
         "breaks": 2,
+        "anchor_date": None,
+        "anchor_ok": None,
+    }
+
+
+def test_the_operator_verifies_the_chain_against_its_newest_anchor(clock: FakeClock) -> None:
+    kept = KeptAnchors()
+    with api_context(clock, anchors=kept) as ctx, TestClient(create_app(ctx)) as client:
+        key = operator_key(ctx)
+        holder_key(ctx)
+        write_anchor(ctx.audit, ctx.engine, kept, clock.now())
+        third_party_key(ctx)  # after the anchor: the tail it does not cover
+
+        response = client.post("/admin/audit/verify", headers=bearer(key))
+
+    assert response.status_code == 200
+    answer = response.json()
+    assert (answer["ok"], answer["rows"], answer["reason"]) == (True, 3, None)
+    assert (answer["anchor_date"], answer["anchor_ok"]) == ("2026-11-10", True)
+
+
+def test_the_operator_sees_a_chain_cut_from_its_end_past_its_anchor(clock: FakeClock) -> None:
+    kept = KeptAnchors()
+    with api_context(clock, anchors=kept) as ctx, TestClient(create_app(ctx)) as client:
+        key = operator_key(ctx)
+        holder_key(ctx)
+        anchor = write_anchor(ctx.audit, ctx.engine, kept, clock.now())
+        assert anchor is not None
+        with ctx.engine.begin() as conn:
+            conn.execute(audit_log.delete().where(audit_log.c.id >= anchor.head_id))
+        head = ctx.audit.verify(ctx.engine).head_hash  # whole, one row shorter
+
+        response = client.post("/admin/audit/verify", headers=bearer(key))
+
+    assert response.status_code == 200
+    assert head is not None
+    assert response.json() == {
+        "ok": False,
+        "rows": 1,
+        "head_hash": head,
+        "first_broken_id": None,
+        "reason": "anchor_mismatch",
+        "breaks": 0,
+        "anchor_date": "2026-11-10",
+        "anchor_ok": False,
     }
 
 
@@ -526,9 +573,9 @@ def _spy_on_verify(ctx: ApiContext, monkeypatch: pytest.MonkeyPatch) -> list[int
     batches: list[int] = []
     verify = ctx.audit.verify
 
-    def spy(engine: Engine, *, batch: int = 10_000) -> VerifyResult:
+    def spy(engine: Engine, *, batch: int = 10_000, **options: Any) -> VerifyResult:
         batches.append(batch)
-        return verify(engine, batch=batch)
+        return verify(engine, batch=batch, **options)
 
     monkeypatch.setattr(ctx.audit, "verify", spy)
     return batches
@@ -554,10 +601,10 @@ def test_a_verification_while_another_runs_is_refused_as_busy(
     entered, release = threading.Event(), threading.Event()
     verify = ctx.audit.verify
 
-    def slow_verify(engine: Engine, *, batch: int = 10_000) -> VerifyResult:
+    def slow_verify(engine: Engine, *, batch: int = 10_000, **options: Any) -> VerifyResult:
         entered.set()
         release.wait(5)
-        return verify(engine, batch=batch)
+        return verify(engine, batch=batch, **options)
 
     monkeypatch.setattr(ctx.audit, "verify", slow_verify)
     first: list[int] = []
@@ -587,11 +634,11 @@ def test_a_verification_that_fails_lets_go_of_its_turn(
     verify = ctx.audit.verify
     calls: list[None] = []
 
-    def failing_once(engine: Engine, *, batch: int = 10_000) -> VerifyResult:
+    def failing_once(engine: Engine, *, batch: int = 10_000, **options: Any) -> VerifyResult:
         calls.append(None)
         if len(calls) == 1:
             raise PoolTimeoutError("QueuePool limit of size 5 overflow 10 reached")
-        return verify(engine, batch=batch)
+        return verify(engine, batch=batch, **options)
 
     monkeypatch.setattr(ctx.audit, "verify", failing_once)
 
@@ -889,6 +936,9 @@ def test_the_context_is_built_from_the_settings(
     assert isinstance(ctx.clock, SystemClock)
     assert isinstance(ctx.audit, AuditLog)
     assert ctx.audit.clock is ctx.clock
+    # The chain is verified against its anchors in the quality bucket (none read yet).
+    assert isinstance(ctx.anchors, S3AuditAnchors)
+    assert ctx.anchors.bucket == s3.quality_bucket
     # The grants are kept in the same database and audited in the same log.
     made = ctx.grants.create(
         HOLDER,

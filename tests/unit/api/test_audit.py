@@ -1,10 +1,11 @@
-"""The audit log: canonical entries chained by SHA-256, appended in order, verified in batches."""
+"""The audit log: canonical entries chained by SHA-256, appended in order, verified in batches,
+and checked against the anchor kept outside the database."""
 
 import dataclasses
 import hashlib
 import json
 import uuid
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Any
 
@@ -14,6 +15,7 @@ from sqlalchemy import Engine, event, select, text
 from streamhouse.api import audit as audit_module
 from streamhouse.api.audit import (
     GENESIS,
+    Anchor,
     AuditAction,
     AuditEntry,
     AuditLog,
@@ -578,6 +580,206 @@ def test_verify_reads_at_least_one_row_per_batch(
 ) -> None:
     with pytest.raises(ValueError, match="batch"):
         AuditLog(clock).verify(engine, batch=batch)
+
+
+# --- the anchor -------------------------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class Anchors:
+    """Where a test keeps its anchors: ``latest`` gives ``anchor``, and ``reads`` counts how
+    many times it was asked."""
+
+    anchor: Anchor | None = None
+    reads: int = 0
+
+    def latest(self) -> Anchor | None:
+        self.reads += 1
+        return self.anchor
+
+
+def anchored(engine: Engine, clock: FakeClock, rows: int) -> Anchors:
+    """``rows`` rows in the chain and the anchor of the chain as they leave it."""
+    fill(engine, clock, rows)
+    anchor = AuditLog(clock).anchor(engine, clock.now())
+    assert anchor is not None
+    return Anchors(anchor)
+
+
+def test_an_empty_chain_has_no_anchor(engine: Engine, clock: FakeClock) -> None:
+    assert AuditLog(clock).anchor(engine, clock.now()) is None
+
+
+def test_the_anchor_is_the_last_row_of_the_chain_and_the_day_in_utc(
+    engine: Engine, clock: FakeClock
+) -> None:
+    ids = fill(engine, clock, 5)
+    now = datetime(2026, 11, 11, 0, 30, tzinfo=timezone(timedelta(hours=2)))  # the 10th in UTC
+
+    anchor = AuditLog(clock).anchor(engine, now)
+
+    assert anchor == Anchor(
+        date=date(2026, 11, 10),
+        written_at=datetime(2026, 11, 10, 22, 30, tzinfo=UTC),
+        rows=5,
+        head_id=ids[-1],
+        head_hash=stored_hashes(engine)[ids[-1]].hex(),
+    )
+
+
+def test_the_anchor_counts_the_rows_up_to_its_head_not_their_ids(
+    engine: Engine, clock: FakeClock
+) -> None:
+    ids = fill(engine, clock, 5)
+    tamper(engine, "DELETE FROM audit_log WHERE id = :id", id=ids[1])
+
+    anchor = AuditLog(clock).anchor(engine, clock.now())
+
+    assert anchor is not None
+    assert (anchor.rows, anchor.head_id) == (4, ids[-1])
+
+
+def test_verify_with_the_anchor_that_holds_says_so_and_its_day(
+    engine: Engine, clock: FakeClock
+) -> None:
+    """Rows written after the anchor are the tail it does not cover yet: they change nothing."""
+    anchors = anchored(engine, clock, 5)
+    ids = fill(engine, clock, 3)
+
+    result = AuditLog(clock).verify(engine, anchors=anchors)
+
+    assert result == VerifyResult(
+        ok=True,
+        rows=8,
+        head_hash=stored_hashes(engine)[ids[-1]].hex(),
+        first_broken_id=None,
+        reason=None,
+        breaks=0,
+        anchor_date=START.date(),
+        anchor_ok=True,
+    )
+    assert anchors.reads == 1
+
+
+@pytest.mark.parametrize(
+    "cut",
+    ["DELETE FROM audit_log WHERE id >= 5", "DELETE FROM audit_log WHERE id >= 2"],
+    ids=["its-head-and-after", "most-of-the-chain"],
+)
+def test_a_chain_cut_from_its_end_past_its_anchor_does_not_hold_it(
+    engine: Engine, clock: FakeClock, cut: str
+) -> None:
+    """The shorter chain is still whole: only the anchor tells, and no row is to blame."""
+    anchors = anchored(engine, clock, 5)
+    fill(engine, clock, 1)
+    tamper(engine, cut)
+
+    result = AuditLog(clock).verify(engine, anchors=anchors)
+
+    assert (result.ok, result.reason, result.first_broken_id, result.breaks) == (
+        False,
+        "anchor_mismatch",
+        None,
+        0,
+    )
+    assert (result.anchor_date, result.anchor_ok) == (START.date(), False)
+
+
+def test_rows_cut_from_the_tail_the_anchor_does_not_cover_go_unseen(
+    engine: Engine, clock: FakeClock
+) -> None:
+    """The limit of the anchor: what was written after it is not anchored yet."""
+    anchors = anchored(engine, clock, 5)
+    fill(engine, clock, 2)
+    tamper(engine, "DELETE FROM audit_log WHERE id > 5")
+
+    result = AuditLog(clock).verify(engine, anchors=anchors)
+
+    assert (result.ok, result.rows, result.anchor_ok) == (True, 5, True)
+
+
+@pytest.mark.parametrize(
+    ("statement", "reason", "anchor_ok"),
+    [
+        pytest.param(
+            "UPDATE audit_log SET row_hash = randomblob(32) WHERE id = 5",
+            "row_hash_mismatch",
+            False,  # the hash the anchor keeps is no longer there
+            id="its-hash",
+        ),
+        pytest.param(
+            "UPDATE audit_log SET outcome = 'denied' WHERE id = 5",
+            "row_hash_mismatch",
+            True,  # the chain tells: its hash no longer covers it
+            id="its-content",
+        ),
+    ],
+)
+def test_the_head_row_of_the_anchor_edited_fails_the_verification(
+    engine: Engine, clock: FakeClock, statement: str, reason: str, anchor_ok: bool
+) -> None:
+    anchors = anchored(engine, clock, 5)
+    tamper(engine, statement)
+
+    result = AuditLog(clock).verify(engine, anchors=anchors)
+
+    assert (result.ok, result.first_broken_id, result.reason) == (False, 5, reason)
+    assert result.anchor_ok is anchor_ok
+
+
+def test_a_break_of_the_chain_is_still_what_verify_describes_with_the_anchor_failed_too(
+    engine: Engine, clock: FakeClock
+) -> None:
+    anchors = anchored(engine, clock, 5)
+    tamper(engine, "DELETE FROM audit_log WHERE id = 2")
+
+    result = AuditLog(clock).verify(engine, anchors=anchors)
+
+    assert (result.ok, result.first_broken_id, result.reason, result.breaks) == (
+        False,
+        3,
+        "prev_hash_mismatch",
+        1,
+    )
+    assert result.anchor_ok is False  # four rows up to its head, where it says five
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"rows": 6}, {"rows": 4}, {"head_hash": "00" * 32}, {"head_id": 6}],
+    ids=["more-rows", "fewer-rows", "another-hash", "another-head"],
+)
+def test_an_anchor_that_says_otherwise_of_the_chain_does_not_hold(
+    engine: Engine, clock: FakeClock, change: dict[str, Any]
+) -> None:
+    anchors = anchored(engine, clock, 5)
+    assert anchors.anchor is not None
+    anchors.anchor = dataclasses.replace(anchors.anchor, **change)
+
+    result = AuditLog(clock).verify(engine, anchors=anchors)
+
+    assert (result.ok, result.reason, result.anchor_ok) == (False, "anchor_mismatch", False)
+
+
+@pytest.mark.parametrize("anchors", [None, Anchors(None)], ids=["nowhere-to-look", "none-kept"])
+def test_without_an_anchor_verify_says_what_it_said_without_one(
+    engine: Engine, clock: FakeClock, anchors: Anchors | None
+) -> None:
+    fill(engine, clock, 3)
+
+    result = AuditLog(clock).verify(engine, anchors=anchors)
+
+    assert result == AuditLog(clock).verify(engine)
+    assert (result.ok, result.anchor_date, result.anchor_ok) == (True, None, None)
+
+
+def test_without_an_anchor_a_broken_chain_is_still_broken(engine: Engine, clock: FakeClock) -> None:
+    fill(engine, clock, 3)
+    tamper(engine, "UPDATE audit_log SET outcome = 'denied' WHERE id = 2")
+
+    result = AuditLog(clock).verify(engine, anchors=Anchors(None))
+
+    assert (result.ok, result.reason, result.anchor_ok) == (False, "row_hash_mismatch", None)
 
 
 # --- recent -----------------------------------------------------------------------------------

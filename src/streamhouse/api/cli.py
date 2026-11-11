@@ -9,7 +9,9 @@ FastAPI, uvicorn, SQLAlchemy and Alembic (the serving extra) are imported inside
   database.
 - ``keys demo``: the same and, without ``--holder``, the object store and the streaming bucket,
   where it finds the driver with most sessions.
-- ``migrate`` and ``audit verify``: the database alone; they never see the pepper.
+- ``migrate``: the database alone; it never sees the pepper.
+- ``audit verify``: the database and, for the anchor of the audit chain, the object store's
+  quality bucket (without the store's settings, the chain alone); never the pepper.
 - ``exports run``: the database, the object store and the streaming bucket, never the pepper: it
   runs the queue of exports by hand, as the worker of ``serve`` does on its own.
 - ``openapi``: nothing: the document depends on the routes alone.
@@ -18,10 +20,11 @@ Exit codes: 0 done (``migrate`` on a database at a later revision too, which it 
 and ``exports run`` with some job failed, which the queue keeps as failed); 1 a setting is missing
 or not valid, the database did not answer or refused a statement, the database was never
 migrated (every command but ``migrate`` and ``openapi``), the object store did not answer
-``exports run``, ``migrate`` found a revision it cannot place, ``audit verify`` found a break,
-``keys revoke`` found no active key with that id, ``keys demo`` could not read the sessions or
-found none, or ``openapi --check`` found a difference; 2 a usage error (Click's own, a subject
-that does not fit the role and a ``keys revoke`` id that is not 16 hex digits).
+``exports run``, ``migrate`` found a revision it cannot place, ``audit verify`` found a break or
+a chain that does not hold its anchor, ``keys revoke`` found no active key with that id, ``keys
+demo`` could not read the sessions or found none, or ``openapi --check`` found a difference; 2 a
+usage error (Click's own, a subject that does not fit the role and a ``keys revoke`` id that is
+not 16 hex digits).
 """
 
 from __future__ import annotations
@@ -32,7 +35,7 @@ import re
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal, NoReturn
 
@@ -52,6 +55,7 @@ if TYPE_CHECKING:
     from sqlalchemy import Engine
     from sqlalchemy.exc import SQLAlchemyError
 
+    from streamhouse.api.audit import VerifyResult
     from streamhouse.api.keys import KeyRecord, KeyStore
     from streamhouse.api.security import ApiKey
 
@@ -599,28 +603,58 @@ def audit_verify(
         bool, typer.Option("--json", help="Print the result as one JSON object.")
     ] = False,
 ) -> None:
-    """Walk the whole audit chain: exit 0 if it is whole, 1 if it breaks, with every break counted.
+    """Walk the whole audit chain and check it against its newest anchor: exit 0 if it is whole
+    and holds the anchor, 1 if it breaks, with every break counted, or does not hold the anchor.
 
-    The rows found whole from its start and the hash of the last are printed either way: kept
-    somewhere else, they reveal what the chain cannot, rows cut from its end. A broken chain names
-    its first break and how many there are in all.
+    The rows found whole from its start and the hash of the last are printed either way. The
+    anchor, kept by the sweep in the quality bucket, reveals what the chain cannot, rows cut from
+    its end. A broken chain names its first break and how many there are in all. Without an
+    anchor, or without the object store's settings, the chain is checked alone (the latter said on
+    stderr); a store that cannot be read is said in the log.
     """
     database = _database_settings()
+    store_errors: list[str] = []
+    s3 = load_settings(S3Settings, store_errors)
 
+    from streamhouse.api import audit_anchors
     from streamhouse.api.audit import AuditLog
 
+    anchors = None if s3 is None else audit_anchors.S3AuditAnchors(s3)
     with _engine(database) as engine:
-        result = AuditLog(SystemClock()).verify(engine)
-    head = result.head_hash or "-"
+        result = AuditLog(SystemClock()).verify(engine, anchors=anchors)
+    if s3 is None:
+        typer.echo(f"the chain is checked without its anchor: {'; '.join(store_errors)}", err=True)
     if as_json:
-        typer.echo(json.dumps(asdict(result), sort_keys=True))
-    elif result.ok:
-        typer.echo(f"audit chain whole: {result.rows} rows, head {head}")
+        document = {**asdict(result), "anchor_date": _iso(result.anchor_date)}
+        typer.echo(json.dumps(document, sort_keys=True))
     else:
-        breaks = f"{result.breaks} break{'' if result.breaks == 1 else 's'} in all"
-        typer.echo(
-            f"audit chain broken at row {result.first_broken_id} ({result.reason}), {breaks}:"
-            f" {result.rows} rows whole before it, head {head}"
-        )
+        typer.echo(_verification_line(result))
     if not result.ok:
         raise typer.Exit(code=1)
+
+
+def _verification_line(result: VerifyResult) -> str:
+    """The line that ``audit verify`` prints of ``result``."""
+    head = result.head_hash or "-"
+    if result.anchor_ok is None:
+        anchor = "no anchor"
+    else:
+        anchor = (
+            f"anchor of {result.anchor_date} {'holds' if result.anchor_ok else 'does not hold'}"
+        )
+    if result.ok:
+        return f"audit chain whole: {result.rows} rows, head {head}; {anchor}"
+    if result.first_broken_id is None:  # whole, but short of its anchor
+        return (
+            f"audit chain whole but not as its anchor of {result.anchor_date} says"
+            f" ({result.reason}): {result.rows} rows, head {head}"
+        )
+    breaks = f"{result.breaks} break{'' if result.breaks == 1 else 's'} in all"
+    return (
+        f"audit chain broken at row {result.first_broken_id} ({result.reason}), {breaks}:"
+        f" {result.rows} rows whole before it, head {head}; {anchor}"
+    )
+
+
+def _iso(day: date | None) -> str | None:
+    return None if day is None else day.isoformat()

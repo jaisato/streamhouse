@@ -1,0 +1,161 @@
+"""The daily anchors of the audit chain, kept in the quality bucket of the object store.
+
+The chain shows a row edited or removed from its middle, never rows cut from its end: the shorter
+chain is still whole. An :class:`~streamhouse.api.audit.Anchor` (how many rows the chain had and
+its last row, with its hash) kept outside the database shows that too, to whoever holds the
+database and not the bucket. The sweep writes one a day (:func:`write_anchor`), over the day's
+own as it runs again, at ``audit/anchors/<YYYY-MM-DD>.json`` in the quality bucket
+(:class:`S3AuditAnchors`); ``audit verify`` and ``POST /admin/audit/verify`` check the chain
+against the newest (:meth:`~streamhouse.api.audit.AuditLog.verify`).
+
+What it cannot show: a cut made by whoever can also rewrite the anchors, and a cut of the rows
+written since the newest anchor, a tail of up to the interval of the sweep (an hour) that no
+anchor covers yet.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+import threading
+from typing import TYPE_CHECKING, Protocol
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy import Engine
+
+from streamhouse.api.audit import Anchor, AnchorSource, AuditLog
+from streamhouse.api.error_text import log_fields
+from streamhouse.api.portability.utc import utc_text
+from streamhouse.config import S3Settings
+from streamhouse.logging import get_logger
+from streamhouse.storage.s3 import make_s3_client
+
+if TYPE_CHECKING:
+    from types_boto3_s3 import S3Client
+
+#: Where the anchors live in the quality bucket, one object a day.
+ANCHOR_PREFIX = "audit/anchors/"
+#: The key of an anchor: the day it anchors, in UTC. Any other key under the prefix is no anchor.
+_ANCHOR_KEY = re.compile(rf"{re.escape(ANCHOR_PREFIX)}\d{{4}}-\d{{2}}-\d{{2}}\.json")
+
+_log = get_logger(__name__)
+
+
+class AnchorStore(AnchorSource, Protocol):
+    """Where the anchors are written, and read back."""
+
+    def write(self, anchor: Anchor) -> None:
+        """Keep ``anchor`` as the anchor of its day, over any kept for that day before."""
+        ...
+
+
+def anchor_key(day: dt.date) -> str:
+    """The key of the anchor of ``day``: ``audit/anchors/<YYYY-MM-DD>.json``."""
+    return f"{ANCHOR_PREFIX}{day.isoformat()}.json"
+
+
+def anchor_body(anchor: Anchor) -> bytes:
+    """``anchor`` as its object keeps it: JSON with sorted keys, its time in UTC with ``Z``."""
+    document = {
+        "date": anchor.date.isoformat(),
+        "written_at": utc_text(anchor.written_at),
+        "rows": anchor.rows,
+        "head_id": anchor.head_id,
+        "head_hash": anchor.head_hash,
+    }
+    return (json.dumps(document, sort_keys=True, indent=2) + "\n").encode("utf-8")
+
+
+class _AnchorDocument(BaseModel):
+    """What the object of an anchor must hold, strictly: no number as text, no time without zone."""
+
+    model_config = ConfigDict(strict=True)
+
+    date: dt.date
+    written_at: AwareDatetime
+    rows: int = Field(ge=1)
+    head_id: int = Field(ge=1)
+    head_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+def parse_anchor(body: bytes) -> Anchor:
+    """The anchor that ``body`` holds; :class:`ValueError` if it holds none."""
+    try:
+        document = _AnchorDocument.model_validate_json(body)
+    except ValidationError as error:
+        raise ValueError(f"the object holds no anchor: {error.error_count()} errors") from None
+    return Anchor(
+        date=document.date,
+        written_at=document.written_at.astimezone(dt.UTC),
+        rows=document.rows,
+        head_id=document.head_id,
+        head_hash=document.head_hash,
+    )
+
+
+class S3AuditAnchors:
+    """The anchors in the quality bucket of ``s3``, through boto3; never another bucket's.
+
+    The client is made on the first call, once.
+    """
+
+    def __init__(self, s3: S3Settings) -> None:
+        self._settings = s3
+        self.bucket = s3.quality_bucket
+        self._client: S3Client | None = None
+        self._lock = threading.Lock()
+
+    def write(self, anchor: Anchor) -> None:
+        """Keep ``anchor`` as the object of its day, over the one there; an error is raised."""
+        self._s3().put_object(
+            Bucket=self.bucket,
+            Key=anchor_key(anchor.date),
+            Body=anchor_body(anchor),
+            ContentType="application/json",
+        )
+
+    def latest(self) -> Anchor | None:
+        """The anchor of the latest day kept; ``None`` if none is kept or it cannot be read.
+
+        An error of the store, or an object that holds no anchor, is said in the log by its type
+        and its first line, without the bucket or any other place, and leaves ``None``: a chain
+        checked without its anchor is checked as it was before there were anchors.
+        """
+        try:
+            client = self._s3()
+            keys = [
+                obj["Key"]
+                for page in client.get_paginator("list_objects_v2").paginate(
+                    Bucket=self.bucket, Prefix=ANCHOR_PREFIX
+                )
+                for obj in page.get("Contents", [])
+                if _ANCHOR_KEY.fullmatch(obj["Key"])
+            ]
+            if not keys:
+                return None
+            body = client.get_object(Bucket=self.bucket, Key=max(keys))["Body"].read()
+            return parse_anchor(body)
+        except Exception as error:
+            _log.warning("audit_anchor_unreadable", **log_fields(error, self.bucket))
+            return None
+
+    def _s3(self) -> S3Client:
+        with self._lock:
+            if self._client is None:
+                self._client = make_s3_client(self._settings)
+            return self._client
+
+
+def write_anchor(
+    audit: AuditLog, engine: Engine, anchors: AnchorStore, now: dt.datetime
+) -> Anchor | None:
+    """Take the anchor of the chain in ``engine`` at ``now`` and keep it in ``anchors``; return it.
+
+    An empty chain has none, and nothing is written. An error of the database or of the store is
+    raised, with nothing written if it came first.
+    """
+    anchor = audit.anchor(engine, now)
+    if anchor is not None:
+        anchors.write(anchor)
+    return anchor

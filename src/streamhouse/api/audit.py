@@ -18,6 +18,8 @@ trigger also refuses ``UPDATE``, ``DELETE`` and ``TRUNCATE`` on the table.
 What the chain cannot show: rows cut from the end (the shorter chain is still whole) or a chain
 rewritten from some row onwards by someone who can write the table and drop its triggers. That
 is why ``verify`` reports the head hash and the row count: kept somewhere else, they expose both.
+The daily :class:`Anchor` keeps them somewhere else (the sweep writes it in the quality bucket,
+:mod:`streamhouse.api.audit_anchors`), and ``verify`` checks the chain against the newest one.
 """
 
 from __future__ import annotations
@@ -26,12 +28,12 @@ import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 from uuid import UUID
 
-from sqlalchemy import Connection, Engine, Row, insert, select, text
+from sqlalchemy import Connection, Engine, Row, Select, func, insert, select, text
 
 from streamhouse.api.db import as_utc, audit_log
 from streamhouse.api.migrate import CHAIN_LOCK_TIMEOUT_MS, chain_lock_sql
@@ -45,7 +47,11 @@ GENESIS = bytes(32)
 type JsonValue = str | int | bool | list[JsonValue] | Mapping[str, JsonValue] | None
 
 Outcome = Literal["allowed", "denied", "error"]
-BreakReason = Literal["prev_hash_mismatch", "row_hash_mismatch"]
+#: The two checks of each row of the chain, the link and the row's own hash.
+RowCheck = Literal["prev_hash_mismatch", "row_hash_mismatch"]
+#: What :meth:`AuditLog.verify` reports as the reason of a chain that does not verify: the first
+#: check of a row that fails, or the anchor of a chain whole otherwise.
+BreakReason = Literal["prev_hash_mismatch", "row_hash_mismatch", "anchor_mismatch"]
 
 
 class AuditAction(StrEnum):
@@ -97,7 +103,11 @@ class VerifyResult:
     keeps, as when a row before it was removed or the hashes edited) and its own hash
     (``row_hash_mismatch``: its ``row_hash`` is not the hash of its ``prev_hash`` and content, as
     when the row was edited). ``first_broken_id`` is the row of the first failed check and
-    ``reason`` that check, the link if both failed there. ``ok`` is ``breaks`` being 0.
+    ``reason`` that check, the link if both failed there. ``anchor_date`` is the day of the anchor
+    the chain was checked against and ``anchor_ok`` whether the chain holds it, both ``None``
+    without one (:meth:`AuditLog.verify`). ``ok`` is ``breaks`` being 0 and ``anchor_ok`` not
+    false; a chain whole that does not hold its anchor, as when rows were cut from its end, has
+    ``anchor_mismatch`` as its ``reason`` and no ``first_broken_id``.
     """
 
     ok: bool
@@ -106,6 +116,37 @@ class VerifyResult:
     first_broken_id: int | None
     reason: BreakReason | None
     breaks: int
+    anchor_date: date | None = None
+    anchor_ok: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Anchor:
+    """The chain as it stood once, kept outside the database: how long it was and its last row.
+
+    ``rows`` rows went up to the row ``head_id``, the last one then, whose ``row_hash`` was
+    ``head_hash`` (hex). ``date`` is the day in UTC it anchors and ``written_at`` the time it was
+    taken (:meth:`AuditLog.anchor`). A chain holds it while that row is there with that hash and
+    that many rows go up to it: rows cut from the end, the row itself among them, no longer do.
+
+    What it cannot show: a cut made by whoever can also rewrite the anchor, and a cut of the rows
+    written after it, the tail not anchored yet (up to the interval of the sweep that writes the
+    anchors: an hour).
+    """
+
+    date: date
+    written_at: datetime
+    rows: int
+    head_id: int
+    head_hash: str
+
+
+class AnchorSource(Protocol):
+    """Where the anchors of the chain are kept, for :meth:`AuditLog.verify` to read."""
+
+    def latest(self) -> Anchor | None:
+        """The newest anchor; ``None`` if there is none or it cannot be read (said in the log)."""
+        ...
 
 
 def canonical_json(entry: AuditEntry) -> bytes:
@@ -210,8 +251,36 @@ class AuditLog:
         row_id: int = inserted.scalar_one()
         return row_id
 
-    def verify(self, engine: Engine, *, batch: int = 10_000) -> VerifyResult:
-        """Walk the whole chain from its first row, ``batch`` rows per query, counting its breaks.
+    def anchor(self, engine: Engine, now: datetime) -> Anchor | None:
+        """The :class:`Anchor` of the chain as it stands, taken at ``now``; ``None`` if it is empty.
+
+        Its head is the newest row committed and its ``rows`` those up to it. A row committed
+        meanwhile goes after that head, as appends take the chain's lock until they commit, so it
+        is not counted and does not change the count.
+        """
+        with engine.connect() as conn:
+            head = conn.execute(
+                select(audit_log.c.id, audit_log.c.row_hash)
+                .order_by(audit_log.c.id.desc())
+                .limit(1)
+            ).first()
+            if head is None:
+                return None
+            rows = conn.execute(_rows_up_to(head.id)).scalar_one()
+        written_at = as_utc(now)
+        return Anchor(
+            date=written_at.date(),
+            written_at=written_at,
+            rows=rows,
+            head_id=head.id,
+            head_hash=head.row_hash.hex(),
+        )
+
+    def verify(
+        self, engine: Engine, *, batch: int = 10_000, anchors: AnchorSource | None = None
+    ) -> VerifyResult:
+        """Walk the whole chain from its first row, ``batch`` rows per query, counting its breaks;
+        then check it against the newest anchor of ``anchors``, if there is one.
 
         Each row gets two checks, its link and its own hash (:class:`VerifyResult`), and the next
         row is linked to the ``row_hash`` this one keeps, broken or not: one break does not break
@@ -219,12 +288,17 @@ class AuditLog:
         check; an edited ``row_hash`` or ``prev_hash`` two; a run of removed rows, one (a single
         gap); rows cut from the end, none. The order is that of the ids, never their count: a gap
         that a rolled back append left in the identity is not a break.
+
+        The anchor holds if its row ``head_id`` is there with its ``head_hash`` and ``rows`` rows
+        go up to it: rows cut from the end past the anchor's head, which the walk cannot see, do
+        not hold it (:class:`Anchor` says what it cannot see). No ``anchors``, or none to read
+        there, is no failure: the result says nothing of an anchor.
         """
         if batch < 1:
             raise ValueError(f"batch must be at least 1, not {batch}")
         expected, last_id = GENESIS, 0
         rows, head, breaks = 0, GENESIS, 0
-        first: tuple[int, BreakReason] | None = None
+        first: tuple[int, RowCheck] | None = None
         with engine.connect() as conn:
             while True:
                 page = conn.execute(
@@ -245,13 +319,23 @@ class AuditLog:
                 if len(page) < batch:
                     break
                 last_id = page[-1].id
+        anchor = None if anchors is None else anchors.latest()
+        anchor_ok = None
+        if anchor is not None:
+            with engine.connect() as conn:
+                anchor_ok = _holds(conn, anchor)
+        reason: BreakReason | None = None if first is None else first[1]
+        if reason is None and anchor_ok is False:
+            reason = "anchor_mismatch"
         return VerifyResult(
-            ok=breaks == 0,
+            ok=breaks == 0 and anchor_ok is not False,
             rows=rows,
             head_hash=head.hex() if rows else None,
             first_broken_id=None if first is None else first[0],
-            reason=None if first is None else first[1],
+            reason=reason,
             breaks=breaks,
+            anchor_date=None if anchor is None else anchor.date,
+            anchor_ok=anchor_ok,
         )
 
     def recent(
@@ -304,13 +388,30 @@ class AuditLog:
         ]
 
 
-def _failed_checks(row: Row[Any], expected_prev: bytes) -> list[BreakReason]:
+def _rows_up_to(head_id: int) -> Select[int]:
+    """The query of how many rows of the chain go up to the row ``head_id``, that one included."""
+    return select(func.count()).select_from(audit_log).where(audit_log.c.id <= head_id)
+
+
+def _holds(conn: Connection, anchor: Anchor) -> bool:
+    """Whether the chain in ``conn`` holds ``anchor``: its head row there with its hash, and as
+    many rows up to it as it says."""
+    head = conn.execute(
+        select(audit_log.c.row_hash).where(audit_log.c.id == anchor.head_id)
+    ).scalar()
+    if head is None or head.hex() != anchor.head_hash:
+        return False
+    rows: int = conn.execute(_rows_up_to(anchor.head_id)).scalar_one()
+    return rows == anchor.rows
+
+
+def _failed_checks(row: Row[Any], expected_prev: bytes) -> list[RowCheck]:
     """The checks ``row`` fails after a row whose ``row_hash`` is ``expected_prev``, link first.
 
     The link and the row's own hash are checked each on its own: a row that fails its link is
     still checked against the ``prev_hash`` it keeps, so an edit of its content shows too.
     """
-    failed: list[BreakReason] = []
+    failed: list[RowCheck] = []
     if row.prev_hash != expected_prev:
         failed.append("prev_hash_mismatch")
     entry = AuditEntry(

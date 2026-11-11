@@ -142,8 +142,33 @@
       "AuditVerification": {
         "description": "Lo que ha encontrado la verificación de la cadena.",
         "properties": {
+          "anchor_date": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "El día (UTC) del ancla con la que se comparó la cadena: la más reciente de las que el barrido guarda fuera de la base, en el bucket de calidad. `null` si no hay ninguna o no se pudo leer.",
+            "title": "Anchor Date"
+          },
+          "anchor_ok": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Si la cadena cuadra con esa ancla: la fila que el ancla guarda como cabeza sigue ahí con su `row_hash`, y hasta ella hay tantas filas como dice. `false` delata filas recortadas del final hasta esa cabeza; las escritas después del ancla (hasta una hora, el intervalo del barrido) aún no las cubre ninguna. `null` sin ancla: sin ella no falla nada y la verificación es la de la cadena sola.",
+            "title": "Anchor Ok"
+          },
           "breaks": {
-            "description": "Cuántas comprobaciones fallan en toda la cadena. Cada fila tiene dos, independientes: su enlace (su `prev_hash` es el `row_hash` que guarda la anterior) y su hash propio (su `row_hash` es el hash de su `prev_hash` y su contenido). La verificación sigue tras cada rotura, enlazando con el `row_hash` que guarda la fila rota. Editar el contenido de una fila suma 1; editar su `row_hash` o su `prev_hash`, 2; borrar una fila o una racha seguida, 1; recortar el final de la cadena, 0. 0 si la cadena está entera.",
+            "description": "Cuántas comprobaciones fallan en toda la cadena. Cada fila tiene dos, independientes: su enlace (su `prev_hash` es el `row_hash` que guarda la anterior) y su hash propio (su `row_hash` es el hash de su `prev_hash` y su contenido). La verificación sigue tras cada rotura, enlazando con el `row_hash` que guarda la fila rota. Editar el contenido de una fila suma 1; editar su `row_hash` o su `prev_hash`, 2; borrar una fila o una racha seguida, 1; recortar el final de la cadena, 0 (lo dice el ancla). 0 si la cadena está entera.",
             "title": "Breaks",
             "type": "integer"
           },
@@ -156,7 +181,7 @@
                 "type": "null"
               }
             ],
-            "description": "La fila de la primera comprobación que falla; `null` si la cadena está entera.",
+            "description": "La fila de la primera comprobación que falla; `null` si ninguna fila falla (también cuando solo falla el ancla).",
             "title": "First Broken Id"
           },
           "head_hash": {
@@ -168,11 +193,11 @@
                 "type": "null"
               }
             ],
-            "description": "El `row_hash` de la última fila intacta, en hexadecimal; `null` si no hay ninguna. Guardado fuera de la base junto con `rows`, delata las filas quitadas del final, que la cadena no puede mostrar.",
+            "description": "El `row_hash` de la última fila intacta, en hexadecimal; `null` si no hay ninguna. Guardado fuera de la base junto con `rows`, delata las filas quitadas del final, que la cadena no puede mostrar: es lo que guarda el ancla diaria.",
             "title": "Head Hash"
           },
           "ok": {
-            "description": "Si la cadena está entera: `breaks` es 0.",
+            "description": "Si la cadena está entera y cuadra con su ancla: `breaks` es 0 y `anchor_ok` no es `false`.",
             "title": "Ok",
             "type": "boolean"
           },
@@ -181,7 +206,8 @@
               {
                 "enum": [
                   "prev_hash_mismatch",
-                  "row_hash_mismatch"
+                  "row_hash_mismatch",
+                  "anchor_mismatch"
                 ],
                 "type": "string"
               },
@@ -189,7 +215,7 @@
                 "type": "null"
               }
             ],
-            "description": "Qué comprobación falla ahí: `prev_hash_mismatch` (el enlace: se quitó una fila anterior o se editaron los hashes guardados) o `row_hash_mismatch` (el hash propio: se editó esa misma fila); si fallan las dos, el enlace. `null` si la cadena está entera.",
+            "description": "Qué comprobación falla ahí: `prev_hash_mismatch` (el enlace: se quitó una fila anterior o se editaron los hashes guardados) o `row_hash_mismatch` (el hash propio: se editó esa misma fila); si fallan las dos, el enlace. `anchor_mismatch` si ninguna fila falla pero la cadena no cuadra con su ancla (se recortó el final). `null` si la cadena está entera y cuadra.",
             "title": "Reason"
           },
           "rows": {
@@ -204,7 +230,9 @@
           "head_hash",
           "first_broken_id",
           "reason",
-          "breaks"
+          "breaks",
+          "anchor_date",
+          "anchor_ok"
         ],
         "title": "AuditVerification",
         "type": "object"
@@ -1191,7 +1219,7 @@
     },
     "/admin/audit/verify": {
       "post": {
-        "description": "Recorre la cadena entera desde la primera fila y dice cuántas filas siguen intactas desde el principio y, si se rompe, dónde se rompe por primera vez, por qué y cuántas roturas hay en total. Va una verificación a la vez: otra pedida mientras tanto recibe 503 `busy`. Solo para el rol `operator`.",
+        "description": "Recorre la cadena entera desde la primera fila y dice cuántas filas siguen intactas desde el principio y, si se rompe, dónde se rompe por primera vez, por qué y cuántas roturas hay en total. Después la compara con su ancla más reciente, guardada fuera de la base, que delata las filas recortadas del final. Va una verificación a la vez: otra pedida mientras tanto recibe 503 `busy`. Solo para el rol `operator`.",
         "operationId": "verify_audit_chain",
         "responses": {
           "200": {

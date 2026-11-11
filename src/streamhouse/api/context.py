@@ -22,7 +22,8 @@ import duckdb
 from fastapi import Depends, Request
 from sqlalchemy import Engine
 
-from streamhouse.api.audit import AuditLog
+from streamhouse.api.audit import AnchorSource, AuditLog
+from streamhouse.api.audit_anchors import S3AuditAnchors
 from streamhouse.api.db import make_engine
 from streamhouse.api.health import (
     PROBE_TIMEOUT_S,
@@ -60,7 +61,8 @@ class ApiContext:
     ``presigner`` signs the links to the files of an export. ``export_worker`` runs that queue in
     a thread that the app starts and stops with itself; ``None`` when the process runs none.
     ``verifying`` is held by the verification of the audit chain that ``POST /admin/audit/verify``
-    runs, one at a time for the process.
+    runs, one at a time for the process, against the newest anchor of ``anchors`` (``None``: the
+    chain alone).
     """
 
     settings: ApiSettings
@@ -76,6 +78,7 @@ class ApiContext:
     duck: DuckPool
     sources: DataSources
     export_worker: ExportWorker | None = None
+    anchors: AnchorSource | None = None
     probe_timeout_s: float = PROBE_TIMEOUT_S
     monotonic: Callable[[], float] = field(default=time.monotonic, repr=False, compare=False)
     readiness: ProbeRunner = field(init=False, repr=False, compare=False)
@@ -99,6 +102,7 @@ def assemble_context(
     sources: DataSources,
     s3: S3Settings,
     export_pool: DuckPool | None = None,
+    anchors: AnchorSource | None = None,
     probe_timeout_s: float = PROBE_TIMEOUT_S,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> ApiContext:
@@ -115,8 +119,9 @@ def assemble_context(
     With an ``export_pool``, a worker runs the exports on it,
     one at a time: each cuts ``settle_seconds`` back (settled data alone), expires after
     ``export_retention_days`` and is written to the exports bucket of ``s3``; it looks for the
-    next every ``export_poll_seconds`` while there is none. :func:`build_context` gives it the
-    service's parts; the offline app of the OpenAPI document and the tests give it theirs.
+    next every ``export_poll_seconds`` while there is none. The audit chain is verified against
+    the newest anchor of ``anchors``, if given. :func:`build_context` gives it the service's
+    parts; the offline app of the OpenAPI document and the tests give it theirs.
     """
     audit = AuditLog(clock)
     exports = ExportJobStore(engine, audit, clock, max_open=settings.max_open_exports)
@@ -150,6 +155,7 @@ def assemble_context(
         duck=duck,
         sources=sources,
         export_worker=worker,
+        anchors=anchors,
         probe_timeout_s=probe_timeout_s,
         monotonic=monotonic,
     )
@@ -166,8 +172,9 @@ def build_context(
     The data are read from the streaming bucket of ``location`` in the store of ``s3``, through a
     pool of ``max_concurrent_queries`` slots on one DuckDB connection, which the lakehouse probe
     uses too to read ``charging_sessions``. Unless ``export_worker_enabled`` is false, the export
-    worker gets a pool of its own, of one slot (:func:`export_duckdb_factory`). Nothing connects
-    yet: the engine and the pools open their connections when first used.
+    worker gets a pool of its own, of one slot (:func:`export_duckdb_factory`). The anchors of the
+    audit chain are read from the quality bucket of ``s3``. Nothing connects yet: the engine, the
+    pools and the anchors open their connections when first used.
     """
     engine = make_engine(db)
     pool = DuckPool(duckdb_factory(settings, s3), settings.max_concurrent_queries)
@@ -184,6 +191,7 @@ def build_context(
         sources=sources,
         s3=s3,
         export_pool=export_pool,
+        anchors=S3AuditAnchors(s3),
     )
 
 
