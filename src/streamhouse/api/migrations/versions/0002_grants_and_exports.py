@@ -64,6 +64,7 @@ def upgrade() -> None:
         sa.Column("object_prefix", sa.Text()),
         sa.Column("manifest", _JSON),
         sa.Column("error", sa.Text()),
+        sa.Column("files_deleted_at", sa.DateTime(timezone=True)),
         sa.CheckConstraint("format IN ('parquet', 'csv')", name="export_jobs_format_check"),
         sa.CheckConstraint(
             "status IN ('pending', 'running', 'succeeded', 'failed', 'expired')",

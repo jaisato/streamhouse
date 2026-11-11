@@ -37,6 +37,7 @@ CREATE TABLE export_jobs (
     object_prefix TEXT,
     manifest JSONB,
     error TEXT,
+    files_deleted_at TIMESTAMP WITH TIME ZONE,
     PRIMARY KEY (id),
     CONSTRAINT export_jobs_format_check CHECK (format IN ('parquet', 'csv')),
     CONSTRAINT export_jobs_status_check CHECK (status IN ('pending', 'running', 'succeeded', 'failed', 'expired'))

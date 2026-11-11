@@ -4,11 +4,13 @@ A holder asks for an export (:meth:`ExportJobStore.request`) in Parquet or CSV, 
 types and the sessions or of all of them, and the job waits in ``export_jobs`` until a worker
 claims it (:meth:`~ExportJobStore.claim_next`), writes the files and completes it or fails it. A
 job is ``pending``, ``running``, ``succeeded`` (its files kept until ``expires_at``), ``failed``
-or ``expired`` (its files due to be deleted). A holder has :data:`MAX_OPEN_EXPORTS` jobs pending
-or running at most. A job left running too long, as when its worker died, is taken back
-(:meth:`~ExportJobStore.requeue_stale`): to the queue again, or failed once it has had its
-attempts. Requesting, completing, failing and expiring a job are audited in the transaction that
-writes them; claiming it and putting it back in the queue are not.
+or ``expired``. A holder has :data:`MAX_OPEN_EXPORTS` jobs pending or running at most. A job left
+running too long, as when its worker died, is taken back (:meth:`~ExportJobStore.requeue_stale`):
+to the queue again, or failed once it has had its attempts. The files of an expired job, and
+whatever a failed one wrote, await deletion (:meth:`~ExportJobStore.awaiting_cleanup`) until the
+deletion is recorded (:meth:`~ExportJobStore.mark_files_deleted`), so a deletion that failed is
+tried again. Requesting, completing, failing and expiring a job are audited in the transaction
+that writes them; claiming it, putting it back in the queue and recording its deletion are not.
 """
 
 from __future__ import annotations
@@ -44,6 +46,8 @@ ExportFormat = Literal["parquet", "csv"]
 ExportStatus = Literal["pending", "running", "succeeded", "failed", "expired"]
 
 _OPEN: tuple[ExportStatus, ...] = ("pending", "running")
+#: The states in which the files of a job, if any, are to be deleted.
+_ENDED: tuple[ExportStatus, ...] = ("expired", "failed")
 
 
 class TooManyExports(Exception):
@@ -76,7 +80,7 @@ class ExportJob:
     ``requested_by`` is the key that asked for it, ``record_types`` what it holds and
     ``attempts`` how many times a worker claimed it. ``object_prefix``, ``manifest`` and
     ``expires_at`` come once it succeeds; ``error`` once it fails, in one line that the holder
-    may read.
+    may read; ``files_deleted_at`` once its files are known to be gone, expired or failed.
     """
 
     id: UUID
@@ -93,6 +97,7 @@ class ExportJob:
     object_prefix: str | None
     manifest: dict[str, Any] | None
     error: str | None
+    files_deleted_at: datetime | None
 
 
 class ExportJobStore:
@@ -132,6 +137,7 @@ class ExportJobStore:
             object_prefix=None,
             manifest=None,
             error=None,
+            files_deleted_at=None,
         )
         entry = self._audit.entry(
             AuditAction.EXPORT_REQUESTED,
@@ -312,6 +318,40 @@ class ExportJobStore:
                 self._audit.append(conn, entry)
         return expired
 
+    def awaiting_cleanup(self) -> list[ExportJob]:
+        """Return the expired and failed exports whose files are not yet known to be gone.
+
+        A failed export may have written some of its files before it failed. Each stays here
+        until :meth:`mark_files_deleted` records it, so whoever deletes the files records the
+        deletion only after it, and one that failed comes back the next time. Oldest first.
+        """
+        with self._engine.connect() as conn:
+            rows = conn.execute(
+                select(export_jobs)
+                .where(export_jobs.c.status.in_(_ENDED), export_jobs.c.files_deleted_at.is_(None))
+                .order_by(export_jobs.c.created_at, export_jobs.c.id)
+            ).all()
+        return [_job(row) for row in rows]
+
+    def mark_files_deleted(self, job_id: UUID) -> ExportJob | None:
+        """Record that the files of the expired or failed export ``job_id`` are gone, now.
+
+        A second time keeps the first time. Returns the job as it is afterwards; ``None``, and
+        nothing written, if there is no expired or failed export with that id. Not audited: the
+        expiry or the failure was.
+        """
+        ended = (export_jobs.c.id == job_id, export_jobs.c.status.in_(_ENDED))
+        with self._engine.begin() as conn:
+            row = conn.execute(
+                update(export_jobs)
+                .where(*ended, export_jobs.c.files_deleted_at.is_(None))
+                .values(files_deleted_at=self._clock.now())
+                .returning(*export_jobs.c)
+            ).first()
+            if row is None:
+                row = conn.execute(select(export_jobs).where(*ended)).first()
+        return None if row is None else _job(row)
+
     def _fail(
         self, conn: Connection, error: str, *conditions: ColumnElement[bool]
     ) -> list[ExportJob]:
@@ -371,4 +411,5 @@ def _job(row: Row[Any]) -> ExportJob:
         object_prefix=row.object_prefix,
         manifest=row.manifest,
         error=row.error,
+        files_deleted_at=None if row.files_deleted_at is None else as_utc(row.files_deleted_at),
     )

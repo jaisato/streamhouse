@@ -114,6 +114,7 @@ def test_a_requested_export_waits_in_the_queue(store: ExportJobStore) -> None:
         object_prefix=None,
         manifest=None,
         error=None,
+        files_deleted_at=None,
     )
     assert store.get(job.id, HOLDER) == job
 
@@ -571,3 +572,65 @@ def test_only_a_succeeded_export_expires(store: ExportJobStore, clock: FakeClock
     clock.advance(timedelta(days=30))
 
     assert store.expire_due(clock.now()) == []
+
+
+# --- deleting the files -----------------------------------------------------------------------
+
+
+def an_expired_and_a_failed_export(store: ExportJobStore) -> tuple[ExportJob, ExportJob]:
+    """An export of the holder past its expiry and a failed one of the other holder."""
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    store.request(OTHER_HOLDER, ExportRequest(), OTHER_ACTOR)
+    first = claimed(store)
+    store.complete(first, prefix_of(first), MANIFEST, START + timedelta(days=7))
+    failed = store.fail(claimed(store), RuntimeError("down"))
+    [expired] = store.expire_due(START + timedelta(days=7))
+    assert failed is not None
+    return expired, failed
+
+
+def test_the_files_of_expired_and_failed_exports_await_deletion_until_it_is_recorded(
+    store: ExportJobStore, clock: FakeClock
+) -> None:
+    """A failed export may have written some of its files before it failed."""
+    expired, failed = an_expired_and_a_failed_export(store)
+
+    assert store.awaiting_cleanup() == [expired, failed]
+    clock.advance(timedelta(minutes=5))
+    cleaned = store.mark_files_deleted(expired.id)
+    assert cleaned == replace(expired, files_deleted_at=clock.now())
+    assert store.awaiting_cleanup() == [failed]
+    store.mark_files_deleted(failed.id)
+    assert store.awaiting_cleanup() == []
+    assert store.get(expired.id, HOLDER) == cleaned
+
+
+def test_recording_a_deletion_twice_keeps_the_first_time_and_audits_nothing(
+    store: ExportJobStore, engine: Engine, clock: FakeClock
+) -> None:
+    expired, _ = an_expired_and_a_failed_export(store)
+    audited = actions(engine)
+    first = store.mark_files_deleted(expired.id)
+    clock.advance(timedelta(hours=1))
+
+    assert store.mark_files_deleted(expired.id) == first
+    assert actions(engine) == audited
+
+
+def test_the_files_of_a_live_pending_or_running_export_never_await_deletion(
+    store: ExportJobStore, clock: FakeClock
+) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    pending = store.request(OTHER_HOLDER, ExportRequest(), OTHER_ACTOR)
+    first = claimed(store)
+    live = store.complete(first, prefix_of(first), MANIFEST, START + timedelta(days=7))
+    running = claimed(store)
+    assert live is not None
+    clock.advance(timedelta(days=1))
+
+    assert store.awaiting_cleanup() == []
+    for job in (live, running, pending):
+        assert store.mark_files_deleted(job.id) is None
+        assert store.get(job.id, job.holder) == job
+    assert store.mark_files_deleted(uuid4()) is None

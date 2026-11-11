@@ -126,7 +126,8 @@ grants = Table(
 )
 
 #: The queue of exports (:mod:`streamhouse.api.sharing.exports`), one row per job. The partial
-#: index holds the pending jobs alone, in the order they are claimed.
+#: index holds the pending jobs alone, in the order they are claimed. ``files_deleted_at`` is
+#: when the objects of an expired or failed job were known to be gone from the bucket.
 export_jobs = Table(
     "export_jobs",
     metadata,
@@ -144,6 +145,7 @@ export_jobs = Table(
     Column("object_prefix", Text),
     Column("manifest", _JSON),
     Column("error", Text),
+    Column("files_deleted_at", DateTime(timezone=True)),
     CheckConstraint("format IN ('parquet', 'csv')", name="export_jobs_format_check"),
     CheckConstraint(
         "status IN ('pending', 'running', 'succeeded', 'failed', 'expired')",
