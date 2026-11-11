@@ -2,11 +2,12 @@
 
 For every holder, page size and cut, the pages chained by their cursors give exactly the holder's
 rows before ``as_of`` (and within ``[since, until)``), each once, in key order; and no cursor of
-another query, another holder's included, makes any row of somebody else come out. The rows have
+another query, another holder's included, makes any row of somebody else come out; nor does any
+key at all, as a forged cursor would carry were the cursor key to leak. The rows have
 one to four holders, times that repeat (so only the id orders them) and fall on both sides of
 midnight (so a wrong partition bound would lose some), and random ids; sessions may have no start.
 The cuts are often the rows' own times, so a bound off by one row shows. A walk that does not end
-fails instead of hanging.
+fails instead of hanging. The queries run on a cursor of a :class:`DuckPool`, as a route's do.
 """
 
 from __future__ import annotations
@@ -24,8 +25,9 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from streamhouse.api.portability.cursor import decode
-from streamhouse.api.portability.query import SESSIONS, Page, fetch_page, fetch_sessions_page
-from streamhouse.api.portability.records import SESSION_COLUMNS
+from streamhouse.api.portability.duckpool import DuckPool
+from streamhouse.api.portability.query import Page, fetch_page, fetch_sessions_page
+from streamhouse.api.portability.records import SESSION_COLUMNS, SESSIONS
 from streamhouse.lakehouse import duck
 from streamhouse.lakehouse.specs import CHARGING_SESSIONS
 
@@ -101,14 +103,16 @@ def _cuts(times: list[datetime]) -> st.SearchStrategy[datetime]:
 
 @pytest.fixture(scope="module")
 def con() -> Iterator[duckdb.DuckDBPyConnection]:
-    connection = duck.connect()
-    # The sessions' table with the columns and types of the aggregate, empty.
-    connection.execute(
-        "CREATE TABLE charging_sessions AS SELECT * FROM delta_scan(?) LIMIT 0",
-        [str(FIXTURES / CHARGING_SESSIONS.path)],
-    )
-    yield connection
-    connection.close()
+    """A cursor of a pool, kept for the module, with an empty ``charging_sessions``."""
+    pool = DuckPool(duck.connect, max_concurrent=1)
+    with pool.cursor() as cursor:
+        # The sessions' table with the columns and types of the aggregate.
+        cursor.execute(
+            "CREATE TABLE charging_sessions AS SELECT * FROM delta_scan(?) LIMIT 0",
+            [str(FIXTURES / CHARGING_SESSIONS.path)],
+        )
+        yield cursor
+    pool.close()
 
 
 def _load_readings(con: duckdb.DuckDBPyConnection, rows: list[Reading]) -> None:
@@ -366,4 +370,57 @@ def test_no_cursor_of_sessions_brings_sessions_of_somebody_else(
             after = _session_order(cursor.last)
             expected = [key for key in mine if _session_order(key) > after][:limit]
             assert _session_keys(page) == expected
+            assert set(page.rows["driver_pseudo_id"].to_pylist()) <= {holder}
+
+
+@settings(max_examples=80, deadline=None)
+@given(rows=readings(), limit=st.integers(1, 6), data=st.data())
+def test_any_key_at_all_brings_only_the_holders_rows_after_it(
+    con: duckdb.DuckDBPyConnection, rows: list[Reading], limit: int, data: st.DataObject
+) -> None:
+    # Defence in depth: a forged cursor could carry any key, not only one the data hold.
+    times = [r.event_time for r in rows]
+    as_of = data.draw(_cuts(times), label="as_of")
+    afters = data.draw(
+        st.lists(st.tuples(_cuts(times), IDS), min_size=1, max_size=5), label="after"
+    )
+    _load_readings(con, rows)
+
+    for holder in POOL:
+        mine = sorted(
+            (r.event_time, r.event_id) for r in rows if r.holder == holder and r.event_time < as_of
+        )
+        for after in afters:
+            page = _reading_page(con, holder, as_of, after, limit)
+
+            assert _reading_keys(page) == [key for key in mine if key > after][:limit]
+            assert set(page.rows["driver_pseudo_id"].to_pylist()) <= {holder}
+
+
+@settings(max_examples=80, deadline=None)
+@given(rows=sessions(), limit=st.integers(1, 4), data=st.data())
+def test_any_key_at_all_brings_only_the_holders_sessions_after_it(
+    con: duckdb.DuckDBPyConnection, rows: list[Session], limit: int, data: st.DataObject
+) -> None:
+    # The same with sessions, whose keys may also have no time.
+    times = [s.started_at for s in rows if s.started_at is not None]
+    as_of = data.draw(_cuts(times), label="as_of")
+    keys = st.tuples(st.none() | _cuts(times), IDS)
+    afters = data.draw(st.lists(keys, min_size=1, max_size=5), label="after")
+    _load_sessions(con, rows)
+
+    for holder in POOL:
+        mine = sorted(
+            (
+                (s.started_at, s.session_id)
+                for s in rows
+                if s.holder == holder and (s.started_at is None or s.started_at < as_of)
+            ),
+            key=_session_order,
+        )
+        for after in afters:
+            page = _session_page(con, holder, as_of, after, limit)
+
+            later = [key for key in mine if _session_order(key) > _session_order(after)]
+            assert _session_keys(page) == later[:limit]
             assert set(page.rows["driver_pseudo_id"].to_pylist()) <= {holder}

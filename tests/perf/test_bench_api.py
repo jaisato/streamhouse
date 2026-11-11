@@ -7,7 +7,8 @@ of an append are not measured here: the integration tests run those against Post
 A holder's page is ``fetch_page`` over one million meter values laid out as Silver lays them out:
 Parquet in a directory per ``event_date`` (30 days), each day sorted by ``driver_pseudo_id`` as the
 Z-order sorts it, every column of ``silver_meter_values``. It is read with ``read_parquet`` (writing
-Delta would need Spark in the benchmark) on a connection with the API's memory limit and threads.
+Delta would need Spark in the benchmark) on a cursor of a ``DuckPool`` with the API's memory limit
+and threads, as a route gets one.
 2 000 holders share the rows; the measured one has 1 % of them, ten pages of 1 000, so the second
 benchmark reads a page from the middle of its walk (``after`` its 5 000th row, which also prunes
 the days before that row). The rows are generated once per session with ``pyarrow`` from seed 42;
@@ -33,6 +34,7 @@ import pytest
 from pytest_benchmark.fixture import BenchmarkFixture
 
 from streamhouse.api.audit import AuditAction, AuditEntry, canonical_json, chain_hash
+from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.query import Page, fetch_page
 from streamhouse.api.portability.records import RECORD_SPECS, RecordType
 from streamhouse.api.portability.sources import relation_sql
@@ -194,12 +196,18 @@ def silver_copy(tmp_path_factory: pytest.TempPathFactory) -> SilverCopy:
 
 @pytest.fixture(scope="session")
 def api_duckdb() -> Iterator[duckdb.DuckDBPyConnection]:
-    """A connection with the API's DuckDB limits (256 MB, two threads)."""
-    con = duck.connect()
-    con.execute("SET memory_limit = '256MB'")
-    con.execute("SET threads = 2")
-    yield con
-    con.close()
+    """A cursor of a pool whose connection has the API's DuckDB limits (256 MB, two threads)."""
+
+    def connect() -> duckdb.DuckDBPyConnection:
+        con = duck.connect()
+        con.execute("SET memory_limit = '256MB'")
+        con.execute("SET threads = 2")
+        return con
+
+    pool = DuckPool(connect, max_concurrent=1)
+    with pool.cursor() as cursor:
+        yield cursor
+    pool.close()
 
 
 def _page(

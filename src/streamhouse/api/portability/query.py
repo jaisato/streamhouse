@@ -12,17 +12,13 @@ value (the holder, the times, the bounds, the source's URI, the limit) is a prep
 the SQL text is made only of this module's column names, the caller's ``columns`` (from
 :mod:`.records`, quoted) and ``source_sql``, the ``FROM`` item of :func:`.sources.relation_sql`.
 ``event_date`` (``start_date`` for sessions) is bounded too, so DuckDB skips the partitions out of
-range. Times come back as ``timestamp[us, tz=UTC]``: the query sets the zone of its own
-connection, because a cursor of the API's connection does not inherit it.
+range. The connection must be in UTC (:meth:`.duckpool.DuckPool.cursor` sees to it): then times
+come back as ``timestamp[us, tz=UTC]``.
 
 A session whose start is not known yet (a receipt that came first, ruling R9) has a NULL
 ``started_at``: it is in every page's cut, sorts after the dated ones and leaves a cursor with a
 NULL time; a ``since`` or ``until`` bound, which is about the start, leaves it out.
 """
-
-# The SQL below interpolates only this module's column names, the quoted ``columns`` of
-# ``records`` and the ``FROM`` item of ``relation_sql``; every value is a prepared parameter.
-# ruff: noqa: S608
 
 from __future__ import annotations
 
@@ -34,10 +30,8 @@ import duckdb
 import pyarrow as pa
 
 from streamhouse.api.portability.cursor import Cursor, Freshness, encode
-from streamhouse.api.portability.records import SESSION_SELECT
+from streamhouse.api.portability.records import SESSION_SELECT, SESSIONS
 
-#: The record type the cursors of a holder's sessions name (the scope of a grant of them).
-SESSIONS = "sessions"
 _EVENT_KEY = ("event_time", "event_id")
 
 
@@ -69,7 +63,7 @@ def fetch_page(
     holder: str,
     as_of: datetime,
     complete_until: datetime,
-    after: tuple[datetime, str] | None,
+    after: tuple[datetime | None, str] | None,
     limit: int,
     cursor_key: bytes,
     record_type: str,
@@ -79,12 +73,16 @@ def fetch_page(
 ) -> Page:
     """The page of ``holder``'s records of ``source_sql`` (with ``params``) after ``after``.
 
-    ``columns`` are the record's (they must include ``event_time`` and ``event_id``, the key).
-    :class:`ValueError` for a ``limit`` below 1 or a time without a zone.
+    ``con`` must be in UTC (a cursor of :class:`~.duckpool.DuckPool` is). ``columns`` are the
+    record's (they must include ``event_time`` and ``event_id``, the key). ``after`` takes a
+    :attr:`.cursor.Cursor.last` as it comes; a record's key always has a time. :class:`ValueError`
+    for a ``limit`` below 1, a time without a zone or a key without a time.
     """
     _check(limit, as_of, complete_until, since, until, None if after is None else after[0])
     if not set(_EVENT_KEY) <= set(columns):
         raise ValueError("the columns of a page must include event_time and event_id: its key")
+    if after is not None and after[0] is None:
+        raise ValueError("a page of records starts after a time: only a session's key may lack one")
     where = ["driver_pseudo_id = ?", "event_time < ?"]
     args: list[object] = [*params, holder, as_of]
     if after is not None:
@@ -105,8 +103,9 @@ def fetch_page(
     where.append("event_date <= ?")
     args.append(_utc_date(as_of if until is None else min(as_of, until)))
     select = ", ".join(_quoted(column) for column in columns)
+    # Only the quoted ``columns`` and relation_sql's FROM item go into the text; values are ?.
     sql = (
-        f"SELECT {select} FROM {source_sql} WHERE {' AND '.join(where)} "
+        f"SELECT {select} FROM {source_sql} WHERE {' AND '.join(where)} "  # noqa: S608
         "ORDER BY event_time, event_id LIMIT ? + 1"
     )
     rows, last = _run(con, sql, [*args, limit], limit, *_EVENT_KEY)
@@ -130,8 +129,9 @@ def fetch_sessions_page(
 ) -> Page:
     """The page of ``holder``'s sessions of ``source_sql`` (``charging_sessions``) after ``after``.
 
-    Its columns are :data:`~.records.SESSION_COLUMNS`: the stored ones and ``is_complete``,
-    derived by the one definition of :mod:`.records`. Its cursors name :data:`SESSIONS`.
+    ``con`` must be in UTC (a cursor of :class:`~.duckpool.DuckPool` is). Its columns are
+    :data:`~.records.SESSION_COLUMNS`: the stored ones and ``is_complete``, derived by the one
+    definition of :mod:`.records`. Its cursors name :data:`~.records.SESSIONS`.
     :class:`ValueError` for a ``limit`` below 1 or a time without a zone.
     """
     _check(limit, as_of, complete_until, since, until, None if after is None else after[0])
@@ -155,8 +155,9 @@ def fetch_sessions_page(
     # started_at bound it too, and the partition of the sessions without a start stays in.
     where.append("(start_date <= ? OR start_date IS NULL)")
     args.append(_utc_date(as_of if until is None else min(as_of, until)))
+    # Only records.SESSION_SELECT and relation_sql's FROM item go into the text; values are ?.
     sql = (
-        f"SELECT {', '.join(SESSION_SELECT)} FROM {source_sql} WHERE {' AND '.join(where)} "
+        f"SELECT {', '.join(SESSION_SELECT)} FROM {source_sql} WHERE {' AND '.join(where)} "  # noqa: S608
         "ORDER BY started_at NULLS LAST, session_id LIMIT ? + 1"
     )
     rows, last = _run(con, sql, [*args, limit], limit, "started_at", "session_id")
@@ -187,7 +188,6 @@ def _run(
     id_column: str,
 ) -> tuple[pa.Table, tuple[datetime | None, str] | None]:
     """The first ``limit`` rows of ``sql`` and, if it had one more, the key of the last of them."""
-    con.execute("SET TimeZone = 'UTC'")
     table = con.execute(sql, args).to_arrow_table()
     if table.num_rows <= limit:
         return table, None

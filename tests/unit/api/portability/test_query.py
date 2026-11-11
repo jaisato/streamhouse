@@ -5,7 +5,8 @@ at most ``limit`` rows, in key order (``event_time, event_id``; sessions ``start
 session_id``), strictly before ``as_of`` and within ``[since, until)``, and the one extra row the
 query reads decides whether there is a next cursor. The fixtures have two holders whose sessions of
 2026-11-02 10:00 tie in ``event_time`` on every event, a session of A across midnight, and a
-session of a third driver whose receipt arrived before its start.
+session of a third driver whose receipt arrived before its start. The queries run on a cursor of a
+:class:`DuckPool`, as a route's do, which is what puts them in UTC.
 """
 
 from __future__ import annotations
@@ -22,15 +23,16 @@ import pyarrow as pa
 import pytest
 
 from streamhouse.api.portability.cursor import Cursor, Freshness, decode
-from streamhouse.api.portability.query import (
+from streamhouse.api.portability.duckpool import DuckPool
+from streamhouse.api.portability.query import Page, fetch_page, fetch_sessions_page
+from streamhouse.api.portability.records import (
+    RECORD_SPECS,
+    SESSION_COLUMNS,
     SESSIONS,
-    Page,
-    fetch_page,
-    fetch_sessions_page,
+    RecordType,
 )
-from streamhouse.api.portability.records import RECORD_SPECS, SESSION_COLUMNS, RecordType
 from streamhouse.api.portability.sources import DataSources, relation_sql
-from streamhouse.config import S3Settings, StreamingLocationSettings
+from streamhouse.config import StreamingLocationSettings
 from streamhouse.lakehouse import duck
 from streamhouse.lakehouse.specs import CHARGING_SESSIONS
 
@@ -49,10 +51,17 @@ Key = tuple[datetime | None, str]
 
 
 @pytest.fixture(scope="module")
-def con() -> Iterator[duckdb.DuckDBPyConnection]:
-    connection = duck.connect()
-    yield connection
-    connection.close()
+def pool() -> Iterator[DuckPool]:
+    made = DuckPool(duck.connect, max_concurrent=2)
+    yield made
+    made.close()
+
+
+@pytest.fixture
+def con(pool: DuckPool) -> Iterator[duckdb.DuckDBPyConnection]:
+    """A cursor of the pool, as a route gets one."""
+    with pool.cursor() as cursor:
+        yield cursor
 
 
 class Recording:
@@ -100,7 +109,7 @@ def _page(
         holder=holder,
         as_of=as_of,
         complete_until=as_of if complete_until is None else complete_until,
-        after=cast(tuple[datetime, str] | None, after),
+        after=after,
         limit=limit,
         cursor_key=KEY,
         record_type=str(record_type),
@@ -172,10 +181,10 @@ def test_the_fixture_sources_are_the_tables_under_the_root() -> None:
     assert SOURCES.sessions == str(FIXTURES / CHARGING_SESSIONS.path)
 
 
-def test_the_sources_in_the_store_are_in_the_streaming_bucket(s3_settings: S3Settings) -> None:
+def test_the_sources_in_the_store_are_in_the_streaming_bucket() -> None:
     location = StreamingLocationSettings(bucket="streaming")
 
-    sources = DataSources.from_settings(s3_settings, location)
+    sources = DataSources.from_settings(location)
 
     assert dict(sources.silver) == {
         RecordType.meter_values: "s3://streaming/silver/meter_values",
@@ -281,13 +290,20 @@ def test_until_at_midnight_leaves_out_the_day_it_starts(con: duckdb.DuckDBPyConn
 
 
 def test_times_come_back_in_utc_whatever_the_zone_of_the_connection() -> None:
-    elsewhere = duck.connect()
+    # The factory leaves its connection in another zone, for its cursors too (SET GLOBAL): the
+    # pool's cursor is in UTC all the same.
+    def elsewhere() -> duckdb.DuckDBPyConnection:
+        connection = duck.connect()
+        connection.execute("SET GLOBAL TimeZone = 'America/New_York'")
+        return connection
+
+    pool = DuckPool(elsewhere, max_concurrent=1)
     try:
-        elsewhere.execute("SET TimeZone = 'America/New_York'")
-        page = _page(elsewhere, RecordType.session_ended)
-        sessions = _sessions(elsewhere)
+        with pool.cursor() as cursor:
+            page = _page(cursor, RecordType.session_ended)
+            sessions = _sessions(cursor)
     finally:
-        elsewhere.close()
+        pool.close()
 
     utc = pa.timestamp("us", tz="UTC")
     assert page.rows.schema.field("event_time").type == utc
@@ -386,6 +402,12 @@ def test_a_page_refuses_a_limit_below_one_and_times_without_a_zone(
         _page(con, **changes)
     with pytest.raises(ValueError, match=message):
         _sessions(con, **changes)
+
+
+def test_a_page_of_records_refuses_a_key_without_a_time(con: duckdb.DuckDBPyConnection) -> None:
+    # A cursor's ``last`` goes in as it comes; only a session's key may lack a time.
+    with pytest.raises(ValueError, match="starts after a time"):
+        _page(con, after=(None, "01a19bb3-9500-7000-8000-5e550000001b"))
 
 
 def test_a_page_needs_the_columns_of_its_key(con: duckdb.DuckDBPyConnection) -> None:

@@ -98,5 +98,9 @@ SESSION_SELECT: tuple[str, ...] = (
     *(f"({sql}) AS {name}" for name, sql in SESSION_DERIVED_COLUMNS.items()),
 )
 
+#: The name of a holder's sessions where a record type's would go: the scope of a grant of them
+#: and the record type their cursors name.
+SESSIONS = "sessions"
+
 #: What a grant to a third party may cover: each record type and the sessions.
-GRANT_SCOPES: tuple[str, ...] = (*RecordType, "sessions")
+GRANT_SCOPES: tuple[str, ...] = (*RecordType, SESSIONS)

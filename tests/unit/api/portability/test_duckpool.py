@@ -3,7 +3,7 @@
 A query takes a slot and a cursor of the one connection, made on first use. When every slot stays
 taken for ``wait_s`` the next query gets :class:`PoolBusy` (the routes answer 503 ``busy``): more
 simultaneous requests than slots are refused, never queued without end nor run all at once within
-the memory of one connection.
+the memory of one connection. Every cursor it hands out is in UTC, whatever the factory did.
 """
 
 from __future__ import annotations
@@ -80,6 +80,32 @@ def test_each_query_gets_its_own_cursor_of_the_one_database(factory: Factory) ->
         assert second.execute("SELECT n FROM seen").fetchone() == (1,)
 
 
+@pytest.mark.parametrize("scope", ["", "GLOBAL "], ids=["session", "global"])
+def test_every_cursor_is_in_utc_whatever_the_zone_of_the_connection(scope: str) -> None:
+    # A cursor does not inherit its connection's session zone and does inherit a global one:
+    # either way the pool hands it out in UTC, and leaves the connection in its own zone.
+    made: list[duckdb.DuckDBPyConnection] = []
+
+    def madrid() -> duckdb.DuckDBPyConnection:
+        con = duckdb.connect()
+        con.execute(f"SET {scope}TimeZone = 'Europe/Madrid'")
+        made.append(con)
+        return con
+
+    zone = "SELECT current_setting('TimeZone')"
+    pool = DuckPool(madrid, max_concurrent=2)
+    try:
+        with pool.cursor() as first, pool.cursor() as second:
+            cursors = [first.execute(zone).fetchone(), second.execute(zone).fetchone()]
+            [parent] = made
+            connection = parent.execute(zone).fetchone()
+    finally:
+        pool.close()
+
+    assert cursors == [("UTC",), ("UTC",)]
+    assert connection == ("Europe/Madrid",)
+
+
 def test_a_cursor_is_closed_when_its_block_ends(factory: Factory) -> None:
     pool = DuckPool(factory, max_concurrent=1)
 
@@ -101,10 +127,12 @@ def test_a_second_query_waits_for_the_slot_and_then_runs(factory: Factory) -> No
         released_at.append(time.monotonic())
         leave.set()
 
-    threading.Thread(target=release).start()
+    releaser = threading.Thread(target=release)
+    releaser.start()
     with pool.cursor() as cur:
         entered_at = time.monotonic()
         assert cur.execute("SELECT 1").fetchone() == (1,)
+    releaser.join(STUCK_S)
     holder.join(STUCK_S)
 
     assert entered_at >= released_at[0]

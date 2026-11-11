@@ -15,7 +15,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from streamhouse.api.portability.records import RECORD_SPECS, RecordType
-from streamhouse.config import S3Settings, StreamingLocationSettings
+from streamhouse.config import StreamingLocationSettings
 from streamhouse.lakehouse.specs import CHARGING_SESSIONS
 
 
@@ -27,12 +27,8 @@ class DataSources:
     sessions: str
 
     @classmethod
-    def from_settings(cls, s3: S3Settings, location: StreamingLocationSettings) -> DataSources:
-        """The tables in the store: ``s3://<streaming bucket of location>/<table path>``.
-
-        ``s3`` is the store the API reads them from (its DuckDB connection is made with it); its
-        own buckets hold none of these tables, so no URI is built from them.
-        """
+    def from_settings(cls, location: StreamingLocationSettings) -> DataSources:
+        """The tables in the store: ``s3://<streaming bucket of location>/<table path>``."""
         return cls._under(f"s3://{location.bucket}")
 
     @classmethod
