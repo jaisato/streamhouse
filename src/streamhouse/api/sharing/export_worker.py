@@ -15,13 +15,14 @@ file with its columns and no rows. The manifest gives each file's rows and its S
 from the store, so it describes what a download gets.
 
 :func:`run_pending` runs the queue: it claims a job, writes it and completes it, or fails it, one
-job after another, and a job that fails stops none of the rest; a completion that the database
-refuses is tried again, and left running if it never goes through. Before each claim it asks the
-database whether a job waits at all, and then the store whether it answers, as the routes ask it
-before they read: with the queue empty it reaches nothing else, and with the store down it claims
-nothing, so the jobs wait instead of failing one after another. An attempt that finds its job
-taken by a later one (completing or failing it changes nothing) deletes what it wrote, and so does
-one that failed, as best it can: the sweep deletes whatever is left once the job has ended. Each
+job after another, and a job that fails stops none of the rest; a completion refused while the
+database is not available is tried again, and left running if it never goes through. Before each
+claim it asks the database whether a job waits at all, and then the store whether it answers, as
+the routes ask it before they read: with the queue empty it reaches nothing else, and with the
+store down it claims nothing, so the jobs wait instead of failing one after another. An attempt
+that finds, on its first try, its job taken by a later one (completing or failing it changes
+nothing) deletes what it wrote, and so does one that failed, as best it can: the sweep deletes
+whatever is left once the job has ended. Each
 outcome is logged with the export's id and attempt, never its holder, a URL or a place in the
 store. :class:`ExportWorker` runs it, a job at a time, in a thread of the API process.
 """
@@ -36,7 +37,13 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import duckdb
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import (
+    IntegrityError,
+    InterfaceError,
+    OperationalError,
+    SQLAlchemyError,
+)
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from streamhouse.api.error_text import log_fields
 from streamhouse.api.errors import database_error_fields
@@ -56,9 +63,20 @@ from streamhouse.logging import get_logger
 MANIFEST = "manifest.json"
 #: What the holder reads of an export that does not fit in the memory of the worker's DuckDB.
 TOO_LARGE = "the export does not fit in the memory of the service: ask for fewer types at a time"
-#: Seconds the worker waits before each new try of a completion that the database refused (the
-#: lock of the audit chain held a while, a database back within seconds): four tries in 7 s.
+#: Seconds the worker waits before each new try of a completion refused while the database is not
+#: available (the lock of the audit chain held a while, a database back within seconds): four
+#: tries in 7 s.
 COMPLETE_RETRY_WAITS: tuple[float, ...] = (1.0, 2.0, 4.0)
+#: The errors of the database that say it, or the audit chain, is not available right now, so
+#: that a completion is worth trying again: it does not answer (the driver's operational and
+#: interface errors), the pool had no connection in time, or the chain refused a row that raced
+#: another (an integrity error). Any other would only repeat.
+_UNAVAILABLE: tuple[type[SQLAlchemyError], ...] = (
+    OperationalError,
+    InterfaceError,
+    PoolTimeoutError,
+    IntegrityError,
+)
 #: Seconds a stopping worker waits for the job under way: well within the 10 s that Docker gives
 #: a container to stop before it kills it.
 STOP_WAIT_S = 5.0
@@ -159,13 +177,16 @@ def run_pending(
     expires ``retention_days`` after it is completed. A job whose files cannot be written is failed
     with the error (the store keeps a line of it without places, which its holder reads; for one
     that did not fit in the memory of ``pool``, :data:`TOO_LARGE`, while the log keeps DuckDB's
-    error) and the files of its attempt are deleted. A completion that the database refuses is
-    tried again after each of ``complete_waits`` (the waits through ``clock``); if it is never
-    recorded, the job is left running with its files, never failed: the completion may have been
-    committed with its answer lost, and if not, the job is taken back later as stale. An error of
-    the database while claiming ends the run: it is raised, and the jobs already run keep their
-    outcome. Before each claim, the run ends if no job waits, without opening ``pool``, or if the
-    store does not answer the question the routes ask before they read
+    error) and the files of its attempt are deleted. A completion refused while the database or
+    the audit chain is not available is tried again after each of ``complete_waits`` (the waits
+    through ``clock``); if it is never recorded, the job is left running with its files, never
+    failed: the completion may have been committed with its answer lost, and if not, the job is
+    taken back later as stale. A try after the first that finds the job no longer running reads
+    it: if it is this attempt's, succeeded (an earlier try was committed), it is a success; if
+    not, its files are left to the sweep. Any other error of the completion fails the job. An
+    error of the database while claiming ends the run: it is raised, and the jobs already run keep
+    their outcome. Before each claim, the run ends if no job waits, without opening ``pool``, or
+    if the store does not answer the question the routes ask before they read
     (:func:`~streamhouse.api.portability.sources.check_reachable` on the sessions, on a cursor of
     ``pool``), with ``store_answered`` false and the job left in the queue.
     """
@@ -193,8 +214,10 @@ def run_pending(
             continue
         expires_at = clock.now() + timedelta(days=retention_days)
         try:
-            done = _complete(store, job, prefix, manifest, expires_at, clock, complete_waits)
-        except SQLAlchemyError as error:
+            done, retried = _complete(
+                store, job, prefix, manifest, expires_at, clock, complete_waits
+            )
+        except _UNAVAILABLE as error:
             # Never failed: the completion may have been committed and its answer lost, and if
             # not, the job is taken back as stale and written again. Its files stay meanwhile.
             failed += 1
@@ -202,10 +225,17 @@ def run_pending(
             continue
         except Exception as error:  # raised before anything was written: the job failed
             failed += 1
-            _log.error("export_not_completed", **_about(job), **log_fields(error, *known))
+            _log.error("export_not_completed", **_about(job), **_error_fields(error, *known))
             _record_failure(store, job, error)
             _discard(objects, job, prefix)
             continue
+        if done is None and retried:
+            # An earlier try may have been committed with its answer lost: the job says whether
+            # it is this attempt's, succeeded. If not, whose the files are is unknown: they stay,
+            # and the sweep deletes the job's directory once it ends.
+            done = _completed_before(store, job, prefix)
+            if done is None:
+                continue
         if done is None:
             _log.warning("export_overtaken", **_about(job))
             _discard(objects, job, prefix)
@@ -291,13 +321,14 @@ def _complete(
     expires_at: datetime,
     clock: Clock,
     waits: Sequence[float],
-) -> ExportJob | None:
-    """:meth:`ExportJobStore.complete`, tried again after each of ``waits`` while the database
-    refuses it; the error of the last try is raised."""
-    for wait in waits:
+) -> tuple[ExportJob | None, bool]:
+    """:meth:`ExportJobStore.complete`, tried again after each of ``waits`` while the database or
+    the audit chain is not available (:data:`_UNAVAILABLE`), and whether its answer came on a try
+    after the first; the error of the last try, or any other error, is raised."""
+    for tried, wait in enumerate(waits):
         try:
-            return store.complete(job, prefix, manifest, expires_at)
-        except SQLAlchemyError as error:
+            return store.complete(job, prefix, manifest, expires_at), tried > 0
+        except _UNAVAILABLE as error:
             _log.warning(
                 "export_completion_retried",
                 **_about(job),
@@ -305,7 +336,21 @@ def _complete(
                 **database_error_fields(error),
             )
             clock.sleep(wait)
-    return store.complete(job, prefix, manifest, expires_at)
+    return store.complete(job, prefix, manifest, expires_at), bool(waits)
+
+
+def _completed_before(store: ExportJobStore, job: ExportJob, prefix: str) -> ExportJob | None:
+    """``job`` as the database has it, if an earlier try completed it: succeeded, with its files
+    under ``prefix``, this attempt's; else ``None``, logged as an outcome not known."""
+    try:
+        current = store.get(job.id, job.holder)
+    except SQLAlchemyError as error:
+        _log.warning("export_outcome_unknown", **_about(job), **database_error_fields(error))
+        return None
+    if current is None or current.status != "succeeded" or current.object_prefix != prefix:
+        _log.warning("export_outcome_unknown", **_about(job))
+        return None
+    return current
 
 
 def _store_answers(pool: DuckPool, sources: DataSources) -> bool:

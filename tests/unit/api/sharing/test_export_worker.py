@@ -35,7 +35,14 @@ from fastapi.testclient import TestClient
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from sqlalchemy import Engine, event
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import (
+    DataError,
+    IntegrityError,
+    InterfaceError,
+    OperationalError,
+    ProgrammingError,
+)
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from structlog.testing import capture_logs
 
 from streamhouse.api.audit import AuditLog
@@ -716,6 +723,193 @@ def test_a_completion_never_recorded_leaves_the_export_running_with_its_files(
         "OperationalError",
         "55P03",
     )
+
+
+class AnswerLost(ExportJobStore):
+    """A store whose first completion is committed and then raises, as if the answer to its
+    ``COMMIT`` were lost on the way back."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.completions = 0
+
+    def complete(
+        self, claimed: ExportJob, prefix: str, manifest: Any, expires_at: datetime
+    ) -> ExportJob | None:
+        self.completions += 1
+        done = super().complete(claimed, prefix, manifest, expires_at)
+        if self.completions == 1:
+            raise OperationalError("COMMIT", {}, sqlite3.OperationalError("server closed"))
+        return done
+
+
+def test_a_completion_committed_with_its_answer_lost_is_a_success_and_keeps_its_files(
+    engine: Engine, pool: DuckPool, objects: LocalExportObjects, clock: FakeClock
+) -> None:
+    """Tried again, the completion finds the job no longer running: it is this very attempt's,
+    succeeded, and its files are what the holder downloads."""
+    store = AnswerLost(engine, AuditLog(clock), clock)
+    job = requested(store, types=["sessions"])
+
+    summary = run(store, pool, objects, clock)
+
+    assert summary == RunSummary(claimed=1, succeeded=1, failed=0)
+    assert store.completions == 2
+    done = store.get(job.id, HOLDER_A)
+    assert done is not None
+    assert (done.status, done.object_prefix) == ("succeeded", objects.prefix(HOLDER_A, job.id, 1))
+    assert objects.deleted == []
+    assert [Path(name).name for name in objects.files()] == ["manifest.json", "sessions.parquet"]
+
+
+class OvertakenWhileRetrying(ExportJobStore):
+    """A store whose first completion is refused, and whose job is taken back as stale and
+    claimed again by another worker before the completion is tried again."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.completions = 0
+
+    def complete(
+        self, claimed: ExportJob, prefix: str, manifest: Any, expires_at: datetime
+    ) -> ExportJob | None:
+        self.completions += 1
+        if self.completions == 1:
+            self._clock.advance(timedelta(hours=1))  # type: ignore[attr-defined]
+            self.requeue_stale(self._clock.now(), timedelta(minutes=30))
+            assert self.claim_next() is not None
+            raise lock_timeout_error()
+        return super().complete(claimed, prefix, manifest, expires_at)
+
+
+def lock_timeout_error() -> OperationalError:
+    return OperationalError(
+        "UPDATE", {}, LockNotAvailable("canceling statement due to lock timeout")
+    )
+
+
+def test_a_retried_completion_that_finds_the_job_is_another_s_leaves_the_files_to_the_sweep(
+    engine: Engine, pool: DuckPool, objects: LocalExportObjects, clock: FakeClock
+) -> None:
+    """Whose files they are cannot be told for sure then: they stay, and the sweep deletes the
+    directory of the job once it ends."""
+    store = OvertakenWhileRetrying(engine, AuditLog(clock), clock)
+    job = requested(store, types=["sessions"])
+
+    with capture_logs() as logs:
+        summary = run(store, pool, objects, clock)
+
+    assert summary == RunSummary(claimed=1, succeeded=0, failed=0)
+    assert objects.deleted == []
+    assert [Path(name).name for name in objects.files()] == ["manifest.json", "sessions.parquet"]
+    current = store.get(job.id, HOLDER_A)
+    assert current is not None
+    assert (current.status, current.attempts) == ("running", 2)
+    [line] = [log for log in logs if log["event"] == "export_outcome_unknown"]
+    assert (line["export_id"], line["attempt"]) == (str(job.id), 1)
+
+
+class UnreadableAfterRetry(AnswerLost):
+    """:class:`AnswerLost`, with a database gone by the time the job is read back."""
+
+    def get(self, job_id: UUID, holder: str) -> ExportJob | None:
+        if self.completions >= 2:
+            raise OperationalError("SELECT", {}, sqlite3.OperationalError("server closed"))
+        return super().get(job_id, holder)
+
+
+def test_a_retried_completion_whose_job_cannot_be_read_back_leaves_the_files(
+    engine: Engine, pool: DuckPool, objects: LocalExportObjects, clock: FakeClock
+) -> None:
+    store = UnreadableAfterRetry(engine, AuditLog(clock), clock)
+    requested(store, types=["sessions"])
+
+    with capture_logs() as logs:
+        summary = run(store, pool, objects, clock)
+
+    assert summary == RunSummary(claimed=1, succeeded=0, failed=0)
+    assert objects.deleted == []
+    [line] = [log for log in logs if log["event"] == "export_outcome_unknown"]
+    assert line["error"] == "OperationalError"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        IntegrityError("INSERT", {}, sqlite3.IntegrityError("UNIQUE constraint failed")),
+        InterfaceError("SELECT", {}, sqlite3.InterfaceError("connection closed")),
+        PoolTimeoutError("QueuePool limit reached"),
+    ],
+    ids=["chain-raced", "connection-gone", "no-connection-in-time"],
+)
+def test_a_completion_refused_while_the_database_or_the_chain_is_unavailable_is_retried(
+    engine: Engine,
+    pool: DuckPool,
+    objects: LocalExportObjects,
+    clock: FakeClock,
+    error: Exception,
+) -> None:
+    store = RefusingOnce(engine, AuditLog(clock), clock, error=error)
+    job = requested(store, types=["sessions"])
+
+    summary = run(store, pool, objects, clock)
+
+    assert summary == RunSummary(claimed=1, succeeded=1, failed=0)
+    assert clock.now() == START + timedelta(seconds=COMPLETE_RETRY_WAITS[0])
+    done = store.get(job.id, HOLDER_A)
+    assert done is not None
+    assert done.status == "succeeded"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        DataError("UPDATE", {}, sqlite3.DataError("value too long")),
+        ProgrammingError("UPDATE", {}, sqlite3.ProgrammingError("no such column: manifest")),
+    ],
+    ids=["data", "programming"],
+)
+def test_a_completion_refused_for_good_fails_the_export_at_once_with_its_cause(
+    engine: Engine,
+    pool: DuckPool,
+    objects: LocalExportObjects,
+    clock: FakeClock,
+    error: Exception,
+) -> None:
+    """Tried again it would fail again: left running, it would be written again until it gave
+    up, and its holder would never learn why."""
+    store = RefusingOnce(engine, AuditLog(clock), clock, error=error)
+    job = requested(store, types=["sessions"])
+
+    with capture_logs() as logs:
+        summary = run(store, pool, objects, clock)
+
+    assert summary == RunSummary(claimed=1, succeeded=0, failed=1)
+    assert clock.now() == START  # no retry
+    failed = store.get(job.id, HOLDER_A)
+    assert failed is not None
+    assert failed.status == "failed"
+    assert failed.error is not None
+    assert failed.error.startswith(type(error).__name__)
+    assert objects.files() == {}
+    [line] = [log for log in logs if log["event"] == "export_not_completed"]
+    assert (line["error"], line["cause"]) == (type(error).__name__, type(error.orig).__name__)  # type: ignore[attr-defined]
+
+
+class RefusingOnce(ExportJobStore):
+    """A store whose first completion raises ``error``, before writing anything."""
+
+    def __init__(self, *args: Any, error: Exception, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._error: Exception | None = error
+
+    def complete(
+        self, claimed: ExportJob, prefix: str, manifest: Any, expires_at: datetime
+    ) -> ExportJob | None:
+        if self._error is not None:
+            error, self._error = self._error, None
+            raise error
+        return super().complete(claimed, prefix, manifest, expires_at)
 
 
 class BrokenCompletion(ExportJobStore):
