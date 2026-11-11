@@ -13,13 +13,20 @@ if TYPE_CHECKING:
     from types_boto3_s3 import S3Client
 
 
-def make_s3_client(settings: S3Settings) -> S3Client:
+def make_s3_client(
+    settings: S3Settings,
+    *,
+    connect_timeout: float = 5,
+    read_timeout: float = 30,
+    retries: int = 3,
+) -> S3Client:
     """Build an S3 client for ``settings``: SigV4, path-style addressing and bounded timeouts.
 
     Path-style addressing is what S3-compatible servers without wildcard DNS expect
-    (``http://host:port/bucket/key``). The explicit timeouts and retries keep a dead endpoint
-    from hanging the caller. Each client comes from a session of its own: boto3's default session
-    is not safe to make clients from in two threads at once, and a client, once made, is.
+    (``http://host:port/bucket/key``). The explicit timeouts (in seconds) and retries keep a dead
+    endpoint from hanging the caller; ``retries`` counts the tries after the first, so 0 tries
+    once. Each client comes from a session of its own: boto3's default session is not safe to
+    make clients from in two threads at once, and a client, once made, is.
     """
     return boto3.session.Session().client(
         "s3",
@@ -30,8 +37,8 @@ def make_s3_client(settings: S3Settings) -> S3Client:
         config=Config(
             signature_version="s3v4",
             s3={"addressing_style": "path"},
-            retries={"max_attempts": 3, "mode": "standard"},
-            connect_timeout=5,
-            read_timeout=30,
+            retries={"max_attempts": retries, "mode": "standard"},
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
         ),
     )

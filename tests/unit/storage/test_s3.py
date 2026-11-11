@@ -61,3 +61,10 @@ def test_client_has_bounded_timeouts_and_standard_retries(settings: S3Settings) 
     assert (config.connect_timeout, config.read_timeout) == (5, 30)
     # botocore reports "max_attempts=3" retries as four attempts in total.
     assert config.retries == {"mode": "standard", "total_max_attempts": 4}
+
+
+def test_a_client_may_wait_less_and_try_once(settings: S3Settings) -> None:
+    config = make_s3_client(settings, connect_timeout=2, read_timeout=5, retries=0).meta.config
+
+    assert (config.connect_timeout, config.read_timeout) == (2, 5)
+    assert config.retries == {"mode": "standard", "total_max_attempts": 1}

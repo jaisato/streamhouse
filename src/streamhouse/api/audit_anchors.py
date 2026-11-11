@@ -39,6 +39,12 @@ if TYPE_CHECKING:
 
 #: Where the anchors live in the quality bucket, one object a day.
 ANCHOR_PREFIX = "audit/anchors/"
+#: Seconds the client of the anchors waits for the store to connect, and then for each answer.
+#: It tries once: the verification of the chain waits for the anchor with its turn taken, and a
+#: store that hangs costs it seconds (a listing and a read, about 14 s at most), not the minutes
+#: of the default waits and retries. The sweep that cannot write an anchor tries in an hour.
+ANCHOR_CONNECT_TIMEOUT_S = 2.0
+ANCHOR_READ_TIMEOUT_S = 5.0
 #: The key of an anchor: the day it anchors, in UTC. Any other key under the prefix is no anchor,
 #: and neither is one that names no real day.
 _ANCHOR_KEY = re.compile(rf"{re.escape(ANCHOR_PREFIX)}(?P<day>\d{{4}}-\d{{2}}-\d{{2}})\.json")
@@ -107,7 +113,8 @@ def parse_anchor(body: bytes) -> Anchor:
 class S3AuditAnchors:
     """The anchors in the quality bucket of ``s3``, through boto3; never another bucket's.
 
-    The client is made on the first call, once.
+    The client is made on the first call, once, with short waits and a single try
+    (:data:`ANCHOR_CONNECT_TIMEOUT_S`, :data:`ANCHOR_READ_TIMEOUT_S`).
     """
 
     def __init__(self, s3: S3Settings) -> None:
@@ -175,7 +182,12 @@ class S3AuditAnchors:
     def _s3(self) -> S3Client:
         with self._lock:
             if self._client is None:
-                self._client = make_s3_client(self._settings)
+                self._client = make_s3_client(
+                    self._settings,
+                    connect_timeout=ANCHOR_CONNECT_TIMEOUT_S,
+                    read_timeout=ANCHOR_READ_TIMEOUT_S,
+                    retries=0,
+                )
             return self._client
 
 

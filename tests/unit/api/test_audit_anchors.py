@@ -6,6 +6,9 @@ import dataclasses
 import io
 import json
 import secrets
+import socket
+import threading
+import time
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any
@@ -354,6 +357,44 @@ def test_a_store_that_does_not_answer_is_none_said_in_the_log_without_places(
     )
     for place in ("objectstore", "8333", "calidad", "http://"):
         assert place not in json.dumps(logged), place
+
+
+def test_a_store_that_takes_the_connection_and_never_answers_is_asked_once_and_briefly(
+    settings: S3Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The verification of the chain waits for the anchor with its turn taken: a store that hangs
+    must cost seconds, not the minutes of the default client's waits and retries."""
+    monkeypatch.setattr(audit_anchors, "ANCHOR_CONNECT_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(audit_anchors, "ANCHOR_READ_TIMEOUT_S", 0.5)
+    accepted: list[socket.socket] = []
+    server = socket.create_server(("127.0.0.1", 0))
+
+    def take_and_say_nothing() -> None:
+        while True:
+            try:
+                connection, _ = server.accept()
+            except OSError:  # closed: the test is over
+                return
+            accepted.append(connection)
+
+    taking = threading.Thread(target=take_and_say_nothing, daemon=True)
+    taking.start()
+    silent = settings.model_copy(update={"endpoint": f"http://127.0.0.1:{server.getsockname()[1]}"})
+    started = time.monotonic()
+    try:
+        with capture_logs() as logs:
+            latest = S3AuditAnchors(silent).latest(TODAY)
+        elapsed = time.monotonic() - started
+    finally:
+        server.close()
+        for connection in accepted:
+            connection.close()
+        taking.join(5)
+
+    assert latest is None
+    assert len(accepted) == 1  # one attempt, no retries
+    assert elapsed < 3
+    assert [each["event"] for each in logs] == ["audit_anchor_unavailable"]
 
 
 # --- writing the anchor of the chain ------------------------------------------------------------

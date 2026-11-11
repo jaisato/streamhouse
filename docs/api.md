@@ -505,7 +505,9 @@ un ancla (otra forma, un objeto ajeno, o la fecha de dentro no es la de su clave
 `anchor_unreadable`: un ancla que no se entiende no apaga la comprobación. Si la cadena ya tiene roturas, `reason` y
 `first_broken_id` siguen describiendo la primera, y `anchor_ok` dice además si falla el ancla. Sin ninguna ancla, o
 con el almacén sin responder, no falla nada: la verificación es la de la cadena sola, y el error del almacén va al log
-(`audit_anchor_unavailable`, sin el bucket ni la dirección del almacén). La CLI la lee con los ajustes del almacén
+(`audit_anchor_unavailable`, sin el bucket ni la dirección del almacén). Las anclas tienen su propio cliente, que espera
+2 s a conectar y 5 s cada respuesta y no reintenta: un almacén colgado cuesta a la verificación unos segundos (14 como
+mucho, entre listar y leer), no minutos con su turno tomado. La CLI la lee con los ajustes del almacén
 (`STREAMHOUSE_S3_*`), nunca con el pepper; sin esos ajustes verifica la cadena sola y lo dice en stderr.
 
 ```text
