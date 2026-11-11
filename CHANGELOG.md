@@ -15,30 +15,34 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     siquiera `core`: compose interpola todo `compose.yaml` y se para con `required variable
     STREAMHOUSE_API_KEY_PEPPER is missing a value`. Debe tener al menos 16 caracteres, y cambiarla invalida todas las
     claves emitidas.
-  - FastAPI 0.136.3 con rutas síncronas en un único proceso de uvicorn: `GET /health`, `GET /ready` (Postgres en la
-    revisión `0001` y el log de Delta de las sesiones, cada sonda en vuelo único y con 3 s de plazo), `GET /me`,
-    `GET /admin/audit` y `POST /admin/audit/verify`. `/health`, `/ready`, `/docs` (el Swagger UI de FastAPI, con sus
-    recursos de un CDN) y `/openapi.json` van sin clave y sin límite.
+  - FastAPI 0.136.3 con rutas síncronas en un único proceso de uvicorn: `GET /health` y `HEAD /health` (asíncrono: no
+    ocupa un hilo del pool), `GET /ready` (Postgres en la revisión `0001` y el log de Delta de las sesiones, cada sonda
+    en vuelo único y con 3 s de plazo), `GET /me`, `GET /admin/audit` y `POST /admin/audit/verify` (una verificación a
+    la vez, en lotes de 1 000). `/health`, `/ready`, `/docs` (el Swagger UI de FastAPI, con sus recursos de un CDN) y
+    `/openapi.json` van sin clave y sin límite. Sin redirección de barras finales: `/me/` es un 404.
   - Claves de API `shk_<key_id>_<secreto>` con tres roles (`holder`, `third_party` y `operator`), solo con
     `Authorization: Bearer`, guardadas como HMAC-SHA256 con una subclave del pepper. `streamhouse api keys create`
     escribe la clave una sola vez y sola en stdout; `keys list` nunca muestra un secreto; `keys revoke` pide el
-    `key_id`.
+    `key_id`. Un error de la base acaba el comando con una línea y salida 1, sin la sentencia ni sus valores; en una
+    base sin migrar, pide `streamhouse api migrate`.
   - Auditoría de solo inserción encadenada con SHA-256 en Postgres (`audit_log`): cada fila en la transacción del cambio
-    que audita, tras un bloqueo consultivo, con `prev_hash` único (una bifurcación es un error de integridad) y
-    disparadores que rechazan `UPDATE`, `DELETE` y `TRUNCATE`. Un acceso que no se puede auditar no se sirve (503).
+    que audita, tras un bloqueo consultivo que se espera 5 s como mucho, con `prev_hash` único (una bifurcación es un
+    error de integridad) y disparadores que rechazan `UPDATE`, `DELETE` y `TRUNCATE`. Un acceso que no se puede auditar
+    no se sirve (503).
     `streamhouse api audit verify [--json]` recorre la cadena y da siempre el recuento y la cabeza; lo que no detecta
     (borrar las últimas filas, un dueño de la tabla que quita los disparadores) está documentado.
   - Errores JSON `{"error", "detail"}` con códigos estables (`unauthorized`, `forbidden`, `invalid_request`,
-    `not_found`, `method_not_allowed`, `rate_limited`, `audit_unavailable`, `database_unavailable`, `not_ready` e
-    `internal_error`), `X-Request-ID` en toda respuesta y un límite de 120 peticiones por minuto y clave con ráfaga de
-    30. Una línea JSON de log por petición, sin cabeceras ni query string.
+    `not_found`, `method_not_allowed`, `rate_limited`, `audit_unavailable`, `database_unavailable`, `busy`,
+    `not_ready` e `internal_error`), `X-Request-ID` en toda respuesta y un límite de 120 peticiones por minuto y clave
+    con ráfaga de 30. Una línea JSON de log por petición, sin cabeceras ni query string; las de un 503 de la base dicen
+    el tipo del error del driver y su SQLSTATE, nunca su texto.
   - Postgres con SQLAlchemy 2.1 Core y psycopg: sesión en UTC y en `READ COMMITTED`, plazos de 5 s para conectar y para
-    esperar el pool. Migraciones de Alembic dentro del paquete, sin `alembic.ini`: revisión `0001` (`api_keys` y
-    `audit_log`).
+    esperar el pool, y errores de SQL sin sus parámetros (`hide_parameters`). Migraciones de Alembic dentro del
+    paquete, sin `alembic.ini`: revisión `0001` (`api_keys` y `audit_log`).
   - Compose: `api-migrate` (trabajo de un solo uso, solo con la base, 256 MiB) y `api` (`127.0.0.1:8000`, 512 MiB,
     healthcheck sobre `/health`). Objetivos `make openapi`, `make api-serve`, `make api-migrate` y
     `make api-audit-verify`. `docs/openapi.json`, versionado con un test de deriva, documenta las respuestas de error
-    de cada ruta.
+    de cada ruta. El CI de integración genera el OpenAPI dentro de la imagen de la aplicación (`api openapi`).
   - Dependencias: el extra `serving` añade FastAPI 0.136.3, uvicorn 0.54.0, SQLAlchemy 2.1, Alembic 1.20.1, DuckDB y
     PyArrow, que ya estaban en el lock por Airflow y los otros extras; el grupo `dev`, `httpx2` para el cliente de
     pruebas de Starlette. `uv.lock` solo añade `httpx2` y tres dependencias suyas, sin cambiar ninguna versión.

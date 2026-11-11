@@ -392,7 +392,8 @@ curl -s http://127.0.0.1:8000/ready        # 503 hasta que el perfil streaming e
   (`keys revoke <key_id>`) y crea otra. `keys list` muestra todas, sin secretos.
 - **`/ready` responde 503 en un stack nuevo**: Postgres está bien, pero el lakehouse sale `no Delta table` hasta que el
   driver de streaming escribe `aggregates/charging_sessions`. El healthcheck de `api` usa `/health`, que no depende de
-  nada.
+  nada: no pregunta a la base ni al almacén y no ocupa un hilo del pool, así que responde aunque `/ready` esté
+  esperando a sus sondas.
 - **Swagger UI**, en <http://localhost:8000/docs> (carga sus recursos de un CDN); el documento, en `/openapi.json` y
   versionado en [openapi.json](openapi.json).
 - **Variable obligatoria nueva: `STREAMHOUSE_API_KEY_PEPPER`.** `make env` la genera en un `.env` nuevo. **Un `.env`

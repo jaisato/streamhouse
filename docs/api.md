@@ -48,7 +48,7 @@ El perfil `serving` levanta dos servicios con la imagen `streamhouse-app:local`:
 | `STREAMHOUSE_API_BIND_HOST`, `STREAMHOUSE_API_PORT` | `127.0.0.1` y 8000; en compose, `0.0.0.0` | Dónde escucha uvicorn. Dentro del contenedor, en todas sus interfaces; el host solo lo ve en `127.0.0.1`. |
 | `STREAMHOUSE_API_PUBLIC_S3_ENDPOINT` | opcional; en compose, `http://localhost:8333` | La dirección del almacén que verá el cliente en los enlaces de descarga. La usan las exportaciones de la PR 15. |
 | `STREAMHOUSE_API_RATE_LIMIT_PER_MINUTE`, `STREAMHOUSE_API_RATE_LIMIT_BURST` | 120 y 30 | El [límite de peticiones](#límite-de-peticiones). Compose no las pasa al contenedor: allí valen siempre los valores por defecto. |
-| `STREAMHOUSE_API_DUCKDB_MEMORY_LIMIT`, `STREAMHOUSE_API_DUCKDB_THREADS` | `256MB` y 2 | La conexión DuckDB de la sonda del lakehouse (y, desde la PR 14, la de las consultas). |
+| `STREAMHOUSE_API_DUCKDB_MEMORY_LIMIT`, `STREAMHOUSE_API_DUCKDB_THREADS` | `256MB` y 2 | La conexión DuckDB de la sonda del lakehouse (y, desde la PR 14, la de las consultas). Compose tampoco las pasa al contenedor: allí valen siempre los valores por defecto. |
 
 Compose fija además la base (`postgres`), el almacén (`http://objectstore:8333` con las claves de `.env`), los buckets y
 `STREAMHOUSE_STREAMING_BUCKET`, porque Silver y los agregados viven en el bucket de streaming. Los demás
@@ -63,14 +63,24 @@ Compose fija además la base (`postgres`), el almacén (`http://objectstore:8333
 
 | Ruta | Clave | Qué devuelve |
 |---|---|---|
-| `GET /health` | no | `{"status": "ok", "version": …}`. No pregunta nada a la base ni al almacén: dice que el proceso responde. |
+| `GET /health`, `HEAD /health` | no | `{"status": "ok", "version": …}` (con `HEAD`, solo el 200). No pregunta nada a la base ni al almacén y no ocupa un hilo del pool de las rutas síncronas: responde aunque `/ready` y las rutas de datos los tengan todos esperando. |
 | `GET /ready` | no | 200 `{"status": "ready", "checks": {"postgres": …, "lakehouse": …}}` si todas las sondas pasan en 3 s, o 503 `not_ready` con las mismas comprobaciones en `detail.checks`. |
-| `GET /docs`, `GET /openapi.json` | no | El Swagger UI de FastAPI y el documento OpenAPI. Swagger UI carga sus recursos de `cdn.jsdelivr.net`: sin Internet, la página sale en blanco, pero `/openapi.json` funciona. |
+| `GET /docs`, `GET /openapi.json` | no | El Swagger UI de FastAPI y el documento OpenAPI. Swagger UI carga sus recursos de `cdn.jsdelivr.net` y el favicon de `fastapi.tiangolo.com` (los dos cuentan para una CSP): sin Internet, la página sale en blanco, pero `/openapi.json` funciona. |
 | `GET /me` | cualquier rol | `{"key_id", "role", "subject", "rate_limit": {"per_minute", "burst"}}`: cada clave ve su propio sujeto, nunca el de otra. |
-| `GET /admin/audit?limit=N` | `operator` | Las `N` filas más nuevas de la auditoría (1 a 500; 100 por defecto), con los hashes en hexadecimal. |
-| `POST /admin/audit/verify` | `operator` | El resultado de recorrer la cadena entera ([Verificar la cadena](#verificar-la-cadena)). |
+| `GET /admin/audit?limit=N` | `operator` | Las `N` filas más nuevas de la auditoría (1 a 500; 100 por defecto), con los hashes en hexadecimal. No filtra: para las filas de una clave, la consulta de `psql` del [runbook](#una-clave-filtrada). |
+| `POST /admin/audit/verify` | `operator` | El resultado de recorrer la cadena entera ([Verificar la cadena](#verificar-la-cadena)), en lotes de 1 000 filas y una verificación a la vez: otra pedida mientras tanto recibe 503 `busy`. |
 
-`/health`, `/ready`, `/docs` y `/openapi.json` no piden clave y no gastan límite. Las sondas de `/ready` son dos:
+`/health`, `/ready`, `/docs` y `/openapi.json` no piden clave y no gastan límite. Una ruta con barra final (`/me/`) no
+se redirige a la que no la tiene: es un 404 `not_found` como cualquier ruta desconocida. Una redirección llegaría antes
+de autenticar, sin el cuerpo de error de la API y, detrás de un proxy mal configurado, mandaría al cliente a repetir su
+clave por HTTP.
+
+**Riesgo conocido de `/docs`**: el Swagger UI que sirve FastAPI es `swagger-ui-dist@5`, sin versión exacta ni SRI, y se
+carga en el mismo origen donde se pega la clave para probar las rutas. Un CDN comprometido o una versión nueva
+maliciosa tendrían esa clave a su alcance. Se decide con el proxy de producción (PR 18): servir los recursos desde la
+imagen con versión fija, o apagar `/docs` fuera de local.
+
+Las sondas de `/ready` son dos:
 
 - **`postgres`**: `SELECT 1` y la base en la revisión `0001`. El detalle es `revision 0001`, o `revision none, expected
   0001` en una base sin migrar.
@@ -119,13 +129,22 @@ docker compose exec api streamhouse api keys revoke <key_id>
   `expired`). Nunca muestra un secreto.
 - **`keys revoke`** pide el `key_id`, no la clave. Si pegas la clave entera, sale con 2 sin repetirla. Una clave
   inexistente o ya revocada sale con 1 (`no active key with id …`).
+- **Un error de la base acaba el comando con una línea y salida 1**, nunca con una traza. En una base sin migrar,
+  `keys create|list|revoke` y `audit verify` dicen
+  ``the API database has no tables yet: run `streamhouse api migrate` first``. Cualquier otro error da su tipo y la
+  primera línea del error del driver (`the API database did not answer: OperationalError: …`), nunca la sentencia ni
+  sus valores, que en `keys create` serían el HMAC del secreto, el sujeto y la etiqueta. El motor oculta además los
+  parámetros en el texto de todo error de SQL (`hide_parameters`), así que tampoco llegan a los logs del servidor.
 - **Un comando lanzado con `docker compose exec api` corre dentro del contenedor y cuenta en su límite de memoria.**
   Con siete comandos así, uno detrás de otro (crear claves, `audit verify` y `keys list`), el pico del cgroup de `api`
   pasó de 146 a 194 MiB mientras el servidor ocupaba 127–131 MiB: cada uno suma unos 60 MiB mientras corre. Para
   lanzar muchos, usa `docker compose run --rm --no-deps api api keys create …`, que va en un contenedor aparte.
 
 Crear y revocar una clave se audita en la misma transacción que el cambio (`key.created` y `key.revoked`, con `key_id`
-y rol en los detalles). La etiqueta no se audita, porque es texto libre y podría llevar datos personales.
+y rol en los detalles, y la organización en `subject` si la clave es de un tercero, porque `api_keys.subject` se puede
+editar después). La etiqueta no se audita, porque es texto libre y podría llevar datos personales. **Estas filas no
+tienen actor**: la CLI no tiene identidad propia, así que la fila no dice quién creó o revocó la clave. Lo dice, fuera
+de la cadena, quién tenía acceso al contenedor (`docker compose exec`) en ese momento.
 
 ## Errores
 
@@ -138,11 +157,12 @@ decidir según ellos.
 | `unauthorized` | 401 | Sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada. La respuesta es idéntica en todos los casos. Un 401 no se audita: solo queda la línea del log. | `WWW-Authenticate: Bearer` |
 | `forbidden` | 403 | El rol de la clave no puede usar la ruta. Antes de responder se audita `access.denied`, con el método, la plantilla de la ruta, los roles que pide y el `request_id`. | |
 | `invalid_request` | 422 | Un parámetro no vale. `detail` es la lista de problemas de Pydantic sin los valores recibidos. | |
-| `not_found` | 404 | Ninguna ruta casa. | |
+| `not_found` | 404 | Ninguna ruta casa, tampoco con una barra final de más (`/me/`): no hay redirecciones. | |
 | `method_not_allowed` | 405 | La ruta existe con otro método. | `Allow` |
 | `rate_limited` | 429 | La clave gastó su límite. | `Retry-After` (segundos enteros, al menos 1), `X-RateLimit-Remaining: 0` |
-| `audit_unavailable` | 503 | No se pudo escribir la fila de auditoría de un acceso, así que el acceso no se hace. | `Retry-After: 5` |
+| `audit_unavailable` | 503 | No se pudo escribir la fila de auditoría de un acceso, así que el acceso no se hace: la base no responde, otra transacción retiene el bloqueo de la cadena más de 5 s o la cadena rechaza la fila. | `Retry-After: 5` |
 | `database_unavailable` | 503 | La base no responde en cualquier paso, también al autenticar: no conecta en 5 s (`connect_timeout`) o el pool no da una conexión en 5 s (`pool_timeout`). | `Retry-After: 5` |
+| `busy` | 503 | `POST /admin/audit/verify` mientras corre otra verificación: va una a la vez. | `Retry-After: 5` |
 | `not_ready` | 503 | Lo devuelve `/ready` cuando falla una sonda; `detail.checks` dice cuál. | `Retry-After: 5` |
 | `internal_error` | 500 | Cualquier otro error. `detail` es solo `{"request_id": …}`: el texto del error va al log, nunca al cliente. | `X-Request-ID` |
 
@@ -176,6 +196,11 @@ row_hash = SHA-256(prev_hash ‖ canonical_json(fila))       prev_hash de la pri
 - **Una inserción** va en la misma transacción que el cambio que audita, tras tomar `pg_advisory_xact_lock(7243)`: dos
   escrituras simultáneas leen la cabeza de la cadena una tras otra. Si el cambio se revierte, su fila se va con él.
   El reloj del servicio pone la hora (`AuditLog.entry`).
+- **La espera del bloqueo tiene plazo**: 5 s como mucho (`SET LOCAL lock_timeout = '5000ms'` justo antes de tomarlo y
+  `DEFAULT` justo después, así que el resto de la transacción no lo hereda). Si otra transacción lo retiene más,
+  Postgres cancela la espera con `LockNotAvailable` (SQLSTATE `55P03`): la inserción falla, el cambio se revierte con
+  ella y la API responde 503 `audit_unavailable`, o la CLI sale con 1. Sin plazo, una transacción que tomara el
+  bloqueo y no terminara colgaría cada petición auditada hasta agotar los hilos, `/ready` incluida.
 - **La cadena falla cerrada.** La sesión de Postgres va siempre en `READ COMMITTED` (lo fija el motor, sea cual sea el
   valor del servidor), que es lo que necesita el bloqueo. Si aun así una transacción leyera una cabeza vieja,
   `prev_hash` es único: la segunda fila tras la misma cabeza da un error de integridad, el cambio auditado se revierte
@@ -191,7 +216,7 @@ Qué se audita en esta PR:
 
 | Acción | Cuándo | Detalles |
 |---|---|---|
-| `key.created`, `key.revoked` | Crear o revocar una clave (CLI). `holder` es el sujeto si la clave es de un titular; el actor, nulo. | `key_id`, `role` |
+| `key.created`, `key.revoked` | Crear o revocar una clave (CLI). `holder` es el sujeto si la clave es de un titular; el actor, nulo, porque la CLI no tiene identidad. | `key_id`, `role` y, si es de un tercero, `subject` (la organización) |
 | `access.denied` | Un 403. | `method`, `path` (la plantilla), `required_roles` |
 
 Las otras once acciones del registro (`data.read`, `sessions.read`, `grant.*` y `export.*`) las escriben las PR 14 y
@@ -208,8 +233,11 @@ docker compose exec api streamhouse api audit verify --json   # lo mismo, en un 
 ```
 
 `verify` recorre la cadena por orden de `id`, en lotes de 10 000 filas, hasta la primera rotura. Sale con 0 si está
-entera y con 1 si no. `POST /admin/audit/verify` devuelve lo mismo en JSON. Un hueco en los `id` (una inserción que se
-revirtió) no es una rotura: cuenta el orden, no la numeración.
+entera y con 1 si no. `POST /admin/audit/verify` devuelve lo mismo en JSON, pero en lotes de 1 000 filas y de una en
+una: con lotes de 10 000, cada verificación llegaba a unos 33 MB de pico (3 MB con lotes de 1 000), y quince a la vez
+(lo que admite el pool) podían tumbar el contenedor de 512 MiB. Una segunda petición mientras corre otra recibe 503
+`busy` con `Retry-After: 5`. Un hueco en los `id` (una inserción que se revirtió) no es una rotura: cuenta el orden,
+no la numeración.
 
 - **`ok: true`**: `rows` es el total de filas y `head_hash` el `row_hash` de la última.
 - **`ok: false`**: `first_broken_id` es la primera fila que no encaja, y `reason` dice por qué. `row_hash_mismatch`
@@ -245,8 +273,13 @@ Cada petición deja una sola línea JSON, `api_request`, con `method`, `path`, `
 - Nunca se registran cabeceras ni la query string. El log de acceso de uvicorn está apagado, y sus propias líneas
   salen por el mismo manejador JSON.
 - Otras líneas: `api_internal_error`, `api_database_unavailable` y `audit_append_failed` llevan el `request_id` o la
-  acción y el tipo del error, nunca su texto. `api_probe_timed_out` y `api_probe_failed` llevan la sonda y, la segunda,
-  la primera línea del error, recortada a 300 caracteres.
+  acción y el tipo del error, nunca su texto. Las dos últimas añaden el tipo del error del driver (`cause`) y su
+  SQLSTATE (`sqlstate`), si los hay, porque al cliente le llega el mismo 503 por causas distintas: una contraseña
+  errónea, un fallo de DNS, un `ConnectionTimeout` o un bloqueo de la cadena retenido (`LockNotAvailable`, `55P03`).
+  `api_probe_timed_out` y `api_probe_failed` llevan la sonda y, la segunda, la primera línea del error, recortada a 300
+  caracteres.
+- Un error de SQL nunca muestra los parámetros de su sentencia (`hide_parameters` en el motor): una traza que llegue
+  al log del servidor dice `[SQL parameters hidden due to hide_parameters=True]`.
 
 Comprobado sobre unas 100 000 líneas de log de todos los servicios (88 639 `api_request`) tras crear 53 claves y
 usarlas: ninguna clave, ningún secreto, ningún `shk_` y ninguna query string. La única línea con «Bearer» es un aviso de
@@ -311,6 +344,11 @@ salen de contenedores efímeros en la red del proyecto.
 | Memoria | [Memoria y rendimiento](#memoria-y-rendimiento). |
 | Defecto encontrado | Cada ejecución de la sonda de Postgres escribía dos líneas INFO de Alembic («Context impl PostgresqlImpl.» y «Will assume transactional DDL.»): 8 816 líneas durante la prueba. `current_revision` lee ahora la tabla de versiones sin crear un contexto de migración; con la imagen corregida, cada `/ready` deja solo su línea `api_request`. |
 
+Los arreglos de la revisión final de la rama (el plazo del bloqueo de la cadena, `busy` en la verificación, `HEAD
+/health` sin hilos, la ruta con barra final, los errores de la CLI y de SQL sin datos) llegaron después de esta
+verificación: los comprueban los tests unitarios y los de integración con Postgres real, no el stack de compose. La
+imagen que construye el CI de integración genera además el OpenAPI dentro de ella (`api openapi`).
+
 ## Runbook
 
 ### Una clave filtrada
@@ -318,8 +356,10 @@ salen de contenedores efímeros en la red del proyecto.
 1. Busca su `key_id`: los 16 hexadecimales que siguen a `shk_`. `keys list` muestra todos.
 2. Revócala: `docker compose exec api streamhouse api keys revoke <key_id>`. Desde ese momento da 401, y la revocación
    queda en la auditoría (`key.revoked`).
-3. Mira qué hizo. Su rastro en la cadena está en las filas con `actor_key_id = <key_id>` (`GET /admin/audit`). Su
-   rastro en el log, en las líneas con su `key_id` (`docker compose logs api | grep <key_id>`).
+3. Mira qué hizo. `GET /admin/audit` no filtra (solo da las 500 filas más nuevas), así que su rastro en la cadena se
+   saca con `psql`: las filas que hizo ella (`actor_key_id`) y las de su alta y su baja (`details->>'key_id'`):
+   `docker compose exec postgres psql -U streamhouse -d streamhouse -c "SELECT id, occurred_at, action, outcome, holder, details FROM audit_log WHERE actor_key_id = '<key_id>' OR details->>'key_id' = '<key_id>' ORDER BY id"`.
+   Su rastro en el log, en las líneas con su `key_id` (`docker compose logs api | grep <key_id>`).
 4. Crea otra para su dueño (`keys create`) y dásela por un canal seguro.
 
 ### El pepper perdido o cambiado
@@ -348,9 +388,12 @@ que la copia que guardaste. Trátalo como un incidente:
    las de alrededor:
    `docker compose exec postgres psql -U streamhouse -d streamhouse -c "SELECT * FROM audit_log WHERE id BETWEEN N-2 AND N+1"`.
 3. **Comprueba los disparadores**:
-   `SELECT tgname, tgenabled FROM pg_trigger WHERE tgrelid = 'audit_log'::regclass AND NOT tgisinternal` tiene que
-   dar `audit_log_append_only` y `audit_log_append_only_truncate`, los dos en `O` (activos). Si faltan o están en
-   `D`, alguien con el rol `streamhouse` (o el superusuario) los quitó.
+   `SELECT tgname, tgenabled, tgfoid::regproc FROM pg_trigger WHERE tgrelid = 'audit_log'::regclass AND NOT tgisinternal`
+   tiene que dar `audit_log_append_only` y `audit_log_append_only_truncate`, los dos en `O` (activos) y con la función
+   `audit_log_append_only`. Si faltan o están en `D`, alguien con el rol `streamhouse` (o el superusuario) los quitó.
+   Activos no basta: el dueño también puede reemplazar el cuerpo de la función y dejar los disparadores en su sitio.
+   `SELECT prosrc FROM pg_proc WHERE proname = 'audit_log_append_only'` tiene que dar solo
+   `RAISE EXCEPTION 'audit_log is append-only';` entre `BEGIN` y `END;`.
 4. **Busca quién tenía acceso.** Con `STREAMHOUSE_DB_PASSWORD` o con `POSTGRES_PASSWORD` se pueden quitar los
    disparadores y tocar la tabla.
 
@@ -368,4 +411,11 @@ la fila N, porque no hay orden para «reparar» la cadena: reescribirla es justo
 - **`/ready` da `lakehouse: no Delta table`**: todavía no hay sesiones en el lakehouse. Es lo normal en un stack nuevo
   sin el perfil `streaming`.
 - **503 `database_unavailable`**: la base no respondió en 5 s. Mira `make ps` y `make logs SERVICE=postgres`; la API se
-  recupera sola cuando vuelve, porque el pool sustituye las conexiones muertas.
+  recupera sola cuando vuelve, porque el pool sustituye las conexiones muertas. La línea `api_database_unavailable`
+  del log dice la causa (`cause`, `sqlstate`).
+- **503 `audit_unavailable` con `cause: LockNotAvailable`** en la línea `audit_append_failed`: otra transacción retiene
+  el bloqueo de la cadena más de 5 s. Para verla:
+  `SELECT a.pid, a.state, a.xact_start, a.query FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE l.locktype = 'advisory' AND l.objid = 7243 AND l.granted`.
+  Si no termina sola, `SELECT pg_terminate_backend(<pid>)` cierra su sesión y revierte su transacción (cancelar solo la
+  consulta no basta: el bloqueo dura hasta que acaba la transacción). Las peticiones vuelven a auditarse en cuanto se
+  suelta.

@@ -23,13 +23,17 @@ silencio. Varias restricciones condicionan cómo:
 ## Decisión
 
 **FastAPI 0.136.3 con rutas síncronas, servido por un único proceso de uvicorn** (`workers=1`, `access_log=False`,
-`log_config=None`, `proxy_headers=True`); el threadpool de Starlette basta para lo que bloquea. El proxy (Caddy) llega
-en la PR 18. `/docs` es el Swagger UI que trae FastAPI, con sus recursos de un CDN; no hay ReDoc. `/health`, `/ready`,
-`/docs` y `/openapi.json` van sin clave y sin límite.
+`log_config=None`, `proxy_headers=True`); el threadpool de Starlette basta para lo que bloquea. La excepción es
+`/health`, asíncrona porque no bloquea en nada: no ocupa un hilo del pool y responde aunque `/ready` los tenga todos;
+admite también `HEAD`. Sin redirección de barras finales (`redirect_slashes=False`): `/me/` es un 404, no un 307
+antes de autenticar. El proxy (Caddy) llega en la PR 18. `/docs` es el Swagger UI que trae FastAPI, con sus recursos
+de un CDN; no hay ReDoc. `/health`, `/ready`, `/docs` y `/openapi.json` van sin clave y sin límite.
 
 - **Postgres con SQLAlchemy 2.1 Core** (tablas en `MetaData`, sin ORM) y `postgresql+psycopg`, con un pool de 5. Cada
   sesión va en UTC (`-c TimeZone=UTC`) y en `READ COMMITTED`, sea cual sea el valor del servidor, y con plazos de 5 s
-  para conectar (`connect_timeout`) y para esperar una conexión del pool (`pool_timeout`). **Alembic** sin
+  para conectar (`connect_timeout`) y para esperar una conexión del pool (`pool_timeout`). Los errores de SQL ocultan
+  los parámetros de su sentencia (`hide_parameters`), y la CLI acaba cualquier error de la base con una línea, sin la
+  sentencia. **Alembic** sin
   `alembic.ini`, con los scripts dentro del paquete (`streamhouse.api:migrations`, viajan en el wheel). La revisión
   `0001` crea `api_keys` y `audit_log`. Migra el trabajo de un solo uso `api-migrate`, que solo recibe la base.
 - **Claves opacas `shk_<key_id>_<secreto>`.** `key_id` son 16 hexadecimales aleatorios (el índice) y el secreto,
@@ -44,8 +48,9 @@ en la PR 18. `/docs` es el Swagger UI que trae FastAPI, con sus recursos de un C
   génesis de 32 bytes a cero.
   - `canonical_json` ordena las claves, no deja espacios, pone las horas en UTC con `Z` y rechaza un `float` en
     `details`, porque JSONB no devuelve igual todo número en coma flotante y `verify` recalcula con lo guardado.
-  - Cada inserción va en la transacción del cambio que audita, tras `pg_advisory_xact_lock(7243)`. La hora la pone el
-    reloj del registro (`AuditLog.entry`).
+  - Cada inserción va en la transacción del cambio que audita, tras `pg_advisory_xact_lock(7243)`, que espera 5 s como
+    mucho (`SET LOCAL lock_timeout` solo para tomarlo): vencido el plazo, `LockNotAvailable` y 503, en vez de una
+    petición colgada. La hora la pone el reloj del registro (`AuditLog.entry`).
   - **La cadena falla cerrada**: `prev_hash` es único, así que una transacción que leyera una cabeza vieja no bifurca
     la cadena, sino que falla con un error de integridad.
   - Un disparador rechaza `UPDATE`, `DELETE` y `TRUNCATE`.
@@ -53,13 +58,16 @@ en la PR 18. `/docs` es el Swagger UI que trae FastAPI, con sus recursos de un C
     `audit_unavailable` y ningún dato.
   - Los 401 no se auditan, solo se registran en el log. La lectura de `/admin/audit` por un operador tampoco se audita:
     queda en el log de peticiones con su `key_id`.
-  - `streamhouse api audit verify` (y `POST /admin/audit/verify`) recorre la cadena en lotes de 10 000 filas y da
-    siempre el recuento y la cabeza.
+  - `streamhouse api audit verify` recorre la cadena en lotes de 10 000 filas y da siempre el recuento y la cabeza.
+    `POST /admin/audit/verify` da lo mismo, pero en lotes de 1 000 y de una en una (otra mientras tanto recibe 503
+    `busy`): cada verificación ocupa una conexión y memoria mientras dura, y el pool admite quince a la vez.
 - **Errores con códigos estables**, siempre `{"error", "detail"}`: `unauthorized` (401, `WWW-Authenticate: Bearer`),
   `forbidden` (403, auditado), `invalid_request` (422, sin los valores recibidos), `not_found` (404),
   `method_not_allowed` (405), `rate_limited` (429, `Retry-After` y `X-RateLimit-Remaining`), `audit_unavailable`,
-  `database_unavailable` y `not_ready` (503, `Retry-After: 5`) e `internal_error` (500, solo el `request_id`). Toda
-  respuesta lleva `X-Request-ID`. El OpenAPI versionado (`docs/openapi.json`) documenta exactamente estas respuestas.
+  `database_unavailable`, `busy` y `not_ready` (503, `Retry-After: 5`) e `internal_error` (500, solo el `request_id`).
+  Toda respuesta lleva `X-Request-ID`. El OpenAPI versionado (`docs/openapi.json`) documenta en cada ruta los errores
+  que dan ella y sus dependencias (401, 403, 422, 429 y 503); no los que valen para cualquier ruta porque los da el
+  enrutado o un fallo inesperado (404, 405 y 500), que están en [docs/api.md](../api.md#errores).
 - **Límite de peticiones**: un cubo de fichas en memoria por `key_id` (120 por minuto, ráfaga de 30), consultado solo
   después de autenticar. Vale porque hay un solo proceso.
 - **Disponibilidad**: `/ready` comprueba Postgres (en la revisión de cabeza) y el log de Delta de las sesiones en el
@@ -111,10 +119,20 @@ en la PR 18. `/docs` es el Swagger UI que trae FastAPI, con sus recursos de un C
   `database_unavailable`, y un acceso que no se puede auditar no se sirve. Una transacción que añadiera a la auditoría
   en `REPEATABLE READ` o `SERIALIZABLE` puede fallar con el error de integridad de `prev_hash`, y eso es un fallo de
   auditoría (503), no un dato inválido.
+- **Una transacción que retenga el bloqueo de la cadena** más de 5 s hace fallar con 503 las peticiones auditadas
+  mientras dura, en vez de colgarlas; el log (`audit_append_failed`, `cause: LockNotAvailable`) dice por qué.
 - **El operador lee seudónimos sin dejar fila.** La lectura de `/admin/audit` solo queda en el log de peticiones. Si
   hace falta en la cadena, la salida es una acción `audit.read`.
-- **`/docs` depende de un CDN.** La CSP del proxy de la PR 18 tiene que permitirlo; sin Internet, `/docs` sale en
-  blanco y `/openapi.json` sigue funcionando.
+- **Lo que hace la CLI no tiene actor en la cadena.** `keys create` y `keys revoke` quedan como `key.created` y
+  `key.revoked` con `actor_key_id` y `actor_role` nulos, porque la CLI no tiene identidad propia: quién fue lo dice,
+  fuera de la cadena, quién tenía acceso al contenedor.
+- **Volver a una imagen anterior no funciona contra una base más nueva.** Con la base en una revisión que la imagen no
+  conoce, `api migrate` falla con «Can't locate revision» y `/ready` da `revision X, expected Y`. La política de vuelta
+  atrás (migraciones compatibles hacia atrás, o una bajada explícita) se decide al escribir la migración `0002`.
+- **`/docs` depende de un CDN.** La CSP del proxy de la PR 18 tiene que permitirlo (`cdn.jsdelivr.net`, y
+  `fastapi.tiangolo.com` por el favicon); sin Internet, `/docs` sale en blanco y `/openapi.json` sigue funcionando. Es
+  `swagger-ui-dist@5` sin versión exacta ni SRI, cargado en el origen donde se pega la clave: un riesgo conocido que se
+  decide con el proxy de producción (servir los recursos desde la imagen o apagar `/docs`).
 - **`proxy_headers` necesita `forwarded_allow_ips`** detrás de Caddy (PR 18): uvicorn solo se fía de las cabeceras
   `X-Forwarded-*` que llegan de `127.0.0.1`.
 - **Memoria medida**: 76 MiB recién arrancada, 124 MiB en reposo con DuckDB cargado, 131–143 MiB con 50 clientes sobre

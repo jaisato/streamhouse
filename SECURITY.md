@@ -35,5 +35,25 @@ impacto y cómo reproducirlo. La respuesta llega en un plazo de 72 horas.
 - `STREAMHOUSE_STREAMING_CONTROL_TOKEN` es el secreto del plano de control del job: sin valor por defecto (sin él el
   driver no arranca), guardado como `SecretStr` (su representación lo enmascara) y nunca escrito en un log.
 
+### API de portabilidad (fase 4)
+
+Detalle en [docs/api.md](docs/api.md) y en el [ADR-0011](docs/adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md).
+
+- **Claves**: `shk_<key_id>_<secreto>`, con 256 bits de secreto que se muestra una vez y no se guarda. En la base solo
+  queda su HMAC-SHA256 con una subclave de `STREAMHOUSE_API_KEY_PEPPER` (obligatorio, sin valor por defecto, solo en el
+  contenedor `api`), comparado en tiempo constante. Perder o cambiar el pepper invalida todas las claves. Ninguna clave
+  aparece en logs, errores ni en el OpenAPI, y los errores de SQL ocultan sus parámetros.
+- **Auditoría encadenada**: cada 403, cada alta y baja de clave y, desde la PR 14, cada acceso a datos se registran en
+  una tabla de solo inserción encadenada con SHA-256, antes de responder; si no se puede registrar, no se sirve (503).
+  La cadena delata una fila editada o borrada, pero no el recorte de las últimas filas ni una reescritura de quien sea
+  dueño de la tabla: eso solo lo delatan el recuento y la cabeza guardados fuera de la base (`streamhouse api audit
+  verify` los da siempre).
+- **Sin clave**: `/health`, `/ready`, `/docs` y `/openapi.json`. `/ready` dice qué dependencia falla, nunca el texto del
+  error. `/docs` carga Swagger UI de un CDN sin versión exacta ni SRI.
+- **Límite de peticiones** por clave (120 por minuto, ráfaga de 30), en la memoria del único proceso; solo gasta una
+  clave autenticada. No cubre las rutas sin clave.
+- **Pendiente del proxy de producción (PR 18)**: TLS, `forwarded_allow_ips`, la CSP de `/docs` (o apagarlo) y un límite
+  para las rutas sin clave. Los 401 hoy solo quedan en el log; su rastro llega en la PR 17.
+
 Esta página se amplía en cada fase con las medidas que esa fase introduce: datos sintéticos y seudonimización con el
 simulador, y el modelo de amenazas de producción con la infraestructura de despliegue.
