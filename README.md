@@ -41,8 +41,9 @@ make optimize                             # mantenimiento dentro del driver; tam
 make docker-build-airflow   # imagen de Airflow con los DAG horneados (streamhouse-airflow:local)
 COMPOSE_PROFILES=core,streaming,orchestration WAIT_TIMEOUT=600 make up   # además, Airflow en 127.0.0.1:8088
 
-COMPOSE_PROFILES=core,serving make up     # la API de portabilidad en 127.0.0.1:8000 (por ahora, su base)
+COMPOSE_PROFILES=core,serving make up     # la API de portabilidad en 127.0.0.1:8000
 docker compose exec api streamhouse api keys create --role operator      # una clave, que se muestra una sola vez
+docker compose exec -T api streamhouse api keys demo                     # con datos: una clave de cada rol
 ```
 
 Puertos, perfiles, credenciales y solución de problemas de la plataforma local: [docs/local-dev.md](docs/local-dev.md).
@@ -60,7 +61,8 @@ final de esta README las pondrá al día. Método y condiciones: [docs/performan
 | Lote de Silver a 1 000 ev/s | 7,2 s de mediana (42,7 s antes de las optimizaciones de la fase 2) |
 | Caos (`make chaos`, 200 ev/s) | Worker, driver y broker tumbados con `SIGKILL`: 68 220 eventos, 0 perdidos y 0 duplicados; de vuelta en 6,0, 41,9 y 24,0 s |
 | Resistencia (45 minutos a 500 ev/s) | Latencia plana; el driver se queda en 2,1–2,65 GiB y el worker llega a 3,45 de 3,5 GB (pendiente) |
-| API base, 50 clientes a la vez sobre `/me` | 435–520 peticiones/s con p95 ≈ 136–155 ms y 131–143 MiB de memoria; 239 MiB de pico con `/ready` (límite, 512 MiB; [método](docs/api.md#memoria-y-rendimiento)) |
+| API base, 50 clientes a la vez sobre `/me` | 435–520 peticiones/s con p95 ≈ 136–155 ms y 131–143 MiB de memoria ([método](docs/api.md#memoria-y-rendimiento)) |
+| Datos del titular, 40 clientes × 5 páginas de 10 000 filas | 623–684 MiB de pico sobre 1 024 MiB; `live` con 15–28 s de retraso; 200 consultas a 10/s sin ningún 503 del lakehouse; una consulta cuesta ≈ 0,7 ms por fichero sin compactar del día ([detalle](docs/api.md#el-acceso-a-los-datos-pr-14)) |
 
 Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md#garantías-y-límites).
 
@@ -78,8 +80,11 @@ Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md
   metodología y sus límites (sin valor de asesoramiento legal).
 - [Orquestación](docs/orchestration.md): Airflow, sus nueve DAG, los pools y el 409, el proxy del socket de Docker,
   los usuarios `admin` y `demo`, la memoria medida y qué hacer cuando un DAG se atasca.
-- [API de portabilidad](docs/api.md): la base de la API (claves con roles, errores, límite de peticiones y auditoría
-  encadenada con su verificación y sus límites), la memoria medida y su runbook.
+- [API de portabilidad](docs/api.md): claves con roles, errores, límite de peticiones, auditoría encadenada con su
+  verificación y sus límites, el acceso del titular a sus datos (formatos, frescura, cursor), la memoria y el
+  rendimiento medidos y su runbook.
+- [Cumplimiento del Data Act y del RGPD](docs/data-act-compliance.md): qué artículo cubre cada operación, con su
+  evidencia, qué es dato del titular y qué queda para la PR 15 (sin valor de asesoramiento legal).
 - [Runbook](docs/runbook.md): arrancar y parar, salud, recuperación de cada pieza, backfill, reinicios, mantenimiento,
   caos y rendimiento.
 - [Rendimiento](docs/performance.md): latencias, lotes, memoria y CPU medidos, y la proyección a ×10.
@@ -95,7 +100,7 @@ Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md
 | 1 Plataforma local, contratos de eventos y simulador | hecha |
 | 2 Streaming: Bronze, Silver, agregaciones, resiliencia | hecha (abierto: memoria del worker en ejecuciones largas) |
 | 3 Orquestación, modelado y calidad | hecha: Airflow con el backfill y el mantenimiento (PR 10), Gold con dbt tras cada backfill (PR 11) y calidad de datos con Great Expectations más el informe del Art. 10 (PR 12) |
-| 4 API de portabilidad y cuadro de mando | en curso: la base de la API, con claves, auditoría encadenada, `/health` y `/ready` (PR 13) |
+| 4 API de portabilidad y cuadro de mando | en curso: la base de la API, con claves, auditoría encadenada, `/health` y `/ready` (PR 13), y el acceso del titular a sus datos en cuatro formatos (PR 14) |
 | 5 Producción: observabilidad, infraestructura, despliegue | pendiente |
 | 6 Databricks y cierre | pendiente |
 

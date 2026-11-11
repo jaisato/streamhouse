@@ -8,6 +8,46 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
+- Fase 4, acceso del titular a sus datos (PR 14;
+  [ADR-0012](docs/adr/0012-acceso-del-titular-fuentes-frescura-y-formatos.md),
+  [docs/api.md](docs/api.md#los-datos-del-titular), [docs/data-act-compliance.md](docs/data-act-compliance.md)):
+  - **Rutas**:
+    - `GET /me/data?type=` (`meter_values`, `session_started`, `session_ended` o `payment_receipts`, de Silver);
+    - `GET /me/sessions` (`aggregates/charging_sessions` con `is_complete`; la API no lee Gold);
+    - `GET /me/data/schema`, el JSON Schema de cada tipo y de las sesiones.
+
+    Solo el rol `holder` lee datos, y siempre los de su clave.
+  - **Formatos**: JSON, NDJSON, CSV (RFC 4180, sin neutralizar fórmulas) y Parquet (zstd), por `format=` o por
+    `Accept`. Un `format` desconocido es 422 y un `Accept` imposible, 406. Las horas van en UTC con `Z` y seis
+    decimales, y los importes como texto exacto.
+  - **Paginación** por conjunto de claves con un cursor opaco firmado con una subclave del pepper (400
+    `invalid_cursor`).
+  - **Frescura**: `settled` (por defecto, corta en «ahora − 2 h») y `live` (hasta ahora, con `partial` y
+    `complete_until`), con un corte estricto que un recorrido nunca mueve.
+  - **Auditoría**: cada página queda en la cadena antes de enviarse (`data.read`, `sessions.read`), con su número de
+    filas. Toda operación con un identificador personal lleva `x-legal-basis` en el OpenAPI y `Cache-Control:
+    no-store`, también `/me` (`GDPR Art. 15(1)`) y `GET /admin/audit` (`GDPR Art. 5(2)`).
+  - **DuckDB en la API**: una conexión por proceso y 4 huecos (`busy` con `Retry-After: 2` si no hay hueco en 2 s). La
+    página se lee y se escribe dentro del hueco. Hay 16 hilos para las rutas síncronas (nuevo ajuste
+    `STREAMHOUSE_API_REQUEST_THREADS`) y conexiones con el almacén reutilizadas.
+  - **Un lakehouse que no responde** da 503 `lakehouse_unavailable`, nunca una página vacía: en 2–4 s si el almacén
+    ya estaba caído, gracias a una pregunta previa por httpfs con plazos cortos. `/ready` lee con la conexión
+    compartida y guarda cada resultado 2 s.
+  - **Compose**:
+    - `api` pasa de 512 a **1 024 MiB**, con `ARROW_DEFAULT_MEMORY_POOL=jemalloc`;
+    - `sysctls` para reutilizar los puertos en `TIME_WAIT` y tener de 1024 a 65535;
+    - un intento de 1 s para resolver nombres.
+  - **`make api-keys`** (`streamhouse api keys demo`): una clave de cada rol para el conductor con más sesiones.
+  - **Benchmark**: «una página de un titular en un millón de filas» (primera e intermedia). Su referencia del runner
+    llega en la PR siguiente. `tests/perf/baseline.json` pasa a la del CI de `main`, que ya trae los dos benchmarks
+    de la auditoría.
+  - **Medido** ([docs/api.md](docs/api.md#el-acceso-a-los-datos-pr-14)):
+    - picos de 623–684 MiB con 40 clientes × 5 páginas de 10 000 filas (antes, con 512 MiB, el kernel mataba `api`);
+    - 200 consultas a 10 por segundo sin ningún `lakehouse_unavailable` (antes se agotaban los puertos);
+    - `/ready` a 1 652 peticiones por segundo con 50 clientes;
+    - `live` con 15–28 s de retraso.
+    - **El límite**: una consulta cuesta unos 0,7 ms por fichero sin compactar de la partición del día, que crece unos
+      12 ficheros por minuto hasta el `OPTIMIZE` de las 02:30.
 - Fase 4, base de la API de portabilidad (perfil `serving`;
   [ADR-0011](docs/adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md), [docs/api.md](docs/api.md)):
   - **Variable nueva y obligatoria: `STREAMHOUSE_API_KEY_PEPPER`.** `make env` la genera en los `.env` nuevos. **Un
