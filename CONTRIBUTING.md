@@ -35,7 +35,7 @@ make ci                      # lo mismo que el CI: lint, tipos, tests (también 
 
 ## CI y protección de `main`
 
-- `.github/workflows/ci.yml` corre en cada PR y en cada push a `main` con dos jobs, que son los checks obligatorios de
+- `.github/workflows/ci.yml` corre en cada PR (y en nada más) con dos jobs, que son los checks obligatorios de
   `main`: **Calidad** (uv, ruff, mypy, tests con cobertura ≥ 85 %, tests de los DAG de Airflow y pip-audit, que avisa
   sin bloquear) y
   **Repositorio** (actionlint, shellcheck sobre los scripts, validación de los ficheros compose y gitleaks sobre todo
@@ -43,13 +43,18 @@ make ci                      # lo mismo que el CI: lint, tipos, tests (también 
 - `make ci` reproduce en local las mismas comprobaciones, con una diferencia: en local la auditoría de dependencias
   bloquea y en el CI solo avisa.
 - `.github/workflows/integration.yml` ejecuta lo mismo que `make test-integration` (Kafka, SeaweedFS y Postgres
-  reales en contenedores de Testcontainers) solo con un push a `main` que toque `src/`, `tests/integration/`,
-  `tests/conftest.py`, `uv.lock`, `compose*.yaml`, `deploy/` o el propio workflow, y a mano desde Actions. No corre
-  en las PR ni es un check obligatorio, para no gastar minutos de pago (ADR-0002); por eso `make test-integration`
-  se ejecuta en local antes de empujar.
+  reales en contenedores de Testcontainers) solo a mano (`gh workflow run integration.yml --ref <rama>`). No corre
+  en las PR ni al fusionar, y no es un check obligatorio, para no gastar minutos de pago (ADR-0002).
   La plataforma local y sus comandos están en [docs/local-dev.md](docs/local-dev.md).
-- `main` exige PR (sin aprobaciones obligatorias), los dos checks en verde, historial lineal y conversaciones
-  resueltas, y no admite force-push. Los administradores pueden saltarse la protección (`enforce_admins: false`)
+- Ningún workflow se ejecuta al fusionar en `main`: la fusión no repite el CI porque GitHub solo deja fusionar una PR
+  cuyos dos checks pasaron sobre una rama al día con `main` (`strict: true` en la protección), y el árbol que llega a
+  `main` es el que probó el CI. Lo que cuesta: cuando `main` avanza, las PR abiertas se quedan atrás y actualizarlas
+  (`gh pr update-branch`) lanza una ejecución más del CI, solo en ese caso. Quien fusiona se asegura antes de que
+  `make ci` y `make test-integration` han pasado en local con lo que sube. Las PR de dependencias (Dependabot) no
+  pasan por la integración ni construyen imagen: tras fusionar una que toque las dependencias de ejecución o las
+  imágenes, la integración se lanza a mano (`gh workflow run integration.yml`).
+- `main` exige PR (sin aprobaciones obligatorias), los dos checks en verde sobre una rama al día con `main`, historial
+  lineal y conversaciones resueltas, y no admite force-push. Los administradores pueden saltarse la protección (`enforce_admins: false`)
   para fusionar PR cuyo CI no llega a ejecutarse, como las que llevan `[skip ci]` o las que se quedan sin presupuesto
   de Actions. Para aplicarla desde la CLI:
 
@@ -73,7 +78,15 @@ rendimiento a propósito (o la referencia se queda vieja tras cambiar de tipo de
 
 1. Descarga el artefacto de la primera ejecución del CI de la PR:
    `gh run download <run-id> -n benchmark -D /tmp/bench` (el id sale de `gh run list --branch <rama>`).
-2. Cópialo como referencia y haz commit en la misma PR: `cp /tmp/bench/benchmark.json tests/perf/baseline.json`.
+2. Guárdalo como referencia sin las muestras de cada ronda (`stats.data`) y haz commit en la misma PR:
+
+   ```bash
+   uv run python -c "import json, sys; d = json.load(open(sys.argv[1])); [b['stats'].pop('data', None) for b in d['benchmarks']]; open(sys.argv[2], 'w').write(json.dumps(d, indent=4) + '\n')" /tmp/bench/benchmark.json tests/perf/baseline.json
+   ```
+
+   Las muestras no hacen falta: `scripts/bench_compare.py` solo lee `stats.mean`. Con ellas, el artefacto pasa de 1 MB
+   (los benchmarks de la auditoría guardan unas 17 000 muestras cada uno), y el gancho `check-added-large-files` de
+   pre-commit corta en 512 KB.
 3. Explica el cambio de números en la descripción de la PR.
 
 `make bench-save` genera el mismo fichero en local; sirve para mirar los números, no para hacer commit de ellos

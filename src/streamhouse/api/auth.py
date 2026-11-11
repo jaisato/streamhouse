@@ -38,7 +38,8 @@ ROLE_ERRORS = (*KEY_ERRORS, "forbidden", "audit_unavailable")
 
 #: Parses the header; refusing is :func:`authenticate`'s job, so the answer is always the same.
 _BEARER = HTTPBearer(
-    auto_error=False, description="An API key, as `streamhouse api keys create` prints it."
+    auto_error=False,
+    description="Una clave de API, tal como la imprime `streamhouse api keys create`.",
 )
 _UNAUTHORIZED = "a valid API key is required: Authorization: Bearer <key>"
 

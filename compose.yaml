@@ -397,7 +397,7 @@ services:
 
   # La API (FastAPI en un único proceso de uvicorn, puerto 8000; en local, 127.0.0.1:8000). Escucha en
   # todas las interfaces del contenedor; el host solo la ve en 127.0.0.1 (compose.override.yaml). Lee
-  # Silver y los agregados del bucket de streaming y Gold del lakehouse con DuckDB, y solo escribe en
+  # con DuckDB Silver y los agregados del bucket de streaming (nunca Gold), y solo escribe en
   # Postgres y en el bucket de exportaciones. Es el único servicio que recibe el pepper de las claves.
   # De solo lectura: DuckDB y boto3 buscan sus ficheros en $HOME, que apunta al tmpfs.
   # STREAMHOUSE_API_PUBLIC_S3_ENDPOINT es la dirección del almacén que firman los enlaces de descarga:
@@ -426,6 +426,10 @@ services:
       STREAMHOUSE_STREAMING_BUCKET: ${STREAMHOUSE_STREAMING_BUCKET:-lakehouse}
       STREAMHOUSE_LOG_LEVEL: ${STREAMHOUSE_LOG_LEVEL:-INFO}
       HOME: /tmp
+      # El pool por defecto de Arrow (mimalloc) retenía en cada hilo lo que costaba escribir sus
+      # páginas Parquet: 40 × 5 páginas de 10 000 filas llegaban a unos 800 MiB, y con jemalloc a
+      # unos 670 MiB. Solo la variable llega al pool por defecto del C++ de Arrow.
+      ARROW_DEFAULT_MEMORY_POOL: jemalloc
     depends_on:
       api-migrate:
         condition: service_completed_successfully
@@ -434,10 +438,23 @@ services:
     read_only: true
     tmpfs: ["/tmp"]
     security_opt: ["no-new-privileges:true"]
+    # Cada conexión cerrada al almacén espera un minuto en TIME_WAIT: con los 28 232 puertos por
+    # defecto, un minuto de lecturas seguidas los agotaba. Reutilizarlos y tener más.
+    sysctls:
+      net.ipv4.tcp_tw_reuse: 1
+      net.ipv4.ip_local_port_range: "1024 65535"
+    # Con el almacén parado, resolver su nombre costaba unos 5 s por intento, dos por cada intento
+    # de httpfs: una página tardaba 10–12 s en dar el 503. Un intento de 1 s como mucho: el
+    # 503 llega en 2–4 s. Los nombres del stack se resuelven en milisegundos. El coste: rige toda
+    # resolución de api, Postgres incluido, así que una respuesta perdida o un resolvedor que tarde
+    # más de 1 s es un 503. Importa cuando el almacén o la base no estén en el DNS de Docker.
+    dns_opt: ["timeout:1", "attempts:1"]
     deploy:
       resources:
         limits:
-          memory: 512M
+          # Las páginas se leen y se escriben dentro de los huecos del semáforo de DuckDB:
+          # 4 a la vez con memory_limit 256MB, más el proceso. Medido en docs/api.md.
+          memory: 1024M
     healthcheck:
       # /health no pregunta a la base ni al almacén: dice que el proceso responde (/ready dice el resto).
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]

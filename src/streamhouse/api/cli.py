@@ -7,14 +7,17 @@ FastAPI, uvicorn, SQLAlchemy and Alembic (the serving extra) are imported inside
   uvicorn process (ADR-0011), which is what lets the rate limit live in memory.
 - ``keys create|revoke|list``: the API settings (the pepper keys the HMAC of the secrets) and the
   database.
+- ``keys demo``: the same and, without ``--holder``, the object store and the streaming bucket,
+  where it finds the driver with most sessions.
 - ``migrate`` and ``audit verify``: the database alone; they never see the pepper.
 - ``openapi``: nothing: the document depends on the routes alone.
 
 Exit codes: 0 done; 1 a setting is missing or not valid, the database did not answer or refused
 a statement, the database was never migrated (every command but ``migrate`` and ``openapi``),
-``audit verify`` found a break, ``keys revoke`` found no active key with that id or ``openapi
---check`` found a difference; 2 a usage error (Click's own, a subject that does not fit the role
-and a ``keys revoke`` id that is not 16 hex digits).
+``audit verify`` found a break, ``keys revoke`` found no active key with that id, ``keys demo``
+could not read the sessions or found none, or ``openapi --check`` found a difference; 2 a usage
+error (Click's own, a subject that does not fit the role and a ``keys revoke`` id that is not 16
+hex digits).
 """
 
 from __future__ import annotations
@@ -45,6 +48,7 @@ if TYPE_CHECKING:
     from sqlalchemy.exc import SQLAlchemyError
 
     from streamhouse.api.keys import KeyRecord, KeyStore
+    from streamhouse.api.security import ApiKey
 
 api_app = typer.Typer(
     help="Serve the data portability API and look after its database, keys and audit log.",
@@ -64,6 +68,9 @@ DIFF_LINES = 40
 #: The longest life of a key, in days (a hundred years): with a bound, no number of days given
 #: overflows the expiry date into a traceback.
 MAX_EXPIRES_DAYS = 36_500
+#: The organisation of the third-party key of ``keys demo``, and the label of its three keys.
+DEMO_ORGANISATION = "demo-partner"
+DEMO_LABEL = "demo"
 
 _KEY_ID = re.compile(r"[0-9a-f]{16}")
 _TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
@@ -112,15 +119,16 @@ def _database_failure(error: SQLAlchemyError) -> str:
     """The line that ends a command on ``error``, without the statement or its parameters."""
     from sqlalchemy.exc import InterfaceError, OperationalError
 
+    from streamhouse.api.error_text import describe
+
     cause = getattr(error, "orig", None)
     if getattr(cause, "sqlstate", None) == _UNDEFINED_TABLE or str(cause).startswith(
         "no such table"  # SQLite's words for it
     ):
         return "the API database has no tables yet: run `streamhouse api migrate` first"
     source: BaseException = error if cause is None else cause
-    lines = str(source).strip().splitlines()
     what = "did not answer" if isinstance(error, OperationalError | InterfaceError) else "failed"
-    return f"the API database {what}: {type(source).__name__}: {lines[0] if lines else ''}"
+    return f"the API database {what}: {describe(source)}"
 
 
 @contextmanager
@@ -131,7 +139,13 @@ def _key_store() -> Iterator[KeyStore]:
     database = load_settings(DatabaseSettings, errors)
     if settings is None or database is None:
         _fail(errors)
+    with _key_store_of(settings, database) as store:
+        yield store
 
+
+@contextmanager
+def _key_store_of(settings: ApiSettings, database: DatabaseSettings) -> Iterator[KeyStore]:
+    """The key store of ``settings``'s pepper on the database of ``database``."""
     from streamhouse.api.keys import KeyStore
     from streamhouse.api.security import LABEL_API_KEY, derive_subkey
 
@@ -170,6 +184,7 @@ def serve() -> None:
             proxy_headers=True,
         )
     finally:
+        ctx.duck.close()
         ctx.engine.dispose()
 
 
@@ -316,6 +331,112 @@ def keys_list() -> None:
     for row in rows:
         cells = (cell.ljust(width) for cell, width in zip(row, widths, strict=True))
         typer.echo("  ".join(cells).rstrip())
+
+
+@keys_app.command("demo")
+def keys_demo(
+    holder: Annotated[
+        str | None,
+        typer.Option(
+            "--holder",
+            help="The driver_pseudo_id of the holder key; default: the driver with most sessions"
+            " in charging_sessions (ties: the lowest).",
+            show_default=False,
+        ),
+    ] = None,
+) -> None:
+    """Create a holder, a third-party (demo-partner) and an operator key, labelled demo.
+
+    Each key is printed once, on stdout, as ``<role> <key>``, and never written to a file: only
+    its HMAC is kept, so nobody can show it again. All three or none: if one cannot be made, the
+    ones made before it are revoked and no key is printed.
+    """
+    errors: list[str] = []
+    settings = load_settings(ApiSettings, errors)
+    database = load_settings(DatabaseSettings, errors)
+    if holder is None:
+        s3 = load_settings(S3Settings, errors)
+        location = load_settings(StreamingLocationSettings, errors)
+        if settings is None or database is None or s3 is None or location is None:
+            _fail(errors)
+        holder = _busiest_holder(settings, s3, location)
+    elif settings is None or database is None:
+        _fail(errors)
+    with _key_store_of(settings, database) as store:
+        try:
+            keys = _demo_keys(store, holder)
+        except ValueError as error:
+            # Not a pseudonym (the first key, so none was made); the message never quotes it.
+            raise typer.BadParameter(str(error), param_hint="'--holder'") from None
+    for role, key in keys.items():
+        typer.echo(f"{role} {key}")
+    typer.echo(
+        f"keys labelled {DEMO_LABEL}: holder {holder}, third_party {DEMO_ORGANISATION} and an"
+        " operator. Keep them now: they are not shown again.",
+        err=True,
+    )
+
+
+def _demo_keys(store: KeyStore, holder: str) -> dict[str, ApiKey]:
+    """The three demo keys by role, or none: should one fail, the ones made before it are revoked.
+
+    A key that cannot be revoked either (the database went away) is named on stderr, with the
+    command that revokes it; the error goes on.
+    """
+    from sqlalchemy.exc import SQLAlchemyError
+
+    subjects: tuple[tuple[KeyRole, str | None], ...] = (
+        ("holder", holder),
+        ("third_party", DEMO_ORGANISATION),
+        ("operator", None),
+    )
+    made: dict[str, ApiKey] = {}
+    try:
+        for role, subject in subjects:
+            made[role], _ = store.create(role, subject, DEMO_LABEL)
+    except Exception:
+        for key in made.values():
+            try:
+                store.revoke(key.key_id)
+            except SQLAlchemyError:
+                typer.echo(
+                    f"key {key.key_id} was made but not revoked: run"
+                    f" `streamhouse api keys revoke {key.key_id}`",
+                    err=True,
+                )
+        raise
+    return made
+
+
+def _busiest_holder(
+    settings: ApiSettings, s3: S3Settings, location: StreamingLocationSettings
+) -> str:
+    """The driver with most sessions in the streaming bucket of ``location``.
+
+    The sessions are read as the API reads them (its DuckDB settings, in UTC). A read that fails,
+    or a connection that cannot be set up, ends the command with one line (the type and the first
+    line of the error), and so do no sessions at all.
+    """
+    import duckdb
+
+    from streamhouse.api.context import duckdb_factory
+    from streamhouse.api.error_text import describe
+    from streamhouse.api.portability.query import busiest_holder
+    from streamhouse.api.portability.sources import DataSources, relation_sql
+    from streamhouse.lakehouse.duck import DuckDBSetupError
+
+    uri = DataSources.from_settings(location).sessions
+    try:
+        con = duckdb_factory(settings, s3)()
+        try:
+            holder = busiest_holder(con, relation_sql(uri), [uri])
+        finally:
+            con.close()
+    except (duckdb.Error, DuckDBSetupError) as error:
+        _fail([f"the sessions could not be read: {describe(error)}"])
+    if holder is None:
+        _fail([f"no sessions in {uri} to choose a holder from: name one with --holder"])
+    return holder
 
 
 def _row(record: KeyRecord, now: datetime) -> tuple[str, ...]:

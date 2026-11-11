@@ -45,7 +45,7 @@ OK     postgres       6 ms  postgres localhost:5432/streamhouse: PostgreSQL 17.1
 | `make env` | Crea `.env` a partir de `.env.example` con secretos aleatorios y permisos 600. Si ya existe no lo toca: `./scripts/gen-env.sh --force` lo regenera. |
 | `make up` | Levanta los perfiles de `COMPOSE_PROFILES` (por defecto `core`) y espera a que estén listos. |
 | `make smoke` | Comprueba que Kafka, el almacén S3 y Postgres responden (`streamhouse ops smoke`, con la configuración de `.env`). |
-| `make test-integration` | Tests de integración contra Kafka, SeaweedFS y Postgres reales, en contenedores propios de Testcontainers. Necesita Docker, pero no `make up` ni `.env`: usan puertos aleatorios y credenciales de prueba, y tardan unos 23 s. El workflow `integration.yml` (con un push a `main` que toque algo que les afecte, y a mano) ejecuta `uv run pytest -m integration tests/integration`, el mismo comando que este objetivo. |
+| `make test-integration` | Tests de integración contra Kafka, SeaweedFS y Postgres reales, en contenedores propios de Testcontainers. Necesita Docker, pero no `make up` ni `.env`: usan puertos aleatorios y credenciales de prueba, y tardan unos 23 s. El workflow `integration.yml` (solo a mano) ejecuta `uv run pytest -m integration tests/integration`, el mismo comando que este objetivo. |
 | `make s3-compat` | Prueba de compatibilidad S3: Spark con Delta por S3A, DuckDB y una URL firmada, contra el almacén de `.env`. Necesita `make up` y Java 17 o 21 (ver [más abajo](#compatibilidad-s3-make-s3-compat)). |
 | `make topics` | Crea los topics de Kafka desde el host (`streamhouse topics init` con el `.env`). Necesita `make up`. |
 | `make produce` | Ejecuta el simulador desde el host (`streamhouse produce`) hasta Ctrl+C: `RATE=100 make produce` cambia los eventos por segundo (50 por defecto) y el manifiesto queda en `./manifests/` y las tablas de referencia en `./reference/`. Necesita `make up`. |
@@ -63,6 +63,7 @@ OK     postgres       6 ms  postgres localhost:5432/streamhouse: PostgreSQL 17.1
 | `make api-migrate` | Lleva la base de la API a la última revisión de sus migraciones (`streamhouse api migrate`, con el `.env`). Es lo que hace el trabajo `api-migrate` del perfil `serving`. Necesita `make up`. |
 | `make api-serve` | Sirve la API desde el host en `127.0.0.1:8000`, un solo proceso (`streamhouse api serve`, con el `.env`), así que con el perfil `serving` parado. Ver [API](#api-perfil-serving). |
 | `make api-audit-verify` | Recorre la cadena de auditoría de la API y sale con 1 en la primera fila rota (`streamhouse api audit verify`). Necesita `make up`. |
+| `make api-keys` | Crea una clave de cada rol para probar (`streamhouse api keys demo`, con el `.env`): `holder` para el conductor con más sesiones del lakehouse, `third_party` y `operator`. Las escribe una sola vez en stdout, una línea `<rol> <clave>` por clave. Necesita `make up` y datos en el lakehouse. No es idempotente: cada ejecución crea tres claves más, y las anteriores siguen valiendo hasta que se revocan. |
 | `make openapi` | Regenera `docs/openapi.json` desde las rutas de la API, sin base ni ajustes. Un test falla si el fichero versionado no coincide. |
 | `make lakehouse-fixtures` | Regenera `tests/fixtures/lakehouse` con Spark local (Java 17 o 21): las tablas Delta y de referencia que lee `--target ci`. Los tests comparan una regeneración con lo versionado. |
 | `make lakehouse-show` | Lista las once tablas del lakehouse con sus filas, versión y protocolo (`streamhouse lakehouse show`, con DuckDB y el `.env`). Necesita `make up`. |
@@ -237,7 +238,7 @@ imagen) y `quality` (dbt, Great Expectations, pandas y PyArrow), más el proyect
 `httpfs` y `delta` de DuckDB horneadas en `/app/duckdb-extensions`, para que las tareas de Airflow no necesiten red ni
 `$HOME`. Ocupa 1,70 GB: el extra `quality` añade cerca de 1 GB (las extensiones, 107 MB). El contexto de construcción
 lo cierra `.dockerignore`: ni `.env` ni `.git` entran en una capa. `make hadolint` comprueba el `Dockerfile`, y el CI lo
-hace en cada PR; la imagen solo se construye en `integration.yml`, al fusionar en `main`.
+hace en cada PR; la imagen solo se construye en `integration.yml`, que se lanza a mano.
 
 ## Calidad de datos y Art. 10
 
@@ -375,9 +376,11 @@ Gold es el esquema en estrella que dbt construye con DuckDB sobre el lakehouse (
 
 ## API (perfil `serving`)
 
-La API de portabilidad: por ahora, la base (claves con roles, auditoría encadenada, `/health`, `/ready`, `/me` y
-`/admin/audit`). Rutas, claves, errores, límites, auditoría, memoria medida y runbook: [api.md](api.md); las
-decisiones, en el [ADR-0011](adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md).
+La API de portabilidad: la base (claves con roles, auditoría encadenada, `/health`, `/ready`, `/me` y `/admin/audit`)
+y el acceso del titular a sus datos (`/me/data`, `/me/sessions` y `/me/data/schema`). Rutas, claves, errores, límites,
+auditoría, memoria medida y runbook: [api.md](api.md); las decisiones, en el
+[ADR-0011](adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md) y el
+[ADR-0012](adr/0012-acceso-del-titular-fuentes-frescura-y-formatos.md).
 
 ```bash
 make docker-build
@@ -385,6 +388,10 @@ COMPOSE_PROFILES=core,serving make up      # api-migrate termina con 0 y api que
 KEY=$(docker compose exec -T api streamhouse api keys create --role operator --label "yo, en local")
 curl -s -H "Authorization: Bearer $KEY" http://127.0.0.1:8000/me
 curl -s http://127.0.0.1:8000/ready        # 503 hasta que el perfil streaming escriba las sesiones
+
+# Con datos (perfil streaming): una clave por rol y una página de las lecturas del titular
+HOLDER=$(docker compose exec -T api streamhouse api keys demo | awk '$1 == "holder" {print $2}')
+curl -s -H "Authorization: Bearer $HOLDER" "http://127.0.0.1:8000/me/data?type=meter_values&freshness=live&limit=10"
 ```
 
 - **La clave se muestra una vez.** `keys create` la escribe sola en stdout y el aviso (`key <key_id>: …`) en stderr; el
@@ -400,9 +407,12 @@ curl -s http://127.0.0.1:8000/ready        # 503 hasta que el perfil streaming e
   anterior a esta PR tiene que añadirla, o no arranca ningún perfil**, porque compose interpola todo `compose.yaml`:
   `printf '\nSTREAMHOUSE_API_KEY_PEPPER=%s\n' "$(openssl rand -hex 24)" >> .env`. Cambiarla después invalida todas
   las claves.
-- **Memoria.** Límites de 256 MiB (`api-migrate`) y 512 MiB (`api`). `api` ocupa 76 MiB recién arrancada, 124 MiB tras
-  el primer `/ready` y como mucho 239 MiB con 50 clientes a la vez ([medido](api.md#memoria-y-rendimiento)). Un
-  `docker compose exec api streamhouse …` cuenta en ese límite mientras corre.
+- **Memoria.** Límites de 256 MiB (`api-migrate`) y 1 024 MiB (`api`). `api` ocupa unos 89 MiB recién arrancada y llega
+  a 623–684 MiB con 40 clientes pidiendo páginas de 10 000 filas
+  ([medido](api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)). Un `docker compose exec api streamhouse …`
+  cuenta en ese límite mientras corre.
+- **Las páginas tardan más a lo largo del día.** Una consulta lee los ficheros sin compactar de la partición del día:
+  unos 0,7 ms por fichero, y Silver escribe unos 12 por minuto hasta el `OPTIMIZE` de las 02:30 (o un `make optimize`).
 
 ## Puertos
 

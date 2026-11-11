@@ -1,7 +1,7 @@
 """Keys by role: Bearer only, 401 for anything else, then the rate limit, then 403 audited."""
 
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from datetime import timedelta
 from typing import Annotated, Any
 
@@ -16,8 +16,9 @@ from streamhouse.api.auth import Principal, require_role
 from streamhouse.api.context import ApiContext
 from streamhouse.api.db import audit_log
 from streamhouse.api.security import generate_key
-from tests.unit.api.conftest import START, FakeClock
 from tests.unit.api.support import (
+    START,
+    FakeClock,
     LockNotAvailable,
     api_context,
     bearer,
@@ -25,18 +26,6 @@ from tests.unit.api.support import (
     operator_key,
     third_party_key,
 )
-
-
-@pytest.fixture
-def ctx(clock: FakeClock) -> Iterator[ApiContext]:
-    with api_context(clock) as ctx:
-        yield ctx
-
-
-@pytest.fixture
-def client(ctx: ApiContext) -> Iterator[TestClient]:
-    with TestClient(create_app(ctx)) as client:
-        yield client
 
 
 def audit_rows(engine: Engine) -> int:
@@ -92,7 +81,7 @@ def test_a_request_without_a_valid_key_is_unauthorized_and_not_told_why(
     assert response.json()["error"] == "unauthorized"
     assert response.json() == without_any_key.json()
     assert audit_rows(ctx.engine) == rows_before  # a 401 is only logged
-    assert len(ctx.limiter) == 0  # and a key that did not authenticate never gets a bucket
+    assert ctx.limiter.bucket_count() == 0  # and a key that did not authenticate gets no bucket
 
 
 @pytest.mark.parametrize("scheme", ["Bearer", "bearer", "BEARER", "bEaReR"])
@@ -267,4 +256,4 @@ def test_the_open_routes_need_no_key_and_spend_no_limit(clock: FakeClock, path: 
 
         assert statuses == [200] * 3
         assert with_a_key.status_code == 200
-        assert len(ctx.limiter) == 0
+        assert ctx.limiter.bucket_count() == 0

@@ -236,7 +236,7 @@ def test_the_session_fact_has_one_row_per_session_of_the_fixture(
     db.execute("LOAD delta")
     expected = _one(db, f"SELECT count(DISTINCT session_id) FROM delta_scan('{sessions}')")
 
-    assert expected == 24
+    assert expected == 29  # 24 sessions of the network and 5 of the two holders
     assert _one(db, "SELECT count(*) FROM fact_charging_session") == expected
     assert _one(db, "SELECT count(DISTINCT session_id) FROM fact_charging_session") == expected
 
@@ -248,7 +248,8 @@ def test_the_reading_fact_has_one_row_per_connector_minute(db: duckdb.DuckDBPyCo
         "FROM fact_meter_reading_1min",
     )
 
-    assert rows == minutes == 92
+    # 92 minutes of the network's sessions, 84 of the holders' and 3 of readings without a driver.
+    assert rows == minutes == 179
 
 
 @pytest.mark.parametrize(("dimension", "key"), [(d, OWN_KEY[d]) for d in DIMENSIONS])

@@ -2,14 +2,17 @@
 
 import json
 import secrets
+import shutil
 import sqlite3
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
 import anyio.to_thread
 import duckdb
+import pyarrow
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -30,18 +33,23 @@ from streamhouse.api import context as context_module
 from streamhouse.api import health
 from streamhouse.api.app import create_app
 from streamhouse.api.audit import AuditLog, VerifyResult
-from streamhouse.api.context import ApiContext, build_context
+from streamhouse.api.context import ApiContext, build_context, duckdb_factory
 from streamhouse.api.errors import ApiError
 from streamhouse.api.health import PROBE_TIMEOUT_S, ProbeResult
 from streamhouse.api.keys import KeyStore
 from streamhouse.api.migrate import HEAD
+from streamhouse.api.personal import answers_personal_data
+from streamhouse.api.portability.duckpool import DuckPool
+from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.security import LABEL_API_KEY, derive_subkey, generate_key
 from streamhouse.clock import SystemClock
 from streamhouse.config import ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings
-from tests.unit.api.conftest import FakeClock
+from streamhouse.lakehouse import duck
 from tests.unit.api.support import (
     HOLDER,
+    LAKEHOUSE_FIXTURES,
     ORGANISATION,
+    FakeClock,
     FakeProbe,
     LockNotAvailable,
     api_context,
@@ -51,19 +59,6 @@ from tests.unit.api.support import (
     third_party_key,
     thread_safe_engine,
 )
-
-
-@pytest.fixture
-def ctx(clock: FakeClock) -> Iterator[ApiContext]:
-    with api_context(clock) as ctx:
-        yield ctx
-
-
-@pytest.fixture
-def client(ctx: ApiContext) -> Iterator[TestClient]:
-    with TestClient(create_app(ctx)) as client:
-        yield client
-
 
 # --- the app ----------------------------------------------------------------------------------
 
@@ -98,8 +93,48 @@ def test_the_schema_declares_bearer_keys_on_the_routes_that_need_one(client: Tes
         for method, operation in operations.items()
         if operation.get("security")
     }
-    assert secured == {("/me", "get"), ("/admin/audit", "get"), ("/admin/audit/verify", "post")}
+    assert secured == {
+        ("/me", "get"),
+        ("/me/data", "get"),
+        ("/me/data/schema", "get"),
+        ("/me/sessions", "get"),
+        ("/admin/audit", "get"),
+        ("/admin/audit/verify", "post"),
+    }
     assert {"/health", "/ready"} <= schema["paths"].keys()
+
+
+def test_every_route_with_personal_data_answers_no_store_and_no_other_route_does(
+    ctx: ApiContext,
+) -> None:
+    """The mark of a route with personal data sends ``no-store`` on each successful answer; an
+    error carries no data, and the other routes none either, the schema included, which states a
+    legal basis but holds no personal data."""
+    app = create_app(ctx)
+    marked = {route.path for route in app.routes if answers_personal_data(route)}
+    holder, operator = bearer(holder_key(ctx)), bearer(operator_key(ctx))
+    personal = {
+        "/me": holder,
+        "/me/data?type=meter_values": holder,
+        "/me/sessions": holder,
+        "/admin/audit": operator,
+    }
+
+    with TestClient(app) as client:
+        answers = {path: client.get(path, headers=headers) for path, headers in personal.items()}
+        others = [
+            client.get("/health"),
+            client.get("/ready"),
+            client.post("/admin/audit/verify", headers=operator),
+            client.get("/me/data/schema", headers=holder),
+            client.get("/me"),  # an error of a marked route
+        ]
+
+    assert {path.partition("?")[0] for path in personal} == marked
+    for path, answer in answers.items():
+        assert (answer.status_code, answer.headers.get("cache-control")) == (200, "no-store"), path
+    assert [answer.status_code for answer in others] == [200, 200, 200, 200, 401]
+    assert [answer.headers.get("cache-control") for answer in others] == [None] * 5
 
 
 # --- /health ----------------------------------------------------------------------------------
@@ -137,6 +172,35 @@ def test_health_answers_head_with_its_status_and_no_body(client: TestClient) -> 
 def _one_thread_in_the_pool() -> None:
     """Leave the pool of threads that runs the synchronous routes and dependencies one thread."""
     anyio.to_thread.current_default_thread_limiter().total_tokens = 1
+
+
+def _threads_of_the_pool() -> int:
+    return int(anyio.to_thread.current_default_thread_limiter().total_tokens)
+
+
+@pytest.mark.parametrize("threads", [4, 16, 64])
+def test_the_synchronous_routes_run_in_as_many_threads_as_the_settings_say(
+    clock: FakeClock, threads: int
+) -> None:
+    """The threads that may hold a page at once are a setting, not anyio's 40."""
+    with api_context(clock, request_threads=threads) as ctx, TestClient(create_app(ctx)) as client:
+        assert client.portal is not None
+        assert client.portal.call(_threads_of_the_pool) == threads
+
+
+def test_the_app_logs_at_start_the_memory_pool_arrow_writes_with(clock: FakeClock) -> None:
+    """compose asks for jemalloc; without it, Arrow would warn on stderr and fall back
+    to mimalloc, and the memory measured would no longer hold: the log says which one is in use."""
+    with capture_logs() as logs, api_context(clock) as ctx, TestClient(create_app(ctx)):
+        pass
+
+    (line,) = [log for log in logs if log["event"] == "api_arrow_memory_pool"]
+    assert line["backend"] == pyarrow.default_memory_pool().backend_name
+
+
+def test_the_installed_arrow_has_the_jemalloc_pool_compose_asks_for() -> None:
+    """ARROW_DEFAULT_MEMORY_POOL=jemalloc (compose.yaml) needs a pyarrow built with jemalloc."""
+    assert pyarrow.jemalloc_memory_pool().backend_name == "jemalloc"
 
 
 def test_health_answers_while_the_pool_of_threads_is_busy(clock: FakeClock) -> None:
@@ -264,6 +328,21 @@ def test_a_row_edited_so_that_its_details_are_no_object_is_still_shown(
     assert response.json()[0]["details"] == json.loads(tampered)
 
 
+def test_a_row_edited_so_that_its_actor_role_is_no_role_is_still_shown(
+    client: TestClient, ctx: ApiContext
+) -> None:
+    """The column takes any text (no constraint holds it, unlike ``outcome``), and so do the model
+    and the document: a row edited by hand is still shown as it is."""
+    key = operator_key(ctx)
+    with ctx.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE audit_log SET actor_role = 'root'")
+
+    response = client.get("/admin/audit", headers=bearer(key))
+
+    assert response.status_code == 200
+    assert response.json()[0]["actor_role"] == "root"
+
+
 def _spy_on_verify(ctx: ApiContext, monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """Record the batch of each verification of ``ctx``'s log, which still walks the chain."""
     batches: list[int] = []
@@ -368,12 +447,16 @@ def test_a_path_with_a_trailing_slash_is_not_found_rather_than_redirected(
     assert "location" not in response.headers
 
 
-def test_a_method_the_route_lacks_is_not_allowed(client: TestClient) -> None:
-    response = client.delete("/health")
+@pytest.mark.parametrize(("path", "allowed"), [("/ready", {"GET"}), ("/health", {"GET", "HEAD"})])
+def test_a_method_the_route_lacks_is_not_allowed(
+    client: TestClient, path: str, allowed: set[str]
+) -> None:
+    """The 405 lists every method the route takes: /health takes HEAD too (RFC 9110)."""
+    response = client.delete(path)
 
     assert response.status_code == 405
     assert response.json() == {"error": "method_not_allowed", "detail": None}
-    assert response.headers["allow"] == "GET"
+    assert {method.strip() for method in response.headers["allow"].split(",")} == allowed
 
 
 def test_an_http_exception_keeps_a_detail_of_its_own(ctx: ApiContext) -> None:
@@ -590,21 +673,34 @@ def test_the_context_is_built_from_the_settings(
 
     def connect(given: S3Settings | None = None) -> duckdb.DuckDBPyConnection:
         connected.append(given)
-        return duckdb.connect()
+        con = duckdb.connect()
+        con.execute("INSTALL httpfs")  # as the real one does with a store: the settings below are
+        con.execute("LOAD httpfs")  # its own, and INSTALL first, or a clean machine has none
+        return con
 
     def read_log(con: duckdb.DuckDBPyConnection, uri: str) -> None:
         limits = (
             "SELECT current_setting('TimeZone'), current_setting('memory_limit'),"
-            " current_setting('threads')"
+            " current_setting('threads'), current_setting('httpfs_connection_caching'),"
+            " current_setting('http_timeout'), current_setting('http_retries')"
         )
         read.append((uri, list(con.execute(limits).fetchone() or ())))
 
     monkeypatch.setattr(context_module, "connect", connect)
     monkeypatch.setattr(health, "read_log", read_log)
+    pools: list[int] = []
+
+    def pool(factory: Callable[[], duckdb.DuckDBPyConnection], max_concurrent: int) -> DuckPool:
+        pools.append(max_concurrent)
+        return DuckPool(factory, max_concurrent)
+
+    monkeypatch.setattr(context_module, "DuckPool", pool)
 
     ctx = build_context(api, db, s3, location)
 
     assert ctx.settings is api
+    assert pools == [api.max_concurrent_queries]
+    assert ctx.sources == DataSources.from_settings(location)
     assert ctx.engine is engine
     assert isinstance(ctx.clock, SystemClock)
     assert isinstance(ctx.audit, AuditLog)
@@ -617,12 +713,60 @@ def test_the_context_is_built_from_the_settings(
     assert same_pepper.authenticate(str(key)) == record
     # The limiter follows the settings: a burst of 2.
     assert [ctx.limiter.check("k").allowed for _ in range(3)] == [True, True, False]
-    # The probes: the database at the head revision, then the sessions in the streaming bucket.
-    assert [probe() for probe in ctx.probes] == [
+    # The probes: the database at the head revision, then the sessions in the streaming bucket,
+    # read on the connection of the pool of the queries, made once.
+    assert [probe() for probe in [*ctx.probes, ctx.probes[1]]] == [
         ProbeResult("postgres", True, f"revision {HEAD}"),
         ProbeResult("lakehouse", False, "no Delta table"),
+        ProbeResult("lakehouse", False, "no Delta table"),
     ]
+    with ctx.duck.cursor():
+        pass
     assert connected == [s3]
-    # In UTC and within the API's limits of DuckDB: 128MB is 122.0 MiB to DuckDB.
-    assert read == [("s3://streaming-bucket/aggregates/charging_sessions", ["UTC", "122.0 MiB", 1])]
+    # In UTC, within the API's limits of DuckDB (128MB is 122.0 MiB to DuckDB), reusing its
+    # connections to the store from one file to the next, and giving up on a store
+    # that does not answer after 3 s and one retry.
+    limits = ["UTC", "122.0 MiB", 1, True, 3, 1]
+    assert read == [("s3://streaming-bucket/aggregates/charging_sessions", limits)] * 2
+    ctx.duck.close()
     engine.dispose()
+
+
+def test_a_connection_of_the_pool_sees_a_new_commit_on_its_next_query(tmp_path: Path) -> None:
+    """A table copied without its last commit has no rows; once the commit is back, the next query
+    on the same connection of the pool reads them. The table is local, so neither
+    ``httpfs_connection_caching`` nor any cache of HTTP takes part: this only guards
+    against a cache of a table's snapshot in DuckDB or delta-kernel. That the store's new files are
+    read on the next query is shown by the measure in the stack: docs/api.md, «Lo verificado en el
+    acceso a los datos (PR 14)», row «`live` con una sesión en curso» (12 samples with the final
+    image, 1.5-16.9 s)."""
+    source = LAKEHOUSE_FIXTURES / "silver" / "meter_values"
+    table = tmp_path / "meter_values"
+    shutil.copytree(source, table)
+    last = sorted((table / "_delta_log").glob("*.json"))[-1]
+    hidden = tmp_path / last.name
+    last.rename(hidden)
+    settings = ApiSettings(key_pepper=SecretStr(secrets.token_hex(24)))
+    store = S3Settings(
+        endpoint="http://127.0.0.1:1",  # nothing listens: the table is local
+        access_key=SecretStr(secrets.token_hex(8)),
+        secret_key=SecretStr(secrets.token_hex(16)),
+    )
+    pool = DuckPool(duckdb_factory(settings, store), max_concurrent=1)
+    query = "SELECT count(*) FROM delta_scan(?)"
+    try:
+        with pool.cursor() as con:
+            before = con.execute(query, [str(table)]).fetchone()
+        hidden.rename(last)
+        with pool.cursor() as con:
+            after = con.execute(query, [str(table)]).fetchone()
+    finally:
+        pool.close()
+
+    plain = duck.connect()
+    try:
+        expected = duck.count_rows(plain, str(source))
+    finally:
+        plain.close()
+    assert before == (0,)
+    assert after == (expected,)

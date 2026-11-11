@@ -2,34 +2,14 @@
 
 import threading
 from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from streamhouse.api.ratelimit import Decision, TokenBucketLimiter
-
-START = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
-
-
-class FakeClock:
-    """Stands still until a test moves it, backwards too; safe to read from several threads."""
-
-    def __init__(self) -> None:
-        self._now = START
-        self._lock = threading.Lock()
-
-    def now(self) -> datetime:
-        with self._lock:
-            return self._now
-
-    def sleep(self, seconds: float) -> None:
-        self.advance(seconds)
-
-    def advance(self, seconds: float) -> None:
-        with self._lock:
-            self._now += timedelta(seconds=seconds)
+from tests.unit.api.support import START, FakeClock
 
 
 def drain(limiter: TokenBucketLimiter, key: str) -> list[Decision]:
@@ -56,7 +36,7 @@ def test_a_minute_later_the_whole_burst_is_back() -> None:
     limiter = TokenBucketLimiter(per_minute=120, burst=30, clock=clock)
     drain(limiter, "k")
 
-    clock.advance(60)
+    clock.advance(timedelta(minutes=1))
 
     assert len(drain(limiter, "k")) == 31
 
@@ -66,11 +46,11 @@ def test_the_bucket_refills_at_the_per_minute_rate_and_never_above_the_burst() -
     limiter = TokenBucketLimiter(per_minute=120, burst=30, clock=clock)
     drain(limiter, "k")
 
-    clock.advance(0.5)  # 120 a minute is one every half second
+    clock.advance(timedelta(seconds=0.5))  # 120 a minute is one every half second
     assert limiter.check("k") == Decision(allowed=True, retry_after_s=0, remaining=0)
     assert not limiter.check("k").allowed
 
-    clock.advance(3600)
+    clock.advance(timedelta(hours=1))
     assert limiter.check("k").remaining == 29
 
 
@@ -82,10 +62,10 @@ def test_the_retry_hint_is_the_whole_seconds_until_the_next_token(
     limiter = TokenBucketLimiter(per_minute=1, burst=1, clock=clock)
     assert limiter.check("k").allowed
 
-    clock.advance(waited)
+    clock.advance(timedelta(seconds=waited))
 
     assert limiter.check("k") == Decision(allowed=False, retry_after_s=retry_after, remaining=0)
-    clock.advance(retry_after)
+    clock.advance(timedelta(seconds=retry_after))
     assert limiter.check("k").allowed
 
 
@@ -102,11 +82,11 @@ def test_a_clock_that_goes_back_earns_nothing_and_the_time_is_not_counted_twice(
     limiter = TokenBucketLimiter(per_minute=120, burst=30, clock=clock)
     drain(limiter, "k")
 
-    clock.advance(-30)
+    clock.advance(timedelta(seconds=-30))
     assert not limiter.check("k").allowed
-    clock.advance(30)  # back where the bucket ran dry: no time has passed for it
+    clock.advance(timedelta(seconds=30))  # back where the bucket ran dry: no time has passed for it
     assert not limiter.check("k").allowed
-    clock.advance(0.5)
+    clock.advance(timedelta(seconds=0.5))
     assert limiter.check("k").allowed
 
 
@@ -119,18 +99,31 @@ def test_the_rate_and_the_burst_must_be_positive(per_minute: int, burst: int) ->
 # --- memory -----------------------------------------------------------------------------------
 
 
+def test_the_buckets_in_memory_are_counted_by_name_and_an_empty_limiter_is_still_true() -> None:
+    # Were the count its length, a limiter without buckets yet would be false, and an
+    # `if limiter:` would read "no limiter" where it means "no key has asked yet".
+    limiter = TokenBucketLimiter(per_minute=120, burst=30, clock=FakeClock())
+    assert limiter.bucket_count() == 0
+    assert bool(limiter) is True
+
+    for key in ("a", "b", "a"):
+        limiter.check(key)
+
+    assert limiter.bucket_count() == 2
+
+
 def test_full_buckets_unused_for_ten_minutes_are_forgotten() -> None:
     clock = FakeClock()
     limiter = TokenBucketLimiter(per_minute=120, burst=30, clock=clock)
     limiter.check("a")
-    clock.advance(9 * 60)
+    clock.advance(timedelta(minutes=9))
     limiter.check("b")
-    assert len(limiter) == 2
+    assert limiter.bucket_count() == 2
 
-    clock.advance(60)  # "a" has been idle 10 minutes, "b" one
+    clock.advance(timedelta(minutes=1))  # "a" has been idle 10 minutes, "b" one
     limiter.check("c")
 
-    assert len(limiter) == 2  # "b" and "c"
+    assert limiter.bucket_count() == 2  # "b" and "c"
     assert len(drain(limiter, "a")) == 31  # a forgotten bucket comes back full
 
 
@@ -141,10 +134,10 @@ def test_a_bucket_still_refilling_is_kept_however_long_it_has_been_idle() -> Non
     limiter = TokenBucketLimiter(per_minute=1, burst=30, clock=clock)
     drain(limiter, "a")
 
-    clock.advance(10 * 60)
+    clock.advance(timedelta(minutes=10))
     limiter.check("b")
 
-    assert len(limiter) == 2
+    assert limiter.bucket_count() == 2
     assert limiter.check("a") == Decision(allowed=True, retry_after_s=0, remaining=9)
 
 

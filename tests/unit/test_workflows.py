@@ -4,6 +4,7 @@ A workflow cannot be tried before it is pushed and, in a private repository, eve
 minutes: the rules the CI relies on are asserted here, where checking them is free.
 """
 
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -65,27 +66,58 @@ def test_a_newer_run_cancels_the_one_in_progress(path: Path) -> None:
     assert _load(path.name)["concurrency"]["cancel-in-progress"] is True
 
 
-def test_integration_runs_only_on_main_when_something_it_covers_changes_and_by_hand() -> None:
-    # Not on pull requests: the integration job is the costly one (ADR-0002).
-    triggers = _load("integration.yml")["on"]
+def test_ci_runs_only_on_pull_requests() -> None:
+    # A run on main would repeat the test of the tree the pull request's run already tested.
+    assert set(_load("ci.yml")["on"]) == {"pull_request"}
 
-    assert set(triggers) == {"push", "workflow_dispatch"}
-    assert triggers["push"] == {
-        "branches": ["main"],
-        "paths": [
-            "src/**",
-            "tests/integration/**",
-            "tests/conftest.py",
-            "uv.lock",
-            "compose*.yaml",
-            "deploy/**",
-            "docker/**",
-            "Dockerfile",
-            ".dockerignore",
-            "config/**",
-            ".github/workflows/integration.yml",
-        ],
-    }
+
+def test_integration_runs_only_by_hand() -> None:
+    # Not on pull requests, nor on main: it is run locally before pushing (ADR-0002).
+    assert set(_load("integration.yml")["on"]) == {"workflow_dispatch"}
+
+
+def test_main_requires_both_ci_jobs_on_a_branch_up_to_date_with_main() -> None:
+    # With no run on main, only GitHub can stop a pull request that went green against an older
+    # main from being merged untested on top of the newer one.
+    protection = json.loads((ROOT / ".github" / "branch-protection.json").read_text())
+    checks = protection["required_status_checks"]
+    ci_job_names = {job["name"] for job in _load("ci.yml")["jobs"].values()}
+
+    assert set(checks["contexts"]) == {"Calidad", "Repositorio"} == ci_job_names
+    assert checks["strict"] is True
+
+
+def _pushes_only_on_tags_if_at_all(triggers: dict[str, Any]) -> bool:
+    if "push" not in triggers:
+        return True
+    push = triggers["push"]
+    return isinstance(push, dict) and set(push) == {"tags"}
+
+
+@pytest.mark.parametrize(
+    ("triggers", "accepted"),
+    [
+        ({"pull_request": None}, True),
+        ({"push": {"tags": ["v*"]}}, True),
+        ({"push": None}, False),
+        ({"push": {"paths": ["src/**"]}}, False),
+        ({"push": {"branches-ignore": ["dependabot/**"]}}, False),
+        ({"push": {"branches": ["main"]}}, False),
+        ({"push": {"tags": ["v*"], "paths": ["src/**"]}}, False),
+    ],
+    ids=["no-push", "tags", "empty-push", "paths", "branches-ignore", "branches", "tags-and-paths"],
+)
+def test_only_a_push_limited_to_tags_is_accepted(triggers: dict[str, Any], accepted: bool) -> None:
+    assert _pushes_only_on_tags_if_at_all(triggers) is accepted
+
+
+@all_workflows
+def test_no_workflow_runs_on_a_branch_push_or_on_a_schedule(path: Path) -> None:
+    triggers = _load(path.name)["on"]
+
+    assert "schedule" not in triggers
+    # A release workflow may start on a tag; nothing may start on a branch.
+    assert _pushes_only_on_tags_if_at_all(triggers)
 
 
 def test_integration_has_a_single_job_that_runs_the_integration_tests() -> None:
@@ -271,6 +303,7 @@ def test_the_maintenance_targets_call_the_control_plane_through_the_cli(
         ("api-serve", "streamhouse api serve"),
         ("api-migrate", "streamhouse api migrate"),
         ("api-audit-verify", "streamhouse api audit verify"),
+        ("api-keys", "streamhouse api keys demo"),
         ("openapi", "streamhouse api openapi --out docs/openapi.json"),
     ],
 )
@@ -289,7 +322,7 @@ def test_ci_does_not_build_images() -> None:
 
 
 ACTIONS_CACHE = "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
-SPARK_JOBS = [("ci.yml", "quality", 25), ("integration.yml", "integration", 40)]
+SPARK_JOBS = [("ci.yml", "quality", 30), ("integration.yml", "integration", 40)]
 
 
 def _spark_job(workflow: str, job: str) -> dict[str, Any]:
@@ -386,7 +419,7 @@ def test_ci_builds_the_gold_project_on_the_fixtures_after_the_dag_tests() -> Non
     assert dbt["name"] == "dbt build --target ci"
     assert dbt["run"] == "make dbt-test"
     assert names.index("dags") < names.index("dbt") < names.index("bench")
-    assert job["timeout-minutes"] == 25
+    assert job["timeout-minutes"] == 30
 
 
 def test_the_makefile_runs_the_dag_tests_by_path_with_the_airflow_group() -> None:

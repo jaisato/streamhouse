@@ -1,39 +1,52 @@
 """The API schema on a real Postgres: append-only triggers, a chain that never forks, UTC sessions.
 
 Each test gets a database of its own in the shared container, created with a random name and
-migrated to the head revision, so no test sees the rows of another.
+migrated to the head revision, so no test sees the rows of another. The walk of a holder through
+their data keeps its keys and audit rows there and reads the fixtures of the lakehouse.
 """
 
 from __future__ import annotations
 
+import json
 import secrets
 import threading
 import time
 import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
 
 import psycopg
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.runtime.migration import MigrationContext
+from fastapi.testclient import TestClient
 from psycopg import sql
+from pydantic import SecretStr
 from sqlalchemy import Engine, func, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from typer.testing import CliRunner
 
+from streamhouse.api.app import create_app
 from streamhouse.api.audit import AuditAction, AuditEntry, AuditLog
+from streamhouse.api.context import assemble_context
 from streamhouse.api.db import audit_log, make_engine, metadata
 from streamhouse.api.keys import KeyStore
 from streamhouse.api.migrate import AUDIT_CHAIN_LOCK, HEAD, current_revision, upgrade
+from streamhouse.api.portability.duckpool import DuckPool
+from streamhouse.api.portability.sources import DataSources
 from streamhouse.cli import app
 from streamhouse.clock import SystemClock
-from streamhouse.config import DatabaseSettings
+from streamhouse.config import ApiSettings, DatabaseSettings
+from streamhouse.lakehouse import duck
 
 pytestmark = pytest.mark.integration
 
 CLOCK = SystemClock()
+LAKEHOUSE_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "lakehouse"
+HOLDERS = json.loads((LAKEHOUSE_FIXTURES / "holders.json").read_text(encoding="utf-8"))
 
 
 @pytest.fixture
@@ -271,6 +284,79 @@ def test_a_key_lives_and_dies_in_postgres_with_its_audit_trail(pg_engine: Engine
     actions = [row["action"] for row in AuditLog(CLOCK).recent(pg_engine, 10)]
     assert actions == ["key.revoked", "key.created"]
     assert AuditLog(CLOCK).verify(pg_engine).ok
+
+
+def _walk(client: TestClient, path: str, key: str, **params: Any) -> list[dict[str, Any]]:
+    """The JSON pages of ``path`` for ``key``, from the first to the last by their cursors."""
+    pages: list[dict[str, Any]] = []
+    cursor = None
+    while not pages or cursor is not None:
+        query = params if cursor is None else {**params, "cursor": cursor}
+        response = client.get(path, params=query, headers={"Authorization": f"Bearer {key}"})
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "no-store"
+        pages.append(response.json())
+        cursor = pages[-1]["next_cursor"]
+    return pages
+
+
+def test_a_holder_walks_their_data_with_the_keys_and_the_audit_in_postgres(
+    pg_engine: Engine,
+) -> None:
+    """The unit tests' walk of holder A on Postgres: each page audited there with its rows, and
+    the chain whole after it. The system clock is long past the fixtures and their settling."""
+    holder = HOLDERS["HOLDER_A"]
+    settings = ApiSettings(key_pepper=SecretStr(secrets.token_hex(24)), _env_file=None)
+    pool = DuckPool(duck.connect, settings.max_concurrent_queries)
+    ctx = assemble_context(
+        settings,
+        pg_engine,
+        CLOCK,
+        (),
+        duck=pool,
+        sources=DataSources.from_root(LAKEHOUSE_FIXTURES),
+    )
+    key, _ = ctx.keys.create("holder", holder, "phone")
+    other, _ = ctx.keys.create("holder", HOLDERS["HOLDER_B"], "phone")
+    try:
+        with TestClient(create_app(ctx)) as client:
+            records = {
+                record_type: _walk(client, "/me/data", str(key), type=record_type, limit=25)
+                for record_type in HOLDERS["rows"][holder]
+            }
+            sessions = _walk(client, "/me/sessions", str(key), limit=2)
+            first = records["meter_values"][0]["next_cursor"]
+            taken = client.get(
+                "/me/data",
+                params={"type": "meter_values", "cursor": first},
+                headers={"Authorization": f"Bearer {other}"},
+            )
+    finally:
+        pool.close()
+
+    for record_type, pages in records.items():
+        rows = [row for page in pages for row in page["data"]]
+        assert len(rows) == HOLDERS["rows"][holder][record_type], record_type
+        assert {row["driver_pseudo_id"] for row in rows} == {holder}, record_type
+    session_ids = [session["session_id"] for page in sessions for session in page["data"]]
+    assert session_ids == HOLDERS["sessions"][holder]
+    assert {row["driver_pseudo_id"] for row in taken.json()["data"]} == {HOLDERS["HOLDER_B"]}
+    reads = [
+        row
+        for row in reversed(ctx.audit.recent(pg_engine, 100))
+        if row["action"] in {"data.read", "sessions.read"}
+    ]
+    pages_read = [*(page for pages in records.values() for page in pages), *sessions]
+    assert [row["details"]["rows"] for row in reads[: len(pages_read)]] == [
+        len(page["data"]) for page in pages_read
+    ]
+    assert {(row["holder"], row["actor_key_id"]) for row in reads[: len(pages_read)]} == {
+        (holder, key.key_id)
+    }
+    assert (reads[-1]["holder"], reads[-1]["actor_key_id"]) == (HOLDERS["HOLDER_B"], other.key_id)
+    result = ctx.audit.verify(pg_engine)
+    assert result.ok
+    assert result.rows == 2 + len(pages_read) + 1  # two keys created, then every page read
 
 
 SUBJECT = secrets.token_hex(32)

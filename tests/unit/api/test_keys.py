@@ -14,7 +14,7 @@ from streamhouse.api.audit import AuditLog
 from streamhouse.api.db import api_keys, audit_log
 from streamhouse.api.keys import KeyRecord, KeyStore, Role
 from streamhouse.api.security import ApiKey, generate_key, hash_secret
-from tests.unit.api.conftest import START, FakeClock
+from tests.unit.api.support import START, FakeClock
 
 #: A driver_pseudo_id, as the producer derives it: 64 lowercase hex digits.
 HOLDER = secrets.token_hex(32)

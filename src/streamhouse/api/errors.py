@@ -11,7 +11,8 @@ logs, never for the client).
 The OpenAPI document says the same: each route declares, with :func:`error_responses`, the codes
 it can answer with, and every one is documented as an :class:`ErrorResponse`. Declaring the 422
 of a route with parameters also keeps FastAPI from documenting its own validation error, which
-the API never sends.
+the API never sends. What the document says of each code and header is in Spanish, written for
+the clients, as the rest of the document is.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from fastapi import FastAPI
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import InterfaceError, OperationalError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -74,8 +75,18 @@ def error_response(
 class ErrorResponse(BaseModel):
     """The body of every error: a stable code to branch on, and what more there is to say."""
 
-    error: str = Field(description="A stable snake-case code to branch on, e.g. `unauthorized`.")
-    detail: Any = Field(description="What more there is to say about the error, or null.")
+    model_config = ConfigDict(
+        json_schema_extra={
+            "description": "El cuerpo de todo error: un código estable con el que decidir y lo"
+            " que haya que añadir."
+        }
+    )
+
+    error: str = Field(
+        description="Un código estable en snake_case con el que decidir, por ejemplo"
+        " `unauthorized`."
+    )
+    detail: Any = Field(description="Lo que haya que añadir sobre el error, o `null`.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,50 +99,71 @@ class _ErrorDoc:
 
 
 _ERRORS: dict[str, _ErrorDoc] = {
+    "invalid_cursor": _ErrorDoc(
+        400,
+        "el cursor no es uno que la API haya dado para esta misma consulta: es de otro tipo de"
+        " registro o de otra frescura, está alterado o mal formado. Vuelve a empezar sin cursor.",
+    ),
     "unauthorized": _ErrorDoc(
         401,
-        "no valid API key: the answer is the same whatever was wrong with it (no header, another"
-        " scheme, a malformed, unknown, revoked or expired key).",
+        "no hay una clave de API válida. La respuesta es la misma sea cual sea el problema: sin"
+        " cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
         ("WWW-Authenticate",),
     ),
     "forbidden": _ErrorDoc(
-        403, "the role of the key may not use this route; the refusal is audited."
+        403, "el rol de la clave no puede usar esta ruta; la negativa queda en la auditoría."
+    ),
+    "not_acceptable": _ErrorDoc(
+        406,
+        "ninguno de los cuatro formatos cabe en la cabecera `Accept`; `detail.available` da cada"
+        " formato con su tipo de medio. El parámetro `format` elige uno sin negociar.",
     ),
     "invalid_request": _ErrorDoc(
-        422, "a parameter is not valid; `detail` lists the problems, without the values given."
+        422, "un parámetro no vale; `detail` es la lista de problemas, sin los valores recibidos."
     ),
     "rate_limited": _ErrorDoc(
         429,
-        "the key made too many requests: wait as long as `Retry-After` says.",
+        "la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
         ("Retry-After", "X-RateLimit-Remaining"),
     ),
     "database_unavailable": _ErrorDoc(
-        503, "the database did not answer; try again after `Retry-After`.", ("Retry-After",)
+        503,
+        "la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.",
+        ("Retry-After",),
     ),
     "audit_unavailable": _ErrorDoc(
         503,
-        "the access could not be audited, so it was not made; try again after `Retry-After`.",
+        "no se ha podido auditar el acceso, así que no se ha hecho; vuelve a intentarlo pasado"
+        " `Retry-After`.",
+        ("Retry-After",),
+    ),
+    "lakehouse_unavailable": _ErrorDoc(
+        503,
+        "el almacén de datos no ha respondido, o aún no tiene la tabla que hay que leer; vuelve"
+        " a intentarlo pasado `Retry-After`. Nunca es una página vacía: no dice que no tengas"
+        " datos.",
         ("Retry-After",),
     ),
     "not_ready": _ErrorDoc(
-        503, "a dependency is not ready: `detail.checks` says which.", ("Retry-After",)
+        503, "una dependencia no está lista: `detail.checks` dice cuál.", ("Retry-After",)
     ),
     "busy": _ErrorDoc(
         503,
-        "another verification of the audit chain is running, and one runs at a time; try again"
-        " after `Retry-After`.",
+        "la API ya está haciendo todo lo que admite a la vez de esta operación (una verificación"
+        " de la cadena, o el máximo de consultas de datos simultáneas); vuelve a intentarlo pasado"
+        " `Retry-After`.",
         ("Retry-After",),
     ),
 }
 
 _HEADERS: dict[str, dict[str, Any]] = {
-    "WWW-Authenticate": {"description": "`Bearer`.", "schema": {"type": "string"}},
+    "WWW-Authenticate": {"description": "Siempre `Bearer`.", "schema": {"type": "string"}},
     "Retry-After": {
-        "description": "Seconds to wait before trying again.",
+        "description": "Segundos que esperar antes de volver a intentarlo.",
         "schema": {"type": "integer"},
     },
     "X-RateLimit-Remaining": {
-        "description": "Requests the key has left now: none.",
+        "description": "Las peticiones que le quedan a la clave: ninguna.",
         "schema": {"type": "integer"},
     },
 }

@@ -241,8 +241,30 @@ Una estimación razonada desde lo medido, no una medición.
 | `test_write_silver_batch_of_20000_rows_into_local_delta` | `write_silver_batch` de las 20 000 filas en las siete tablas Delta locales (la DLQ, simulada) | 3,6 s |
 
 Los tiempos son de la máquina de la tabla de condiciones (medidos mientras corría la prueba de resistencia, así que
-con algo de ruido); el módulo entero tarda unos 40 s. En el CI, el job Calidad los ejecuta después de los tests
-unitarios y `scripts/bench_compare.py` falla si una media pasa de 3 veces la media de `tests/perf/baseline.json`, una
+con algo de ruido); el módulo entero tarda unos 40 s.
+
+`tests/perf/test_bench_api.py` mide lo que paga cada petición de la API:
+
+| Benchmark | Qué hace | Media en local | Media en el runner |
+|---|---|---:|---:|
+| `test_canonical_json_of_a_data_read_entry` (PR 13) | El JSON canónico de una entrada de auditoría `data.read` | 7,4–7,8 µs | 9,8 µs |
+| `test_chain_hash_of_a_data_read_entry` (PR 13) | Su SHA-256 encadenado | 8,1–8,2 µs | 11,0 µs |
+| `test_first_page_of_a_holder_in_a_million_rows` (PR 14) | `fetch_page` de la primera página de 1 000 filas de un titular sobre un millón de lecturas | 8,9–9,2 ms | sin referencia |
+| `test_middle_page_of_a_holder_in_a_million_rows` (PR 14) | La misma, a partir de su fila 5 000 | 8,9–9,3 ms | sin referencia |
+
+- **El millón de lecturas** tiene todas las columnas de `silver_meter_values`, en Parquet por `event_date` (30 días) y
+  ordenado por titular dentro del día, como lo deja el Z-order de Silver. Se lee con `read_parquet`, porque generar
+  Delta exigiría Spark en el benchmark, y con un cursor de un pool con los límites de la API.
+- **Generarlo cuesta 2,8–4,5 s** por sesión, y el fichero entero suma unos 5–6 s en local.
+- **Las medias en local** son del portátil de la tabla de condiciones, de dos ejecuciones al escribir el benchmark.
+- **Las del runner** salen de la referencia: el artefacto `benchmark` del CI de `main` sobre `c34f86c` (la última ejecución en `main` antes de dejar de correr allí; las siguientes salen del CI de la PR, como explica [CONTRIBUTING.md](../CONTRIBUTING.md#ci-y-protección-de-main)), un Intel Xeon
+  Platinum 8573C (la anterior era de un AMD EPYC 7763), sin las muestras de cada ronda (`stats.data`, 1,4 MB que
+  `bench_compare.py` no lee y que el gancho `check-added-large-files`, a 512 KB, no admite).
+- **Esa referencia trae los dos benchmarks de la PR 13**; los del millón de filas no están en ella, así que
+  `bench_compare.py` los marca `new` y no falla hasta que la PR siguiente añada su referencia.
+
+En el CI, el job Calidad ejecuta todos los micro-benchmarks después de los tests unitarios y `scripts/bench_compare.py`
+falla si una media pasa de 3 veces la media de `tests/perf/baseline.json`, una
 referencia medida en el propio runner. Solo compara con la misma arquitectura y el mismo sistema operativo (si no,
 avisa y sale con 0); el modelo de CPU puede cambiar entre runners de GitHub (EPYC o Xeon) y el umbral de 3 veces lo
 absorbe, así que solo se anota. Cómo regenerarla:

@@ -5,12 +5,13 @@ from __future__ import annotations
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, WithJsonSchema
 
-from streamhouse.api.audit import VerifyResult
+from streamhouse.api.audit import BreakReason, Outcome
 from streamhouse.api.auth import ROLE_ERRORS, Principal, require_role
 from streamhouse.api.context import Ctx
 from streamhouse.api.errors import ApiError, error_responses
+from streamhouse.api.personal import personal_data
 
 #: How many rows ``GET /admin/audit`` returns at most, and by default.
 MAX_AUDIT_ROWS = 500
@@ -25,38 +26,115 @@ router = APIRouter(prefix="/admin", tags=["admin"])
 
 Operator = Annotated[Principal, Depends(require_role("operator"))]
 
+#: The schema the document gives ``outcome``: the values the table's CHECK allows, so true of every
+#: row. The model takes any text in it all the same, so a row is shown as the table holds it, as
+#: ``details`` takes any JSON. ``actor_role`` has no such constraint, so the document calls it text.
+_OUTCOME = WithJsonSchema(TypeAdapter[Outcome](Outcome).json_schema())
+
 
 class AuditRow(BaseModel):
     """A row of the audit log as :meth:`~streamhouse.api.audit.AuditLog.recent` gives it."""
 
-    id: int
-    occurred_at: str
-    request_id: str | None
-    actor_key_id: str | None
-    actor_role: str | None
-    action: str
-    holder: str | None
-    grant_id: str | None
-    outcome: str
+    model_config = ConfigDict(
+        json_schema_extra={"description": "Una fila del registro de auditoría."}
+    )
+
+    id: int = Field(description="El número de la fila, que crece en el orden de la cadena.")
+    occurred_at: str = Field(
+        description="Cuándo ocurrió, en UTC.", json_schema_extra={"format": "date-time"}
+    )
+    request_id: str | None = Field(
+        description="El `X-Request-ID` de la petición que la escribió; `null` si no la escribió"
+        " una petición (la CLI)."
+    )
+    actor_key_id: str | None = Field(
+        description="El identificador de la clave que actuó; `null` si no actuó ninguna (la CLI)."
+    )
+    actor_role: str | None = Field(
+        description="El rol de esa clave: `holder`, `third_party` u `operator`; `null` si no actuó"
+        " ninguna (las acciones de la CLI). Es texto y no un enumerado porque la tabla no lo"
+        " restringe: una fila editada a mano puede traer otro valor."
+    )
+    action: str = Field(description="Qué se hizo: `key.created`, `access.denied`…")
+    holder: str | None = Field(
+        description="El `driver_pseudo_id` del titular cuyos datos toca la acción; `null` si no"
+        " toca los de ninguno."
+    )
+    grant_id: str | None = Field(
+        description="La concesión con la que actuó un tercero; `null` si no hubo ninguna."
+    )
+    outcome: Annotated[str, _OUTCOME] = Field(
+        description="Cómo acabó: `allowed` (se hizo), `denied` (se negó) o `error` (falló)."
+    )
     # Any JSON, not only an object: the API writes objects, but a row edited by hand may hold
     # anything, and that is when the operator most needs to read it.
-    details: Any
-    prev_hash: str
-    row_hash: str
+    details: Any = Field(description="Los detalles de la acción, en JSON.")
+    prev_hash: str = Field(
+        description="El `row_hash` de la fila anterior, en hexadecimal; 64 ceros en la primera."
+    )
+    row_hash: str = Field(
+        description="El SHA-256 de `prev_hash` y del contenido de la fila, en hexadecimal."
+    )
 
 
-@router.get("/audit", responses=error_responses(*ROLE_ERRORS, "invalid_request"))
+class AuditVerification(BaseModel):
+    """The :class:`~streamhouse.api.audit.VerifyResult` of a walk, as the API answers it."""
+
+    model_config = ConfigDict(
+        json_schema_extra={"description": "Lo que ha encontrado la verificación de la cadena."}
+    )
+
+    ok: bool = Field(description="Si la cadena está entera.")
+    rows: int = Field(
+        description="Las filas intactas desde el principio de la cadena: todas, si está entera."
+    )
+    head_hash: str | None = Field(
+        description="El `row_hash` de la última fila intacta, en hexadecimal; `null` si no hay"
+        " ninguna. Guardado fuera de la base junto con `rows`, delata las filas quitadas del final,"
+        " que la cadena no puede mostrar."
+    )
+    first_broken_id: int | None = Field(
+        description="La primera fila que no sigue a la anterior; `null` si la cadena está entera."
+    )
+    reason: BreakReason | None = Field(
+        description="Por qué se rompe ahí: `prev_hash_mismatch` (se quitó o se editó una fila"
+        " anterior) o `row_hash_mismatch` (se editó esa misma fila); `null` si la cadena está"
+        " entera."
+    )
+
+
+@router.get(
+    "/audit",
+    operation_id="list_audit_entries",
+    summary="Leer las filas más recientes de la auditoría",
+    description="Las `limit` filas más recientes del registro de auditoría, de la más nueva a la"
+    " más antigua, con los hashes en hexadecimal. No filtra. Solo para el rol `operator`.",
+    response_description="Las filas, de la más nueva a la más antigua.",
+    responses=error_responses(*ROLE_ERRORS, "invalid_request"),
+    openapi_extra=personal_data("GDPR Art. 5(2)"),  # each row names the holder it concerns
+)
 def audit(
     ctx: Ctx,
     operator: Operator,
-    limit: Annotated[int, Query(ge=1, le=MAX_AUDIT_ROWS)] = DEFAULT_AUDIT_ROWS,
+    limit: Annotated[
+        int, Query(ge=1, le=MAX_AUDIT_ROWS, description="Cuántas filas devolver.")
+    ] = DEFAULT_AUDIT_ROWS,
 ) -> list[AuditRow]:
     """The newest ``limit`` rows, newest first, with their hashes in hex."""
     return [AuditRow.model_validate(row) for row in ctx.audit.recent(ctx.engine, limit)]
 
 
-@router.post("/audit/verify", responses=error_responses(*ROLE_ERRORS, "busy"))
-def verify(ctx: Ctx, operator: Operator) -> VerifyResult:
+@router.post(
+    "/audit/verify",
+    operation_id="verify_audit_chain",
+    summary="Verificar la cadena de auditoría",
+    description="Recorre la cadena entera desde la primera fila y dice cuántas filas siguen"
+    " intactas desde el principio y, si se rompe, dónde y por qué. Va una verificación a la vez:"
+    " otra pedida mientras tanto recibe 503 `busy`. Solo para el rol `operator`.",
+    response_description="Lo que ha encontrado la verificación, esté la cadena entera o rota.",
+    responses=error_responses(*ROLE_ERRORS, "busy"),
+)
+def verify(ctx: Ctx, operator: Operator) -> AuditVerification:
     """Walk the whole chain: the rows intact from its start, and where it breaks if it does.
 
     One verification runs at a time: one asked for while another runs is refused (503 `busy`).
@@ -71,6 +149,7 @@ def verify(ctx: Ctx, operator: Operator) -> VerifyResult:
             headers={"Retry-After": str(VERIFY_RETRY_AFTER_S)},
         )
     try:
-        return ctx.audit.verify(ctx.engine, batch=VERIFY_BATCH)
+        result = ctx.audit.verify(ctx.engine, batch=VERIFY_BATCH)
     finally:
         ctx.verifying.release()
+    return AuditVerification.model_validate(result, from_attributes=True)

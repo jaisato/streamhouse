@@ -15,7 +15,8 @@ impacto y cómo reproducirlo. La respuesta llega en un plazo de 72 horas.
   el código: si falta uno, la aplicación no arranca y la CLI indica qué variable de entorno falta.
 - Los errores de validación de la configuración nunca incluyen los valores leídos del entorno ni de `.env`.
 - gitleaks revisa cada commit en los clones que tienen instalados los ganchos de pre-commit, y el CI lo repite sobre
-  todo el historial en cada PR y en cada push a `main`.
+  todo el historial en cada PR (el CI no corre al fusionar en `main`: la protección exige que la PR esté al día con
+  `main` y en verde).
 - Las dependencias están fijadas en `uv.lock`; el CI las contrasta con la base de avisos de PyPI (pip-audit) en cada
   ejecución y Dependabot propone actualizaciones agrupadas cada mes.
 - Las acciones de GitHub van fijadas por SHA y los workflows parten de `permissions: {}`.

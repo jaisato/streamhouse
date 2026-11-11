@@ -22,7 +22,7 @@ from streamhouse.api.audit import (
     chain_hash,
 )
 from streamhouse.api.db import audit_log
-from tests.unit.api.conftest import START, FakeClock
+from tests.unit.api.support import START, FakeClock
 
 HOLDER = "ab" * 32
 

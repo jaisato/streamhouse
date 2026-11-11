@@ -1,32 +1,73 @@
-"""What the tests of the FastAPI app share: a context on a migrated SQLite database and fakes."""
+"""What the API tests share: a clock to move, a context on a migrated SQLite database, fakes."""
 
 from __future__ import annotations
 
+import json
 import secrets
 import sqlite3
 import threading
-from collections.abc import Iterator, Sequence
+import time
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
 
+import duckdb
 from pydantic import SecretStr
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.pool import StaticPool
 
-from streamhouse.api.audit import AuditLog
-from streamhouse.api.context import ApiContext
+from streamhouse.api.context import ApiContext, assemble_context
 from streamhouse.api.health import PROBE_TIMEOUT_S, Probe, ProbeResult
-from streamhouse.api.keys import KeyStore
 from streamhouse.api.migrate import upgrade
-from streamhouse.api.ratelimit import TokenBucketLimiter
-from streamhouse.api.security import LABEL_API_KEY, ApiKey, derive_subkey
+from streamhouse.api.portability.duckpool import DuckPool
+from streamhouse.api.portability.sources import DataSources
+from streamhouse.api.security import ApiKey
 from streamhouse.config import ApiSettings
-from tests.unit.api.conftest import FakeClock
+from streamhouse.lakehouse import duck
 
+#: Where a :class:`FakeClock` stands unless told otherwise: after every row of the fixtures of the
+#: lakehouse, and more than their settling time after it.
+START = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
+#: The lakehouse of the tests (``tests/fixtures/lakehouse``): two holders and their sessions.
+LAKEHOUSE_FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "lakehouse"
+#: What ``holders.json`` says of those fixtures: the two holders, their rows and their sessions.
+HOLDERS: dict[str, Any] = json.loads(
+    (LAKEHOUSE_FIXTURES / "holders.json").read_text(encoding="utf-8")
+)
 #: A driver_pseudo_id, as the producer derives it: 64 lowercase hex digits.
 HOLDER = secrets.token_hex(32)
 #: The slug of the organisation of the third-party keys.
 ORGANISATION = "acme-fleet"
+
+
+class FakeClock:
+    """Stands still until a test moves it, backwards too; safe to share between threads.
+
+    The test client runs the app in a thread of its own and the app runs its routes in a pool of
+    threads, so a test and the route it calls may read and move the clock at the same time.
+    """
+
+    def __init__(self, now: datetime = START) -> None:
+        self._now = now
+        self._lock = threading.Lock()
+
+    def now(self) -> datetime:
+        with self._lock:
+            return self._now
+
+    def sleep(self, seconds: float) -> None:
+        self.advance(timedelta(seconds=seconds))
+
+    def advance(self, delta: timedelta) -> None:
+        with self._lock:
+            self._now += delta
+
+    def set(self, now: datetime) -> None:
+        with self._lock:
+            self._now = now
 
 
 def thread_safe_engine() -> Engine:
@@ -52,30 +93,44 @@ def api_context(
     probe_timeout_s: float = PROBE_TIMEOUT_S,
     per_minute: int = 120,
     burst: int = 30,
+    default_page_size: int = 1_000,
+    max_page_size: int = 10_000,
+    request_threads: int = 16,
+    pool: DuckPool | None = None,
+    sources: DataSources | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> Iterator[ApiContext]:
-    """A context as :func:`~streamhouse.api.context.build_context` makes it, on test doubles.
+    """A context assembled as the service's is, on test doubles; its engine and pool closed after.
 
     The database is a new :func:`thread_safe_engine` unless ``engine`` is given; the pepper is
-    made now, for this context only.
+    made now, for this context only. The data are ``sources``, or else the fixtures of the
+    lakehouse, read through ``pool`` or else a pool of the settings' size over local DuckDB
+    connections, which opens its connection on its first query only. ``monotonic`` is the clock
+    of the probes' deadlines and of their results kept.
     """
     settings = ApiSettings(
         key_pepper=SecretStr(secrets.token_hex(24)),
         rate_limit_per_minute=per_minute,
         rate_limit_burst=burst,
+        default_page_size=default_page_size,
+        max_page_size=max_page_size,
+        request_threads=request_threads,
     )
     database = engine if engine is not None else thread_safe_engine()
+    queries = pool if pool is not None else DuckPool(duck.connect, settings.max_concurrent_queries)
     try:
-        yield ApiContext(
-            settings=settings,
-            engine=database,
-            keys=KeyStore(database, derive_subkey(settings.key_pepper, LABEL_API_KEY), clock),
-            audit=AuditLog(clock),
-            limiter=TokenBucketLimiter(per_minute, burst, clock),
-            clock=clock,
-            probes=tuple(probes),
+        yield assemble_context(
+            settings,
+            database,
+            clock,
+            probes,
+            duck=queries,
+            sources=sources if sources is not None else DataSources.from_root(LAKEHOUSE_FIXTURES),
             probe_timeout_s=probe_timeout_s,
+            monotonic=monotonic,
         )
     finally:
+        queries.close()
         database.dispose()
 
 
@@ -106,6 +161,32 @@ class LockNotAvailable(sqlite3.OperationalError):
     """
 
     sqlstate = "55P03"
+
+
+class WithoutHttpfs:
+    """A real DuckDB connection whose ``INSTALL httpfs`` fails, as with no network and no cache.
+
+    Put in place of ``duckdb.connect`` (``monkeypatch.setattr(duck.duckdb, "connect", ...)``, given
+    the real one), it makes :func:`streamhouse.lakehouse.duck.connect` fail inside DuckDB for a
+    store, the way the service's first connection does; ``delta`` still installs and loads.
+    """
+
+    #: DuckDB's own words for it, which name the URL it could not reach.
+    ERROR = (
+        'Failed to download extension "httpfs" at URL'
+        ' "http://extensions.duckdb.org/v1.5.6/linux_amd64/httpfs.duckdb_extension.gz"'
+    )
+
+    def __init__(self, connect: Callable[[], duckdb.DuckDBPyConnection]) -> None:
+        self._con = connect()
+
+    def execute(self, sql: str, params: object = None) -> object:
+        if sql == "INSTALL httpfs":
+            raise duckdb.IOException(self.ERROR)
+        return self._con.execute(sql) if params is None else self._con.execute(sql, params)
+
+    def close(self) -> None:
+        self._con.close()
 
 
 @dataclass

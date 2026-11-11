@@ -1132,9 +1132,34 @@ def test_the_api_starts_once_its_database_is_migrated_and_the_buckets_exist() ->
     }
 
 
-@pytest.mark.parametrize(("name", "limit"), [("api", "512M"), ("api-migrate", "256M")])
+@pytest.mark.parametrize(("name", "limit"), [("api", "1024M"), ("api-migrate", "256M")])
 def test_the_serving_services_have_a_memory_limit(name: str, limit: str) -> None:
     assert _services()[name]["deploy"]["resources"]["limits"]["memory"] == limit
+
+
+def test_the_api_writes_with_arrow_s_jemalloc_pool() -> None:
+    """Measured: with Arrow's default pool (mimalloc), each request thread kept what
+    writing its Parquet pages took, and 40 clients x 5 pages of 10 000 rows peaked at about
+    800 MiB; with jemalloc, at about 670 MiB. Only the variable reaches Arrow's own C++ default:
+    ``pyarrow.set_memory_pool`` changes the pool of the Python calls alone."""
+    assert _environment("api")["ARROW_DEFAULT_MEMORY_POOL"] == "jemalloc"
+
+
+def test_the_api_reuses_its_closed_ports_to_the_store_and_has_room_for_many() -> None:
+    """A query opens a connection per file it reads, and each one closed waits a
+    minute in TIME_WAIT; with the default 28 232 ports, a minute of steady reads ran out of them."""
+    assert _services()["api"]["sysctls"] == {
+        "net.ipv4.tcp_tw_reuse": 1,
+        "net.ipv4.ip_local_port_range": "1024 65535",
+    }
+
+
+def test_the_api_gives_up_on_a_name_that_does_not_resolve_within_seconds() -> None:
+    """Measured: with the store's container stopped, resolving its name took about 5 s
+    a try, twice per httpfs attempt, and a page took 10-12 s to say so; with one try of 2 s, a p95
+    of 6 s (10 s once in five rounds); with one of 1 s, 4 s in all five. The names of the stack
+    resolve in milliseconds from Docker's own DNS."""
+    assert _services()["api"]["dns_opt"] == ["timeout:1", "attempts:1"]
 
 
 class _HealthEndpoint(http.server.BaseHTTPRequestHandler):

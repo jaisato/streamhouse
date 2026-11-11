@@ -1,10 +1,28 @@
 {
   "components": {
+    "headers": {
+      "Cache-Control": {
+        "description": "Siempre `no-store`: ninguna caché, compartida ni privada, debe guardar la respuesta.",
+        "schema": {
+          "enum": [
+            "no-store"
+          ],
+          "type": "string"
+        }
+      },
+      "X-Request-ID": {
+        "description": "Identificador de la petición: el `X-Request-ID` que mandaste si casa entero con `^[A-Za-z0-9-]{8,64}$`; si no, uno nuevo (UUIDv7). Es el mismo que llevan los logs y la auditoría de la petición.",
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
     "schemas": {
       "AuditRow": {
-        "description": "A row of the audit log as :meth:`~streamhouse.api.audit.AuditLog.recent` gives it.",
+        "description": "Una fila del registro de auditoría.",
         "properties": {
           "action": {
+            "description": "Qué se hizo: `key.created`, `access.denied`…",
             "title": "Action",
             "type": "string"
           },
@@ -17,6 +35,7 @@
                 "type": "null"
               }
             ],
+            "description": "El identificador de la clave que actuó; `null` si no actuó ninguna (la CLI).",
             "title": "Actor Key Id"
           },
           "actor_role": {
@@ -28,9 +47,11 @@
                 "type": "null"
               }
             ],
+            "description": "El rol de esa clave: `holder`, `third_party` u `operator`; `null` si no actuó ninguna (las acciones de la CLI). Es texto y no un enumerado porque la tabla no lo restringe: una fila editada a mano puede traer otro valor.",
             "title": "Actor Role"
           },
           "details": {
+            "description": "Los detalles de la acción, en JSON.",
             "title": "Details"
           },
           "grant_id": {
@@ -42,6 +63,7 @@
                 "type": "null"
               }
             ],
+            "description": "La concesión con la que actuó un tercero; `null` si no hubo ninguna.",
             "title": "Grant Id"
           },
           "holder": {
@@ -53,21 +75,32 @@
                 "type": "null"
               }
             ],
+            "description": "El `driver_pseudo_id` del titular cuyos datos toca la acción; `null` si no toca los de ninguno.",
             "title": "Holder"
           },
           "id": {
+            "description": "El número de la fila, que crece en el orden de la cadena.",
             "title": "Id",
             "type": "integer"
           },
           "occurred_at": {
+            "description": "Cuándo ocurrió, en UTC.",
+            "format": "date-time",
             "title": "Occurred At",
             "type": "string"
           },
           "outcome": {
+            "description": "Cómo acabó: `allowed` (se hizo), `denied` (se negó) o `error` (falló).",
+            "enum": [
+              "allowed",
+              "denied",
+              "error"
+            ],
             "title": "Outcome",
             "type": "string"
           },
           "prev_hash": {
+            "description": "El `row_hash` de la fila anterior, en hexadecimal; 64 ceros en la primera.",
             "title": "Prev Hash",
             "type": "string"
           },
@@ -80,9 +113,11 @@
                 "type": "null"
               }
             ],
+            "description": "El `X-Request-ID` de la petición que la escribió; `null` si no la escribió una petición (la CLI).",
             "title": "Request Id"
           },
           "row_hash": {
+            "description": "El SHA-256 de `prev_hash` y del contenido de la fila, en hexadecimal.",
             "title": "Row Hash",
             "type": "string"
           }
@@ -104,13 +139,80 @@
         "title": "AuditRow",
         "type": "object"
       },
+      "AuditVerification": {
+        "description": "Lo que ha encontrado la verificación de la cadena.",
+        "properties": {
+          "first_broken_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "La primera fila que no sigue a la anterior; `null` si la cadena está entera.",
+            "title": "First Broken Id"
+          },
+          "head_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "El `row_hash` de la última fila intacta, en hexadecimal; `null` si no hay ninguna. Guardado fuera de la base junto con `rows`, delata las filas quitadas del final, que la cadena no puede mostrar.",
+            "title": "Head Hash"
+          },
+          "ok": {
+            "description": "Si la cadena está entera.",
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "prev_hash_mismatch",
+                  "row_hash_mismatch"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Por qué se rompe ahí: `prev_hash_mismatch` (se quitó o se editó una fila anterior) o `row_hash_mismatch` (se editó esa misma fila); `null` si la cadena está entera.",
+            "title": "Reason"
+          },
+          "rows": {
+            "description": "Las filas intactas desde el principio de la cadena: todas, si está entera.",
+            "title": "Rows",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "rows",
+          "head_hash",
+          "first_broken_id",
+          "reason"
+        ],
+        "title": "AuditVerification",
+        "type": "object"
+      },
       "Check": {
+        "description": "El resultado de una comprobación.",
         "properties": {
           "detail": {
+            "description": "Lo que ha visto: la revisión de la base de datos (`revision 0001`) o la versión de la tabla de sesiones (`version 3`); `timeout` si no acabó a tiempo, `busy` si ya había en marcha tantas consultas de datos como admite la API, o el tipo del error si falló.",
             "title": "Detail",
             "type": "string"
           },
           "ok": {
+            "description": "Si la comprobación ha pasado dentro de su plazo.",
             "title": "Ok",
             "type": "boolean"
           }
@@ -122,15 +224,67 @@
         "title": "Check",
         "type": "object"
       },
+      "DataPage": {
+        "description": "Una página en JSON: sus datos y su corte.",
+        "properties": {
+          "as_of": {
+            "description": "El corte de la página, en UTC, el mismo en todas las páginas de un recorrido. En `/me/data` solo trae registros anteriores a este instante; en `/me/sessions`, sesiones que empezaron antes (y las que aún no tienen inicio), cada una con su estado actual.",
+            "format": "date-time",
+            "title": "As Of",
+            "type": "string"
+          },
+          "complete_until": {
+            "description": "Hasta dónde está completa la página, en UTC: en `settled`, el propio `as_of`; en `live`, `as_of` menos el tiempo de asentamiento.",
+            "format": "date-time",
+            "title": "Complete Until",
+            "type": "string"
+          },
+          "data": {
+            "description": "Los registros de la página en el orden de su clave, cada uno con todas sus columnas; el esquema de cada tipo lo da `GET /me/data/schema`.",
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Data",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "El `cursor` de la página siguiente; `null` en la última.",
+            "title": "Next Cursor"
+          },
+          "partial": {
+            "description": "`true` si aún pueden llegar datos entre `complete_until` y `as_of`, como en `live`. En las sesiones habla de su inicio: una sesión con `is_complete` falso puede cambiar aunque sea `false`.",
+            "title": "Partial",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "data",
+          "next_cursor",
+          "as_of",
+          "complete_until",
+          "partial"
+        ],
+        "title": "DataPage",
+        "type": "object"
+      },
       "ErrorResponse": {
-        "description": "The body of every error: a stable code to branch on, and what more there is to say.",
+        "description": "El cuerpo de todo error: un código estable con el que decidir y lo que haya que añadir.",
         "properties": {
           "detail": {
-            "description": "What more there is to say about the error, or null.",
+            "description": "Lo que haya que añadir sobre el error, o `null`.",
             "title": "Detail"
           },
           "error": {
-            "description": "A stable snake-case code to branch on, e.g. `unauthorized`.",
+            "description": "Un código estable en snake_case con el que decidir, por ejemplo `unauthorized`.",
             "title": "Error",
             "type": "string"
           }
@@ -143,13 +297,16 @@
         "type": "object"
       },
       "Health": {
+        "description": "El proceso está en marcha.",
         "properties": {
           "status": {
             "const": "ok",
+            "description": "Siempre `ok`.",
             "title": "Status",
             "type": "string"
           },
           "version": {
+            "description": "La versión de la API que responde.",
             "title": "Version",
             "type": "string"
           }
@@ -162,15 +319,19 @@
         "type": "object"
       },
       "Me": {
+        "description": "La clave con la que llamas.",
         "properties": {
           "key_id": {
+            "description": "El identificador público de la clave: 16 hexadecimales.",
             "title": "Key Id",
             "type": "string"
           },
           "rate_limit": {
-            "$ref": "#/components/schemas/RateLimit"
+            "$ref": "#/components/schemas/RateLimit",
+            "description": "El límite de peticiones al que está sujeta."
           },
           "role": {
+            "description": "El rol de la clave.",
             "enum": [
               "holder",
               "third_party",
@@ -188,6 +349,7 @@
                 "type": "null"
               }
             ],
+            "description": "De quién es la clave: el `driver_pseudo_id` del titular, el identificador de la organización del tercero o `null` para un operador.",
             "title": "Subject"
           }
         },
@@ -201,12 +363,15 @@
         "type": "object"
       },
       "RateLimit": {
+        "description": "El límite de peticiones, igual para todas las claves.",
         "properties": {
           "burst": {
+            "description": "Peticiones que la clave puede hacer seguidas, como mucho.",
             "title": "Burst",
             "type": "integer"
           },
           "per_minute": {
+            "description": "Peticiones que la clave recupera cada minuto.",
             "title": "Per Minute",
             "type": "integer"
           }
@@ -219,16 +384,19 @@
         "type": "object"
       },
       "Ready": {
+        "description": "Todas las dependencias están listas.",
         "properties": {
           "checks": {
             "additionalProperties": {
               "$ref": "#/components/schemas/Check"
             },
+            "description": "El resultado de cada comprobación, por su nombre: `postgres` y `lakehouse`.",
             "title": "Checks",
             "type": "object"
           },
           "status": {
             "const": "ready",
+            "description": "Siempre `ready`.",
             "title": "Status",
             "type": "string"
           }
@@ -240,69 +408,49 @@
         "title": "Ready",
         "type": "object"
       },
-      "VerifyResult": {
-        "description": "What :meth:`AuditLog.verify` found.\n\n``rows`` counts the rows found intact from the start of the chain and ``head_hash`` is the\n``row_hash`` (hex) of the last of them, ``None`` if there is none. On a break,\n``first_broken_id`` is the first row that does not follow and ``reason`` says why:\n``prev_hash_mismatch`` (a row before it was removed or edited) or ``row_hash_mismatch`` (the\nrow itself was edited).",
+      "SchemaEntry": {
+        "description": "Un tipo de dato y el `$id` de su esquema.",
         "properties": {
-          "first_broken_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "First Broken Id"
+          "$id": {
+            "description": "El `$id` de su JSON Schema (Draft 2020-12), que lleva la versión del formato.",
+            "title": "$Id",
+            "type": "string"
           },
-          "head_hash": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Head Hash"
-          },
-          "ok": {
-            "title": "Ok",
-            "type": "boolean"
-          },
-          "reason": {
-            "anyOf": [
-              {
-                "enum": [
-                  "prev_hash_mismatch",
-                  "row_hash_mismatch"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Reason"
-          },
-          "rows": {
-            "title": "Rows",
-            "type": "integer"
+          "type": {
+            "description": "El tipo: un valor de `type` en `/me/data`, o `sessions`.",
+            "title": "Type",
+            "type": "string"
           }
         },
         "required": [
-          "ok",
-          "rows",
-          "head_hash",
-          "first_broken_id",
-          "reason"
+          "type",
+          "$id"
         ],
-        "title": "VerifyResult",
+        "title": "SchemaEntry",
+        "type": "object"
+      },
+      "SchemaIndex": {
+        "description": "Los tipos de dato que exporta la API.",
+        "properties": {
+          "types": {
+            "description": "Cada tipo con el `$id` de su esquema: los cuatro de `/me/data` y `sessions`.",
+            "items": {
+              "$ref": "#/components/schemas/SchemaEntry"
+            },
+            "title": "Types",
+            "type": "array"
+          }
+        },
+        "required": [
+          "types"
+        ],
+        "title": "SchemaIndex",
         "type": "object"
       }
     },
     "securitySchemes": {
       "HTTPBearer": {
-        "description": "An API key, as `streamhouse api keys create` prints it.",
+        "description": "Una clave de API, tal como la imprime `streamhouse api keys create`.",
         "scheme": "bearer",
         "type": "http"
       }
@@ -316,15 +464,17 @@
   "paths": {
     "/admin/audit": {
       "get": {
-        "description": "The newest ``limit`` rows, newest first, with their hashes in hex.",
-        "operationId": "audit_admin_audit_get",
+        "description": "Las `limit` filas más recientes del registro de auditoría, de la más nueva a la más antigua, con los hashes en hexadecimal. No filtra. Solo para el rol `operator`.",
+        "operationId": "list_audit_entries",
         "parameters": [
           {
+            "description": "Cuántas filas devolver.",
             "in": "query",
             "name": "limit",
             "required": false,
             "schema": {
               "default": 100,
+              "description": "Cuántas filas devolver.",
               "maximum": 500,
               "minimum": 1,
               "title": "Limit",
@@ -340,12 +490,20 @@
                   "items": {
                     "$ref": "#/components/schemas/AuditRow"
                   },
-                  "title": "Response Audit Admin Audit Get",
+                  "title": "Response List Audit Entries",
                   "type": "array"
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Las filas, de la más nueva a la más antigua.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
           },
           "401": {
             "content": {
@@ -355,13 +513,16 @@
                 }
               }
             },
-            "description": "- `unauthorized`: no valid API key: the answer is the same whatever was wrong with it (no header, another scheme, a malformed, unknown, revoked or expired key).",
+            "description": "- `unauthorized`: no hay una clave de API válida. La respuesta es la misma sea cual sea el problema: sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
             "headers": {
               "WWW-Authenticate": {
-                "description": "`Bearer`.",
+                "description": "Siempre `Bearer`.",
                 "schema": {
                   "type": "string"
                 }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
               }
             }
           },
@@ -373,7 +534,12 @@
                 }
               }
             },
-            "description": "- `forbidden`: the role of the key may not use this route; the refusal is audited."
+            "description": "- `forbidden`: el rol de la clave no puede usar esta ruta; la negativa queda en la auditoría.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
           },
           "422": {
             "content": {
@@ -383,7 +549,12 @@
                 }
               }
             },
-            "description": "- `invalid_request`: a parameter is not valid; `detail` lists the problems, without the values given."
+            "description": "- `invalid_request`: un parámetro no vale; `detail` es la lista de problemas, sin los valores recibidos.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
           },
           "429": {
             "content": {
@@ -393,19 +564,22 @@
                 }
               }
             },
-            "description": "- `rate_limited`: the key made too many requests: wait as long as `Retry-After` says.",
+            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
             "headers": {
               "Retry-After": {
-                "description": "Seconds to wait before trying again.",
+                "description": "Segundos que esperar antes de volver a intentarlo.",
                 "schema": {
                   "type": "integer"
                 }
               },
               "X-RateLimit-Remaining": {
-                "description": "Requests the key has left now: none.",
+                "description": "Las peticiones que le quedan a la clave: ninguna.",
                 "schema": {
                   "type": "integer"
                 }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
               }
             }
           },
@@ -417,13 +591,16 @@
                 }
               }
             },
-            "description": "- `database_unavailable`: the database did not answer; try again after `Retry-After`.\n- `audit_unavailable`: the access could not be audited, so it was not made; try again after `Retry-After`.",
+            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.\n- `audit_unavailable`: no se ha podido auditar el acceso, así que no se ha hecho; vuelve a intentarlo pasado `Retry-After`.",
             "headers": {
               "Retry-After": {
-                "description": "Seconds to wait before trying again.",
+                "description": "Segundos que esperar antes de volver a intentarlo.",
                 "schema": {
                   "type": "integer"
                 }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
               }
             }
           }
@@ -433,26 +610,35 @@
             "HTTPBearer": []
           }
         ],
-        "summary": "Audit",
+        "summary": "Leer las filas más recientes de la auditoría",
         "tags": [
           "admin"
-        ]
+        ],
+        "x-legal-basis": [
+          "GDPR Art. 5(2)"
+        ],
+        "x-personal-data": true
       }
     },
     "/admin/audit/verify": {
       "post": {
-        "description": "Walk the whole chain: the rows intact from its start, and where it breaks if it does.\n\nOne verification runs at a time: one asked for while another runs is refused (503 `busy`).",
-        "operationId": "verify_admin_audit_verify_post",
+        "description": "Recorre la cadena entera desde la primera fila y dice cuántas filas siguen intactas desde el principio y, si se rompe, dónde y por qué. Va una verificación a la vez: otra pedida mientras tanto recibe 503 `busy`. Solo para el rol `operator`.",
+        "operationId": "verify_audit_chain",
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/VerifyResult"
+                  "$ref": "#/components/schemas/AuditVerification"
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Lo que ha encontrado la verificación, esté la cadena entera o rota.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
           },
           "401": {
             "content": {
@@ -462,13 +648,16 @@
                 }
               }
             },
-            "description": "- `unauthorized`: no valid API key: the answer is the same whatever was wrong with it (no header, another scheme, a malformed, unknown, revoked or expired key).",
+            "description": "- `unauthorized`: no hay una clave de API válida. La respuesta es la misma sea cual sea el problema: sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
             "headers": {
               "WWW-Authenticate": {
-                "description": "`Bearer`.",
+                "description": "Siempre `Bearer`.",
                 "schema": {
                   "type": "string"
                 }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
               }
             }
           },
@@ -480,7 +669,12 @@
                 }
               }
             },
-            "description": "- `forbidden`: the role of the key may not use this route; the refusal is audited."
+            "description": "- `forbidden`: el rol de la clave no puede usar esta ruta; la negativa queda en la auditoría.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
           },
           "429": {
             "content": {
@@ -490,19 +684,22 @@
                 }
               }
             },
-            "description": "- `rate_limited`: the key made too many requests: wait as long as `Retry-After` says.",
+            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
             "headers": {
               "Retry-After": {
-                "description": "Seconds to wait before trying again.",
+                "description": "Segundos que esperar antes de volver a intentarlo.",
                 "schema": {
                   "type": "integer"
                 }
               },
               "X-RateLimit-Remaining": {
-                "description": "Requests the key has left now: none.",
+                "description": "Las peticiones que le quedan a la clave: ninguna.",
                 "schema": {
                   "type": "integer"
                 }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
               }
             }
           },
@@ -514,13 +711,16 @@
                 }
               }
             },
-            "description": "- `database_unavailable`: the database did not answer; try again after `Retry-After`.\n- `audit_unavailable`: the access could not be audited, so it was not made; try again after `Retry-After`.\n- `busy`: another verification of the audit chain is running, and one runs at a time; try again after `Retry-After`.",
+            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.\n- `audit_unavailable`: no se ha podido auditar el acceso, así que no se ha hecho; vuelve a intentarlo pasado `Retry-After`.\n- `busy`: la API ya está haciendo todo lo que admite a la vez de esta operación (una verificación de la cadena, o el máximo de consultas de datos simultáneas); vuelve a intentarlo pasado `Retry-After`.",
             "headers": {
               "Retry-After": {
-                "description": "Seconds to wait before trying again.",
+                "description": "Segundos que esperar antes de volver a intentarlo.",
                 "schema": {
                   "type": "integer"
                 }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
               }
             }
           }
@@ -530,7 +730,7 @@
             "HTTPBearer": []
           }
         ],
-        "summary": "Verify",
+        "summary": "Verificar la cadena de auditoría",
         "tags": [
           "admin"
         ]
@@ -538,8 +738,8 @@
     },
     "/health": {
       "get": {
-        "description": "The process is up. It asks nothing of the database or the store; HEAD answers too.",
-        "operationId": "health_health_get",
+        "description": "200 mientras el proceso de la API está en marcha, con su versión. No consulta la base de datos ni el almacén, así que responde aunque no estén disponibles: para saber si lo están, usa `/ready`. `HEAD` da la misma respuesta sin cuerpo. No pide clave ni gasta límite.",
+        "operationId": "get_health",
         "responses": {
           "200": {
             "content": {
@@ -549,30 +749,15 @@
                 }
               }
             },
-            "description": "Successful Response"
-          }
-        },
-        "summary": "Health",
-        "tags": [
-          "health"
-        ]
-      },
-      "head": {
-        "description": "The process is up. It asks nothing of the database or the store; HEAD answers too.",
-        "operationId": "health_health_head",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Health"
-                }
+            "description": "El proceso está en marcha.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
               }
-            },
-            "description": "Successful Response"
+            }
           }
         },
-        "summary": "Health",
+        "summary": "Comprobar que el proceso responde",
         "tags": [
           "health"
         ]
@@ -580,8 +765,8 @@
     },
     "/me": {
       "get": {
-        "description": "The key's id, role and subject (the holder's pseudonym, the organisation or none).",
-        "operationId": "me_me_get",
+        "description": "El identificador, el rol y el sujeto de la clave con la que llamas, y el límite de peticiones al que está sujeta. Cada clave ve solo su propio sujeto. La puede usar cualquier rol.",
+        "operationId": "get_me",
         "responses": {
           "200": {
             "content": {
@@ -591,7 +776,15 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "La clave con la que llamas.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
           },
           "401": {
             "content": {
@@ -601,13 +794,16 @@
                 }
               }
             },
-            "description": "- `unauthorized`: no valid API key: the answer is the same whatever was wrong with it (no header, another scheme, a malformed, unknown, revoked or expired key).",
+            "description": "- `unauthorized`: no hay una clave de API válida. La respuesta es la misma sea cual sea el problema: sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
             "headers": {
               "WWW-Authenticate": {
-                "description": "`Bearer`.",
+                "description": "Siempre `Bearer`.",
                 "schema": {
                   "type": "string"
                 }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
               }
             }
           },
@@ -619,19 +815,22 @@
                 }
               }
             },
-            "description": "- `rate_limited`: the key made too many requests: wait as long as `Retry-After` says.",
+            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
             "headers": {
               "Retry-After": {
-                "description": "Seconds to wait before trying again.",
+                "description": "Segundos que esperar antes de volver a intentarlo.",
                 "schema": {
                   "type": "integer"
                 }
               },
               "X-RateLimit-Remaining": {
-                "description": "Requests the key has left now: none.",
+                "description": "Las peticiones que le quedan a la clave: ninguna.",
                 "schema": {
                   "type": "integer"
                 }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
               }
             }
           },
@@ -643,13 +842,16 @@
                 }
               }
             },
-            "description": "- `database_unavailable`: the database did not answer; try again after `Retry-After`.",
+            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.",
             "headers": {
               "Retry-After": {
-                "description": "Seconds to wait before trying again.",
+                "description": "Segundos que esperar antes de volver a intentarlo.",
                 "schema": {
                   "type": "integer"
                 }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
               }
             }
           }
@@ -659,26 +861,329 @@
             "HTTPBearer": []
           }
         ],
-        "summary": "Me",
+        "summary": "Describir la clave con la que llamas",
         "tags": [
           "me"
-        ]
+        ],
+        "x-legal-basis": [
+          "GDPR Art. 15(1)"
+        ],
+        "x-personal-data": true
       }
     },
-    "/ready": {
+    "/me/data": {
       "get": {
-        "description": "Every probe passed within the deadline; otherwise 503 ``not_ready`` with each check.\n\nCalls at the same time share one execution of each probe (``ctx.readiness``).",
-        "operationId": "ready_ready_get",
+        "description": "Una página de tus registros del tipo `type`: las filas de las tablas de eventos que llevan tu `driver_pseudo_id`, en el orden de `event_time` y `event_id`. El titular es siempre el de la clave: ningún parámetro ni cursor lo cambia. `freshness=settled` (por defecto) solo trae lo anterior al momento de la primera página menos el tiempo de asentamiento (2 h por defecto), así que las páginas no cambian; `freshness=live` llega hasta ese momento, y lo último puede completarse después. Para seguir, repite la petición con el `cursor` que da cada página (`next_cursor` en JSON, `X-Next-Cursor` en los demás formatos): todas las páginas de un recorrido cortan en el mismo `as_of`. El formato lo da `format` o, sin él, la cabecera `Accept`: JSON, NDJSON, CSV o Parquet. Cada página queda en la auditoría, con su número de registros, antes de enviarse; si no puede auditarse, no se envía. Solo para el rol `holder`.",
+        "operationId": "list_my_records",
+        "parameters": [
+          {
+            "description": "El tipo de registro: `meter_values` (las lecturas del contador), `session_started`, `session_ended` o `payment_receipts`. Es obligatorio: cada tipo tiene sus propias columnas.",
+            "in": "query",
+            "name": "type",
+            "required": true,
+            "schema": {
+              "description": "El tipo de registro: `meter_values` (las lecturas del contador), `session_started`, `session_ended` o `payment_receipts`. Es obligatorio: cada tipo tiene sus propias columnas.",
+              "enum": [
+                "meter_values",
+                "session_started",
+                "session_ended",
+                "payment_receipts"
+              ],
+              "title": "Type",
+              "type": "string"
+            }
+          },
+          {
+            "description": "El formato de la respuesta: `json`, `ndjson`, `csv` o `parquet`. Gana a la cabecera `Accept`; sin él decide `Accept`, y sin `Accept`, JSON.",
+            "in": "query",
+            "name": "format",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "json",
+                    "ndjson",
+                    "csv",
+                    "parquet"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "El formato de la respuesta: `json`, `ndjson`, `csv` o `parquet`. Gana a la cabecera `Accept`; sin él decide `Accept`, y sin `Accept`, JSON.",
+              "title": "Format"
+            }
+          },
+          {
+            "description": "`settled`: solo lo asentado; en `/me/data`, en páginas que no cambian, y en `/me/sessions`, las sesiones que empezaron antes del corte, cada una con su estado actual. `live`: hasta ahora, con lo último quizá incompleto (`partial`). Con `cursor`, la de la primera página.",
+            "in": "query",
+            "name": "freshness",
+            "required": false,
+            "schema": {
+              "default": "settled",
+              "description": "`settled`: solo lo asentado; en `/me/data`, en páginas que no cambian, y en `/me/sessions`, las sesiones que empezaron antes del corte, cada una con su estado actual. `live`: hasta ahora, con lo último quizá incompleto (`partial`). Con `cursor`, la de la primera página.",
+              "enum": [
+                "settled",
+                "live"
+              ],
+              "title": "Freshness",
+              "type": "string"
+            }
+          },
+          {
+            "description": "El cursor de la página anterior (`next_cursor` o `X-Next-Cursor`), tal cual; sin él, la primera página. Vale para el mismo tipo y la misma frescura.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "El cursor de la página anterior (`next_cursor` o `X-Next-Cursor`), tal cual; sin él, la primera página. Vale para el mismo tipo y la misma frescura.",
+              "title": "Cursor"
+            }
+          },
+          {
+            "description": "Cuántos registros trae la página como mucho: al menos 1 y no más que la página más grande del servicio (10 000 salvo otra configuración). Sin él, el tamaño por defecto (1 000 salvo otra configuración).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Cuántos registros trae la página como mucho: al menos 1 y no más que la página más grande del servicio (10 000 salvo otra configuración). Sin él, el tamaño por defecto (1 000 salvo otra configuración).",
+              "title": "Limit"
+            }
+          },
+          {
+            "description": "Solo los registros con `event_time` igual o posterior; con su zona. No puede ser posterior a `until`.",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Solo los registros con `event_time` igual o posterior; con su zona. No puede ser posterior a `until`.",
+              "title": "Since"
+            }
+          },
+          {
+            "description": "Solo los registros con `event_time` anterior; con su zona.",
+            "in": "query",
+            "name": "until",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Solo los registros con `event_time` anterior; con su zona.",
+              "title": "Until"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Ready"
+                  "$ref": "#/components/schemas/DataPage"
+                }
+              },
+              "application/vnd.apache.parquet": {
+                "schema": {
+                  "description": "Un fichero Parquet con zstd, con los tipos de las columnas.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "description": "Un objeto JSON por registro, cada uno en su línea.",
+                  "type": "string"
+                }
+              },
+              "text/csv; charset=utf-8": {
+                "schema": {
+                  "description": "RFC 4180 en UTF-8, con una cabecera con los nombres de las columnas; un nulo es un campo vacío.",
+                  "type": "string"
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Una página de tus registros, en el formato pedido.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "X-As-Of": {
+                "description": "Solo en NDJSON, CSV y Parquet (JSON lo lleva en el cuerpo): el corte de la página (`as_of`), en UTC.",
+                "schema": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "X-Complete-Until": {
+                "description": "Solo en NDJSON, CSV y Parquet (JSON lo lleva en el cuerpo): hasta dónde está completa (`complete_until`), en UTC.",
+                "schema": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "X-Next-Cursor": {
+                "description": "Solo en NDJSON, CSV y Parquet (JSON lo lleva en el cuerpo): el `cursor` de la página siguiente; no está en la última.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Partial": {
+                "description": "Solo en NDJSON, CSV y Parquet (JSON lo lleva en el cuerpo): `true` si aún pueden llegar datos entre `complete_until` y `as_of` (`partial`); si no, `false`.",
+                "schema": {
+                  "enum": [
+                    "true",
+                    "false"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `invalid_cursor`: el cursor no es uno que la API haya dado para esta misma consulta: es de otro tipo de registro o de otra frescura, está alterado o mal formado. Vuelve a empezar sin cursor.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `unauthorized`: no hay una clave de API válida. La respuesta es la misma sea cual sea el problema: sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Siempre `Bearer`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `forbidden`: el rol de la clave no puede usar esta ruta; la negativa queda en la auditoría.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `not_acceptable`: ninguno de los cuatro formatos cabe en la cabecera `Accept`; `detail.available` da cada formato con su tipo de medio. El parámetro `format` elige uno sin negociar.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `invalid_request`: un parámetro no vale; `detail` es la lista de problemas, sin los valores recibidos.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Las peticiones que le quedan a la clave: ninguna.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
           },
           "503": {
             "content": {
@@ -688,18 +1193,568 @@
                 }
               }
             },
-            "description": "- `not_ready`: a dependency is not ready: `detail.checks` says which.",
+            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.\n- `audit_unavailable`: no se ha podido auditar el acceso, así que no se ha hecho; vuelve a intentarlo pasado `Retry-After`.\n- `busy`: la API ya está haciendo todo lo que admite a la vez de esta operación (una verificación de la cadena, o el máximo de consultas de datos simultáneas); vuelve a intentarlo pasado `Retry-After`.\n- `lakehouse_unavailable`: el almacén de datos no ha respondido, o aún no tiene la tabla que hay que leer; vuelve a intentarlo pasado `Retry-After`. Nunca es una página vacía: no dice que no tengas datos.",
             "headers": {
               "Retry-After": {
-                "description": "Seconds to wait before trying again.",
+                "description": "Segundos que esperar antes de volver a intentarlo.",
                 "schema": {
                   "type": "integer"
                 }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
               }
             }
           }
         },
-        "summary": "Ready",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Leer tus registros de un tipo",
+        "tags": [
+          "data"
+        ],
+        "x-legal-basis": [
+          "Data Act Art. 4(1)",
+          "GDPR Art. 15",
+          "GDPR Art. 20(1)"
+        ],
+        "x-personal-data": true
+      }
+    },
+    "/me/data/schema": {
+      "get": {
+        "description": "El JSON Schema (Draft 2020-12) de un registro del tipo `type` tal como lo dan `/me/data` y, con `type=sessions`, `/me/sessions`: cada columna, su tipo y si admite nulos. Sin `type`, la lista de los tipos con el `$id` de su esquema. No contiene datos personales: la puede usar cualquier rol y no queda en la auditoría.",
+        "operationId": "get_record_schema",
+        "parameters": [
+          {
+            "description": "El tipo cuyo esquema quieres: uno de los de `/me/data` o `sessions`. Sin él, la lista de los tipos.",
+            "in": "query",
+            "name": "type",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "meter_values",
+                    "session_started",
+                    "session_ended",
+                    "payment_receipts",
+                    "sessions"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "El tipo cuyo esquema quieres: uno de los de `/me/data` o `sessions`. Sin él, la lista de los tipos.",
+              "title": "Type"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SchemaIndex"
+                }
+              },
+              "application/schema+json": {
+                "schema": {
+                  "description": "El JSON Schema (Draft 2020-12) de un registro del tipo.",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "El esquema del tipo pedido o, sin `type`, la lista de los tipos.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `unauthorized`: no hay una clave de API válida. La respuesta es la misma sea cual sea el problema: sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Siempre `Bearer`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `invalid_request`: un parámetro no vale; `detail` es la lista de problemas, sin los valores recibidos.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Las peticiones que le quedan a la clave: ninguna.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Describir el formato de tus datos",
+        "tags": [
+          "data"
+        ],
+        "x-legal-basis": [
+          "Data Act Art. 4(1) (metadatos necesarios para interpretar los datos)"
+        ]
+      }
+    },
+    "/me/sessions": {
+      "get": {
+        "description": "Una página de tus sesiones de carga: el inicio, el final y el recibo de cada una fusionados en una fila, con `is_complete` (si han llegado los tres), en el orden de `started_at`, con las sesiones sin inicio al final, y `session_id`. El titular es siempre el de la clave: ningún parámetro ni cursor lo cambia. El corte acota el inicio: `freshness=settled` (por defecto) trae las sesiones que empezaron antes del momento de la primera página menos el tiempo de asentamiento (2 h por defecto), y `freshness=live`, las que empezaron hasta ese momento. Cada sesión sale con su estado actual (final, energía, recibo), aunque llegara después del corte, así que la misma página puede traer otra cosa si se vuelve a pedir; `is_complete` dice si una sesión todavía puede cambiar. Las sesiones sin inicio salen siempre (sin `since` ni `until`), sea cual sea el corte, y cuando reciben su inicio pasan a su sitio en el orden: en un recorrido en curso, una de ellas puede quedarse sin salir. Un cliente que sincroniza vuelve a leer las sesiones con `is_complete` falso: desde el inicio de la más antigua (`since`) o, si alguna no tenía inicio, sin `since`. Para seguir, repite la petición con el `cursor` que da cada página (`next_cursor` en JSON, `X-Next-Cursor` en los demás formatos): todas las páginas de un recorrido cortan en el mismo `as_of`. El formato lo da `format` o, sin él, la cabecera `Accept`: JSON, NDJSON, CSV o Parquet. Cada página queda en la auditoría, con su número de registros, antes de enviarse; si no puede auditarse, no se envía. Solo para el rol `holder`.",
+        "operationId": "list_my_sessions",
+        "parameters": [
+          {
+            "description": "El formato de la respuesta: `json`, `ndjson`, `csv` o `parquet`. Gana a la cabecera `Accept`; sin él decide `Accept`, y sin `Accept`, JSON.",
+            "in": "query",
+            "name": "format",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "json",
+                    "ndjson",
+                    "csv",
+                    "parquet"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "El formato de la respuesta: `json`, `ndjson`, `csv` o `parquet`. Gana a la cabecera `Accept`; sin él decide `Accept`, y sin `Accept`, JSON.",
+              "title": "Format"
+            }
+          },
+          {
+            "description": "`settled`: solo lo asentado; en `/me/data`, en páginas que no cambian, y en `/me/sessions`, las sesiones que empezaron antes del corte, cada una con su estado actual. `live`: hasta ahora, con lo último quizá incompleto (`partial`). Con `cursor`, la de la primera página.",
+            "in": "query",
+            "name": "freshness",
+            "required": false,
+            "schema": {
+              "default": "settled",
+              "description": "`settled`: solo lo asentado; en `/me/data`, en páginas que no cambian, y en `/me/sessions`, las sesiones que empezaron antes del corte, cada una con su estado actual. `live`: hasta ahora, con lo último quizá incompleto (`partial`). Con `cursor`, la de la primera página.",
+              "enum": [
+                "settled",
+                "live"
+              ],
+              "title": "Freshness",
+              "type": "string"
+            }
+          },
+          {
+            "description": "El cursor de la página anterior (`next_cursor` o `X-Next-Cursor`), tal cual; sin él, la primera página. Vale para el mismo tipo y la misma frescura.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "El cursor de la página anterior (`next_cursor` o `X-Next-Cursor`), tal cual; sin él, la primera página. Vale para el mismo tipo y la misma frescura.",
+              "title": "Cursor"
+            }
+          },
+          {
+            "description": "Cuántos registros trae la página como mucho: al menos 1 y no más que la página más grande del servicio (10 000 salvo otra configuración). Sin él, el tamaño por defecto (1 000 salvo otra configuración).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Cuántos registros trae la página como mucho: al menos 1 y no más que la página más grande del servicio (10 000 salvo otra configuración). Sin él, el tamaño por defecto (1 000 salvo otra configuración).",
+              "title": "Limit"
+            }
+          },
+          {
+            "description": "Solo las sesiones con `started_at` igual o posterior; con su zona. No puede ser posterior a `until`. Las sesiones sin inicio (`started_at` nulo: el recibo llegó antes que el inicio) quedan fuera, porque la cota es sobre el inicio; sin `since` ni `until`, salen al final.",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Solo las sesiones con `started_at` igual o posterior; con su zona. No puede ser posterior a `until`. Las sesiones sin inicio (`started_at` nulo: el recibo llegó antes que el inicio) quedan fuera, porque la cota es sobre el inicio; sin `since` ni `until`, salen al final.",
+              "title": "Since"
+            }
+          },
+          {
+            "description": "Solo las sesiones con `started_at` anterior; con su zona. Las sesiones sin inicio (`started_at` nulo: el recibo llegó antes que el inicio) quedan fuera, porque la cota es sobre el inicio; sin `since` ni `until`, salen al final.",
+            "in": "query",
+            "name": "until",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Solo las sesiones con `started_at` anterior; con su zona. Las sesiones sin inicio (`started_at` nulo: el recibo llegó antes que el inicio) quedan fuera, porque la cota es sobre el inicio; sin `since` ni `until`, salen al final.",
+              "title": "Until"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataPage"
+                }
+              },
+              "application/vnd.apache.parquet": {
+                "schema": {
+                  "description": "Un fichero Parquet con zstd, con los tipos de las columnas.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "description": "Un objeto JSON por registro, cada uno en su línea.",
+                  "type": "string"
+                }
+              },
+              "text/csv; charset=utf-8": {
+                "schema": {
+                  "description": "RFC 4180 en UTF-8, con una cabecera con los nombres de las columnas; un nulo es un campo vacío.",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Una página de tus sesiones, en el formato pedido.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "X-As-Of": {
+                "description": "Solo en NDJSON, CSV y Parquet (JSON lo lleva en el cuerpo): el corte de la página (`as_of`), en UTC.",
+                "schema": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "X-Complete-Until": {
+                "description": "Solo en NDJSON, CSV y Parquet (JSON lo lleva en el cuerpo): hasta dónde está completa (`complete_until`), en UTC.",
+                "schema": {
+                  "format": "date-time",
+                  "type": "string"
+                }
+              },
+              "X-Next-Cursor": {
+                "description": "Solo en NDJSON, CSV y Parquet (JSON lo lleva en el cuerpo): el `cursor` de la página siguiente; no está en la última.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Partial": {
+                "description": "Solo en NDJSON, CSV y Parquet (JSON lo lleva en el cuerpo): `true` si aún pueden llegar datos entre `complete_until` y `as_of` (`partial`); si no, `false`.",
+                "schema": {
+                  "enum": [
+                    "true",
+                    "false"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `invalid_cursor`: el cursor no es uno que la API haya dado para esta misma consulta: es de otro tipo de registro o de otra frescura, está alterado o mal formado. Vuelve a empezar sin cursor.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `unauthorized`: no hay una clave de API válida. La respuesta es la misma sea cual sea el problema: sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Siempre `Bearer`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `forbidden`: el rol de la clave no puede usar esta ruta; la negativa queda en la auditoría.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "406": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `not_acceptable`: ninguno de los cuatro formatos cabe en la cabecera `Accept`; `detail.available` da cada formato con su tipo de medio. El parámetro `format` elige uno sin negociar.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `invalid_request`: un parámetro no vale; `detail` es la lista de problemas, sin los valores recibidos.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-RateLimit-Remaining": {
+                "description": "Las peticiones que le quedan a la clave: ninguna.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `database_unavailable`: la base de datos no ha respondido; vuelve a intentarlo pasado `Retry-After`.\n- `audit_unavailable`: no se ha podido auditar el acceso, así que no se ha hecho; vuelve a intentarlo pasado `Retry-After`.\n- `busy`: la API ya está haciendo todo lo que admite a la vez de esta operación (una verificación de la cadena, o el máximo de consultas de datos simultáneas); vuelve a intentarlo pasado `Retry-After`.\n- `lakehouse_unavailable`: el almacén de datos no ha respondido, o aún no tiene la tabla que hay que leer; vuelve a intentarlo pasado `Retry-After`. Nunca es una página vacía: no dice que no tengas datos.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Leer tus sesiones de carga",
+        "tags": [
+          "data"
+        ],
+        "x-legal-basis": [
+          "Data Act Art. 4(1)",
+          "GDPR Art. 15",
+          "GDPR Art. 20(1)"
+        ],
+        "x-personal-data": true
+      }
+    },
+    "/ready": {
+      "get": {
+        "description": "200 si todas las comprobaciones han pasado dentro de su plazo: `postgres` (la base de datos responde y está en su revisión) y `lakehouse` (la tabla de sesiones se puede leer). Si no, 503 `not_ready` con el resultado de cada una en `detail.checks`. Las llamadas que llegan a la vez comparten una misma ejecución de cada comprobación, y su resultado vale 2 s: mientras tanto, otra llamada lo recibe sin repetirla. No pide clave ni gasta límite.",
+        "operationId": "get_ready",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ready"
+                }
+              }
+            },
+            "description": "Todas las dependencias están listas.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `not_ready`: una dependencia no está lista: `detail.checks` dice cuál.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          }
+        },
+        "summary": "Comprobar que las dependencias están listas",
         "tags": [
           "health"
         ]

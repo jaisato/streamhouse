@@ -9,14 +9,16 @@ legacy protocol (1, 2) DuckDB reads. Under ``--out``:
 * ``bronze/events``, ``silver/{meter_values,session_started,session_ended,payment_receipts,
   quarantine}``, ``aggregates/{cp_metrics_1m,charging_sessions}``: Delta tables;
 * ``reference/{charge_points,sites,tariffs}/part-00000.parquet``: ``export_reference`` of the
-  network of seed :data:`SEED`.
+  network of seed :data:`SEED`;
+* :data:`HOLDERS_FILE`: what the portability tests need of the two holders (below).
 
 Content. Three UTC days, 2026-11-01 to 2026-11-03; every day has one complete session in each of
 the six regions (on the charge point ``CP-ES-<region>-0001``, connector 1, starting at 08:00 UTC
 plus one hour per region in the order of ``Region``, three minutes long, a reading every 30 s), and
-the pinned cases below come on top (on ``CP-ES-<region>-0002`` unless said otherwise). The events
-are real contract events (``streamhouse.contracts``): Bronze holds their wire JSON, Silver their
-typed columns, with the same Kafka coordinates; two malformed records go to Bronze and to the
+the pinned cases and the holders' sessions below come on top (the pinned cases on
+``CP-ES-<region>-0002`` unless said otherwise). The events are real contract events
+(``streamhouse.contracts``): Bronze holds their wire JSON, Silver their typed columns, with the
+same Kafka coordinates; two malformed records go to Bronze and to the
 quarantine (``INVALID_JSON`` on 2026-11-01, ``VALIDATION_FAILED`` on 2026-11-02, reason and detail
 from the real decoder). ``cp_metrics_1m`` is the real ``cp_metrics`` over Silver's readings;
 ``charging_sessions`` the real ``session_rows`` merged as the streaming query merges them, in two
@@ -41,17 +43,29 @@ Pinned cases (:data:`PINNED` names the session id of each; the README lists them
   the reference lacks: ``site_id`` NULL;
 * ``zero_energy_minute``: MAD, 2026-11-03 18:00 to 18:03, power 0 and a flat meter in the minute
   18:02: that ``cp_metrics_1m`` row has ``samples`` 2 and ``energy_wh`` 0.
+
+The holders (:data:`HOLDER_A`, :data:`HOLDER_B`): two drivers of fixed pseudonyms for the tests of
+``streamhouse.api.portability``, on AC charge points no other session uses (the A on
+``CP-ES-MAD-0003``, the B on ``CP-ES-BIO-0003``). Each has two complete sessions on 2026-11-02 of
+40 readings (19.5 minutes): the A's at 10:00 and at 23:50, which crosses midnight, the B's at 10:00
+(all its events tie with the A's: only ``event_id`` orders them) and at 18:00. A regular session of
+the A on 2026-11-01 at 11:00 makes the A the driver with the most sessions (three; every other
+driver has one, the B two). Five readings without a session or a driver (power 0, the meter where
+the session left it) follow the A's session of 10:00 on its connector. :data:`HOLDERS_FILE` gives
+the pseudonyms, the session ids and the rows of each holder per Silver table, and the tied instant.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import secrets
 import shutil
 import sys
 import tempfile
 import zlib
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -146,6 +160,19 @@ WINDOW_WATERMARK = "10 minutes"
 
 _READING_EVERY = timedelta(seconds=30)
 _SESSION_LENGTH = timedelta(minutes=3)
+#: The two holders of the portability tests (``streamhouse.api.portability``): fixed pseudonyms of
+#: the shape of a real one (64 lowercase hexadecimal digits), so that a test can name them.
+HOLDER_A = "a" * 64
+HOLDER_B = "b" * 64
+#: Where the tests read what they need of the holders, next to the tables.
+HOLDERS_FILE = "holders.json"
+#: The network driver (of the 50) whose id tag type and tariff each holder's sessions carry: two
+#: that no other session uses.
+_HOLDER_DRIVERS = {HOLDER_A: 48, HOLDER_B: 49}
+#: The holders' sessions of 2026-11-02 last 40 readings, one every 30 s.
+_HOLDER_SESSION_LENGTH = 39 * _READING_EVERY
+#: The readings without a driver (an idle connector) after a session of the holder A.
+_DRIVERLESS_READINGS = 5
 #: The delays of a record after its event: produced (the Kafka timestamp), ingested into Bronze,
 #: processed into Silver.
 _PRODUCED_AFTER = timedelta(milliseconds=200)
@@ -178,7 +205,10 @@ class SessionPlan:
 
     ``kinds`` are the session events written (start, end, receipt); ``readings`` whether it sends
     meter values; ``late`` whether its end and receipt are produced late (the second merge);
-    ``flat_minute`` the minute (0 to 3 from the start) with power 0 and a flat meter.
+    ``flat_minute`` the minute (0 to 3 from the start) with power 0 and a flat meter; ``holder``
+    the pseudonym of a holder's session, instead of its driver's; ``length`` from start to end, a
+    reading every 30 s; ``idle_readings`` how many readings without a session or a driver (power 0,
+    the meter where the session left it) follow the end on the same connector.
     """
 
     number: int
@@ -191,6 +221,9 @@ class SessionPlan:
     flat_minute: int | None = None
     connector_id: int = 1
     payment_status: PaymentStatus = PaymentStatus.CAPTURED
+    holder: str | None = None
+    length: timedelta = _SESSION_LENGTH
+    idle_readings: int = 0
 
     @property
     def session_id(self) -> UUID:
@@ -198,7 +231,7 @@ class SessionPlan:
 
     @property
     def end(self) -> datetime:
-        return self.start + _SESSION_LENGTH
+        return self.start + self.length
 
     @property
     def region(self) -> str:
@@ -245,7 +278,33 @@ def _plans() -> tuple[SessionPlan, ...]:
             first + 5, "zero_energy_minute", "CP-ES-MAD-0002", _at(DAYS[2], 18), flat_minute=2
         ),
     ]
-    return (*regular, *pinned)
+
+    # The holders' sessions, on AC points that no other session uses: the A's on CP-ES-MAD-0003,
+    # the B's on CP-ES-BIO-0003. Two of each on 2026-11-02 last 40 readings (the A's of 23:50
+    # crosses midnight; each holder has one at 10:00, whose events all tie); a regular one of the A
+    # on 2026-11-01 makes the A the driver with the most sessions.
+    def held(
+        number: int,
+        holder: str,
+        charge_point_id: str,
+        start: datetime,
+        length: timedelta = _HOLDER_SESSION_LENGTH,
+        idle: int = 0,
+    ) -> SessionPlan:
+        return SessionPlan(
+            number, None, charge_point_id, start, holder=holder, length=length, idle_readings=idle
+        )
+
+    first_held = first + len(pinned)
+    a_point, b_point = "CP-ES-MAD-0003", "CP-ES-BIO-0003"
+    held_plans = [
+        held(first_held, HOLDER_A, a_point, _at(DAYS[0], 11), length=_SESSION_LENGTH),
+        held(first_held + 1, HOLDER_A, a_point, _at(DAYS[1], 10), idle=_DRIVERLESS_READINGS),
+        held(first_held + 2, HOLDER_A, a_point, _at(DAYS[1], 23, 50)),
+        held(first_held + 3, HOLDER_B, b_point, _at(DAYS[1], 10)),
+        held(first_held + 4, HOLDER_B, b_point, _at(DAYS[1], 18)),
+    ]
+    return (*regular, *pinned, *held_plans)
 
 
 #: Every session of the fixtures, the regular ones first.
@@ -326,9 +385,10 @@ def _charge_point(network: Network, charge_point_id: str) -> tuple[str, str]:
 def _session_events(
     plan: SessionPlan, network: Network, ids: _Ids
 ) -> tuple[list[AnyEvent], set[UUID]]:
-    """The events of one session (readings, start, end, receipt) and the ids produced late."""
-    driver = network.drivers[plan.number % len(network.drivers)]
-    pseudo = pseudonymize(driver.id_tag, PEPPER)
+    """The events of one session (readings, start, end, receipt, idle readings) and the late ids."""
+    number = plan.number if plan.holder is None else _HOLDER_DRIVERS[plan.holder]
+    driver = network.drivers[number % len(network.drivers)]
+    pseudo = pseudonymize(driver.id_tag, PEPPER) if plan.holder is None else plan.holder
     tariff = TARIFFS[driver.tariff_id]
     current, _ = _charge_point(network, plan.charge_point_id)
     power = _POWER_W[current]
@@ -346,7 +406,7 @@ def _session_events(
 
     events: list[AnyEvent] = []
     meter = meter_start
-    steps = int(_SESSION_LENGTH / _READING_EVERY)
+    steps = int(plan.length / _READING_EVERY)
     for step in range(steps + 1):
         at = plan.start + step * _READING_EVERY
         flat = plan.flat_minute is not None and (at - plan.start) // timedelta(minutes=1) == (
@@ -371,7 +431,7 @@ def _session_events(
             )
     meter_stop = meter
     energy_kwh = (Decimal(meter_stop - meter_start) / 1000).quantize(Decimal("0.001"))
-    price = price_session(tariff, energy_kwh, Decimal(_SESSION_LENGTH.seconds) / 60)
+    price = price_session(tariff, energy_kwh, Decimal(plan.length.seconds) / 60)
     late: set[UUID] = set()
     if STARTED in plan.kinds:
         start = SessionStartedPayload(
@@ -421,6 +481,17 @@ def _session_events(
         events.append(paid)
         if plan.late:
             late.add(paid.event_id)
+    for step in range(1, plan.idle_readings + 1):
+        idle = MeterValuesPayload(
+            meter_wh=meter_stop, power_w=0.0, voltage_v=voltage, current_a=0.0, temperature_c=24.5
+        )
+        events.append(
+            MeterValues(
+                **stamped(plan.end + step * _READING_EVERY),
+                event_type=EventType.MeterValues,
+                payload=idle,
+            )
+        )
     if plan.late:
         events = [
             e.model_copy(update={"produced_at": LATE_PRODUCED_AT}) if e.event_id in late else e
@@ -514,6 +585,37 @@ def build_fixtures() -> Fixtures:
         late |= produced_late
     rejected = _rejected()
     return Fixtures(network, tuple(events), rejected, _records(events, rejected), frozenset(late))
+
+
+def holders_json(fixtures: Fixtures) -> str:
+    """``holders.json``: the holders, their sessions and rows per Silver table, and the tie.
+
+    ``rows`` counts the rows of each holder in each table (named as the record types of the API);
+    ``sessions`` lists their session ids by start; ``tied_event_time`` is the start (10:00 on
+    2026-11-02) of a session of each. Sorted keys, an indent of two and a final newline.
+    """
+    holders = (HOLDER_A, HOLDER_B)
+    rows: dict[str, Counter[str]] = {holder: Counter() for holder in holders}
+    for event in fixtures.events:
+        pseudo = event.payload.driver_pseudo_id
+        if pseudo in rows:
+            rows[pseudo][SILVER_BY_TYPE[event.event_type].path.removeprefix("silver/")] += 1
+    plans = {holder: [plan for plan in PLANS if plan.holder == holder] for holder in holders}
+    [tied] = sorted({p.start for p in plans[HOLDER_A]} & {p.start for p in plans[HOLDER_B]})
+    driverless = [
+        e
+        for e in fixtures.events
+        if isinstance(e, MeterValues) and e.payload.driver_pseudo_id is None
+    ]
+    document = {
+        "HOLDER_A": HOLDER_A,
+        "HOLDER_B": HOLDER_B,
+        "driverless_readings": len(driverless),
+        "rows": {holder: dict(rows[holder]) for holder in holders},
+        "sessions": {holder: [str(p.session_id) for p in plans[holder]] for holder in holders},
+        "tied_event_time": tied.isoformat().replace("+00:00", "Z"),
+    }
+    return json.dumps(document, indent=2, sort_keys=True) + "\n"
 
 
 # --- rows ----------------------------------------------------------------------------------------
@@ -723,6 +825,7 @@ def generate(spark: SparkSession, out: Path) -> None:
             else:
                 spark.conf.set(name, before)
     _strip_checksums(out)
+    (out / HOLDERS_FILE).write_text(holders_json(built), encoding="utf-8")
 
 
 # --- the inventory and the command line ----------------------------------------------------------
