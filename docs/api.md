@@ -95,6 +95,7 @@ Postgres si la necesita, su instantánea (el test que falla imprime lo que hay q
 | `STREAMHOUSE_API_EXPORT_WORKER_ENABLED` | `true` | Si el proceso corre el hilo que escribe las exportaciones. |
 | `STREAMHOUSE_API_EXPORT_POLL_SECONDS` | 5 (más de 0) | Cada cuánto busca el hilo una exportación nueva mientras no hay ninguna. |
 | `STREAMHOUSE_API_EXPORT_DUCKDB_MEMORY_LIMIT` | `256MB` | La conexión DuckDB propia del hilo de exportaciones, que no derrama a disco. |
+| `STREAMHOUSE_API_MAX_OPEN_EXPORTS`, `STREAMHOUSE_API_EXPORT_RETENTION_DAYS` | 3 y 7 (al menos 1) | Las exportaciones pendientes o en curso que puede tener un titular, y los días que se guarda una exportación terminada. |
 
 Compose solo pasa al contenedor `STREAMHOUSE_API_BIND_HOST`, el pepper y el endpoint público: los demás
 `STREAMHOUSE_API_*` valen siempre su valor por defecto. Un valor fuera de su rango detiene el arranque con un error que
