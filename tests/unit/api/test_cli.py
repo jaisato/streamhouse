@@ -48,10 +48,16 @@ from streamhouse.cli import app
 from streamhouse.clock import SystemClock
 from streamhouse.config import DatabaseSettings, S3Settings
 from streamhouse.lakehouse import duck
-from tests.unit.api.support import HOLDER, LAKEHOUSE_FIXTURES, ORGANISATION, WithoutHttpfs
+from tests.unit.api.support import (
+    HOLDER,
+    HOLDERS,
+    LAKEHOUSE_FIXTURES,
+    ORGANISATION,
+    WithoutHttpfs,
+)
 
 #: The driver with most sessions in the fixtures of the lakehouse (three; B has two, others one).
-HOLDER_A = json.loads((LAKEHOUSE_FIXTURES / "holders.json").read_text(encoding="utf-8"))["HOLDER_A"]
+HOLDER_A = HOLDERS["HOLDER_A"]
 
 ROOT = Path(__file__).resolve().parents[3]
 PEPPER = "STREAMHOUSE_API_KEY_PEPPER"

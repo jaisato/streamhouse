@@ -50,6 +50,7 @@ from streamhouse.config import ApiSettings, S3Settings
 from streamhouse.lakehouse import duck
 from streamhouse.lakehouse.specs import CHARGING_SESSIONS
 from tests.unit.api.support import (
+    HOLDERS,
     LAKEHOUSE_FIXTURES,
     ORGANISATION,
     FakeClock,
@@ -60,7 +61,6 @@ from tests.unit.api.support import (
     third_party_key,
 )
 
-HOLDERS = json.loads((LAKEHOUSE_FIXTURES / "holders.json").read_text(encoding="utf-8"))
 HOLDER_A: str = HOLDERS["HOLDER_A"]
 HOLDER_B: str = HOLDERS["HOLDER_B"]
 #: The rows of each holder in each Silver table, by the API's name of its record type.

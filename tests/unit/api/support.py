@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import secrets
 import sqlite3
 import threading
@@ -11,6 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import duckdb
 from pydantic import SecretStr
@@ -31,6 +33,10 @@ from streamhouse.lakehouse import duck
 START = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
 #: The lakehouse of the tests (``tests/fixtures/lakehouse``): two holders and their sessions.
 LAKEHOUSE_FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "lakehouse"
+#: What ``holders.json`` says of those fixtures: the two holders, their rows and their sessions.
+HOLDERS: dict[str, Any] = json.loads(
+    (LAKEHOUSE_FIXTURES / "holders.json").read_text(encoding="utf-8")
+)
 #: A driver_pseudo_id, as the producer derives it: 64 lowercase hex digits.
 HOLDER = secrets.token_hex(32)
 #: The slug of the organisation of the third-party keys.

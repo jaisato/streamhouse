@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator, Sequence
-from pathlib import Path
 from typing import Any
 
 import duckdb
@@ -33,9 +32,8 @@ from streamhouse.contracts.enums import IdTagType, PaymentMethod, StopReason
 from streamhouse.contracts.events import WIRE_DECIMAL_REGEX
 from streamhouse.lakehouse import duck
 from streamhouse.lakehouse.specs import CHARGING_SESSIONS
+from tests.unit.api.support import HOLDERS, LAKEHOUSE_FIXTURES
 
-FIXTURES = Path(__file__).resolve().parents[3] / "fixtures" / "lakehouse"
-HOLDERS = json.loads((FIXTURES / "holders.json").read_text(encoding="utf-8"))
 HOLDER_A: str = HOLDERS["HOLDER_A"]
 
 
@@ -63,7 +61,7 @@ def _rows(
     names = ", ".join(columns)
     cursor = con.execute(
         f"SELECT {names} FROM delta_scan(?) WHERE {where} ORDER BY ALL",  # noqa: S608 - names of a spec
-        [str(FIXTURES / path), *params],
+        [str(LAKEHOUSE_FIXTURES / path), *params],
     )
     return [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
 
@@ -80,7 +78,7 @@ def _sessions(
     cursor = con.execute(
         f"SELECT {', '.join(SESSION_SELECT)} FROM delta_scan(?) "  # noqa: S608 - the select list
         f"WHERE {where} ORDER BY session_id",
-        [str(FIXTURES / CHARGING_SESSIONS.path), *params],
+        [str(LAKEHOUSE_FIXTURES / CHARGING_SESSIONS.path), *params],
     )
     return [dict(zip(SESSION_COLUMNS, row, strict=True)) for row in cursor.fetchall()]
 

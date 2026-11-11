@@ -16,7 +16,6 @@ import secrets
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 
 import duckdb
 import pyarrow as pa
@@ -30,8 +29,8 @@ from streamhouse.api.portability.query import Page, fetch_page, fetch_sessions_p
 from streamhouse.api.portability.records import SESSION_COLUMNS, SESSIONS
 from streamhouse.lakehouse import duck
 from streamhouse.lakehouse.specs import CHARGING_SESSIONS
+from tests.unit.api.support import LAKEHOUSE_FIXTURES
 
-FIXTURES = Path(__file__).resolve().parents[3] / "fixtures" / "lakehouse"
 KEY = secrets.token_bytes(32)
 POOL = tuple(c * 64 for c in "abcd")
 #: Times around two midnights, to repeat and to cut on: a bound that is a day off loses rows.
@@ -109,7 +108,7 @@ def con() -> Iterator[duckdb.DuckDBPyConnection]:
         # The sessions' table with the columns and types of the aggregate.
         cursor.execute(
             "CREATE TABLE charging_sessions AS SELECT * FROM delta_scan(?) LIMIT 0",
-            [str(FIXTURES / CHARGING_SESSIONS.path)],
+            [str(LAKEHOUSE_FIXTURES / CHARGING_SESSIONS.path)],
         )
         yield cursor
     pool.close()

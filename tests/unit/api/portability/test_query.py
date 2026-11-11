@@ -11,7 +11,6 @@ session of a third driver whose receipt arrived before its start. The queries ru
 
 from __future__ import annotations
 
-import json
 import secrets
 from collections.abc import Iterator, Sequence
 from datetime import UTC, date, datetime, timedelta
@@ -42,13 +41,12 @@ from streamhouse.api.portability.sources import DataSources, check_reachable, re
 from streamhouse.config import S3Settings, StreamingLocationSettings
 from streamhouse.lakehouse import duck
 from streamhouse.lakehouse.specs import CHARGING_SESSIONS
+from tests.unit.api.support import HOLDERS, LAKEHOUSE_FIXTURES
 
-FIXTURES = Path(__file__).resolve().parents[3] / "fixtures" / "lakehouse"
-HOLDERS = json.loads((FIXTURES / "holders.json").read_text(encoding="utf-8"))
 HOLDER_A: str = HOLDERS["HOLDER_A"]
 HOLDER_B: str = HOLDERS["HOLDER_B"]
 TIE = datetime.fromisoformat(HOLDERS["tied_event_time"])
-SOURCES = DataSources.from_root(FIXTURES)
+SOURCES = DataSources.from_root(LAKEHOUSE_FIXTURES)
 KEY = secrets.token_bytes(32)
 #: After every row of the fixtures.
 LATER = datetime(2026, 12, 1, tzinfo=UTC)
@@ -183,9 +181,9 @@ def _truth(con: duckdb.DuckDBPyConnection, holder: str) -> list[Key]:
 def test_the_fixture_sources_are_the_tables_under_the_root() -> None:
     assert set(SOURCES.silver) == set(RecordType)
     for record_type, uri in SOURCES.silver.items():
-        assert uri == str(FIXTURES / RECORD_SPECS[record_type].table.path)
+        assert uri == str(LAKEHOUSE_FIXTURES / RECORD_SPECS[record_type].table.path)
         assert (Path(uri) / "_delta_log").is_dir()
-    assert SOURCES.sessions == str(FIXTURES / CHARGING_SESSIONS.path)
+    assert SOURCES.sessions == str(LAKEHOUSE_FIXTURES / CHARGING_SESSIONS.path)
 
 
 def test_the_sources_in_the_store_are_in_the_streaming_bucket() -> None:
@@ -368,7 +366,7 @@ def test_the_sql_holds_placeholders_never_the_holder_the_uri_or_a_time(
     assert len(queries) == 5
     for sql, params in queries:
         assert HOLDER_A not in sql
-        assert str(FIXTURES) not in sql
+        assert str(LAKEHOUSE_FIXTURES) not in sql
         assert "2026" not in sql
         assert "'" not in sql  # no literal at all
         assert HOLDER_A in params

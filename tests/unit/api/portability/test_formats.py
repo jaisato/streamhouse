@@ -25,7 +25,6 @@ import secrets
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -62,11 +61,10 @@ from streamhouse.api.portability.records import (
 from streamhouse.api.portability.schema import record_schema, sessions_schema
 from streamhouse.api.portability.sources import DataSources, relation_sql
 from streamhouse.lakehouse import duck
+from tests.unit.api.support import HOLDERS, LAKEHOUSE_FIXTURES
 
-FIXTURES = Path(__file__).resolve().parents[3] / "fixtures" / "lakehouse"
-HOLDERS = json.loads((FIXTURES / "holders.json").read_text(encoding="utf-8"))
 HOLDER_A: str = HOLDERS["HOLDER_A"]
-SOURCES = DataSources.from_root(FIXTURES)
+SOURCES = DataSources.from_root(LAKEHOUSE_FIXTURES)
 KEY = secrets.token_bytes(32)
 #: After every row of the fixtures.
 LATER = datetime(2026, 12, 1, tzinfo=UTC)
