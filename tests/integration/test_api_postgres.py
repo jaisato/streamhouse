@@ -47,7 +47,7 @@ from streamhouse.api.sharing.exports import ExportJobStore, ExportRequest, TooMa
 from streamhouse.api.sharing.grants import GrantRequest, GrantStore
 from streamhouse.cli import app
 from streamhouse.clock import SystemClock
-from streamhouse.config import ApiSettings, DatabaseSettings
+from streamhouse.config import ApiSettings, DatabaseSettings, S3Settings
 from streamhouse.lakehouse import duck
 
 pytestmark = pytest.mark.integration
@@ -55,6 +55,12 @@ pytestmark = pytest.mark.integration
 CLOCK = SystemClock()
 LAKEHOUSE_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "lakehouse"
 HOLDERS = json.loads((LAKEHOUSE_FIXTURES / "holders.json").read_text(encoding="utf-8"))
+#: The object store of a context that reads the local fixtures and signs no link: never reached.
+STORE = S3Settings(
+    access_key=SecretStr(secrets.token_hex(8)),
+    secret_key=SecretStr(secrets.token_hex(16)),
+    _env_file=None,
+)
 
 
 @pytest.fixture
@@ -724,6 +730,7 @@ def test_a_holder_walks_their_data_with_the_keys_and_the_audit_in_postgres(
         (),
         duck=pool,
         sources=DataSources.from_root(LAKEHOUSE_FIXTURES),
+        s3=STORE,
     )
     key, _ = ctx.keys.create("holder", holder, "phone")
     other, _ = ctx.keys.create("holder", HOLDERS["HOLDER_B"], "phone")
@@ -804,7 +811,7 @@ def test_an_older_image_runs_on_a_database_that_a_newer_one_migrated(
     pool = DuckPool(duck.connect, settings.max_concurrent_queries)
     sources = DataSources.from_root(LAKEHOUSE_FIXTURES)
     probes = (postgres_probe(pg_engine), lakehouse_probe(pool, sources.sessions))
-    ctx = assemble_context(settings, pg_engine, CLOCK, probes, duck=pool, sources=sources)
+    ctx = assemble_context(settings, pg_engine, CLOCK, probes, duck=pool, sources=sources, s3=STORE)
     key, _ = ctx.keys.create("holder", holder, "phone")
     operator, _ = ctx.keys.create("operator", None, "on call")
     try:

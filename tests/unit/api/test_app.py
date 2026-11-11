@@ -45,6 +45,7 @@ from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.routes import admin
 from streamhouse.api.security import LABEL_API_KEY, derive_subkey, generate_key
+from streamhouse.api.sharing.exports import ExportRequest
 from streamhouse.api.sharing.grants import GrantRequest
 from streamhouse.clock import SystemClock
 from streamhouse.config import ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings
@@ -243,6 +244,43 @@ def test_the_app_logs_at_start_the_memory_pool_arrow_writes_with(clock: FakeCloc
 def test_the_installed_arrow_has_the_jemalloc_pool_compose_asks_for() -> None:
     """ARROW_DEFAULT_MEMORY_POOL=jemalloc (compose.yaml) needs a pyarrow built with jemalloc."""
     assert pyarrow.jemalloc_memory_pool().backend_name == "jemalloc"
+
+
+def test_the_export_worker_starts_and_stops_with_the_app(clock: FakeClock) -> None:
+    connections: list[duckdb.DuckDBPyConnection] = []
+
+    def connect() -> duckdb.DuckDBPyConnection:
+        connections.append(duck.connect())
+        return connections[-1]
+
+    pool = DuckPool(connect, 1)
+    with pool.cursor():  # its connection made, to see it closed
+        pass
+
+    with api_context(clock, export_pool=pool) as ctx:
+        worker = ctx.export_worker
+        assert worker is not None
+        assert not worker.alive
+
+        with TestClient(create_app(ctx)) as client:
+            assert worker.alive
+            assert client.get("/health").status_code == 200
+            assert worker.alive
+
+        assert not worker.alive
+        [con] = connections
+        with pytest.raises(duckdb.ConnectionException):
+            con.execute("SELECT 1")
+
+
+def test_an_app_without_an_export_worker_starts_none(ctx: ApiContext) -> None:
+    before = {thread.name for thread in threading.enumerate()}
+
+    with TestClient(create_app(ctx)):
+        running = {thread.name for thread in threading.enumerate()}
+
+    assert ctx.export_worker is None
+    assert "export-worker" not in running - before
 
 
 def test_health_answers_while_the_pool_of_threads_is_busy(clock: FakeClock) -> None:
@@ -769,6 +807,8 @@ def settings() -> tuple[ApiSettings, DatabaseSettings, S3Settings, StreamingLoca
             rate_limit_burst=2,
             duckdb_memory_limit="128MB",
             duckdb_threads=1,
+            export_duckdb_memory_limit="64MB",
+            export_poll_seconds=2.5,
         ),
         DatabaseSettings(host="db.internal", password=SecretStr(secrets.token_hex(12))),
         S3Settings(
@@ -818,18 +858,21 @@ def test_the_context_is_built_from_the_settings(
 
     monkeypatch.setattr(context_module, "connect", connect)
     monkeypatch.setattr(health, "read_log", read_log)
-    pools: list[int] = []
+    pools: list[DuckPool] = []
+    slots: list[int] = []
 
     def pool(factory: Callable[[], duckdb.DuckDBPyConnection], max_concurrent: int) -> DuckPool:
-        pools.append(max_concurrent)
-        return DuckPool(factory, max_concurrent)
+        slots.append(max_concurrent)
+        pools.append(DuckPool(factory, max_concurrent))
+        return pools[-1]
 
     monkeypatch.setattr(context_module, "DuckPool", pool)
 
     ctx = build_context(api, db, s3, location)
 
     assert ctx.settings is api
-    assert pools == [api.max_concurrent_queries]
+    # The pool of the queries, and the export worker's own of one slot.
+    assert slots == [api.max_concurrent_queries, 1]
     assert ctx.sources == DataSources.from_settings(location)
     assert ctx.engine is engine
     assert isinstance(ctx.clock, SystemClock)
@@ -865,8 +908,45 @@ def test_the_context_is_built_from_the_settings(
     # that does not answer after 3 s and one retry.
     limits = ["UTC", "122.0 MiB", 1, True, 3, 1]
     assert read == [("s3://streaming-bucket/aggregates/charging_sessions", limits)] * 2
+    # The exports are queued in the same database and audited in the same log.
+    actor = Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER)
+    queued = ctx.exports.request(HOLDER, ExportRequest(types=["sessions"]), actor)
+    assert ctx.audit.recent(engine, 1)[0]["details"]["export_id"] == str(queued.id)
+    # The worker: not started yet, polling as the settings say, on a DuckDB of its own made by
+    # the same factory (in UTC, the same network settings) within its own memory limit (64MB is
+    # 61.0 MiB to DuckDB), with nowhere to spill.
+    worker = ctx.export_worker
+    assert worker is not None
+    assert (worker.alive, worker.poll_seconds) == (False, 2.5)
+    with pools[1].cursor() as con:
+        read_log(con, "worker")
+        (spill,) = con.execute("SELECT current_setting('temp_directory')").fetchone() or ()
+    assert read[-1] == ("worker", ["UTC", "61.0 MiB", 1, True, 3, 1])
+    assert spill == ""
+    assert connected == [s3, s3]
+    worker.stop()
     ctx.duck.close()
     engine.dispose()
+
+
+def test_a_context_without_the_export_worker_has_no_pool_for_it(
+    settings: tuple[ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api, db, s3, location = settings
+    slots: list[int] = []
+
+    def pool(factory: Callable[[], duckdb.DuckDBPyConnection], max_concurrent: int) -> DuckPool:
+        slots.append(max_concurrent)
+        return DuckPool(factory, max_concurrent)
+
+    monkeypatch.setattr(context_module, "DuckPool", pool)
+
+    ctx = build_context(api.model_copy(update={"export_worker_enabled": False}), db, s3, location)
+
+    assert ctx.export_worker is None
+    assert slots == [api.max_concurrent_queries]
+    ctx.engine.dispose()
 
 
 def test_a_connection_of_the_pool_sees_a_new_commit_on_its_next_query(tmp_path: Path) -> None:

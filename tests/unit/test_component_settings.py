@@ -662,6 +662,9 @@ def test_api_settings_defaults_and_a_pepper_kept_out_of_the_repr(
         "export_url_ttl_seconds": 900,
         "export_retention_days": 7,
         "max_open_exports": 3,
+        "export_worker_enabled": True,
+        "export_poll_seconds": 5.0,
+        "export_duckdb_memory_limit": "256MB",
         "public_s3_endpoint": None,
     }
     assert pepper not in repr(settings)
@@ -822,6 +825,12 @@ def test_an_export_link_lives_at_most_the_seven_days_sigv4_allows(
         ("duckdb_memory_limit", "-1GB"),
         ("duckdb_memory_limit", "2TB"),
         ("duckdb_memory_limit", "256MB "),
+        ("export_poll_seconds", "0"),
+        ("export_poll_seconds", "-1"),
+        ("export_duckdb_memory_limit", "256"),
+        ("export_duckdb_memory_limit", "1.5GB"),
+        ("export_duckdb_memory_limit", "0MB"),
+        ("export_worker_enabled", "maybe"),
     ],
 )
 def test_the_query_settings_fail_at_start_not_in_every_request(
@@ -878,3 +887,15 @@ def test_the_duckdb_memory_limit_takes_kb_mb_or_gb(
     monkeypatch.setenv("STREAMHOUSE_API_DUCKDB_MEMORY_LIMIT", value)
 
     assert ApiSettings().duckdb_memory_limit == value
+
+
+def test_the_export_worker_reads_its_prefixed_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+    monkeypatch.setenv("STREAMHOUSE_API_EXPORT_WORKER_ENABLED", "false")
+    monkeypatch.setenv("STREAMHOUSE_API_EXPORT_POLL_SECONDS", "0.5")
+    monkeypatch.setenv("STREAMHOUSE_API_EXPORT_DUCKDB_MEMORY_LIMIT", "512MB")
+
+    settings = ApiSettings()
+
+    assert settings.export_worker_enabled is False
+    assert (settings.export_poll_seconds, settings.export_duckdb_memory_limit) == (0.5, "512MB")

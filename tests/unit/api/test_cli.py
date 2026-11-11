@@ -912,6 +912,8 @@ def test_serve_runs_the_app_of_the_settings_in_a_single_uvicorn_process(
         "STREAMHOUSE_S3_SECRET_KEY": secrets.token_hex(16),
         "STREAMHOUSE_API_BIND_HOST": "192.0.2.10",
         "STREAMHOUSE_API_PORT": "8001",
+        "STREAMHOUSE_API_EXPORT_POLL_SECONDS": "2.5",
+        "STREAMHOUSE_API_EXPORT_DUCKDB_MEMORY_LIMIT": "512MB",
     }
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
@@ -939,6 +941,31 @@ def test_serve_runs_the_app_of_the_settings_in_a_single_uvicorn_process(
     assert ctx.settings.key_pepper == pepper
     assert ctx.engine.url.drivername == "postgresql+psycopg"
     assert ctx.engine.url.host == "postgres"
+    # The export worker and its settings: the app starts it (uvicorn did not run it here).
+    assert ctx.settings.export_duckdb_memory_limit == "512MB"
+    assert ctx.export_worker is not None
+    assert (ctx.export_worker.alive, ctx.export_worker.poll_seconds) == (False, 2.5)
+
+
+def test_serve_runs_no_export_worker_when_told_not_to(
+    pepper: SecretStr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, value in {
+        "STREAMHOUSE_DB_PASSWORD": secrets.token_hex(12),
+        "STREAMHOUSE_S3_ACCESS_KEY": secrets.token_hex(8),
+        "STREAMHOUSE_S3_SECRET_KEY": secrets.token_hex(16),
+        "STREAMHOUSE_API_EXPORT_WORKER_ENABLED": "false",
+    }.items():
+        monkeypatch.setenv(name, value)
+    served: list[Any] = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **options: served.append(app))
+
+    result = runner.invoke(app, ["api", "serve"])
+
+    assert result.exit_code == 0, result.output
+    [ctx] = [each.state.ctx for each in served]
+    assert ctx.settings.export_worker_enabled is False
+    assert ctx.export_worker is None
 
 
 # --- openapi ------------------------------------------------------------------------------------

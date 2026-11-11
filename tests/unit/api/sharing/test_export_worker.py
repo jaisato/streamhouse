@@ -16,6 +16,8 @@ import json
 import secrets
 import sqlite3
 import tempfile
+import threading
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -42,7 +44,7 @@ from streamhouse.api.portability.records import GRANT_SCOPES, RECORD_SPECS, SESS
 from streamhouse.api.portability.schema import SCHEMA_VERSION
 from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.portability.utc import utc_text
-from streamhouse.api.sharing.export_worker import RunSummary, run_job, run_pending
+from streamhouse.api.sharing.export_worker import ExportWorker, RunSummary, run_job, run_pending
 from streamhouse.api.sharing.exports import ExportJob, ExportJobStore, ExportRequest
 from streamhouse.lakehouse import duck
 from tests.unit.api.support import (
@@ -649,3 +651,151 @@ def test_a_database_that_does_not_answer_ends_the_run(
 
     with pytest.raises(OperationalError, match="unable to open database file"):
         run(store, pool, objects, clock)
+
+
+# --- the thread -------------------------------------------------------------------------------
+
+
+class Rounds:
+    """The work of a worker's rounds, on its pool: each round answers the next of ``outcomes`` (a
+    summary, an error to raise or an event to wait for before claiming nothing), then claims
+    nothing; ``rounds`` counts them."""
+
+    def __init__(self, pool: DuckPool, *outcomes: RunSummary | Exception | threading.Event) -> None:
+        self._pool = pool
+        self._outcomes = list(outcomes)
+        self.rounds = 0
+        self._lock = threading.Condition()
+
+    def __call__(self) -> RunSummary:
+        with self._pool.cursor() as con:
+            con.execute("SELECT 1")
+        with self._lock:
+            self.rounds += 1
+            self._lock.notify_all()
+            outcome = self._outcomes.pop(0) if self._outcomes else RunSummary(0, 0, 0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        if isinstance(outcome, threading.Event):
+            outcome.wait(5)
+            return RunSummary(1, 1, 0)
+        return outcome
+
+    def wait_for(self, rounds: int, timeout: float = 5) -> bool:
+        with self._lock:
+            return self._lock.wait_for(lambda: self.rounds >= rounds, timeout)
+
+
+@pytest.fixture
+def connections() -> list[duckdb.DuckDBPyConnection]:
+    return []
+
+
+@pytest.fixture
+def own_pool(connections: list[duckdb.DuckDBPyConnection]) -> Iterator[DuckPool]:
+    """A pool of the worker's own that keeps the connection it made, to see it closed."""
+
+    def connect() -> duckdb.DuckDBPyConnection:
+        connections.append(duckdb.connect())
+        return connections[-1]
+
+    pool = DuckPool(connect, 1)
+    yield pool
+    pool.close()
+
+
+def closed(con: duckdb.DuckDBPyConnection) -> bool:
+    try:
+        con.execute("SELECT 1")
+    except duckdb.ConnectionException:
+        return True
+    return False
+
+
+def test_the_worker_runs_rounds_until_it_stops_and_then_closes_its_pool(
+    own_pool: DuckPool, connections: list[duckdb.DuckDBPyConnection]
+) -> None:
+    work = Rounds(own_pool)
+    worker = ExportWorker(work, own_pool, poll_seconds=0.01)
+
+    worker.start()
+    assert work.wait_for(3)  # one round after another, poll_seconds apart
+    assert worker.alive
+    stopped = worker.stop()
+
+    assert stopped is True
+    assert not worker.alive
+    rounds = work.rounds
+    assert work.wait_for(rounds + 1, timeout=0.1) is False  # no round after the stop
+    [con] = connections
+    assert closed(con)
+
+
+def test_a_round_that_claimed_a_job_is_followed_by_another_at_once(
+    own_pool: DuckPool,
+) -> None:
+    work = Rounds(own_pool, RunSummary(1, 1, 0), RunSummary(1, 0, 1))
+    worker = ExportWorker(work, own_pool, poll_seconds=60)
+
+    worker.start()
+    try:
+        assert work.wait_for(3)  # two rounds with a job, then one without: 60 s from the next
+        assert work.wait_for(4, timeout=0.2) is False
+    finally:
+        started = time.monotonic()
+        assert worker.stop() is True
+    assert time.monotonic() - started < 2  # a stop ends the wait at once
+
+
+def test_an_error_in_a_round_is_logged_and_the_worker_goes_on(own_pool: DuckPool) -> None:
+    down = OperationalError("SELECT", {}, sqlite3.OperationalError("unable to open database file"))
+    store_down = duckdb.IOException('Could not establish connection to "http://objectstore:8333"')
+    work = Rounds(own_pool, down, store_down)
+    worker = ExportWorker(work, own_pool, poll_seconds=0.01)
+
+    with capture_logs() as logs:
+        worker.start()
+        assert work.wait_for(3)
+        assert worker.stop() is True
+
+    failures = [log for log in logs if log["event"] == "export_worker_round_failed"]
+    assert [failure["error"] for failure in failures] == ["OperationalError", "IOException"]
+    assert failures[0]["cause"] == "OperationalError"
+    assert failures[1]["message"] == "Could not establish connection to <location>"
+    assert all(failure["log_level"] == "error" for failure in failures)
+
+
+def test_a_stop_waits_a_bounded_time_for_the_job_under_way(own_pool: DuckPool) -> None:
+    """A job still running then is left to end with the process; its pool, which closing would
+    wait for, is left too. The job stays running, and is taken back later as stale."""
+    release = threading.Event()
+    work = Rounds(own_pool, release)
+    worker = ExportWorker(work, own_pool, poll_seconds=60, stop_wait_s=0.05)
+    worker.start()
+    assert work.wait_for(1)
+
+    with capture_logs() as logs:
+        stopped = worker.stop()
+
+    assert stopped is False
+    assert worker.alive
+    assert [log["event"] for log in logs] == ["export_worker_still_running"]
+    with own_pool.cursor() as con:  # not closed
+        assert con.execute("SELECT 2").fetchone() == (2,)
+    release.set()
+    assert work.wait_for(1)
+    worker.join(5)
+    assert not worker.alive
+    assert work.rounds == 1  # stopped: no round after the job under way
+
+
+def test_a_worker_stopped_before_it_started_closes_its_pool(
+    own_pool: DuckPool, connections: list[duckdb.DuckDBPyConnection]
+) -> None:
+    with own_pool.cursor():
+        pass
+    worker = ExportWorker(Rounds(own_pool), own_pool, poll_seconds=0.01)
+
+    assert worker.stop() is True
+    assert not worker.alive
+    assert closed(connections[0])

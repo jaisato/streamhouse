@@ -27,7 +27,7 @@ from streamhouse.api.migrate import upgrade
 from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.security import ApiKey
-from streamhouse.config import ApiSettings
+from streamhouse.config import ApiSettings, S3Settings
 from streamhouse.lakehouse import duck
 
 #: Where a :class:`FakeClock` stands unless told otherwise: after every row of the fixtures of the
@@ -43,6 +43,13 @@ HOLDERS: dict[str, Any] = json.loads(
 HOLDER = secrets.token_hex(32)
 #: The slug of the organisation of the third-party keys.
 ORGANISATION = "acme-fleet"
+#: The object store of a test context, with credentials made now: the export links are signed
+#: for it, and nothing here reaches it.
+STORE = S3Settings(
+    access_key=SecretStr(secrets.token_hex(8)),
+    secret_key=SecretStr(secrets.token_hex(16)),
+    _env_file=None,
+)
 
 
 class FakeClock:
@@ -101,6 +108,7 @@ def api_context(
     pool: DuckPool | None = None,
     sources: DataSources | None = None,
     monotonic: Callable[[], float] = time.monotonic,
+    export_pool: DuckPool | None = None,
 ) -> Iterator[ApiContext]:
     """A context assembled as the service's is, on test doubles; its engine and pool closed after.
 
@@ -108,7 +116,9 @@ def api_context(
     made now, for this context only. The data are ``sources``, or else the fixtures of the
     lakehouse, read through ``pool`` or else a pool of the settings' size over local DuckDB
     connections, which opens its connection on its first query only. ``monotonic`` is the clock
-    of the probes' deadlines and of their results kept.
+    of the probes' deadlines and of their results kept. The store is :data:`STORE` (presigning
+    reaches no network). There is no export worker unless ``export_pool`` is given: the worker's
+    own pool, closed after with the rest.
     """
     settings = ApiSettings(
         key_pepper=SecretStr(secrets.token_hex(24)),
@@ -128,11 +138,15 @@ def api_context(
             probes,
             duck=queries,
             sources=sources if sources is not None else DataSources.from_root(LAKEHOUSE_FIXTURES),
+            s3=STORE,
+            export_pool=export_pool,
             probe_timeout_s=probe_timeout_s,
             monotonic=monotonic,
         )
     finally:
         queries.close()
+        if export_pool is not None:
+            export_pool.close()
         database.dispose()
 
 

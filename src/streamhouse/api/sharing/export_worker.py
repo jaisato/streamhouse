@@ -16,12 +16,14 @@ job after another, and a job that fails stops none of the rest. An attempt that 
 taken by a later one (completing or failing it changes nothing) deletes what it wrote, and so does
 one that failed, as best it can: the sweep deletes whatever is left once the job has ended. Each
 outcome is logged with the export's id and attempt, never its holder, a URL or a place in the
-store.
+store. :class:`ExportWorker` runs it, a job at a time, in a thread of the API process.
 """
 
 from __future__ import annotations
 
 import json
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -43,6 +45,9 @@ from streamhouse.logging import get_logger
 
 #: The name of the manifest, beside the files it describes.
 MANIFEST = "manifest.json"
+#: Seconds a stopping worker waits for the job under way: well within the 10 s that Docker gives
+#: a container to stop before it kills it.
+STOP_WAIT_S = 5.0
 #: The options of ``COPY`` for each format. CSV as the routes write it (RFC 4180, a header, UTC
 #: times with six digits and ``Z``, ``\r\n``); DuckDB already writes every other value as they do.
 _COPY_OPTIONS: dict[ExportFormat, str] = {
@@ -191,6 +196,72 @@ def run_pending(
         rows = sum(entry["rows"] for entry in manifest["types"].values())
         _log.info("export_succeeded", **_about(job), rows=rows)
     return RunSummary(claimed=claimed, succeeded=succeeded, failed=failed)
+
+
+class ExportWorker:
+    """The thread of the API process that runs the queue of exports, one job at a time.
+
+    Each round calls ``work`` (:func:`run_pending` of one job, on ``pool``, the worker's own
+    DuckDB); after a round that claimed nothing, or failed, it waits ``poll_seconds``, and after
+    one that claimed a job it goes on at once. An error of a round (the database or the store
+    down) is logged and the thread goes on. :meth:`stop` ends it: no claim after it, the job under
+    way waited for ``stop_wait_s`` at most, then the pool closed. The thread is a daemon: a job
+    still running then ends with the process, and stays running in the queue until it is taken
+    back as stale.
+    """
+
+    def __init__(
+        self,
+        work: Callable[[], RunSummary],
+        pool: DuckPool,
+        *,
+        poll_seconds: float,
+        stop_wait_s: float = STOP_WAIT_S,
+    ) -> None:
+        self._work = work
+        self._pool = pool
+        self.poll_seconds = poll_seconds
+        self._stop_wait_s = stop_wait_s
+        self._stopping = threading.Event()
+        self._thread = threading.Thread(target=self._loop, name="export-worker", daemon=True)
+
+    @property
+    def alive(self) -> bool:
+        """Whether the thread is running."""
+        return self._thread.is_alive()
+
+    def start(self) -> None:
+        """Start the thread, once."""
+        self._thread.start()
+
+    def stop(self) -> bool:
+        """Stop claiming, wait up to ``stop_wait_s`` for the job under way, then close the pool.
+
+        ``False`` if the job was still running then: the pool is left open, as closing it would
+        wait for the job; the process ends both. Stopping a worker never started closes its pool.
+        """
+        self._stopping.set()
+        if self._thread.ident is not None:
+            self._thread.join(self._stop_wait_s)
+        if self._thread.is_alive():
+            _log.warning("export_worker_still_running", waited_s=self._stop_wait_s)
+            return False
+        self._pool.close()
+        return True
+
+    def join(self, timeout: float | None = None) -> None:
+        """Wait up to ``timeout`` seconds for the thread to end."""
+        self._thread.join(timeout)
+
+    def _loop(self) -> None:
+        while not self._stopping.is_set():
+            try:
+                claimed = self._work().claimed
+            except Exception as error:
+                _log.error("export_worker_round_failed", **_error_fields(error))
+                claimed = 0
+            if not claimed:
+                self._stopping.wait(self.poll_seconds)
 
 
 def _record_failure(store: ExportJobStore, job: ExportJob, error: Exception) -> bool | None:
