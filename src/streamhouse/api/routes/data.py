@@ -13,7 +13,9 @@ is read and written whole on a slot of the DuckDB pool, so what the pages being 
 memory is bounded by the slots (ruling R41); with every slot taken for the pool's wait, 503
 ``busy``, never a queue, and with a lakehouse that does not answer (no table yet, a file gone, a
 connection that cannot be set up), 503 ``lakehouse_unavailable``, never an empty page (ruling
-R38); any other error is a bug, a 500. Once the slot is given back, the read is audited
+R38): the store is asked first through httpfs, which gives up within seconds, so one that does
+not answer never reaches delta-kernel and its minute of retries (ruling R43). Any other error is
+a bug, a 500. Once the slot is given back, the read is audited
 (``data.read``, ``sessions.read`` or, under a grant, ``grant.data.read``) with its exact number
 of rows, and only then is the answer sent: a page that cannot be audited is refused with 503 and
 no data, and one that cannot be written leaves no row. Every route here is marked as one with
@@ -56,7 +58,7 @@ from streamhouse.api.portability.formats import Format, negotiate, render
 from streamhouse.api.portability.query import Page, fetch_page, fetch_sessions_page
 from streamhouse.api.portability.records import RECORD_SPECS, SESSIONS, RecordType
 from streamhouse.api.portability.schema import record_schema, sessions_schema
-from streamhouse.api.portability.sources import relation_sql
+from streamhouse.api.portability.sources import check_reachable, relation_sql
 from streamhouse.api.portability.utc import utc_text
 from streamhouse.api.routes import data_docs as docs
 from streamhouse.api.security import LABEL_CURSOR, derive_subkey
@@ -165,6 +167,7 @@ def serve_records(
     uri = ctx.sources.sessions if kind is None else ctx.sources.silver[kind]
     try:
         with ctx.duck.cursor() as con:
+            check_reachable(con, uri)  # within httpfs's time limits, not delta-kernel's minute
             page = _read(
                 con,
                 uri,

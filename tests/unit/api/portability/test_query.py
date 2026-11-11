@@ -22,6 +22,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from pydantic import SecretStr
 
 from streamhouse.api.portability.cursor import Cursor, Freshness, decode
 from streamhouse.api.portability.duckpool import DuckPool
@@ -37,8 +38,8 @@ from streamhouse.api.portability.records import (
     SESSIONS,
     RecordType,
 )
-from streamhouse.api.portability.sources import DataSources, relation_sql
-from streamhouse.config import StreamingLocationSettings
+from streamhouse.api.portability.sources import DataSources, check_reachable, relation_sql
+from streamhouse.config import S3Settings, StreamingLocationSettings
 from streamhouse.lakehouse import duck
 from streamhouse.lakehouse.specs import CHARGING_SESSIONS
 
@@ -214,6 +215,35 @@ def test_the_sources_in_the_store_are_in_the_streaming_bucket() -> None:
 )
 def test_a_relation_reads_delta_or_parquet_with_the_uri_as_a_parameter(uri: str, sql: str) -> None:
     assert relation_sql(uri) == sql
+
+
+def test_a_store_that_answers_has_its_table_reachable_whether_or_not_it_has_a_checkpoint(
+    tmp_path: Path,
+) -> None:
+    con = duck.connect()
+    try:
+        check_reachable(con, SOURCES.silver[METER_VALUES])
+        check_reachable(con, str(tmp_path / "not_written_yet"))  # delta_scan says that, not this
+    finally:
+        con.close()
+
+
+def test_a_store_that_does_not_answer_is_unreachable_at_once_through_httpfs() -> None:
+    """Ruling R43: the question goes through httpfs, so it keeps to the connection's http_timeout
+    and http_retries (delta-kernel keeps to its own: about a minute). Asked by listing, not by
+    name: a path without a wildcard is never sent to the store."""
+    store = S3Settings(
+        endpoint="http://127.0.0.1:1",  # nothing listens: refused at once, no wait
+        access_key=SecretStr(secrets.token_hex(8)),
+        secret_key=SecretStr(secrets.token_hex(16)),
+    )
+    con = duck.connect(store)
+    con.execute("SET GLOBAL http_retries = 0")
+    try:
+        with pytest.raises(duckdb.IOException, match="Could not connect"):
+            check_reachable(con.cursor(), "s3://lakehouse/silver/meter_values")
+    finally:
+        con.close()
 
 
 @pytest.mark.parametrize("holder", [HOLDER_A, HOLDER_B], ids=["A", "B"])

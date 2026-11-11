@@ -138,6 +138,12 @@ def build_context(
     )
 
 
+#: Seconds an operation of httpfs waits for the store (to connect, send or receive) before it
+#: fails, and the retries it gets: a store that does not answer costs at most about 6 s.
+HTTP_TIMEOUT_S = 3
+HTTP_RETRIES = 1
+
+
 def duckdb_factory(
     settings: ApiSettings, s3: S3Settings
 ) -> Callable[[], duckdb.DuckDBPyConnection]:
@@ -148,7 +154,9 @@ def duckdb_factory(
     cannot prune, a few hundred in a day of Silver before its compaction, and without it opened a
     connection for each one (690 per query on 688 files, measured), which ran the container out
     of ports within a minute of steady reads; with it, 3. It only reuses connections: no table's
-    state is cached, so a new commit is in the next query.
+    state is cached, so a new commit is in the next query. An operation of httpfs that the store
+    does not answer within :data:`HTTP_TIMEOUT_S` fails after :data:`HTTP_RETRIES` retry (ruling
+    R43; DuckDB's defaults, 30 s and 3, held a slot for up to two minutes).
     """
 
     def open_connection() -> duckdb.DuckDBPyConnection:
@@ -158,6 +166,8 @@ def duckdb_factory(
         con.execute("SET threads = ?", [settings.duckdb_threads])
         # GLOBAL: a plain SET is the connection's own, and the pool's cursors would not see it.
         con.execute("SET GLOBAL httpfs_connection_caching = true")
+        con.execute("SET GLOBAL http_timeout = ?", [HTTP_TIMEOUT_S])
+        con.execute("SET GLOBAL http_retries = ?", [HTTP_RETRIES])
         return con
 
     return open_connection

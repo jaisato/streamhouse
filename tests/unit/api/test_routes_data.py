@@ -41,7 +41,7 @@ from streamhouse.api.portability.duckpool import DuckPool, PoolBusy
 from streamhouse.api.portability.formats import render
 from streamhouse.api.portability.records import RECORD_SPECS, SESSIONS, RecordType
 from streamhouse.api.portability.schema import record_schema, sessions_schema
-from streamhouse.api.portability.sources import DataSources
+from streamhouse.api.portability.sources import DataSources, check_reachable
 from streamhouse.api.routes import data as data_module
 from streamhouse.api.routes.data import PageParams, serve_records
 from streamhouse.api.security import ApiKey
@@ -777,6 +777,73 @@ def test_a_lakehouse_that_does_not_answer_is_unavailable_never_an_empty_page(
     assert line["request_id"] == response.headers["x-request-id"]
     assert line["message"]
     assert str(tmp_path) not in str(line)
+
+
+@pytest.mark.parametrize(
+    ("path", "params", "table"),
+    [
+        ("/me/data", {"type": "meter_values"}, RECORD_SPECS[RecordType.meter_values].table.path),
+        ("/me/sessions", {}, CHARGING_SESSIONS.path),
+    ],
+    ids=["data", "sessions"],
+)
+def test_a_page_asks_the_store_for_its_table_first_within_its_slot(
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    params: dict[str, str],
+    table: str,
+) -> None:
+    """Ruling R43: before delta-kernel, which keeps to its own retries for a minute, httpfs asks
+    the store once, within the connection's time limits."""
+    pool = DuckPool(duck.connect, max_concurrent=1, wait_s=0.05)
+    asked: list[tuple[str, bool]] = []
+
+    def watched(con: duckdb.DuckDBPyConnection, uri: str) -> None:
+        try:
+            with pool.cursor():
+                taken = False
+        except PoolBusy:
+            taken = True
+        asked.append((uri, taken))
+        check_reachable(con, uri)
+
+    monkeypatch.setattr(data_module, "check_reachable", watched)
+    with api_context(clock, pool=pool) as ctx, TestClient(create_app(ctx)) as client:
+        response = client.get(path, params=params, headers=bearer(key_of(ctx, HOLDER_A)))
+    pool.close()
+
+    assert response.status_code == 200
+    assert asked == [(str(LAKEHOUSE_FIXTURES / table), True)]
+
+
+@pytest.mark.parametrize(
+    ("path", "params"),
+    [("/me/data", {"type": "meter_values"}), ("/me/sessions", {})],
+    ids=["data", "sessions"],
+)
+def test_a_store_that_does_not_answer_the_first_question_is_unavailable_and_never_scanned(
+    ctx: ApiContext, monkeypatch: pytest.MonkeyPatch, path: str, params: dict[str, str]
+) -> None:
+    def unreachable(con: duckdb.DuckDBPyConnection, uri: str) -> None:
+        raise duckdb.IOException("IO Error: Timeout was reached error for HTTP GET to 'http://x/'")
+
+    def never(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("the table was scanned")
+
+    monkeypatch.setattr(data_module, "check_reachable", unreachable)
+    monkeypatch.setattr(data_module, "fetch_page", never)
+    monkeypatch.setattr(data_module, "fetch_sessions_page", never)
+    with capture_logs() as logs, TestClient(create_app(ctx)) as client:
+        response = client.get(path, params=params, headers=bearer(key_of(ctx, HOLDER_A)))
+
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "5"
+    assert response.json()["error"] == "lakehouse_unavailable"
+    assert reads(ctx) == []
+    (line,) = [log for log in logs if log["event"] == "api_lakehouse_unavailable"]
+    assert line["error"] == "IOException"
+    assert "http://x/" not in str(line)
 
 
 #: The store of the service's pool in the tests of a connection that cannot be set up.

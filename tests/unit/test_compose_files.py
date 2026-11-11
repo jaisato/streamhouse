@@ -1154,6 +1154,13 @@ def test_the_api_reuses_its_closed_ports_to_the_store_and_has_room_for_many() ->
     }
 
 
+def test_the_api_gives_up_on_a_name_that_does_not_resolve_within_seconds() -> None:
+    """Ruling R43, measured: with the store's container stopped, resolving its name took about 5 s
+    a try, twice per httpfs attempt, and a page took 10-12 s to say so; with one try of 2 s, 3-4 s.
+    The names of the stack resolve in milliseconds from Docker's own DNS."""
+    assert _services()["api"]["dns_opt"] == ["timeout:2", "attempts:1"]
+
+
 class _HealthEndpoint(http.server.BaseHTTPRequestHandler):
     """Answers ``/health`` with :attr:`status`, as the API would."""
 

@@ -663,7 +663,8 @@ def test_the_context_is_built_from_the_settings(
     def read_log(con: duckdb.DuckDBPyConnection, uri: str) -> None:
         limits = (
             "SELECT current_setting('TimeZone'), current_setting('memory_limit'),"
-            " current_setting('threads'), current_setting('httpfs_connection_caching')"
+            " current_setting('threads'), current_setting('httpfs_connection_caching'),"
+            " current_setting('http_timeout'), current_setting('http_retries')"
         )
         read.append((uri, list(con.execute(limits).fetchone() or ())))
 
@@ -704,13 +705,11 @@ def test_the_context_is_built_from_the_settings(
     with ctx.duck.cursor():
         pass
     assert connected == [s3]
-    # In UTC, within the API's limits of DuckDB (128MB is 122.0 MiB to DuckDB), and reusing its
-    # connections to the store from one file to the next (ruling R42).
-    assert (
-        read
-        == [("s3://streaming-bucket/aggregates/charging_sessions", ["UTC", "122.0 MiB", 1, True])]
-        * 2
-    )
+    # In UTC, within the API's limits of DuckDB (128MB is 122.0 MiB to DuckDB), reusing its
+    # connections to the store from one file to the next (ruling R42), and giving up on a store
+    # that does not answer after 3 s and one retry (ruling R43).
+    limits = ["UTC", "122.0 MiB", 1, True, 3, 1]
+    assert read == [("s3://streaming-bucket/aggregates/charging_sessions", limits)] * 2
     ctx.duck.close()
     engine.dispose()
 
