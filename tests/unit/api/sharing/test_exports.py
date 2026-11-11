@@ -14,7 +14,7 @@ from sqlalchemy import Engine, event, func, select
 from streamhouse.api.audit import AuditLog
 from streamhouse.api.auth import Principal
 from streamhouse.api.db import export_jobs
-from streamhouse.api.error_text import MAX_ERROR_TEXT
+from streamhouse.api.error_text import describe_without_locations
 from streamhouse.api.portability.records import GRANT_SCOPES
 from streamhouse.api.sharing import exports as exports_module
 from streamhouse.api.sharing.exports import (
@@ -373,36 +373,25 @@ def test_a_failed_export_says_what_went_wrong_in_one_line_without_any_place(
     assert store.get(job.id, HOLDER) == failed
 
 
-def test_the_error_of_a_failed_export_is_cut_short(store: ExportJobStore) -> None:
-    store.request(HOLDER, ExportRequest(), ACTOR)
-    job = claimed(store)
-
-    failed = store.fail(job, RuntimeError("x" * 1_000))
-
-    assert failed is not None
-    assert failed.error == ("RuntimeError: " + "x" * 1_000)[:MAX_ERROR_TEXT]
-
-
 @pytest.mark.parametrize(
-    ("error", "shown"),
+    "error",
     [
-        (RuntimeError(), "RuntimeError"),
-        (
-            DuckDBSetupError("s3://exports at seaweedfs:8333", "IOException"),
-            "DuckDBSetupError: IOException",
-        ),
+        RuntimeError("x" * 1_000),
+        RuntimeError(),
+        DuckDBSetupError("s3://exports at seaweedfs:8333", "IOException"),
     ],
-    ids=["without_text", "duckdb_setup"],
+    ids=["long", "without_text", "duckdb_setup"],
 )
-def test_an_error_without_text_or_one_that_names_the_store_shows_its_type(
-    store: ExportJobStore, error: Exception, shown: str
+def test_a_failed_export_keeps_the_line_without_places_that_the_logs_would_write(
+    store: ExportJobStore, error: Exception
 ) -> None:
+    """The same line the worker can log for the same failure (cases in test_error_text)."""
     store.request(HOLDER, ExportRequest(), ACTOR)
 
     failed = store.fail(claimed(store), error)
 
     assert failed is not None
-    assert failed.error == shown
+    assert failed.error == describe_without_locations(error)
 
 
 def test_a_failure_is_audited_as_an_error_with_what_went_wrong(

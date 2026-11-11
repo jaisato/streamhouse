@@ -28,7 +28,7 @@ from uuid_utils.compat import uuid7
 
 from streamhouse.api.audit import AuditAction, AuditLog
 from streamhouse.api.db import as_utc, export_jobs
-from streamhouse.api.error_text import MAX_ERROR_TEXT, log_fields
+from streamhouse.api.error_text import describe_without_locations
 from streamhouse.api.portability.records import GRANT_SCOPES
 from streamhouse.api.portability.utc import utc_text
 from streamhouse.api.sharing.grants import check_scope
@@ -297,12 +297,12 @@ class ExportJobStore:
 
         ``claimed`` is the job as :meth:`claim_next` gave it. What it keeps of ``error``, which
         its holder reads, is its type and the first line of its text without any place it names
-        (no URL, credentials, host or quoted path), bounded at
-        :data:`~streamhouse.api.error_text.MAX_ERROR_TEXT` characters. Returns the job as it is
+        (no URL, credentials, host or quoted path), bounded:
+        :func:`~streamhouse.api.error_text.describe_without_locations`. Returns the job as it is
         afterwards; ``None``, and nothing written, unless it is still running that same attempt.
         """
         with self._engine.begin() as conn:
-            failed = self._fail(conn, _shown(error), *_running(claimed))
+            failed = self._fail(conn, describe_without_locations(error), *_running(claimed))
         return failed[0] if failed else None
 
     def requeue_stale(self, now: datetime, older_than: timedelta, max_attempts: int = 3) -> int:
@@ -418,14 +418,6 @@ def _running(claimed: ExportJob) -> tuple[ColumnElement[bool], ...]:
         export_jobs.c.status == "running",
         export_jobs.c.attempts == claimed.attempts,
     )
-
-
-def _shown(error: BaseException) -> str:
-    """``<type>: <first line>`` of ``error`` without the places it names, bounded; built from
-    :func:`~streamhouse.api.error_text.log_fields`, which drops the places before it cuts."""
-    fields = log_fields(error)
-    text = fields.get("message") or fields.get("cause")
-    return (f"{fields['error']}: {text}" if text else fields["error"])[:MAX_ERROR_TEXT]
 
 
 def _job(row: Row[Any]) -> ExportJob:

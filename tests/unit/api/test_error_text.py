@@ -3,7 +3,13 @@
 import duckdb
 import pytest
 
-from streamhouse.api.error_text import MAX_ERROR_TEXT, describe, log_fields, without_locations
+from streamhouse.api.error_text import (
+    MAX_ERROR_TEXT,
+    describe,
+    describe_without_locations,
+    log_fields,
+    without_locations,
+)
 from streamhouse.lakehouse.duck import DuckDBSetupError
 
 
@@ -68,3 +74,42 @@ def test_a_log_of_a_connection_not_set_up_has_its_cause_and_never_its_text() -> 
     error = DuckDBSetupError("store.internal.example:8333", "IOException")
 
     assert log_fields(error) == {"error": "DuckDBSetupError", "cause": "IOException"}
+
+
+def test_a_line_without_places_gives_the_type_and_the_first_line_and_no_place() -> None:
+    """What someone who must not see where it happened may read: a holder, about their export."""
+    error = OSError(
+        "could not write s3://key:secret@exports/holders/x/meter_values.parquet to 'exports'"
+        " at seaweedfs:8333 (10.0.0.7)\nthe second line of the error"
+    )
+
+    assert describe_without_locations(error) == (
+        "OSError: could not write <location> to <location> at <location> (<location>)"
+    )
+
+
+def test_a_line_without_places_names_the_known_ones_as_the_source() -> None:
+    error = RuntimeError("cannot write /srv/exports/x: full")
+
+    assert describe_without_locations(error, "/srv/exports/x") == (
+        "RuntimeError: cannot write <source>: full"
+    )
+
+
+def test_a_line_without_places_gives_the_type_alone_without_text_and_the_cause_without_setup() -> (
+    None
+):
+    error = DuckDBSetupError("store.internal.example:8333", "IOException")
+
+    assert describe_without_locations(RuntimeError()) == "RuntimeError"
+    assert describe_without_locations(error) == "DuckDBSetupError: IOException"
+
+
+def test_a_line_without_places_is_bounded_once_the_places_are_out() -> None:
+    path = "/" + "p" * 400
+    long = RuntimeError("x" * 1_000)
+    across = RuntimeError("x" * (MAX_ERROR_TEXT - 30) + f" '{path}' tail")
+
+    assert describe_without_locations(long) == ("RuntimeError: " + "x" * 1_000)[:MAX_ERROR_TEXT]
+    assert len(describe_without_locations(across)) == MAX_ERROR_TEXT
+    assert "ppp" not in describe_without_locations(across)
