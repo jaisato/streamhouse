@@ -162,6 +162,8 @@ migración `0002`, con una política de vuelta atrás:
 - **Con la base por detrás o sin migrar**, todo sigue como arriba: `/ready` en rojo y `api migrate` migra.
 - **Una revisión que no son cuatro cifras, o que el código no tiene**, termina `api migrate` con una línea y salida 1,
   sin traza, y deja `/ready` en rojo.
+- **Una revisión publicada no se cambia.** Lo que solo entiende Postgres va en una función propia de cada revisión
+  (`postgres_ddl_0001`), y un test fija con una instantánea lo que cada una ejecuta en Postgres, tablas incluidas.
 
-El procedimiento está en el [runbook](../api.md#volver-a-una-imagen-anterior). Lo decidido arriba sobre la base no
-cambia.
+El procedimiento está en el [runbook](../api.md#volver-a-una-imagen-anterior) y las reglas de las revisiones, en
+[Migraciones](../api.md#migraciones). Lo decidido arriba sobre la base no cambia.

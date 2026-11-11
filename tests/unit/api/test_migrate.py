@@ -1,15 +1,18 @@
 """The API database: its tables, the migrations that build them and the engine that reaches them."""
 
+import io
 import logging
 import secrets
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.config import Config
+from alembic.operations import Operations
 from alembic.runtime.migration import MigrationContext
-from alembic.script import ScriptDirectory
+from alembic.script import Script, ScriptDirectory
 from alembic.util import CommandError
 from pydantic import SecretStr
 from sqlalchemy import Engine, event, inspect, text
@@ -23,7 +26,7 @@ from streamhouse.api.migrate import (
     UnknownRevision,
     chain_lock_sql,
     current_revision,
-    postgres_only_ddl,
+    postgres_ddl_0001,
     standing,
     upgrade,
 )
@@ -82,11 +85,16 @@ def stamp(engine: Engine, revision: str) -> None:
         )
 
 
-def test_the_revisions_are_numbered_in_four_digits_from_0001_up_to_the_head() -> None:
-    """The order of the revisions is their number: that is how a database ahead is told apart."""
+def revisions() -> list[Script]:
+    """The revisions of the package, from the first to the newest."""
     config = Config()
     config.set_main_option("script_location", SCRIPT_LOCATION)
-    scripts = list(reversed(list(ScriptDirectory.from_config(config).walk_revisions())))
+    return list(reversed(list(ScriptDirectory.from_config(config).walk_revisions())))
+
+
+def test_the_revisions_are_numbered_in_four_digits_from_0001_up_to_the_head() -> None:
+    """The order of the revisions is their number: that is how a database ahead is told apart."""
+    scripts = revisions()
 
     assert [script.revision for script in scripts] == [
         f"{number:04d}" for number in range(1, len(scripts) + 1)
@@ -175,8 +183,8 @@ def test_the_migrations_build_exactly_the_tables_the_code_queries(engine: Engine
     assert differences == []
 
 
-def test_postgres_gets_the_triggers_that_keep_the_audit_log_append_only() -> None:
-    ddl = postgres_only_ddl("postgresql")
+def test_on_postgres_revision_0001_makes_the_audit_log_append_only_with_triggers() -> None:
+    ddl = postgres_ddl_0001("postgresql")
 
     script = "\n".join(ddl)
     assert "RAISE EXCEPTION 'audit_log is append-only'" in script
@@ -187,7 +195,55 @@ def test_postgres_gets_the_triggers_that_keep_the_audit_log_append_only() -> Non
 
 
 def test_other_databases_get_no_postgres_only_statements() -> None:
-    assert postgres_only_ddl("sqlite") == []
+    assert postgres_ddl_0001("sqlite") == []
+
+
+# --- what each revision runs on Postgres ------------------------------------------------------
+
+#: What each revision runs on Postgres, one file per revision: ``<revision>.sql``.
+SNAPSHOTS = Path(__file__).parent / "revision_snapshots"
+
+
+def postgres_sql(script: Script) -> str:
+    """The SQL that the revision ``script`` runs on Postgres, as Alembic renders it offline."""
+    output = io.StringIO()
+    context = MigrationContext.configure(
+        dialect_name="postgresql", opts={"as_sql": True, "output_buffer": output}
+    )
+    with Operations.context(context):
+        script.module.upgrade()
+    return output.getvalue()
+
+
+def _lines(sql: str) -> list[str]:
+    """The lines of ``sql`` without trailing blanks: SQLAlchemy leaves one after each comma."""
+    return [line.rstrip() for line in sql.strip().splitlines()]
+
+
+@pytest.mark.parametrize("script", revisions(), ids=lambda script: script.revision)
+def test_a_published_revision_runs_on_postgres_exactly_what_its_snapshot_holds(
+    script: Script,
+) -> None:
+    """The tables it creates and the statements only Postgres runs: every database it migrated
+    holds what it ran then, so changing it would leave them unlike the new ones, silently."""
+    snapshot = SNAPSHOTS / f"{script.revision}.sql"
+    rendered = postgres_sql(script)
+
+    assert snapshot.is_file(), (
+        f"revision {script.revision} has no snapshot of what it runs on Postgres: write"
+        f" {snapshot.name} in {SNAPSHOTS} with\n{rendered}"
+    )
+    assert _lines(rendered) == _lines(snapshot.read_text(encoding="utf-8")), (
+        f"revision {script.revision} is published and a published revision is never changed:"
+        " add a new revision instead. (Should a newer Alembic or SQLAlchemy only render the same"
+        " statements differently, check that they are the same and update the snapshot.)"
+    )
+
+
+def test_every_snapshot_is_that_of_a_revision() -> None:
+    assert sorted(path.stem for path in SNAPSHOTS.glob("*.sql")) == [
+        script.revision for script in revisions()
+    ]
 
 
 def test_the_chain_lock_is_a_transaction_advisory_lock_that_only_postgres_takes() -> None:

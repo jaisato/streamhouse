@@ -12,7 +12,8 @@ rolled back. Nothing is ever migrated down.
 
 The statements only Postgres understands are built here rather than in the revisions, so a
 revision runs the same code on Postgres and on the SQLite of the unit tests, and those tests
-cover the statements too.
+cover the statements too. Each revision has a function of its own for them
+(:func:`postgres_ddl_0001`…), frozen once the revision is published.
 """
 
 from __future__ import annotations
@@ -36,27 +37,6 @@ AUDIT_CHAIN_LOCK = 7243
 #: How long an append waits for that lock before it gives up, in milliseconds: a transaction that
 #: holds the lock and does not end fails each audited request in seconds instead of hanging it.
 CHAIN_LOCK_TIMEOUT_MS = 5_000
-
-_APPEND_ONLY_MESSAGE = "audit_log is append-only"
-
-_APPEND_ONLY_FUNCTION = f"""
-CREATE FUNCTION audit_log_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    RAISE EXCEPTION '{_APPEND_ONLY_MESSAGE}';
-END;
-$$
-"""
-
-_APPEND_ONLY_ROWS = """
-CREATE TRIGGER audit_log_append_only BEFORE UPDATE OR DELETE ON audit_log
-FOR EACH ROW EXECUTE FUNCTION audit_log_append_only()
-"""
-
-# A row trigger never fires on TRUNCATE, which empties the table without visiting its rows.
-_APPEND_ONLY_TRUNCATE = """
-CREATE TRIGGER audit_log_append_only_truncate BEFORE TRUNCATE ON audit_log
-FOR EACH STATEMENT EXECUTE FUNCTION audit_log_append_only()
-"""
 
 
 class Standing(StrEnum):
@@ -122,19 +102,6 @@ def _revision_of(connection: Connection) -> str | None:
     return revision
 
 
-def postgres_only_ddl(dialect: str) -> list[str]:
-    """Return the statements of revision 0001 that only Postgres runs; none for another dialect.
-
-    They make ``audit_log`` append-only: a row trigger refuses ``UPDATE`` and ``DELETE`` and a
-    statement trigger refuses ``TRUNCATE``, all with ``audit_log is append-only``. The owner of
-    the table can still drop the triggers: they stop mistakes and the application's own role,
-    while the hash chain is what exposes a deliberate edit.
-    """
-    if dialect != "postgresql":
-        return []
-    return [_APPEND_ONLY_FUNCTION, _APPEND_ONLY_ROWS, _APPEND_ONLY_TRUNCATE]
-
-
 def chain_lock_sql(dialect: str, timeout_ms: int = CHAIN_LOCK_TIMEOUT_MS) -> list[str]:
     """Return the statements that take the audit chain's lock; none for another dialect.
 
@@ -158,3 +125,46 @@ def chain_lock_sql(dialect: str, timeout_ms: int = CHAIN_LOCK_TIMEOUT_MS) -> lis
         f"SELECT pg_advisory_xact_lock({AUDIT_CHAIN_LOCK})",
         "SET LOCAL lock_timeout = DEFAULT",
     ]
+
+
+# --- What each revision runs on Postgres alone: frozen once published -------------------------
+#
+# A revision that was published has migrated databases already, and they hold what it ran then:
+# changing what it runs would leave them unlike the databases it migrates afterwards, with nothing
+# to tell them apart. So each revision has a function of its own below, never changed once the
+# revision is published, and a later change of the schema is a new revision with a new function.
+# A unit test pins what each revision runs on Postgres, its tables included, against a snapshot.
+
+_APPEND_ONLY_MESSAGE = "audit_log is append-only"
+
+_APPEND_ONLY_FUNCTION = f"""
+CREATE FUNCTION audit_log_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION '{_APPEND_ONLY_MESSAGE}';
+END;
+$$
+"""
+
+_APPEND_ONLY_ROWS = """
+CREATE TRIGGER audit_log_append_only BEFORE UPDATE OR DELETE ON audit_log
+FOR EACH ROW EXECUTE FUNCTION audit_log_append_only()
+"""
+
+# A row trigger never fires on TRUNCATE, which empties the table without visiting its rows.
+_APPEND_ONLY_TRUNCATE = """
+CREATE TRIGGER audit_log_append_only_truncate BEFORE TRUNCATE ON audit_log
+FOR EACH STATEMENT EXECUTE FUNCTION audit_log_append_only()
+"""
+
+
+def postgres_ddl_0001(dialect: str) -> list[str]:
+    """Return the statements of revision 0001 that only Postgres runs; none for another dialect.
+
+    They make ``audit_log`` append-only: a row trigger refuses ``UPDATE`` and ``DELETE`` and a
+    statement trigger refuses ``TRUNCATE``, all with ``audit_log is append-only``. The owner of
+    the table can still drop the triggers: they stop mistakes and the application's own role,
+    while the hash chain is what exposes a deliberate edit.
+    """
+    if dialect != "postgresql":
+        return []
+    return [_APPEND_ONLY_FUNCTION, _APPEND_ONLY_ROWS, _APPEND_ONLY_TRUNCATE]

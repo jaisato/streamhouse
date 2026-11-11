@@ -14,6 +14,9 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   código, `streamhouse api migrate` avisa, no la toca y termina con 0, y `/ready` la da por buena (`revision X ahead
   of code Y`). Una revisión que no son cuatro cifras, o que el código no tiene, termina `api migrate` con una línea y
   salida 1, sin traza.
+- **Lo que ejecuta cada revisión publicada, congelado** ([Migraciones](docs/api.md#migraciones)). El DDL solo de
+  Postgres de la `0001` pasa a su propia función (`postgres_ddl_0001`, las mismas sentencias), y un test compara lo
+  que cada revisión ejecuta en Postgres, tablas incluidas, con su instantánea en `tests/unit/api/revision_snapshots/`.
 - Los workflows ya no se ejecutan al fusionar en `main`: el CI (`ci.yml`) corre solo en cada PR y la integración
   (`integration.yml`), solo a mano, para gastar menos minutos de Actions. La protección de `main` pasa a exigir la
   rama al día (`strict: true`), para que lo que se fusiona sea siempre lo que probó el CI de la PR.

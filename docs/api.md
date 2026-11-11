@@ -53,6 +53,26 @@ El perfil `serving` levanta dos servicios con la imagen `streamhouse-app:local`:
   el perfil `streaming`, las primeras sesiones aparecen en el primer minuto. Por eso el healthcheck de compose usa
   `/health` y no `/ready`.
 
+### Migraciones
+
+Las revisiones de Alembic viven en el paquete (`src/streamhouse/api/migrations/versions`) y siguen estas reglas:
+
+- **Se numeran con cuatro cifras** desde `0001`, cada una sobre la anterior, y se comparan como números.
+  `streamhouse.api.migrate.HEAD` es la última. Un test comprueba la numeración.
+- **Solo añaden**: tablas, columnas que admiten nulos o tienen valor por defecto, índices. Así el código de una
+  revisión funciona sobre una base que va una por delante, y volver a la imagen anterior no exige bajar la base
+  ([Volver a una imagen anterior](#volver-a-una-imagen-anterior)). No hay bajadas.
+- **Una revisión publicada no se cambia.** Las bases que migró guardan lo que ejecutó entonces: si cambiara, las bases
+  nuevas y las antiguas serían distintas sin nada que lo dijera. Las tablas de cada revisión van escritas en su script,
+  no sacadas de los metadatos. Lo que solo entiende Postgres (los disparadores de la `0001`) va en una función propia
+  de la revisión, en `streamhouse.api.migrate` (`postgres_ddl_0001`), que no se vuelve a tocar. Un test renderiza con
+  Alembic, sin base, lo que cada revisión ejecuta en Postgres, y lo compara con su instantánea
+  (`tests/unit/api/revision_snapshots/0001.sql`). Si cambias lo que ejecuta una revisión publicada, el test falla
+  diciendo que se añade otra.
+
+Una revisión nueva lleva su script (`0002_….py`, con `down_revision = "0001"`), su función de DDL solo de Postgres si
+la necesita, su instantánea (el test que falla imprime lo que hay que escribir en ella) y la subida de `HEAD`.
+
 ### Variables
 
 | Variable | Valor | Para qué |

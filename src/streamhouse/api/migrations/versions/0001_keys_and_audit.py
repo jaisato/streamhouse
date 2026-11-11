@@ -16,7 +16,7 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-from streamhouse.api.migrate import postgres_only_ddl
+from streamhouse.api.migrate import postgres_ddl_0001
 
 revision: str = "0001"
 down_revision: str | None = None
@@ -73,7 +73,7 @@ def upgrade() -> None:
             "outcome IN ('allowed', 'denied', 'error')", name="audit_log_outcome_check"
         ),
     )
-    for statement in postgres_only_ddl(op.get_bind().dialect.name):
+    for statement in postgres_ddl_0001(op.get_bind().dialect.name):
         op.execute(statement)
 
 
