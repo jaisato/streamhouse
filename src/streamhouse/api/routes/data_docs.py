@@ -21,11 +21,8 @@ SCHEMA_LEGAL_BASIS = ("Data Act Art. 4(1) (metadatos necesarios para interpretar
 
 # --- the operations ---------------------------------------------------------------------------
 
-_ABOUT_A_PAGE = (
-    " El titular es siempre el de la clave: ningún parámetro ni cursor lo cambia."
-    " `freshness=settled` (por defecto) solo trae lo anterior al momento de la primera página"
-    " menos el tiempo de asentamiento (2 h por defecto), así que las páginas no cambian;"
-    " `freshness=live` llega hasta ese momento, y lo último puede completarse después."
+_THE_HOLDER = " El titular es siempre el de la clave: ningún parámetro ni cursor lo cambia."
+_THE_REST_OF_A_PAGE = (
     " Para seguir, repite la petición con el `cursor` que da cada página (`next_cursor` en JSON,"
     " `X-Next-Cursor` en los demás formatos): todas las páginas de un recorrido cortan en el"
     " mismo `as_of`. El formato lo da `format` o, sin él, la cabecera `Accept`: JSON, NDJSON, CSV"
@@ -36,13 +33,29 @@ _ABOUT_A_PAGE = (
 RECORDS_SUMMARY = "Leer tus registros de un tipo"
 RECORDS_DESCRIPTION = (
     "Una página de tus registros del tipo `type`: las filas de las tablas de eventos que llevan tu"
-    " `driver_pseudo_id`, en el orden de `event_time` y `event_id`." + _ABOUT_A_PAGE
+    " `driver_pseudo_id`, en el orden de `event_time` y `event_id`."
+    + _THE_HOLDER
+    + " `freshness=settled` (por defecto) solo trae lo anterior al momento de la primera página"
+    " menos el tiempo de asentamiento (2 h por defecto), así que las páginas no cambian;"
+    " `freshness=live` llega hasta ese momento, y lo último puede completarse después."
+    + _THE_REST_OF_A_PAGE
 )
 SESSIONS_SUMMARY = "Leer tus sesiones de carga"
 SESSIONS_DESCRIPTION = (
     "Una página de tus sesiones de carga: el inicio, el final y el recibo de cada una fusionados"
     " en una fila, con `is_complete` (si han llegado los tres), en el orden de `started_at`, con"
-    " las sesiones sin inicio al final, y `session_id`." + _ABOUT_A_PAGE
+    " las sesiones sin inicio al final, y `session_id`."
+    + _THE_HOLDER
+    + " El corte acota el inicio: `freshness=settled` (por defecto) trae las sesiones que"
+    " empezaron antes del momento de la primera página menos el tiempo de asentamiento (2 h por"
+    " defecto), y `freshness=live`, las que empezaron hasta ese momento. Cada sesión sale con su"
+    " estado actual (final, energía, recibo), aunque llegara después del corte, así que la misma"
+    " página puede traer otra cosa si se vuelve a pedir; `is_complete` dice si una sesión todavía"
+    " puede cambiar. Las sesiones sin inicio salen siempre (sin `since` ni `until`), sea cual sea"
+    " el corte, y cuando reciben su inicio pasan a su sitio en el orden: en un recorrido en"
+    " curso, una de ellas puede quedarse sin salir. Un cliente que sincroniza vuelve a leer las"
+    " sesiones con `is_complete` falso: desde el inicio de la más antigua (`since`) o, si alguna"
+    " no tenía inicio, sin `since`." + _THE_REST_OF_A_PAGE
 )
 SCHEMA_SUMMARY = "Describir el formato de tus datos"
 SCHEMA_DESCRIPTION = (
@@ -63,8 +76,9 @@ FORMAT = (
     " sin él decide `Accept`, y sin `Accept`, JSON."
 )
 FRESHNESS = (
-    "`settled`: solo lo asentado, en páginas que no cambian. `live`: hasta ahora, con lo último"
-    " quizá incompleto (`partial`). Con `cursor`, la de la primera página."
+    "`settled`: solo lo asentado; en `/me/data`, en páginas que no cambian, y en `/me/sessions`,"
+    " las sesiones que empezaron antes del corte, cada una con su estado actual. `live`: hasta"
+    " ahora, con lo último quizá incompleto (`partial`). Con `cursor`, la de la primera página."
 )
 CURSOR = (
     "El cursor de la página anterior (`next_cursor` o `X-Next-Cursor`), tal cual; sin él, la"
@@ -113,8 +127,9 @@ class DataPage(BaseModel):
         description="El `cursor` de la página siguiente; `null` en la última."
     )
     as_of: str = Field(
-        description="El corte de la página, en UTC: solo trae lo anterior a este instante. Es el"
-        " mismo en todas las páginas de un recorrido.",
+        description="El corte de la página, en UTC, el mismo en todas las páginas de un recorrido."
+        " En `/me/data` solo trae registros anteriores a este instante; en `/me/sessions`, sesiones"
+        " que empezaron antes (y las que aún no tienen inicio), cada una con su estado actual.",
         json_schema_extra={"format": "date-time"},
     )
     complete_until: str = Field(
@@ -124,7 +139,8 @@ class DataPage(BaseModel):
     )
     partial: bool = Field(
         description="`true` si aún pueden llegar datos entre `complete_until` y `as_of`, como en"
-        " `live`."
+        " `live`. En las sesiones habla de su inicio: una sesión con `is_complete` falso puede"
+        " cambiar aunque sea `false`."
     )
 
 

@@ -68,12 +68,13 @@ además, `region` y `event_date` del lakehouse, y `schema_version`.
 - **Una sola forma de sesión**: `/me/sessions` da las columnas del agregado más `is_complete`, y lee siempre
   `aggregates/charging_sessions`, en los dos modos de frescura. La API no lee Gold.
 - **Las sesiones sin inicio** (`started_at` nulo: el recibo llegó antes que el inicio) son del titular. Salen al
-  final, y con `since` o `until`, que son cotas sobre el inicio, quedan fuera.
+  final con cualquier corte, y con `since` o `until`, que son cotas sobre el inicio, quedan fuera.
 - **Sin columnas derivadas en el dato bruto**: `meter_values` lleva `driver_pseudo_id` sin `pepper_version`. La
   versión del pepper viaja en `session_started` y en las sesiones, y cada lectura enlaza con ellas por `session_id`.
 - **Horas en UTC**: toda hora sale con `Z` y seis decimales.
 - **Frescura**: `settled` (por defecto) corta en «ahora − 2 h»; `live` llega hasta ahora y marca `partial` y
-  `complete_until`. El corte es estricto.
+  `complete_until`. El corte es estricto. En las sesiones acota el inicio, y cada sesión sale con su estado actual
+  (final, energía, recibo); `is_complete` dice si todavía puede cambiar.
 
 ## Artículo, operación y evidencia
 
@@ -110,6 +111,10 @@ responde con `Cache-Control: no-store`. Un test exige las dos cosas en cada oper
 - **`settled` va dos horas por detrás**, y `live` puede completarse después: un registro tardío puede aparecer
   detrás del cursor de un recorrido ya hecho. En la verificación, DuckDB, consultado justo después de un recorrido
   `live`, contó una lectura más que el recorrido (677 frente a 676).
+- **Las páginas de sesiones no son fijas**, ni con `settled`: el corte acota el inicio y cada sesión sale con su
+  estado actual, y una sesión sin inicio, cuando lo recibe, pasa a su sitio en el orden, así que un recorrido en curso
+  puede no verla. Un cliente que sincroniza vuelve a leer las sesiones con `is_complete` falso
+  ([api.md](api.md#frescura-y-corte)).
 - **El CSV no neutraliza fórmulas**: la portabilidad debe el valor exacto. Una hoja de cálculo puede leer como
   fórmula un texto que empiece por `=`.
 - **La disponibilidad tiene límites medidos** ([api.md](api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)):

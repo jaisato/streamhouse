@@ -60,12 +60,21 @@ personales) y Gold.
   inicio, el final y el recibo (`started_at`, `ended_at` y `receipt_id` no nulos). La expresión está definida una vez
   (`SESSION_DERIVED_COLUMNS`, en `api/portability/records.py`) y la usan la consulta y el esquema.
 - **Sesiones sin inicio.** Una sesión con `started_at` nulo (el recibo llegó antes que el inicio) sigue siendo
-  dato del titular: entra en el resultado, al final (`ORDER BY started_at NULLS LAST, session_id`), y el cursor puede
-  llevar un instante nulo. Con `since` o `until`, que son cotas sobre el inicio, queda fuera.
+  dato del titular: entra en el resultado con cualquier corte, al final (`ORDER BY started_at NULLS LAST,
+  session_id`), y el cursor puede llevar un instante nulo. Con `since` o `until`, que son cotas sobre el inicio, queda
+  fuera.
 - **Frescura.** El corte es estricto: una página trae lo anterior a `as_of` (`event_time < as_of`; en sesiones,
-  `started_at`).
+  `started_at < as_of`).
   - `freshness=settled`, por defecto: `as_of = ahora − settle_seconds` (7 200 s: la marca de agua de 1 hora más el
-    backfill horario) y `complete_until = as_of`. Lo que devuelve ya no cambia: las páginas son estables.
+    backfill horario) y `complete_until = as_of`. En `/me/data`, lo que devuelve ya no cambia: las páginas son
+    estables.
+  - En las sesiones, el corte acota **el inicio**, y cada sesión sale con su estado **actual**: el agregado se
+    reescribe con `MERGE` a medida que llegan el final y el recibo, y la API lee su última versión. Una sesión que
+    empezó antes del corte puede traer un final, un recibo y un `updated_at` posteriores, así que la misma página,
+    pedida otra vez, puede cambiar; `is_complete` dice si una sesión todavía puede cambiar. Una sesión sin inicio que
+    lo recibe pasa a su sitio en el orden: si un recorrido en curso ya va por detrás de él, no sale en ese recorrido.
+    Un cliente que sincroniza vuelve a leer las sesiones con `is_complete` falso: desde el inicio de la más antigua
+    o, si alguna no tenía inicio, sin `since`.
   - `freshness=live`: `as_of = ahora` y `complete_until = as_of − settle_seconds`. Llega hasta el último micro-lote de
     Silver; lo que llegue tarde puede aparecer después, detrás del cursor.
   - `partial` es `as_of > complete_until`. Las páginas siguientes de un recorrido toman `as_of` del cursor, y
@@ -140,14 +149,15 @@ personales) y Gold.
 
 - **Las sesiones de Gold por defecto y las del agregado solo en `live`** (el plan original). Dos fuentes con dos formas
   de registro, una de ellas reconstruida cada hora, y la API leyendo marts que no son suyos. El agregado ya tiene todas
-  las columnas y, con `settled`, las mismas garantías de estabilidad que el resto.
+  las columnas. A cambio, sus páginas no son fijas como las de Silver: el corte acota el inicio y cada sesión sale con
+  su estado actual (abajo, en las consecuencias).
 - **Paginación por desplazamiento** (`offset`). Una fila que llega o desaparece entre dos páginas desplaza las demás, y
   cada página vuelve a recorrer las anteriores.
 - **Cursor sin firma, o estado del recorrido en el servidor.** Sin firma, el cliente podría mover `as_of` o la clave a
   su gusto; con estado, cada recorrido abierto costaría memoria en un proceso con la memoria acotada. La firma
   cuesta un HMAC.
 - **Solo `live`.** Las páginas de un recorrido podrían cambiar por los tardíos. `settled` por defecto da recorridos
-  estables; `live` queda para quien pide el tiempo real del Art. 4(1).
+  estables en `/me/data`; `live` queda para quien pide el tiempo real del Art. 4(1).
 - **Una página vacía si el lakehouse no responde.** Diría «no tienes datos». Un 503 dice «inténtalo después».
 - **Una cola de consultas en vez de 503 `busy`.** Ocultaría la espera y retendría hilos del pool de Starlette, que
   comparten todas las rutas síncronas, `/ready` incluida.
@@ -183,8 +193,11 @@ personales) y Gold.
 
 ## Consecuencias
 
-- **`settled` va 2 horas por detrás.** Es el precio de unas páginas que no cambian. Quien necesita lo último usa
-  `live`, sabiendo que lo más reciente puede completarse después (`partial`, `complete_until`).
+- **`settled` va 2 horas por detrás.** Es el precio de unas páginas de `/me/data` que no cambian. Quien necesita lo
+  último usa `live`, sabiendo que lo más reciente puede completarse después (`partial`, `complete_until`).
+- **Las páginas de sesiones no son fijas**, ni con `settled`: cada sesión sale con su estado actual y una sesión sin
+  inicio cambia de sitio cuando lo recibe, así que un recorrido en curso puede no verla. `partial` habla del inicio;
+  quien sincroniza se guía por `is_complete` y vuelve a leer las sesiones que lo tienen falso.
 - **Cambiar el pepper invalida los cursores**, además de las claves: un recorrido a medias vuelve a empezar.
 - **Cuatro consultas a la vez.** Una quinta espera hueco hasta 2 s, y solo si ninguno se libera recibe 503 `busy`.
   Medido: 4, 5 y 8 descargas Parquet de 10 000 filas a la vez dieron todas 200, porque cada consulta suelta el hueco en

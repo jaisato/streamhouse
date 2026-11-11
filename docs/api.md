@@ -208,8 +208,9 @@ curl -s -H "Authorization: Bearer $HOLDER" "http://127.0.0.1:8000/me/data/schema
 
 ### Frescura y corte
 
-Una página trae lo anterior a su `as_of`, con un corte estricto (`event_time < as_of`). Las razones están en
-el [ADR-0012](adr/0012-acceso-del-titular-fuentes-frescura-y-formatos.md).
+Una página de `/me/data` trae lo anterior a su `as_of`, con un corte estricto (`event_time < as_of`); en
+`/me/sessions` el corte acota el inicio (`started_at < as_of`, abajo). Las razones están en el
+[ADR-0012](adr/0012-acceso-del-titular-fuentes-frescura-y-formatos.md).
 
 | | `as_of` | `complete_until` | `partial` |
 |---|---|---|---|
@@ -217,7 +218,7 @@ el [ADR-0012](adr/0012-acceso-del-titular-fuentes-frescura-y-formatos.md).
 | `live` | ahora | `as_of` − 2 h | `true` |
 
 - **`settled`** solo trae lo asentado: la marca de agua de Silver es de 1 hora, y el backfill horario recupera lo que
-  llega más tarde. Las páginas de un recorrido no cambian.
+  llega más tarde. Las páginas de un recorrido de `/me/data` no cambian; las de `/me/sessions`, sí (abajo).
 - **`live`** llega hasta el último micro-lote de Silver. Medido con un titular cargando en ese momento: su última
   lectura llega con 15–28 s de retraso en una ronda y 1,5–17 s en otra (12 muestras cada una, fuera del corte de abajo);
   son hasta 10 s entre lecturas más el retraso de Silver. Lo tardío puede aparecer después, detrás del cursor: en la
@@ -226,6 +227,22 @@ el [ADR-0012](adr/0012-acceso-del-titular-fuentes-frescura-y-formatos.md).
   retienen lo suyo y lo reenvían de golpe). Durante el corte, `live` va hasta 4,5 minutos por detrás: es el
   dispositivo, no la API.
 - **Un recorrido nunca mueve su corte**: las páginas siguientes toman `as_of` del cursor, aunque el reloj avance.
+
+**En las sesiones, el corte acota el inicio y cada sesión sale con su estado actual.** `charging_sessions` es un
+agregado que un `MERGE` reescribe a medida que llegan el final y el recibo, y la API lee siempre su última versión:
+
+- Una sesión que empezó antes del corte sale con el final, la energía, el recibo y el `updated_at` que tenga al
+  leerla, aunque llegaran después del corte. Con las fixtures, una página `settled` cortada en 11:00:01, con
+  `partial` a `false`, trae una sesión que empezó a las 11:00 con su final de las 11:03 y una actualización de dos
+  días después. Así que la misma página, pedida otra vez, puede traer otra cosa: `partial` habla del inicio, y es
+  `is_complete` quien dice si una sesión todavía puede cambiar.
+- Las sesiones sin inicio (el recibo llegó antes) salen siempre, al final y con cualquier corte, salvo con `since` o
+  `until`. Cuando reciben su inicio pasan a su sitio en el orden: si el recorrido ya va por detrás de ese sitio,
+  la sesión no sale en él.
+- **Un cliente que sincroniza** vuelve a leer las sesiones con `is_complete` falso: en el recorrido siguiente, con un
+  `since` que no pase del inicio de la más antigua de ellas o, si alguna no tenía inicio, sin `since` (puede recibir
+  cualquier inicio). Con `is_complete` verdadero ya llegaron las tres partes, y lo que ya tiene valor no cambia: solo
+  `updated_at`, si llega un evento repetido o tardío.
 
 ### Paginación
 

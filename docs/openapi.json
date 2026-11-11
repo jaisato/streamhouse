@@ -228,7 +228,7 @@
         "description": "Una página en JSON: sus datos y su corte.",
         "properties": {
           "as_of": {
-            "description": "El corte de la página, en UTC: solo trae lo anterior a este instante. Es el mismo en todas las páginas de un recorrido.",
+            "description": "El corte de la página, en UTC, el mismo en todas las páginas de un recorrido. En `/me/data` solo trae registros anteriores a este instante; en `/me/sessions`, sesiones que empezaron antes (y las que aún no tienen inicio), cada una con su estado actual.",
             "format": "date-time",
             "title": "As Of",
             "type": "string"
@@ -261,7 +261,7 @@
             "title": "Next Cursor"
           },
           "partial": {
-            "description": "`true` si aún pueden llegar datos entre `complete_until` y `as_of`, como en `live`.",
+            "description": "`true` si aún pueden llegar datos entre `complete_until` y `as_of`, como en `live`. En las sesiones habla de su inicio: una sesión con `is_complete` falso puede cambiar aunque sea `false`.",
             "title": "Partial",
             "type": "boolean"
           }
@@ -916,13 +916,13 @@
             }
           },
           {
-            "description": "`settled`: solo lo asentado, en páginas que no cambian. `live`: hasta ahora, con lo último quizá incompleto (`partial`). Con `cursor`, la de la primera página.",
+            "description": "`settled`: solo lo asentado; en `/me/data`, en páginas que no cambian, y en `/me/sessions`, las sesiones que empezaron antes del corte, cada una con su estado actual. `live`: hasta ahora, con lo último quizá incompleto (`partial`). Con `cursor`, la de la primera página.",
             "in": "query",
             "name": "freshness",
             "required": false,
             "schema": {
               "default": "settled",
-              "description": "`settled`: solo lo asentado, en páginas que no cambian. `live`: hasta ahora, con lo último quizá incompleto (`partial`). Con `cursor`, la de la primera página.",
+              "description": "`settled`: solo lo asentado; en `/me/data`, en páginas que no cambian, y en `/me/sessions`, las sesiones que empezaron antes del corte, cada una con su estado actual. `live`: hasta ahora, con lo último quizá incompleto (`partial`). Con `cursor`, la de la primera página.",
               "enum": [
                 "settled",
                 "live"
@@ -1378,7 +1378,7 @@
     },
     "/me/sessions": {
       "get": {
-        "description": "Una página de tus sesiones de carga: el inicio, el final y el recibo de cada una fusionados en una fila, con `is_complete` (si han llegado los tres), en el orden de `started_at`, con las sesiones sin inicio al final, y `session_id`. El titular es siempre el de la clave: ningún parámetro ni cursor lo cambia. `freshness=settled` (por defecto) solo trae lo anterior al momento de la primera página menos el tiempo de asentamiento (2 h por defecto), así que las páginas no cambian; `freshness=live` llega hasta ese momento, y lo último puede completarse después. Para seguir, repite la petición con el `cursor` que da cada página (`next_cursor` en JSON, `X-Next-Cursor` en los demás formatos): todas las páginas de un recorrido cortan en el mismo `as_of`. El formato lo da `format` o, sin él, la cabecera `Accept`: JSON, NDJSON, CSV o Parquet. Cada página queda en la auditoría, con su número de registros, antes de enviarse; si no puede auditarse, no se envía. Solo para el rol `holder`.",
+        "description": "Una página de tus sesiones de carga: el inicio, el final y el recibo de cada una fusionados en una fila, con `is_complete` (si han llegado los tres), en el orden de `started_at`, con las sesiones sin inicio al final, y `session_id`. El titular es siempre el de la clave: ningún parámetro ni cursor lo cambia. El corte acota el inicio: `freshness=settled` (por defecto) trae las sesiones que empezaron antes del momento de la primera página menos el tiempo de asentamiento (2 h por defecto), y `freshness=live`, las que empezaron hasta ese momento. Cada sesión sale con su estado actual (final, energía, recibo), aunque llegara después del corte, así que la misma página puede traer otra cosa si se vuelve a pedir; `is_complete` dice si una sesión todavía puede cambiar. Las sesiones sin inicio salen siempre (sin `since` ni `until`), sea cual sea el corte, y cuando reciben su inicio pasan a su sitio en el orden: en un recorrido en curso, una de ellas puede quedarse sin salir. Un cliente que sincroniza vuelve a leer las sesiones con `is_complete` falso: desde el inicio de la más antigua (`since`) o, si alguna no tenía inicio, sin `since`. Para seguir, repite la petición con el `cursor` que da cada página (`next_cursor` en JSON, `X-Next-Cursor` en los demás formatos): todas las páginas de un recorrido cortan en el mismo `as_of`. El formato lo da `format` o, sin él, la cabecera `Accept`: JSON, NDJSON, CSV o Parquet. Cada página queda en la auditoría, con su número de registros, antes de enviarse; si no puede auditarse, no se envía. Solo para el rol `holder`.",
         "operationId": "list_my_sessions",
         "parameters": [
           {
@@ -1406,13 +1406,13 @@
             }
           },
           {
-            "description": "`settled`: solo lo asentado, en páginas que no cambian. `live`: hasta ahora, con lo último quizá incompleto (`partial`). Con `cursor`, la de la primera página.",
+            "description": "`settled`: solo lo asentado; en `/me/data`, en páginas que no cambian, y en `/me/sessions`, las sesiones que empezaron antes del corte, cada una con su estado actual. `live`: hasta ahora, con lo último quizá incompleto (`partial`). Con `cursor`, la de la primera página.",
             "in": "query",
             "name": "freshness",
             "required": false,
             "schema": {
               "default": "settled",
-              "description": "`settled`: solo lo asentado, en páginas que no cambian. `live`: hasta ahora, con lo último quizá incompleto (`partial`). Con `cursor`, la de la primera página.",
+              "description": "`settled`: solo lo asentado; en `/me/data`, en páginas que no cambian, y en `/me/sessions`, las sesiones que empezaron antes del corte, cada una con su estado actual. `live`: hasta ahora, con lo último quizá incompleto (`partial`). Con `cursor`, la de la primera página.",
               "enum": [
                 "settled",
                 "live"

@@ -29,7 +29,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   - **Paginación** por conjunto de claves con un cursor opaco firmado con una subclave del pepper (400
     `invalid_cursor`).
   - **Frescura**: `settled` (por defecto, corta en «ahora − 2 h») y `live` (hasta ahora, con `partial` y
-    `complete_until`), con un corte estricto que un recorrido nunca mueve.
+    `complete_until`), con un corte estricto que un recorrido nunca mueve. En las sesiones el corte acota el inicio y
+    cada sesión sale con su estado actual: `is_complete` dice si todavía puede cambiar.
   - **Auditoría**: cada página queda en la cadena antes de enviarse (`data.read`, `sessions.read`), con su número de
     filas. Toda operación con un identificador personal lleva `x-legal-basis` en el OpenAPI y `Cache-Control:
     no-store`, también `/me` (`GDPR Art. 15(1)`) y `GET /admin/audit` (`GDPR Art. 5(2)`).

@@ -15,9 +15,14 @@ the SQL text is made only of this module's column names, the caller's ``columns`
 range. The connection must be in UTC (:meth:`.duckpool.DuckPool.cursor` sees to it): then times
 come back as ``timestamp[us, tz=UTC]``.
 
-A session whose start is not known yet (a receipt that came first, ruling R9) has a NULL
-``started_at``: it is in every page's cut, sorts after the dated ones and leaves a cursor with a
-NULL time; a ``since`` or ``until`` bound, which is about the start, leaves it out.
+For sessions, ``as_of``, ``since`` and ``until`` bound the start alone. Each row is the session as
+it is now: ``charging_sessions`` is an aggregate that a ``MERGE`` rewrites as the end and the
+receipt arrive, so a session that started before the cut may come with an end, a receipt and an
+``updated_at`` after it, and the same page asked for again may differ; ``is_complete`` says
+whether the session may still change. A session whose start is not known yet (its receipt came
+first) has a NULL ``started_at``: it is in every page's cut, sorts after the dated ones and leaves
+a cursor with a NULL time; a ``since`` or ``until`` bound, which is about the start, leaves it
+out. When its start arrives it moves to its place in the order, so a walk under way may miss it.
 
 :func:`busiest_holder` is the one query about no single holder: the driver with most sessions,
 the holder of the demo keys.

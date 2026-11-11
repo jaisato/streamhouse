@@ -278,19 +278,25 @@ def test_a_time_bound_keeps_the_records_and_sessions_that_start_within_it(
     assert started("/me/sessions", until=day) == SESSIONS_OF[HOLDER_A][:1]
 
 
-def test_a_session_without_a_start_is_the_holder_s_but_falls_outside_any_time_bound(
-    client: TestClient, ctx: ApiContext
-) -> None:
-    """The receipt that came before its start (ruling R9): a bound is on the start, unknown."""
+def session_without_a_start(ctx: ApiContext) -> tuple[str, str]:
+    """The driver and the id of the fixtures' session whose receipt came before its start."""
     con = duck.connect()
     try:
-        con.execute("SET TimeZone = 'UTC'")
         ((driver, session_id),) = con.execute(
             "SELECT driver_pseudo_id, session_id FROM delta_scan(?) WHERE started_at IS NULL",
             [ctx.sources.sessions],
         ).fetchall()
     finally:
         con.close()
+    return str(driver), str(session_id)
+
+
+def test_a_session_without_a_start_is_the_holder_s_but_falls_outside_any_time_bound(
+    client: TestClient, ctx: ApiContext
+) -> None:
+    """The receipt that came before its start: it is the holder's data, but a bound is on the
+    start, which is not known yet."""
+    driver, session_id = session_without_a_start(ctx)
     headers = bearer(key_of(ctx, driver))
 
     def sessions(**params: str) -> list[str]:
@@ -463,6 +469,47 @@ def test_settled_and_live_sessions_differ_only_by_their_cut(
         k: v for k, v in live.items() if k not in {"as_of", "partial"}
     }
     assert all(isinstance(session["is_complete"], bool) for session in settled["data"])
+
+
+def test_a_settled_page_of_sessions_cuts_their_start_and_brings_their_present_state(
+    client: TestClient, ctx: ApiContext, clock: FakeClock
+) -> None:
+    """The cut bounds the start alone: a session that started before it comes as it is now, with
+    an end, a receipt and an update from after the cut, so a page of sessions is not fixed."""
+    # A's first session started at 2026-11-01 11:00 and ended at 11:03; its row was last updated
+    # on 2026-11-03. Settled cuts the settling time (two hours) before the clock.
+    clock.set(datetime(2026, 11, 1, 13, 0, 1, tzinfo=UTC))
+
+    page = client.get("/me/sessions", headers=bearer(key_of(ctx, HOLDER_A))).json()
+
+    assert (page["as_of"], page["complete_until"], page["partial"]) == (
+        "2026-11-01T11:00:01.000000Z",
+        "2026-11-01T11:00:01.000000Z",
+        False,
+    )
+    (session,) = page["data"]
+    assert session["session_id"] == SESSIONS_OF[HOLDER_A][0]
+    assert session["ended_at"] == "2026-11-01T11:03:00.000000Z"
+    assert session["receipt_id"] is not None
+    assert session["updated_at"] == "2026-11-03T23:50:00.000000Z"
+    assert session["is_complete"] is True
+
+
+@pytest.mark.parametrize(
+    "now",
+    [datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 11, 10, 12, tzinfo=UTC)],
+    ids=["before_every_row", "after_every_row"],
+)
+def test_a_session_without_a_start_comes_in_a_settled_page_whatever_its_cut(
+    client: TestClient, ctx: ApiContext, clock: FakeClock, now: datetime
+) -> None:
+    driver, session_id = session_without_a_start(ctx)
+    clock.set(now)
+
+    page = client.get("/me/sessions", headers=bearer(key_of(ctx, driver))).json()
+
+    assert [(row["session_id"], row["started_at"]) for row in page["data"]] == [(session_id, None)]
+    assert page["data"][0]["is_complete"] is False
 
 
 # --- formats ----------------------------------------------------------------------------------
