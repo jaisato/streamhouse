@@ -135,10 +135,10 @@ class AuditVerification(BaseModel):
         " independientes: su enlace (su `prev_hash` es el `row_hash` que guarda la anterior) y"
         " su hash propio (su `row_hash` es el hash de su `prev_hash` y su contenido). La"
         " verificación sigue tras cada rotura, enlazando con el `row_hash` que guarda la fila"
-        " rota. Editar el contenido de una fila suma 1; editar su `row_hash` (de una fila del"
-        " medio) o su `prev_hash`, 2; el `row_hash` guardado de la última fila, 1 (no hay fila"
-        " siguiente que deje de enlazar); borrar una fila o una racha seguida, 1; recortar el final de la cadena, 0 (lo dice"
-        " el ancla). 0 si la cadena está entera."
+        " rota. Editar el contenido de una fila suma 1; editar su `prev_hash`, o su `row_hash` si"
+        " es de una fila del medio, 2 (el `row_hash` guardado de la última fila suma 1: no hay"
+        " fila siguiente que deje de enlazar); borrar una fila o una racha seguida, 1; recortar"
+        " el final de la cadena, 0 (lo dice el ancla). 0 si la cadena está entera."
     )
     anchor_date: date | None = Field(
         description="El día (UTC) del ancla con la que se comparó la cadena: la más reciente, hasta"

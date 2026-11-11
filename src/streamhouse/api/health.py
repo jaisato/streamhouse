@@ -76,7 +76,8 @@ def postgres_probe(engine: Engine) -> Probe:
     """Ready when the database of ``engine`` answers ``SELECT 1`` and is not behind :data:`HEAD`.
 
     A database ahead of :data:`HEAD`, migrated by later code, is ready: this code runs on it
-    (:mod:`streamhouse.api.migrate`). One at a revision that is not four digits, or that is ``0000``, is not.
+    (:mod:`streamhouse.api.migrate`). One at a revision that is not four digits, or that is
+    ``0000``, is not.
     """
 
     def check() -> tuple[bool, str]:
