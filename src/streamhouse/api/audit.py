@@ -49,9 +49,14 @@ type JsonValue = str | int | bool | list[JsonValue] | Mapping[str, JsonValue] | 
 Outcome = Literal["allowed", "denied", "error"]
 #: The two checks of each row of the chain, the link and the row's own hash.
 RowCheck = Literal["prev_hash_mismatch", "row_hash_mismatch"]
+#: What the check against the anchor finds when it fails: a chain that does not hold the anchor,
+#: or an anchor kept that holds no anchor.
+AnchorCheck = Literal["anchor_mismatch", "anchor_unreadable"]
 #: What :meth:`AuditLog.verify` reports as the reason of a chain that does not verify: the first
-#: check of a row that fails, or the anchor of a chain whole otherwise.
-BreakReason = Literal["prev_hash_mismatch", "row_hash_mismatch", "anchor_mismatch"]
+#: check of a row that fails, or the check against the anchor of a chain whole otherwise.
+BreakReason = Literal[
+    "prev_hash_mismatch", "row_hash_mismatch", "anchor_mismatch", "anchor_unreadable"
+]
 
 
 class AuditAction(StrEnum):
@@ -105,9 +110,10 @@ class VerifyResult:
     when the row was edited). ``first_broken_id`` is the row of the first failed check and
     ``reason`` that check, the link if both failed there. ``anchor_date`` is the day of the anchor
     the chain was checked against and ``anchor_ok`` whether the chain holds it, both ``None``
-    without one (:meth:`AuditLog.verify`). ``ok`` is ``breaks`` being 0 and ``anchor_ok`` not
-    false; a chain whole that does not hold its anchor, as when rows were cut from its end, has
-    ``anchor_mismatch`` as its ``reason`` and no ``first_broken_id``.
+    without one (:meth:`AuditLog.verify`); an anchor kept that holds no anchor is not held.
+    ``ok`` is ``breaks`` being 0 and ``anchor_ok`` not false. A chain whole that does not hold its
+    anchor has no ``first_broken_id`` and, as its ``reason``, ``anchor_mismatch`` (rows were cut
+    from its end, or rewritten) or ``anchor_unreadable`` (the anchor kept holds no anchor).
     """
 
     ok: bool
@@ -141,11 +147,24 @@ class Anchor:
     head_hash: str
 
 
+class UnreadableAnchor(Exception):
+    """The anchor kept for ``day`` holds no anchor: another shape, someone else's object, or the
+    anchor of another day."""
+
+    def __init__(self, day: date) -> None:
+        super().__init__(f"the object of the anchor of {day.isoformat()} holds no anchor")
+        self.day = day
+
+
 class AnchorSource(Protocol):
     """Where the anchors of the chain are kept, for :meth:`AuditLog.verify` to read."""
 
-    def latest(self) -> Anchor | None:
-        """The newest anchor; ``None`` if there is none or it cannot be read (said in the log)."""
+    def latest(self, today: date) -> Anchor | None:
+        """The anchor of the latest day up to ``today``.
+
+        ``None`` if none is kept, or if the store cannot be read (said in the log): the chain is
+        then checked alone. :class:`UnreadableAnchor` if the newest one kept holds no anchor.
+        """
         ...
 
 
@@ -289,10 +308,12 @@ class AuditLog:
         gap); rows cut from the end, none. The order is that of the ids, never their count: a gap
         that a rolled back append left in the identity is not a break.
 
-        The anchor holds if its row ``head_id`` is there with its ``head_hash`` and ``rows`` rows
-        go up to it: rows cut from the end past the anchor's head, which the walk cannot see, do
-        not hold it (:class:`Anchor` says what it cannot see). No ``anchors``, or none to read
-        there, is no failure: the result says nothing of an anchor.
+        The anchor is the newest of ``anchors`` up to the day of the log's clock in UTC. It holds
+        if its row ``head_id`` is there with its ``head_hash`` and ``rows`` rows go up to it: rows
+        cut from the end past the anchor's head, which the walk cannot see, do not hold it
+        (:class:`Anchor` says what it cannot see), and neither does an anchor kept that holds no
+        anchor (:class:`UnreadableAnchor`). No ``anchors``, none kept there, or a store that
+        cannot be read is no failure: the result says nothing of an anchor.
         """
         if batch < 1:
             raise ValueError(f"batch must be at least 1, not {batch}")
@@ -319,24 +340,35 @@ class AuditLog:
                 if len(page) < batch:
                     break
                 last_id = page[-1].id
-        anchor = None if anchors is None else anchors.latest()
-        anchor_ok = None
-        if anchor is not None:
-            with engine.connect() as conn:
-                anchor_ok = _holds(conn, anchor)
-        reason: BreakReason | None = None if first is None else first[1]
-        if reason is None and anchor_ok is False:
-            reason = "anchor_mismatch"
+        anchor_date: date | None = None
+        anchor_failure: AnchorCheck | None = None
+        if anchors is not None:
+            try:
+                anchor = anchors.latest(as_utc(self.clock.now()).date())
+            except UnreadableAnchor as unreadable:
+                anchor_date, anchor_failure = unreadable.day, "anchor_unreadable"
+            else:
+                if anchor is not None:
+                    anchor_date = anchor.date
+                    if not self.holds(engine, anchor):
+                        anchor_failure = "anchor_mismatch"
+        anchor_ok = None if anchor_date is None else anchor_failure is None
         return VerifyResult(
             ok=breaks == 0 and anchor_ok is not False,
             rows=rows,
             head_hash=head.hex() if rows else None,
             first_broken_id=None if first is None else first[0],
-            reason=reason,
+            reason=anchor_failure if first is None else first[1],
             breaks=breaks,
-            anchor_date=None if anchor is None else anchor.date,
+            anchor_date=anchor_date,
             anchor_ok=anchor_ok,
         )
+
+    def holds(self, engine: Engine, anchor: Anchor) -> bool:
+        """Whether the chain in ``engine`` holds ``anchor``: its row ``head_id`` there with its
+        ``head_hash``, and ``rows`` rows up to it."""
+        with engine.connect() as conn:
+            return _holds(conn, anchor)
 
     def recent(
         self,

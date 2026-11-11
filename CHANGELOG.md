@@ -95,9 +95,11 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   bucket de calidad (`audit/anchors/<AAAA-MM-DD>.json`) las filas de la cadena y su última fila, con su `row_hash`.
   `audit verify` y `POST /admin/audit/verify` comparan la cadena con el ancla más reciente: el resultado gana
   `anchor_date` y `anchor_ok`, `ok` exige que el ancla cuadre, y una cadena entera a la que le falta el final da
-  `reason: anchor_mismatch` sin `first_broken_id`. Sin ancla, o sin acceso al bucket, se verifica la cadena sola, como
-  antes. La línea de `audit verify` termina en `; no anchor` o `; anchor of <día> holds` (o `does not hold`), y
-  `docs/openapi.json` cambia con el modelo de la respuesta. Entre dos anclas queda hasta una hora de cola sin anclar.
+  `reason: anchor_mismatch` sin `first_broken_id`; un objeto de ancla que no es un ancla (otra forma, un objeto ajeno,
+  otra fecha dentro) da `anchor_ok: false` con `reason: anchor_unreadable`. Una clave con fecha posterior a hoy no
+  cuenta. Sin ancla, o con el almacén sin responder, se verifica la cadena sola, como antes. La línea de `audit verify`
+  termina en `; no anchor` o `; anchor of <día> holds` (o `does not hold`), y `docs/openapi.json` cambia con el modelo
+  de la respuesta. Entre dos anclas queda hasta una hora de cola sin anclar.
 - **Concesiones y cola de exportaciones en la base de la API** (revisión `0002`; las rutas llegan después). La tabla
   `grants` guarda a qué organización concede el titular qué tipos de registro, para qué (`purpose`, de 10 a 500
   caracteres, sin caracteres de control) y hasta cuándo: 30 días si no dice otra cosa y 90 como mucho. La base repite

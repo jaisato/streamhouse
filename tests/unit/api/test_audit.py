@@ -19,6 +19,7 @@ from streamhouse.api.audit import (
     AuditAction,
     AuditEntry,
     AuditLog,
+    UnreadableAnchor,
     VerifyResult,
     canonical_json,
     chain_hash,
@@ -587,14 +588,17 @@ def test_verify_reads_at_least_one_row_per_batch(
 
 @dataclasses.dataclass
 class Anchors:
-    """Where a test keeps its anchors: ``latest`` gives ``anchor``, and ``reads`` counts how
-    many times it was asked."""
+    """Where a test keeps its anchors: ``latest`` gives ``anchor`` (or raises that the anchor of
+    ``unreadable`` holds none), and ``asked`` holds the day it was asked for each time."""
 
     anchor: Anchor | None = None
-    reads: int = 0
+    unreadable: date | None = None
+    asked: list[date] = dataclasses.field(default_factory=list)
 
-    def latest(self) -> Anchor | None:
-        self.reads += 1
+    def latest(self, today: date) -> Anchor | None:
+        self.asked.append(today)
+        if self.unreadable is not None:
+            raise UnreadableAnchor(self.unreadable)
         return self.anchor
 
 
@@ -658,7 +662,7 @@ def test_verify_with_the_anchor_that_holds_says_so_and_its_day(
         anchor_date=START.date(),
         anchor_ok=True,
     )
-    assert anchors.reads == 1
+    assert anchors.asked == [START.date()]  # once, up to the day of the log's clock in UTC
 
 
 @pytest.mark.parametrize(
@@ -771,6 +775,46 @@ def test_without_an_anchor_verify_says_what_it_said_without_one(
 
     assert result == AuditLog(clock).verify(engine)
     assert (result.ok, result.anchor_date, result.anchor_ok) == (True, None, None)
+
+
+def test_an_anchor_that_holds_no_anchor_fails_the_verification_of_a_whole_chain(
+    engine: Engine, clock: FakeClock
+) -> None:
+    """A key there whose object is no anchor (another schema, a bug, someone else's object) is
+    no anchor missing: it must not turn the check off."""
+    fill(engine, clock, 3)
+    day = date(2026, 11, 9)
+
+    result = AuditLog(clock).verify(engine, anchors=Anchors(unreadable=day))
+
+    assert (result.ok, result.reason, result.first_broken_id, result.breaks) == (
+        False,
+        "anchor_unreadable",
+        None,
+        0,
+    )
+    assert (result.anchor_date, result.anchor_ok) == (day, False)
+
+
+def test_a_break_of_the_chain_is_still_its_reason_with_an_anchor_that_cannot_be_read(
+    engine: Engine, clock: FakeClock
+) -> None:
+    fill(engine, clock, 3)
+    tamper(engine, "UPDATE audit_log SET outcome = 'denied' WHERE id = 2")
+
+    result = AuditLog(clock).verify(engine, anchors=Anchors(unreadable=START.date()))
+
+    assert (result.ok, result.reason, result.first_broken_id) == (False, "row_hash_mismatch", 2)
+    assert result.anchor_ok is False
+
+
+def test_the_newest_anchor_is_asked_for_up_to_the_day_of_the_clock_in_utc(engine: Engine) -> None:
+    clock = FakeClock(datetime(2026, 11, 11, 0, 30, tzinfo=timezone(timedelta(hours=2))))
+    anchors = Anchors()
+
+    AuditLog(clock).verify(engine, anchors=anchors)
+
+    assert anchors.asked == [date(2026, 11, 10)]
 
 
 def test_without_an_anchor_a_broken_chain_is_still_broken(engine: Engine, clock: FakeClock) -> None:

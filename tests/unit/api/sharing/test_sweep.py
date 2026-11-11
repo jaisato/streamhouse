@@ -189,7 +189,7 @@ def test_a_sweep_expires_what_is_due_and_nothing_else(world: World) -> None:
         exports_cleaned=1,
         objects_deleted=2,
         cleanups_failed=0,
-        anchor=world.anchors.latest(),
+        anchor=world.anchors.written[-1],
         failed=(),
     )
     assert summary.ok
@@ -231,7 +231,7 @@ def test_a_sweep_with_nothing_due_changes_nothing_and_anchors_the_chain_as_it_is
         exports_cleaned=0,
         objects_deleted=0,
         cleanups_failed=0,
-        anchor=world.anchors.latest(),
+        anchor=world.anchors.written[-1],
         failed=(),
     )
     assert world.actions() == before

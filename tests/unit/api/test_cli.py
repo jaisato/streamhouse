@@ -696,6 +696,31 @@ def test_audit_verify_of_a_chain_cut_from_its_end_past_its_anchor_exits_1(
     assert (result["anchor_date"], result["anchor_ok"]) == (anchor.date.isoformat(), False)
 
 
+def test_audit_verify_with_an_anchor_that_holds_no_anchor_exits_1(
+    migrated: Database, anchors: Anchors
+) -> None:
+    _store(migrated).create("operator", None, "on call")
+    day = SystemClock().now().date()
+    anchors.kept.unreadable = day
+    walk = AuditLog(SystemClock()).verify(migrated.engine)
+
+    as_text = runner.invoke(app, ["api", "audit", "verify"])
+    as_json = runner.invoke(app, ["api", "audit", "verify", "--json"])
+
+    assert as_text.exit_code == as_json.exit_code == 1
+    assert as_text.stdout.strip() == (
+        f"audit chain whole but its anchor of {day} cannot be read (anchor_unreadable):"
+        f" 1 rows, head {walk.head_hash}"
+    )
+    result = json.loads(as_json.stdout)
+    assert (result["ok"], result["reason"], result["anchor_date"], result["anchor_ok"]) == (
+        False,
+        "anchor_unreadable",
+        day.isoformat(),
+        False,
+    )
+
+
 @pytest.mark.parametrize(
     ("column", "holds"),
     [("outcome", "holds"), ("row_hash", "does not hold")],
@@ -745,14 +770,14 @@ def test_audit_verify_with_the_store_unreachable_checks_the_chain_alone_without_
         def get_paginator(self, operation: str) -> None:
             raise EndpointConnectionError(endpoint_url="http://objectstore:8333/quality")
 
-    monkeypatch.setattr(audit_anchors, "make_s3_client", lambda given: Unreachable())
+    monkeypatch.setattr(audit_anchors, "make_s3_client", lambda given, **options: Unreachable())
     _store(migrated).create("operator", None, "on call")
 
     result = runner.invoke(app, ["api", "audit", "verify", "--json"])
 
     assert result.exit_code == 0, result.output
     *logged, said = result.stdout.splitlines()  # the logs go to stdout, as in the containers
-    assert [json.loads(line)["event"] for line in logged] == ["audit_anchor_unreadable"]
+    assert [json.loads(line)["event"] for line in logged] == ["audit_anchor_unavailable"]
     assert (json.loads(said)["ok"], json.loads(said)["anchor_ok"]) == (True, None)
     assert "objectstore" not in result.output
 

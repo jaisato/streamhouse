@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -21,7 +21,7 @@ from pydantic import SecretStr
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.pool import StaticPool
 
-from streamhouse.api.audit import Anchor, AnchorSource
+from streamhouse.api.audit import Anchor, AnchorSource, UnreadableAnchor
 from streamhouse.api.context import ApiContext, assemble_context
 from streamhouse.api.health import PROBE_TIMEOUT_S, Probe, ProbeResult
 from streamhouse.api.migrate import upgrade
@@ -216,17 +216,26 @@ class LocalExportObjects:
 class KeptAnchors:
     """The anchors of the audit chain kept in memory, as the quality bucket keeps them.
 
-    ``written`` holds each anchor written, in order, and the latest is the last of them.
+    ``written`` holds each anchor written, in order, and the newest up to a day is the last of
+    them of that day or before. With ``unreadable`` set, the newest is an object of that day that
+    holds no anchor.
     """
 
     def __init__(self, *written: Anchor) -> None:
         self.written = list(written)
+        self.unreadable: date | None = None
 
     def write(self, anchor: Anchor) -> None:
         self.written.append(anchor)
 
-    def latest(self) -> Anchor | None:
-        return self.written[-1] if self.written else None
+    def newest(self, today: date) -> Anchor | None:
+        if self.unreadable is not None:
+            raise UnreadableAnchor(self.unreadable)
+        kept = [anchor for anchor in self.written if anchor.date <= today]
+        return kept[-1] if kept else None
+
+    def latest(self, today: date) -> Anchor | None:
+        return self.newest(today)
 
 
 class LockNotAvailable(sqlite3.OperationalError):

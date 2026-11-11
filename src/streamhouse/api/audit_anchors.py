@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Protocol
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import Engine
 
-from streamhouse.api.audit import Anchor, AnchorSource, AuditLog
+from streamhouse.api.audit import Anchor, AnchorSource, AuditLog, UnreadableAnchor
 from streamhouse.api.error_text import log_fields
 from streamhouse.api.portability.utc import utc_text
 from streamhouse.config import S3Settings
@@ -36,14 +36,21 @@ if TYPE_CHECKING:
 
 #: Where the anchors live in the quality bucket, one object a day.
 ANCHOR_PREFIX = "audit/anchors/"
-#: The key of an anchor: the day it anchors, in UTC. Any other key under the prefix is no anchor.
-_ANCHOR_KEY = re.compile(rf"{re.escape(ANCHOR_PREFIX)}\d{{4}}-\d{{2}}-\d{{2}}\.json")
+#: The key of an anchor: the day it anchors, in UTC. Any other key under the prefix is no anchor,
+#: and neither is one that names no real day.
+_ANCHOR_KEY = re.compile(rf"{re.escape(ANCHOR_PREFIX)}(?P<day>\d{{4}}-\d{{2}}-\d{{2}})\.json")
 
 _log = get_logger(__name__)
 
 
 class AnchorStore(AnchorSource, Protocol):
     """Where the anchors are written, and read back."""
+
+    def newest(self, today: dt.date) -> Anchor | None:
+        """The anchor of the latest day up to ``today``, ``None`` if none is kept; any error of
+        the store is raised, and :class:`~streamhouse.api.audit.UnreadableAnchor` if the newest
+        one kept holds no anchor."""
+        ...
 
     def write(self, anchor: Anchor) -> None:
         """Keep ``anchor`` as the anchor of its day, over any kept for that day before."""
@@ -115,29 +122,51 @@ class S3AuditAnchors:
             ContentType="application/json",
         )
 
-    def latest(self) -> Anchor | None:
-        """The anchor of the latest day kept; ``None`` if none is kept or it cannot be read.
+    def newest(self, today: dt.date) -> Anchor | None:
+        """The anchor of the latest day up to ``today``; ``None`` if none is kept.
 
-        An error of the store, or an object that holds no anchor, is said in the log by its type
-        and its first line, without the bucket or any other place, and leaves ``None``: a chain
-        checked without its anchor is checked as it was before there were anchors.
+        The keys of the days after ``today`` are left aside, each said in the log: one written by
+        a clock that ran ahead, or copied by hand, would be the newest for ever. Any error of the
+        store is raised; :class:`~streamhouse.api.audit.UnreadableAnchor` if the object of the
+        newest day holds no anchor, or the anchor of another day.
+        """
+        client = self._s3()
+        days: list[dt.date] = []
+        for page in client.get_paginator("list_objects_v2").paginate(
+            Bucket=self.bucket, Prefix=ANCHOR_PREFIX
+        ):
+            for obj in page.get("Contents", []):
+                day = _day_of(obj["Key"])
+                if day is not None and day > today:
+                    _log.warning("audit_anchor_ahead", date=day.isoformat())
+                elif day is not None:
+                    days.append(day)
+        if not days:
+            return None
+        newest = max(days)
+        body = client.get_object(Bucket=self.bucket, Key=anchor_key(newest))["Body"].read()
+        try:
+            anchor = parse_anchor(body)
+        except ValueError:
+            raise UnreadableAnchor(newest) from None
+        if anchor.date != newest:
+            raise UnreadableAnchor(newest)
+        return anchor
+
+    def latest(self, today: dt.date) -> Anchor | None:
+        """:meth:`newest`, but an error of the store leaves ``None``.
+
+        The error is said in the log by its type and its first line, without the bucket or any
+        other place: a chain checked without its anchor is checked as it was before there were
+        anchors. An object that holds no anchor is still
+        :class:`~streamhouse.api.audit.UnreadableAnchor`: it fails the check, never turns it off.
         """
         try:
-            client = self._s3()
-            keys = [
-                obj["Key"]
-                for page in client.get_paginator("list_objects_v2").paginate(
-                    Bucket=self.bucket, Prefix=ANCHOR_PREFIX
-                )
-                for obj in page.get("Contents", [])
-                if _ANCHOR_KEY.fullmatch(obj["Key"])
-            ]
-            if not keys:
-                return None
-            body = client.get_object(Bucket=self.bucket, Key=max(keys))["Body"].read()
-            return parse_anchor(body)
+            return self.newest(today)
+        except UnreadableAnchor:
+            raise
         except Exception as error:
-            _log.warning("audit_anchor_unreadable", **log_fields(error, self.bucket))
+            _log.warning("audit_anchor_unavailable", **log_fields(error, self.bucket))
             return None
 
     def _s3(self) -> S3Client:
@@ -145,6 +174,17 @@ class S3AuditAnchors:
             if self._client is None:
                 self._client = make_s3_client(self._settings)
             return self._client
+
+
+def _day_of(key: str) -> dt.date | None:
+    """The day an anchor's key names; ``None`` for a key that is no anchor of a real day."""
+    match = _ANCHOR_KEY.fullmatch(key)
+    if match is None:
+        return None
+    try:
+        return dt.date.fromisoformat(match["day"])
+    except ValueError:
+        return None
 
 
 def write_anchor(

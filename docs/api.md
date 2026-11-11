@@ -490,22 +490,27 @@ UTC. Cada barrido de ese día la sobrescribe con la cadena tal como la deja; con
 ```
 
 `rows` son las filas de la cadena hasta su última fila, `head_id`, cuyo `row_hash` es `head_hash`. `audit verify` y
-`POST /admin/audit/verify`, tras recorrer la cadena, leen el ancla más reciente y comprueban que la fila `head_id`
-sigue ahí con ese `row_hash` y que hasta ella hay `rows` filas. El resultado gana dos campos:
+`POST /admin/audit/verify`, tras recorrer la cadena, leen el ancla más reciente hasta hoy (UTC) y comprueban que la
+fila `head_id` sigue ahí con ese `row_hash` y que hasta ella hay `rows` filas. Una clave con una fecha posterior a hoy
+(un reloj adelantado, una copia a mano) no cuenta: se deja aparte y va al log (`audit_anchor_ahead`). El resultado gana
+dos campos:
 
 - `anchor_date`: el día del ancla con la que se comparó, o `null` si no hay ninguna;
 - `anchor_ok`: si la cadena cuadra con ella, o `null` sin ancla.
 
 `ok` exige además que `anchor_ok` no sea `false`, y `audit verify` sale entonces con 1. Con la cadena entera y un ancla
-que no cuadra, `reason` es `anchor_mismatch` y `first_broken_id` es `null`. Si la cadena ya tiene roturas, `reason` y
-`first_broken_id` siguen describiendo la primera, y `anchor_ok` dice además si cuadra el ancla. Sin ancla, o sin
-acceso al bucket, no falla nada: la verificación es la de la cadena sola, y un error al leer el ancla va al log
-(`audit_anchor_unreadable`, sin el bucket ni la dirección del almacén). La CLI la lee con los ajustes del almacén
+que no cuadra, `reason` es `anchor_mismatch` y `first_broken_id` es `null`. Si el objeto del ancla más reciente no es
+un ancla (otra forma, un objeto ajeno, o la fecha de dentro no es la de su clave), `anchor_ok` es `false` y `reason`,
+`anchor_unreadable`: un ancla que no se entiende no apaga la comprobación. Si la cadena ya tiene roturas, `reason` y
+`first_broken_id` siguen describiendo la primera, y `anchor_ok` dice además si falla el ancla. Sin ninguna ancla, o
+con el almacén sin responder, no falla nada: la verificación es la de la cadena sola, y el error del almacén va al log
+(`audit_anchor_unavailable`, sin el bucket ni la dirección del almacén). La CLI la lee con los ajustes del almacén
 (`STREAMHOUSE_S3_*`), nunca con el pepper; sin esos ajustes verifica la cadena sola y lo dice en stderr.
 
 ```text
 audit chain whole: 58 rows, head 9c1e…77b0; anchor of 2026-11-18 holds
 audit chain whole but not as its anchor of 2026-11-18 says (anchor_mismatch): 55 rows, head 4a0d…e512
+audit chain whole but its anchor of 2026-11-18 cannot be read (anchor_unreadable): 58 rows, head 9c1e…77b0
 ```
 
 Lo que el ancla no ve: el recorte hecho por quien también puede reescribirla (quien escribe en el bucket de calidad), y
@@ -587,9 +592,10 @@ Cada petición deja una sola línea JSON, `api_request`, con `method`, `path`, `
   `mimalloc`, el pyarrow instalado no trae jemalloc, y la memoria medida deja de valer.
 - El barrido (PR 15): `sweep_step_failed` lleva el paso (`step`) y el error, y `sweep_cleanup_failed` el `export_id`
   de la exportación cuyos ficheros no se pudieron borrar o anotar, nunca su titular ni su directorio.
-  `audit_anchor_unreadable` es un ancla que no se pudo leer. Un error de la base sale solo con sus tipos y su SQLSTATE,
-  como en `audit_append_failed`; cualquier otro, con su tipo y su primera línea sin el bucket, la dirección del almacén
-  ni lo que va entre comillas, como en `api_lakehouse_unavailable`.
+  `audit_anchor_unavailable` es un almacén que no respondió al leer el ancla, y `audit_anchor_ahead` una clave de
+  ancla con una fecha posterior a hoy, que no cuenta. Un error de la base sale solo con sus tipos y su SQLSTATE, como
+  en `audit_append_failed`; cualquier otro, con su tipo y su primera línea sin el bucket, la dirección del almacén ni
+  lo que va entre comillas, como en `api_lakehouse_unavailable`.
 - Un error de SQL nunca muestra los parámetros de su sentencia (`hide_parameters` en el motor): una traza que llegue
   al log del servidor dice `[SQL parameters hidden due to hide_parameters=True]`.
 

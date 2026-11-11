@@ -739,6 +739,11 @@ def _verification_line(result: VerifyResult) -> str:
         )
     if result.ok:
         return f"audit chain whole: {result.rows} rows, head {head}; {anchor}"
+    if result.first_broken_id is None and result.reason == "anchor_unreadable":
+        return (
+            f"audit chain whole but its anchor of {result.anchor_date} cannot be read"
+            f" ({result.reason}): {result.rows} rows, head {head}"
+        )
     if result.first_broken_id is None:  # whole, but short of its anchor
         return (
             f"audit chain whole but not as its anchor of {result.anchor_date} says"

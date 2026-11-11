@@ -125,9 +125,10 @@ class AuditVerification(BaseModel):
     reason: BreakReason | None = Field(
         description="Qué comprobación falla ahí: `prev_hash_mismatch` (el enlace: se quitó una"
         " fila anterior o se editaron los hashes guardados) o `row_hash_mismatch` (el hash"
-        " propio: se editó esa misma fila); si fallan las dos, el enlace. `anchor_mismatch` si"
-        " ninguna fila falla pero la cadena no cuadra con su ancla (se recortó el final). `null`"
-        " si la cadena está entera y cuadra."
+        " propio: se editó esa misma fila); si fallan las dos, el enlace. Si ninguna fila falla"
+        " pero falla el ancla: `anchor_mismatch` (la cadena no cuadra con ella: se recortó o se"
+        " reescribió el final) o `anchor_unreadable` (el objeto del ancla más reciente no es un"
+        " ancla). `null` si la cadena está entera y cuadra."
     )
     breaks: int = Field(
         description="Cuántas comprobaciones fallan en toda la cadena. Cada fila tiene dos,"
@@ -139,16 +140,17 @@ class AuditVerification(BaseModel):
         " el ancla). 0 si la cadena está entera."
     )
     anchor_date: date | None = Field(
-        description="El día (UTC) del ancla con la que se comparó la cadena: la más reciente de"
-        " las que el barrido guarda fuera de la base, en el bucket de calidad. `null` si no hay"
-        " ninguna o no se pudo leer."
+        description="El día (UTC) del ancla con la que se comparó la cadena: la más reciente, hasta"
+        " hoy, de las que el barrido guarda fuera de la base, en el bucket de calidad. `null` si"
+        " no hay ninguna o el almacén no respondió."
     )
     anchor_ok: bool | None = Field(
         description="Si la cadena cuadra con esa ancla: la fila que el ancla guarda como cabeza"
         " sigue ahí con su `row_hash`, y hasta ella hay tantas filas como dice. `false` delata"
-        " filas recortadas del final hasta esa cabeza; las escritas después del ancla (hasta una"
-        " hora, el intervalo del barrido) aún no las cubre ninguna. `null` sin ancla: sin ella"
-        " no falla nada y la verificación es la de la cadena sola."
+        " filas recortadas del final hasta esa cabeza, o un ancla que no se entiende; las filas"
+        " escritas después del ancla (hasta una hora, el intervalo del barrido) aún no las cubre"
+        " ninguna. `null` sin ancla o con el almacén sin responder: entonces no falla nada y la"
+        " verificación es la de la cadena sola."
     )
 
 

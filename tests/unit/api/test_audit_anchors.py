@@ -11,14 +11,14 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 import pytest
-from botocore.exceptions import EndpointConnectionError
+from botocore.exceptions import ClientError, EndpointConnectionError
 from botocore.response import StreamingBody
 from botocore.stub import Stubber
 from sqlalchemy import Engine
 from structlog.testing import capture_logs
 
 from streamhouse.api import audit_anchors
-from streamhouse.api.audit import Anchor, AuditLog
+from streamhouse.api.audit import Anchor, AuditLog, UnreadableAnchor
 from streamhouse.api.audit_anchors import (
     ANCHOR_PREFIX,
     S3AuditAnchors,
@@ -39,6 +39,8 @@ ANCHOR = Anchor(
     head_id=58,
     head_hash="ab" * 32,
 )
+#: The day the tests read the anchors on: the day after ANCHOR's.
+TODAY = date(2026, 11, 11)
 #: anchor_body(ANCHOR), written out by hand: what the bucket keeps.
 BODY = (
     "{\n"
@@ -68,7 +70,7 @@ def stub(settings: S3Settings, monkeypatch: pytest.MonkeyPatch) -> Iterator[Stub
     client = make_s3_client(settings)
     made: list[S3Settings] = []
 
-    def make(given: S3Settings) -> object:
+    def make(given: S3Settings, **options: Any) -> object:
         made.append(given)
         return client
 
@@ -198,13 +200,19 @@ def test_a_write_the_store_refuses_is_raised(settings: S3Settings, stub: Stubber
 def test_the_latest_anchor_is_the_one_of_the_latest_day_on_any_page(
     settings: S3Settings, stub: Stubber
 ) -> None:
-    """Keys that are no anchor of a day (a stray object, a directory) are not taken for one."""
+    """Keys that are no anchor of a day (a stray object, a directory, no real day) are not taken
+    for one."""
     newest = dataclasses.replace(ANCHOR, date=date(2026, 11, 11))
     listing(
         stub,
         ["audit/anchors/2026-11-09.json", "audit/anchors/2026-11-11.json"],
         ["audit/anchors/2026-11-10.json", "audit/anchors/2026-12-01.json.bak"],
-        ["audit/anchors/", "audit/anchors/notes.json", "audit/anchors/2026-11-1.json"],
+        [
+            "audit/anchors/",
+            "audit/anchors/notes.json",
+            "audit/anchors/2026-11-1.json",
+            "audit/anchors/2026-02-30.json",  # no such day
+        ],
     )
     stub.add_response(
         "get_object",
@@ -212,13 +220,72 @@ def test_the_latest_anchor_is_the_one_of_the_latest_day_on_any_page(
         {"Bucket": "calidad", "Key": "audit/anchors/2026-11-11.json"},
     )
 
-    assert S3AuditAnchors(settings).latest() == newest
+    assert S3AuditAnchors(settings).latest(TODAY) == newest
 
 
-def test_no_anchor_kept_is_none(settings: S3Settings, stub: Stubber) -> None:
-    listing(stub, [])
+def test_an_anchor_of_a_day_after_today_is_set_aside_and_said_in_the_log(
+    settings: S3Settings, stub: Stubber
+) -> None:
+    """A clock that ran ahead, or a copy by hand, must not leave an anchor that stays the newest
+    for ever."""
+    listing(
+        stub,
+        ["audit/anchors/2026-11-10.json", "audit/anchors/2026-11-12.json"],
+        ["audit/anchors/2027-01-01.json"],
+    )
+    stub.add_response(
+        "get_object", body_of(BODY), {"Bucket": "calidad", "Key": "audit/anchors/2026-11-10.json"}
+    )
 
-    assert S3AuditAnchors(settings).latest() is None
+    with capture_logs() as logs:
+        latest = S3AuditAnchors(settings).latest(TODAY)
+
+    assert latest == ANCHOR
+    assert [(each["event"], each["log_level"], each["date"]) for each in logs] == [
+        ("audit_anchor_ahead", "warning", "2026-11-12"),
+        ("audit_anchor_ahead", "warning", "2027-01-01"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [[], ["audit/anchors/2026-11-12.json"]],
+    ids=["none-kept", "only-days-ahead"],
+)
+def test_no_anchor_kept_up_to_today_is_none(
+    settings: S3Settings, stub: Stubber, keys: list[str]
+) -> None:
+    listing(stub, keys)
+
+    with capture_logs():
+        assert S3AuditAnchors(settings).latest(TODAY) is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"{}",
+        b"not json",
+        anchor_body(dataclasses.replace(ANCHOR, date=date(2026, 11, 9))),
+    ],
+    ids=["no-fields", "no-json", "another-day-inside"],
+)
+@pytest.mark.parametrize("read", ["latest", "newest"])
+def test_the_newest_key_holding_no_anchor_is_an_anchor_unreadable_never_none(
+    settings: S3Settings, stub: Stubber, body: bytes, read: str
+) -> None:
+    """An object of another shape, someone else's, or one whose day is not its key's: the check
+    must fail, not go quiet."""
+    listing(stub, ["audit/anchors/2026-11-09.json", "audit/anchors/2026-11-10.json"])
+    stub.add_response(
+        "get_object", body_of(body), {"Bucket": "calidad", "Key": "audit/anchors/2026-11-10.json"}
+    )
+
+    with pytest.raises(UnreadableAnchor) as raised:
+        getattr(S3AuditAnchors(settings), read)(TODAY)
+
+    assert raised.value.day == date(2026, 11, 10)
+    assert str(raised.value) == "the object of the anchor of 2026-11-10 holds no anchor"
 
 
 @pytest.mark.parametrize(
@@ -241,32 +308,27 @@ def test_an_anchor_the_store_does_not_give_is_none_said_in_the_log_without_place
     )
 
     with capture_logs() as logs:
-        latest = S3AuditAnchors(settings).latest()
+        latest = S3AuditAnchors(settings).latest(TODAY)
 
     assert latest is None
     [logged] = logs
-    assert (logged["event"], logged["log_level"]) == ("audit_anchor_unreadable", "warning")
+    assert (logged["event"], logged["log_level"]) == ("audit_anchor_unavailable", "warning")
     assert logged["error"] == error  # botocore's class of the store's code
     assert error in logged["message"]
     for place in ("calidad", "objectstore", "8333", "s3://"):
         assert place not in json.dumps(logged), place
 
 
-def test_an_object_that_holds_no_anchor_is_none_said_in_the_log(
+def test_the_newest_anchor_read_strictly_raises_what_the_store_does(
     settings: S3Settings, stub: Stubber
 ) -> None:
-    listing(stub, ["audit/anchors/2026-11-10.json"])
-    stub.add_response(
-        "get_object", body_of(b"{}"), {"Bucket": "calidad", "Key": "audit/anchors/2026-11-10.json"}
-    )
+    """What the sweep reads before it writes: no anchor is written over one it could not read."""
+    stub.add_client_error("list_objects_v2", "AccessDenied", http_status_code=403)
 
-    with capture_logs() as logs:
-        latest = S3AuditAnchors(settings).latest()
+    with capture_logs() as logs, pytest.raises(ClientError, match="AccessDenied"):
+        S3AuditAnchors(settings).newest(TODAY)
 
-    assert latest is None
-    assert [(each["event"], each["error"]) for each in logs] == [
-        ("audit_anchor_unreadable", "ValueError")
-    ]
+    assert logs == []
 
 
 def test_a_store_that_does_not_answer_is_none_said_in_the_log_without_places(
@@ -278,15 +340,15 @@ def test_a_store_that_does_not_answer_is_none_said_in_the_log_without_places(
         def get_paginator(self, operation: str) -> None:
             raise EndpointConnectionError(endpoint_url=f"{settings.endpoint}/calidad?list-type=2")
 
-    monkeypatch.setattr(audit_anchors, "make_s3_client", lambda given: Unreachable())
+    monkeypatch.setattr(audit_anchors, "make_s3_client", lambda given, **options: Unreachable())
 
     with capture_logs() as logs:
-        latest = S3AuditAnchors(settings).latest()
+        latest = S3AuditAnchors(settings).latest(TODAY)
 
     assert latest is None
     [logged] = logs
     assert (logged["event"], logged["error"]) == (
-        "audit_anchor_unreadable",
+        "audit_anchor_unavailable",
         "EndpointConnectionError",
     )
     for place in ("objectstore", "8333", "calidad", "http://"):

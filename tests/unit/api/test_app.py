@@ -510,6 +510,27 @@ def test_the_operator_verifies_the_chain_against_its_newest_anchor(clock: FakeCl
     assert (answer["anchor_date"], answer["anchor_ok"]) == ("2026-11-10", True)
 
 
+def test_the_operator_sees_an_anchor_that_holds_no_anchor_as_a_failed_verification(
+    clock: FakeClock,
+) -> None:
+    kept = KeptAnchors()
+    kept.unreadable = clock.now().date()
+    with api_context(clock, anchors=kept) as ctx, TestClient(create_app(ctx)) as client:
+        key = operator_key(ctx)
+
+        response = client.post("/admin/audit/verify", headers=bearer(key))
+
+    assert response.status_code == 200
+    answer = response.json()
+    assert (answer["ok"], answer["reason"], answer["first_broken_id"], answer["breaks"]) == (
+        False,
+        "anchor_unreadable",
+        None,
+        0,
+    )
+    assert (answer["anchor_date"], answer["anchor_ok"]) == ("2026-11-10", False)
+
+
 def test_the_operator_sees_a_chain_cut_from_its_end_past_its_anchor(clock: FakeClock) -> None:
     kept = KeptAnchors()
     with api_context(clock, anchors=kept) as ctx, TestClient(create_app(ctx)) as client:
