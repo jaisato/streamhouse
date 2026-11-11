@@ -9,15 +9,15 @@ says of them is in :mod:`.data_docs`.
 The holder is always the subject of the key that asks: no parameter and no cursor names one. A
 page cuts at ``as_of``: the clock minus the settling time when settled, the clock when live, and
 the cursor's on every page after the first, so a walk never moves its cut (ruling R2). Each page
-is read on a slot of the DuckDB pool, given back before anything else is done; with every slot
-taken for the pool's wait, 503 ``busy``, never a queue, and with a lakehouse that does not answer
-(no table yet, a file gone, a connection that cannot be set up), 503 ``lakehouse_unavailable``,
-never an empty page (ruling R38); any other error is a bug, a 500. Then the page is written,
-then the read is audited (``data.read``, ``sessions.read`` or, under a grant,
-``grant.data.read``) with its exact number of rows, and only
-then is the answer sent: a page that cannot be audited is refused with 503 and no data, and one
-that cannot be written leaves no row. Every route here is marked as one with personal data
-(:mod:`streamhouse.api.personal`), so no cache keeps its answers.
+is read and written whole on a slot of the DuckDB pool, so what the pages being served take in
+memory is bounded by the slots (ruling R41); with every slot taken for the pool's wait, 503
+``busy``, never a queue, and with a lakehouse that does not answer (no table yet, a file gone, a
+connection that cannot be set up), 503 ``lakehouse_unavailable``, never an empty page (ruling
+R38); any other error is a bug, a 500. Once the slot is given back, the read is audited
+(``data.read``, ``sessions.read`` or, under a grant, ``grant.data.read``) with its exact number
+of rows, and only then is the answer sent: a page that cannot be audited is refused with 503 and
+no data, and one that cannot be written leaves no row. Every route here is marked as one with
+personal data (:mod:`streamhouse.api.personal`), so no cache keeps its answers.
 
 :func:`serve_records` is that whole path for any reader: the holder's routes here, and a third
 party's under a grant.
@@ -137,7 +137,8 @@ def serve_records(
     (:class:`~streamhouse.lakehouse.duck.DuckDBSetupError`), and 503 ``audit_unavailable`` if the
     page cannot be audited.
 
-    It waits up to the pool's wait (2 s) for a slot and runs the query in the calling thread: call
+    It waits up to the pool's wait (2 s) for a slot, and reads and writes the page on it, in the
+    calling thread, giving it back before the audit: call
     it from a synchronous (``def``) route, which Starlette runs in its pool of threads, never from
     an ``async def`` one, whose event loop it would stall. The route must be marked with
     :func:`~streamhouse.api.personal.personal_data`, which keeps the answer out of every cache.
@@ -176,6 +177,9 @@ def serve_records(
                 limit=limit,
                 cursor_key=cursor_key,
             )
+            # Written whole within the slot (ruling R41), and before the audit: a row never
+            # tells of a page unsent, and the pages in memory are never more than the slots.
+            response = render(page, fmt)
     except PoolBusy:
         raise ApiError(
             503,
@@ -196,7 +200,6 @@ def serve_records(
             "the lakehouse did not answer; try again later",
             headers={"Retry-After": str(LAKEHOUSE_RETRY_AFTER_S)},
         ) from None
-    response = render(page, fmt)  # written before the audit: a row never tells of a page unsent
     entry = ctx.audit.entry(
         _action(kind, grant_id),
         "allowed",

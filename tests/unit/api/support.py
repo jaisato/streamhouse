@@ -89,6 +89,7 @@ def api_context(
     burst: int = 30,
     default_page_size: int = 1_000,
     max_page_size: int = 10_000,
+    request_threads: int = 16,
     pool: DuckPool | None = None,
     sources: DataSources | None = None,
     monotonic: Callable[[], float] = time.monotonic,
@@ -107,6 +108,7 @@ def api_context(
         rate_limit_burst=burst,
         default_page_size=default_page_size,
         max_page_size=max_page_size,
+        request_threads=request_threads,
     )
     database = engine if engine is not None else thread_safe_engine()
     queries = pool if pool is not None else DuckPool(duck.connect, settings.max_concurrent_queries)

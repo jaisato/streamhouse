@@ -21,12 +21,13 @@ date in ISO 8601), and Parquet keeps the types (``timestamp[us, tz=UTC]``, ``dec
 The last three carry the cursor and the cut in headers: ``X-Next-Cursor`` (absent on the last
 page), ``X-As-Of``, ``X-Complete-Until`` and ``X-Partial`` (``true`` or ``false``, ruling R2).
 
-A page holds up to ``max_page_size`` rows and the API has 512 MB, so the page is never turned into
-Python objects whole: the text formats convert it :data:`BATCH_ROWS` rows at a time, and NDJSON
-and CSV send each batch as it is written (a streamed answer). So that a streamed answer never
-breaks off after its 200, every column is checked before anything is sent: one of a type that not
-every format can write (a time of day, a list, a binary) is refused, and so is one of times
-without a zone, which are no instants.
+Every format is written whole before it is answered, never streamed: the route writes the page
+within its slot of DuckDB, so the memory of the pages being written is bounded by the slots
+(ruling R41); a streamed answer would be written after the slot is given back, as many at once as
+there are threads. A page holds up to ``max_page_size`` rows, and it is never turned into Python
+objects whole: the text formats convert it :data:`BATCH_ROWS` rows at a time into one body. Every
+column is checked first: one of a type that not every format can write (a time of day, a list, a
+binary) is refused, and so is one of times without a zone, which are no instants.
 """
 
 from __future__ import annotations
@@ -45,7 +46,7 @@ from typing import Any, Literal
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from starlette.responses import Response, StreamingResponse
+from starlette.responses import Response
 
 from streamhouse.api.errors import ApiError
 from streamhouse.api.portability.query import Page
@@ -280,8 +281,10 @@ def _json(page: Page) -> Response:
 
 
 def _ndjson(page: Page) -> Response:
-    return StreamingResponse(
-        _ndjson_chunks(page.rows), media_type=MEDIA_TYPES["ndjson"], headers=_headers(page)
+    return Response(
+        b"".join(_ndjson_chunks(page.rows)),
+        media_type=MEDIA_TYPES["ndjson"],
+        headers=_headers(page),
     )
 
 
@@ -291,8 +294,8 @@ def _ndjson_chunks(table: pa.Table) -> Iterator[bytes]:
 
 
 def _csv(page: Page) -> Response:
-    return StreamingResponse(
-        _csv_chunks(page.rows), media_type=MEDIA_TYPES["csv"], headers=_headers(page)
+    return Response(
+        b"".join(_csv_chunks(page.rows)), media_type=MEDIA_TYPES["csv"], headers=_headers(page)
     )
 
 

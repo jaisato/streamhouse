@@ -32,12 +32,13 @@ from sqlalchemy import Engine, event
 from structlog.testing import capture_logs
 
 from streamhouse.api.app import create_app
-from streamhouse.api.auth import Principal
+from streamhouse.api.auth import Principal, audit_or_refuse
 from streamhouse.api.context import ApiContext, duckdb_factory
 from streamhouse.api.errors import ApiError
 from streamhouse.api.health import lakehouse_probe
 from streamhouse.api.portability.cursor import Cursor, encode
-from streamhouse.api.portability.duckpool import DuckPool
+from streamhouse.api.portability.duckpool import DuckPool, PoolBusy
+from streamhouse.api.portability.formats import render
 from streamhouse.api.portability.records import RECORD_SPECS, SESSIONS, RecordType
 from streamhouse.api.portability.schema import record_schema, sessions_schema
 from streamhouse.api.portability.sources import DataSources
@@ -601,6 +602,51 @@ def test_more_queries_at_once_than_slots_are_refused_as_busy_not_queued(
         assert HOLDER_A not in response.text
     assert served.status_code == 200
     assert [row["details"]["rows"] for row in audited] == [ROWS[HOLDER_A]["meter_values"]]
+
+
+@pytest.mark.parametrize("fmt", ["json", "ndjson", "csv", "parquet"])
+@pytest.mark.parametrize(
+    ("path", "params"),
+    [("/me/data", {"type": "meter_values"}), ("/me/sessions", {})],
+    ids=["data", "sessions"],
+)
+def test_a_page_is_written_within_its_slot_and_audited_after_giving_it_back(
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    params: dict[str, str],
+    fmt: str,
+) -> None:
+    """Ruling R41: what a page costs in memory (its rows and its body) is bounded by the slots."""
+    pool = DuckPool(duck.connect, max_concurrent=1, wait_s=0.05)
+    slot_taken: dict[str, bool] = {}
+
+    def taken() -> bool:
+        try:
+            with pool.cursor():
+                return False
+        except PoolBusy:
+            return True
+
+    def watched_render(page: Any, chosen: Any) -> Any:
+        slot_taken["render"] = taken()
+        return render(page, chosen)
+
+    def watched_audit(ctx: ApiContext, entry: Any) -> None:
+        slot_taken["audit"] = taken()
+        audit_or_refuse(ctx, entry)
+
+    monkeypatch.setattr(data_module, "render", watched_render)
+    monkeypatch.setattr(data_module, "audit_or_refuse", watched_audit)
+    with api_context(clock, pool=pool) as ctx, TestClient(create_app(ctx)) as client:
+        response = client.get(
+            path, params=params | {"format": fmt}, headers=bearer(key_of(ctx, HOLDER_A))
+        )
+    pool.close()
+
+    assert response.status_code == 200
+    assert slot_taken == {"render": True, "audit": False}
+    assert response.headers["content-length"] == str(len(response.content))
 
 
 @pytest.mark.parametrize(

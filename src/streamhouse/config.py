@@ -345,7 +345,9 @@ class ApiSettings(BaseSettings):
     start instead of failing every request: at least one query at a time and one DuckDB thread,
     a DuckDB memory limit of a positive whole number of ``KB``, ``MB`` or ``GB``, pages of at
     least one row and a largest page no smaller than the default one, and a settling time that
-    is not negative.
+    is not negative. ``request_threads`` (4 to 64) are the threads that run the synchronous routes
+    and dependencies, each of which may hold a page: anyio's default of 40 is too many for the
+    memory of ``api``.
     """
 
     model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_API_")
@@ -361,6 +363,7 @@ class ApiSettings(BaseSettings):
     max_concurrent_queries: int = Field(default=4, ge=1)
     duckdb_memory_limit: str = Field(default="256MB", pattern=r"^[1-9][0-9]*(KB|MB|GB)$")
     duckdb_threads: int = Field(default=2, ge=1)
+    request_threads: int = Field(default=16, ge=4, le=64)
     export_url_ttl_seconds: int = Field(default=900, gt=0, le=604_800)
     export_retention_days: int = 7
     max_open_exports: int = 3

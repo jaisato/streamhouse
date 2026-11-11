@@ -658,6 +658,7 @@ def test_api_settings_defaults_and_a_pepper_kept_out_of_the_repr(
         "max_concurrent_queries": 4,
         "duckdb_memory_limit": "256MB",
         "duckdb_threads": 2,
+        "request_threads": 16,
         "export_url_ttl_seconds": 900,
         "export_retention_days": 7,
         "max_open_exports": 3,
@@ -808,6 +809,8 @@ def test_an_export_link_lives_at_most_the_seven_days_sigv4_allows(
     [
         ("max_concurrent_queries", "0"),
         ("duckdb_threads", "0"),
+        ("request_threads", "3"),
+        ("request_threads", "65"),
         ("default_page_size", "0"),
         ("max_page_size", "0"),
         ("settle_seconds", "-1"),

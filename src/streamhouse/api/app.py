@@ -1,7 +1,8 @@
 """The FastAPI application of the data portability API.
 
 Its endpoints are synchronous: DuckDB and psycopg block, and Starlette runs such endpoints in its
-pool of threads; only ``/health``, which blocks on nothing, runs on the event loop. One uvicorn
+pool of threads, ``request_threads`` of them (ruling R41: each may hold a page, so their number
+bounds the memory); only ``/health``, which blocks on nothing, runs on the event loop. One uvicorn
 process serves it (ADR-0011), which is what lets the rate limit live in memory. ``/docs`` is the
 Swagger UI FastAPI ships (its assets come from a CDN); there is no ReDoc. ``/health``, ``/ready``,
 ``/docs`` and ``/openapi.json`` need no key, so no rate limit. A path with a trailing slash is not
@@ -19,8 +20,11 @@ every successful response of a route with personal data its ``Cache-Control: no-
 from __future__ import annotations
 
 import copy
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
+import anyio.to_thread
 from fastapi import FastAPI
 from fastapi.openapi.utils import get_openapi
 from fastapi.routing import APIRoute
@@ -89,9 +93,22 @@ def _with_request_id(document: dict[str, Any]) -> dict[str, Any]:
     return document
 
 
+@asynccontextmanager
+async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Set the threads of the synchronous routes to ``request_threads`` for the life of the app.
+
+    Starlette runs a synchronous route or dependency in a thread of anyio's default limiter, which
+    belongs to the event loop: only a coroutine on that loop can size it, so it is done here.
+    """
+    ctx: ApiContext = app.state.ctx
+    anyio.to_thread.current_default_thread_limiter().total_tokens = ctx.settings.request_threads
+    yield
+
+
 def create_app(ctx: ApiContext) -> FastAPI:
     """The app over ``ctx``, which it keeps in ``app.state.ctx``."""
     app = _Api(
+        lifespan=_lifespan,
         title="streamhouse API",
         version=streamhouse.__version__,
         docs_url="/docs",

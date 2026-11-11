@@ -9,15 +9,14 @@ the JSON and NDJSON of a page hold, a real page of the fixtures or the fixed one
 the schema of its type (ruling R28: times with ``Z``). The one free text, ``tariff_id``, comes back
 intact from every format, quotes, commas, line breaks and formulas included (ruling R32: no
 neutralising). The cursor and the cut travel in the JSON object, or in headers for the other three
-(``partial`` and ``complete_until`` too, ruling R2), and the text formats are streamed a batch of
-rows at a time; a column no format can write is refused before anything is sent. The negotiation
+(``partial`` and ``complete_until`` too, ruling R2), and every format is written whole before it
+is answered, never streamed (ruling R41); a column no format can write is refused. The negotiation
 takes ``format=`` over ``Accept``, weighs ``Accept`` by quality (a number, with or without its
 leading zero) and answers 406 ``not_acceptable`` when nothing fits.
 """
 
 from __future__ import annotations
 
-import asyncio
 import csv
 import io
 import json
@@ -256,18 +255,6 @@ def _validator(schema: dict[str, Any]) -> Draft202012Validator:
     return Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER)
 
 
-def _chunks(response: Response) -> list[bytes]:
-    """What a streamed ``response`` sends, chunk by chunk."""
-    assert isinstance(response, StreamingResponse)
-
-    async def collect() -> list[bytes]:
-        return [chunk async for chunk in response.body_iterator]
-
-    chunks = asyncio.run(collect())
-    assert all(isinstance(chunk, bytes) for chunk in chunks)
-    return chunks
-
-
 # --- the same values in every format -----------------------------------------------------------
 
 
@@ -465,17 +452,19 @@ def test_parquet_of_ten_thousand_rows_reads_back_the_same_rows(session_schema: p
     } == {"ZSTD"}
 
 
-def test_ndjson_and_csv_are_streamed_a_batch_of_rows_at_a_time(session_schema: pa.Schema) -> None:
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_every_format_is_written_whole_before_it_is_answered(
+    session_schema: pa.Schema, fmt: Format
+) -> None:
+    # The route writes the page within its slot of DuckDB (ruling R41): a streamed answer would
+    # write it after the slot is given back, as many at a time as there are threads.
     big = Page(_many(session_schema, 2 * BATCH_ROWS + 1), None, AS_OF, AS_OF)
 
-    ndjson = _chunks(render(big, "ndjson"))
-    text = _chunks(render(big, "csv"))
+    response = render(big, fmt)
 
-    assert [chunk.count(b"\n") for chunk in ndjson] == [BATCH_ROWS, BATCH_ROWS, 1]
-    assert [chunk.count(b"\r\n") for chunk in text] == [1, BATCH_ROWS, BATCH_ROWS, 1]
-    assert all(chunk.endswith(b"\n") for chunk in [*ndjson, *text])  # no row split in two
-    assert not isinstance(render(big, "json"), StreamingResponse)
-    assert not isinstance(render(big, "parquet"), StreamingResponse)
+    assert not isinstance(response, StreamingResponse)
+    assert response.headers["content-length"] == str(len(response.body))
+    assert len(_rows(fmt, _served(response))) == 2 * BATCH_ROWS + 1
 
 
 # --- times in UTC whatever the page ------------------------------------------------------------

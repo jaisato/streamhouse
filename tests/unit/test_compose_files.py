@@ -1132,9 +1132,17 @@ def test_the_api_starts_once_its_database_is_migrated_and_the_buckets_exist() ->
     }
 
 
-@pytest.mark.parametrize(("name", "limit"), [("api", "512M"), ("api-migrate", "256M")])
+@pytest.mark.parametrize(("name", "limit"), [("api", "1024M"), ("api-migrate", "256M")])
 def test_the_serving_services_have_a_memory_limit(name: str, limit: str) -> None:
     assert _services()[name]["deploy"]["resources"]["limits"]["memory"] == limit
+
+
+def test_the_api_writes_with_arrow_s_jemalloc_pool() -> None:
+    """Ruling R41, measured: with Arrow's default pool (mimalloc), each request thread kept what
+    writing its Parquet pages took, and 40 clients x 5 pages of 10 000 rows peaked at about
+    800 MiB; with jemalloc, at about 670 MiB. Only the variable reaches Arrow's own C++ default:
+    ``pyarrow.set_memory_pool`` changes the pool of the Python calls alone."""
+    assert _environment("api")["ARROW_DEFAULT_MEMORY_POOL"] == "jemalloc"
 
 
 class _HealthEndpoint(http.server.BaseHTTPRequestHandler):

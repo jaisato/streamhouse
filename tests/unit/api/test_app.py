@@ -168,6 +168,20 @@ def _one_thread_in_the_pool() -> None:
     anyio.to_thread.current_default_thread_limiter().total_tokens = 1
 
 
+def _threads_of_the_pool() -> int:
+    return int(anyio.to_thread.current_default_thread_limiter().total_tokens)
+
+
+@pytest.mark.parametrize("threads", [4, 16, 64])
+def test_the_synchronous_routes_run_in_as_many_threads_as_the_settings_say(
+    clock: FakeClock, threads: int
+) -> None:
+    """Ruling R41: the threads that may hold a page at once are a setting, not anyio's 40."""
+    with api_context(clock, request_threads=threads) as ctx, TestClient(create_app(ctx)) as client:
+        assert client.portal is not None
+        assert client.portal.call(_threads_of_the_pool) == threads
+
+
 def test_health_answers_while_the_pool_of_threads_is_busy(clock: FakeClock) -> None:
     """/ready waits for its probes in a thread of the pool, as every synchronous route does;
     /health takes none, so slow probes cannot make the healthcheck of compose time out."""

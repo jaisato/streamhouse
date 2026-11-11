@@ -426,6 +426,10 @@ services:
       STREAMHOUSE_STREAMING_BUCKET: ${STREAMHOUSE_STREAMING_BUCKET:-lakehouse}
       STREAMHOUSE_LOG_LEVEL: ${STREAMHOUSE_LOG_LEVEL:-INFO}
       HOME: /tmp
+      # El pool por defecto de Arrow (mimalloc) retenía en cada hilo lo que costaba escribir sus
+      # páginas Parquet: 40 × 5 páginas de 10 000 filas llegaban a unos 800 MiB, y con jemalloc a
+      # unos 670 MiB (R41). Solo la variable llega al pool por defecto del C++ de Arrow.
+      ARROW_DEFAULT_MEMORY_POOL: jemalloc
     depends_on:
       api-migrate:
         condition: service_completed_successfully
@@ -437,7 +441,9 @@ services:
     deploy:
       resources:
         limits:
-          memory: 512M
+          # Las páginas se leen y se escriben dentro de los huecos del semáforo de DuckDB (R41):
+          # 4 a la vez con memory_limit 256MB, más el proceso. Medido en docs/api.md.
+          memory: 1024M
     healthcheck:
       # /health no pregunta a la base ni al almacén: dice que el proceso responde (/ready dice el resto).
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
