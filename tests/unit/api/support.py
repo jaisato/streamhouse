@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
 import sqlite3
@@ -13,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import duckdb
 from pydantic import SecretStr
@@ -152,6 +154,45 @@ def operator_key(ctx: ApiContext) -> ApiKey:
 def bearer(key: ApiKey | str) -> dict[str, str]:
     """The headers of a request that presents ``key``."""
     return {"Authorization": f"Bearer {key}"}
+
+
+class LocalExportObjects:
+    """The objects of the exports in a local directory laid out like the bucket.
+
+    What the worker's tests write to instead of the store: an attempt's directory is made when its
+    prefix is asked for, as DuckDB needs it to write a file there, while a bucket has none.
+    ``deleted`` lists each prefix deleted, in order.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.deleted: list[str] = []
+
+    def prefix(self, holder: str, job_id: UUID, attempt: int) -> str:
+        directory = self.root / "holders" / holder / str(job_id) / str(attempt)
+        directory.mkdir(parents=True, exist_ok=True)
+        return f"{directory}/"
+
+    def put(self, uri: str, body: bytes) -> None:
+        Path(uri).write_bytes(body)
+
+    def sha256(self, uri: str) -> str:
+        return hashlib.sha256(Path(uri).read_bytes()).hexdigest()
+
+    def delete_under(self, prefix: str) -> int:
+        files = [path for path in Path(prefix).rglob("*") if path.is_file()]
+        for path in files:
+            path.unlink()
+        self.deleted.append(prefix)
+        return len(files)
+
+    def files(self) -> dict[str, bytes]:
+        """Every file under the root, by its path relative to the root."""
+        return {
+            str(path.relative_to(self.root)): path.read_bytes()
+            for path in sorted(self.root.rglob("*"))
+            if path.is_file()
+        }
 
 
 class LockNotAvailable(sqlite3.OperationalError):

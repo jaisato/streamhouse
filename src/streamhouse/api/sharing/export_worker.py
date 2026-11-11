@@ -1,0 +1,226 @@
+"""The work of an export: a holder's files and their manifest in the exports bucket.
+
+:func:`run_job` writes the files of one export with DuckDB, ``COPY (SELECT ...) TO`` straight into
+the store: one per type asked for, in Parquet (zstd) or CSV, then ``manifest.json`` beside them.
+Each file holds the rows the holder's own routes give (:mod:`streamhouse.api.routes.data`): the
+same holder filter, the columns of :mod:`~streamhouse.api.portability.records` in their order,
+the same cut (``event_time`` before ``as_of``; for sessions the start, with the sessions whose
+start is not known yet always in) and the same order. Parquet keeps the routes' types and CSV their
+very text: a header, times in UTC with six digits and ``Z``, amounts with their scale, booleans
+as ``true`` or ``false``, nulls empty, ``\\r\\n`` at the end of each line. A type without rows is a
+file with its columns and no rows. The manifest gives each file's rows and its SHA-256, read back
+from the store, so it describes what a download gets.
+
+:func:`run_pending` runs the queue: it claims a job, writes it and completes it, or fails it, one
+job after another, and a job that fails stops none of the rest. An attempt that finds its job
+taken by a later one (completing or failing it changes nothing) deletes what it wrote, and so does
+one that failed, as best it can: the sweep deletes whatever is left once the job has ended. Each
+outcome is logged with the export's id and attempt, never its holder, a URL or a place in the
+store.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import duckdb
+from sqlalchemy.exc import SQLAlchemyError
+
+from streamhouse.api.error_text import log_fields
+from streamhouse.api.errors import database_error_fields
+from streamhouse.api.portability.duckpool import DuckPool
+from streamhouse.api.portability.records import RECORD_SPECS, SESSION_SELECT, SESSIONS, RecordType
+from streamhouse.api.portability.schema import SCHEMA_VERSION
+from streamhouse.api.portability.sources import DataSources, check_reachable, relation_sql
+from streamhouse.api.portability.utc import utc_text
+from streamhouse.api.sharing.export_objects import ExportObjects
+from streamhouse.api.sharing.exports import ExportFormat, ExportJob, ExportJobStore
+from streamhouse.clock import Clock
+from streamhouse.logging import get_logger
+
+#: The name of the manifest, beside the files it describes.
+MANIFEST = "manifest.json"
+#: The options of ``COPY`` for each format. CSV as the routes write it (RFC 4180, a header, UTC
+#: times with six digits and ``Z``, ``\r\n``); DuckDB already writes every other value as they do.
+_COPY_OPTIONS: dict[ExportFormat, str] = {
+    "parquet": "FORMAT parquet, COMPRESSION zstd",
+    "csv": "FORMAT csv, HEADER true, TIMESTAMPFORMAT '%Y-%m-%dT%H:%M:%S.%fZ', NEW_LINE '\\r\\n'",
+}
+
+_log = get_logger(__name__)
+
+
+def run_job(
+    con: duckdb.DuckDBPyConnection,
+    job: ExportJob,
+    sources: DataSources,
+    *,
+    prefix: str,
+    as_of: datetime,
+    objects: ExportObjects,
+) -> dict[str, Any]:
+    """Write the files of ``job`` and their manifest under ``prefix``; return the manifest.
+
+    ``con`` must be in UTC (a cursor of :class:`~streamhouse.api.portability.duckpool.DuckPool`
+    is) and able to write under ``prefix``; ``as_of`` is the cut. Before each table is read, the
+    store is asked whether it answers
+    (:func:`~streamhouse.api.portability.sources.check_reachable`). Any error of DuckDB or of the
+    store is raised as it comes, with the files written so far left under ``prefix``.
+    """
+    types: dict[str, dict[str, Any]] = {}
+    for name in job.record_types:
+        uri = sources.sessions if name == SESSIONS else sources.silver[RecordType(name)]
+        filename = f"{name}.{job.format}"
+        check_reachable(con, uri)
+        # Only this module's SQL and records' column names are text; every value is a parameter.
+        sql = f"COPY ({_select(name, uri)}) TO $5 ({_COPY_OPTIONS[job.format]})"
+        args = [uri, job.holder, as_of, as_of.astimezone(UTC).date(), f"{prefix}{filename}"]
+        [(rows,)] = con.execute(sql, args).fetchall()
+        types[name] = {
+            "object": filename,
+            "rows": int(rows),
+            "sha256": objects.sha256(f"{prefix}{filename}"),
+        }
+    manifest: dict[str, Any] = {
+        "export_id": str(job.id),
+        "format": job.format,
+        "as_of": utc_text(as_of),
+        "schema_version": SCHEMA_VERSION,
+        "types": types,
+    }
+    body = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+    objects.put(f"{prefix}{MANIFEST}", body.encode("utf-8"))
+    return manifest
+
+
+def _select(name: str, uri: str) -> str:
+    """The ``SELECT`` of ``name``'s rows of a holder (``$2``) at ``uri`` (``$1``), before the cut
+    (``$3``, whose UTC date is ``$4``), in the order of the routes.
+
+    The cut bounds ``event_date`` (``start_date`` for sessions) too, so DuckDB skips the later
+    partitions; the sessions whose start is not known yet are in every cut, after the dated ones.
+    """
+    source = relation_sql(uri).replace("?", "$1")
+    if name == SESSIONS:
+        return (
+            f"SELECT {', '.join(SESSION_SELECT)} FROM {source} "  # noqa: S608
+            "WHERE driver_pseudo_id = $2 AND (started_at < $3 OR started_at IS NULL) "
+            "AND (start_date <= $4 OR start_date IS NULL) "
+            "ORDER BY started_at NULLS LAST, session_id"
+        )
+    columns = ", ".join(_quoted(column) for column in RECORD_SPECS[RecordType(name)].columns)
+    return (
+        f"SELECT {columns} FROM {source} "  # noqa: S608
+        "WHERE driver_pseudo_id = $2 AND event_time < $3 AND event_date <= $4 "
+        "ORDER BY event_time, event_id"
+    )
+
+
+def _quoted(column: str) -> str:
+    return '"' + column.replace('"', '""') + '"'
+
+
+@dataclass(frozen=True, slots=True)
+class RunSummary:
+    """What a run of the queue did: the jobs it ``claimed``, and of them those it completed and
+    those whose attempt failed. The rest were taken by a later attempt while it wrote them."""
+
+    claimed: int
+    succeeded: int
+    failed: int
+
+
+def run_pending(
+    store: ExportJobStore,
+    pool: DuckPool,
+    sources: DataSources,
+    objects: ExportObjects,
+    *,
+    clock: Clock,
+    settle_seconds: int,
+    retention_days: int,
+    max_jobs: int,
+) -> RunSummary:
+    """Claim and write up to ``max_jobs`` exports, one after another, on a cursor of ``pool``.
+
+    Each cuts ``settle_seconds`` before the time it starts, so it holds settled data alone, and
+    expires ``retention_days`` after it is completed. A job whose files cannot be written, or
+    whose completion cannot be recorded, is failed with the error (the store keeps a line of it
+    without places, which its holder reads) and the files of its attempt are deleted; but if
+    neither the completion nor the failure was recorded, the completion may have been committed
+    after all, so the files stay. An error of the database while claiming ends the run: it is
+    raised, and the jobs already run keep their outcome.
+    """
+    claimed = succeeded = failed = 0
+    while claimed < max_jobs:
+        job = store.claim_next()
+        if job is None:
+            break
+        claimed += 1
+        prefix = objects.prefix(job.holder, job.id, job.attempts)
+        known = (prefix, sources.sessions, *sources.silver.values())
+        as_of = clock.now() - timedelta(seconds=settle_seconds)
+        try:
+            with pool.cursor() as con:
+                manifest = run_job(con, job, sources, prefix=prefix, as_of=as_of, objects=objects)
+        except Exception as error:
+            failed += 1
+            _log.error("export_failed", **_about(job), **log_fields(error, *known))
+            _record_failure(store, job, error)
+            _discard(objects, job, prefix)  # nothing was completed: the files are no one's
+            continue
+        expires_at = clock.now() + timedelta(days=retention_days)
+        try:
+            done = store.complete(job, prefix, manifest, expires_at)
+        except Exception as error:
+            failed += 1
+            _log.error("export_not_completed", **_about(job), **_error_fields(error, *known))
+            if _record_failure(store, job, error) is True:
+                _discard(objects, job, prefix)
+            else:
+                _log.warning("export_outcome_unknown", **_about(job))
+            continue
+        if done is None:
+            _log.warning("export_overtaken", **_about(job))
+            _discard(objects, job, prefix)
+            continue
+        succeeded += 1
+        rows = sum(entry["rows"] for entry in manifest["types"].values())
+        _log.info("export_succeeded", **_about(job), rows=rows)
+    return RunSummary(claimed=claimed, succeeded=succeeded, failed=failed)
+
+
+def _record_failure(store: ExportJobStore, job: ExportJob, error: Exception) -> bool | None:
+    """Fail ``job`` with ``error``: ``True`` if recorded, ``None`` if a later attempt had taken
+    it, ``False`` if the database refused (the job stays running until it is taken back)."""
+    try:
+        failed = store.fail(job, error)
+    except Exception as refused:
+        _log.error("export_failure_not_recorded", **_about(job), **_error_fields(refused))
+        return False
+    if failed is None:
+        _log.warning("export_overtaken", **_about(job))
+        return None
+    return True
+
+
+def _discard(objects: ExportObjects, job: ExportJob, prefix: str) -> None:
+    """Delete the objects of ``job``'s attempt under ``prefix``, as best it can."""
+    try:
+        objects.delete_under(prefix)
+    except Exception as error:
+        _log.warning("export_cleanup_failed", **_about(job), **log_fields(error, prefix))
+
+
+def _about(job: ExportJob) -> dict[str, Any]:
+    return {"export_id": str(job.id), "attempt": job.attempts}
+
+
+def _error_fields(error: Exception, *known: str) -> dict[str, str]:
+    """A database error by its types and SQLSTATE alone; any other as :func:`log_fields`."""
+    if isinstance(error, SQLAlchemyError):
+        return database_error_fields(error)
+    return log_fields(error, *known)

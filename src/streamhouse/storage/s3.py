@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-import boto3
+import boto3.session
 from botocore.config import Config
 
 from streamhouse.config import S3Settings
@@ -18,9 +18,10 @@ def make_s3_client(settings: S3Settings) -> S3Client:
 
     Path-style addressing is what S3-compatible servers without wildcard DNS expect
     (``http://host:port/bucket/key``). The explicit timeouts and retries keep a dead endpoint
-    from hanging the caller.
+    from hanging the caller. Each client comes from a session of its own: boto3's default session
+    is not safe to make clients from in two threads at once, and a client, once made, is.
     """
-    return boto3.client(
+    return boto3.session.Session().client(
         "s3",
         endpoint_url=settings.endpoint,
         aws_access_key_id=settings.access_key.get_secret_value(),

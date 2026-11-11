@@ -1,0 +1,651 @@
+"""The work of an export over the fixtures of the lakehouse, written to a local directory.
+
+An export holds, for each type asked for, one file with every row of its holder up to its cut:
+the rows, columns, order and types of the holder's own routes, and in CSV the very text of their
+CSV. Its manifest gives each file's rows and the SHA-256 of the file as the store holds it. The
+queue is run one job after another: a job that fails leaves no files and stops none of the rest,
+and an attempt overtaken by another deletes what it wrote and counts as no success.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+import secrets
+import sqlite3
+import tempfile
+from collections.abc import Callable, Iterator
+from dataclasses import replace
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from fastapi.testclient import TestClient
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from sqlalchemy import Engine, event
+from sqlalchemy.exc import OperationalError
+from structlog.testing import capture_logs
+
+from streamhouse.api.audit import AuditLog
+from streamhouse.api.auth import Principal
+from streamhouse.api.context import ApiContext
+from streamhouse.api.portability.duckpool import DuckPool
+from streamhouse.api.portability.records import GRANT_SCOPES, RECORD_SPECS, SESSIONS, RecordType
+from streamhouse.api.portability.schema import SCHEMA_VERSION
+from streamhouse.api.portability.sources import DataSources
+from streamhouse.api.portability.utc import utc_text
+from streamhouse.api.sharing.export_worker import RunSummary, run_job, run_pending
+from streamhouse.api.sharing.exports import ExportJob, ExportJobStore, ExportRequest
+from streamhouse.lakehouse import duck
+from tests.unit.api.support import (
+    HOLDERS,
+    LAKEHOUSE_FIXTURES,
+    START,
+    FakeClock,
+    LocalExportObjects,
+    bearer,
+)
+
+HOLDER_A: str = HOLDERS["HOLDER_A"]
+HOLDER_B: str = HOLDERS["HOLDER_B"]
+ROWS: dict[str, dict[str, int]] = HOLDERS["rows"]
+SESSIONS_OF: dict[str, list[str]] = HOLDERS["sessions"]
+RECORD_TYPES = [str(record_type) for record_type in RecordType]
+#: The cut of a settled page asked for at START: the clock minus two hours of settling.
+SETTLE_SECONDS = 7200
+AS_OF = START - timedelta(seconds=SETTLE_SECONDS)
+#: The start of the second day of the fixtures: before it, A has a single session's readings.
+SECOND_DAY = datetime.fromisoformat("2026-11-02T00:00:00+00:00")
+JOB_ID = UUID("01a19bb3-9500-7000-8000-00000000e4e4")
+ACTOR = Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER_A)
+SOURCES = DataSources.from_root(LAKEHOUSE_FIXTURES)
+
+
+def a_job(
+    holder: str = HOLDER_A,
+    export_format: str = "parquet",
+    types: tuple[str, ...] = GRANT_SCOPES,
+    attempts: int = 1,
+) -> ExportJob:
+    """An export as a worker holds it once claimed."""
+    return ExportJob(
+        id=JOB_ID,
+        holder=holder,
+        requested_by=ACTOR.key_id,
+        format=export_format,  # type: ignore[arg-type]
+        record_types=types,
+        status="running",
+        attempts=attempts,
+        created_at=START,
+        started_at=START,
+        finished_at=None,
+        expires_at=None,
+        object_prefix=None,
+        manifest=None,
+        error=None,
+        files_deleted_at=None,
+    )
+
+
+@pytest.fixture(scope="module")
+def pool() -> Iterator[DuckPool]:
+    pool = DuckPool(duck.connect, 1)
+    yield pool
+    pool.close()
+
+
+@pytest.fixture
+def con(pool: DuckPool) -> Iterator[duckdb.DuckDBPyConnection]:
+    with pool.cursor() as cursor:
+        yield cursor
+
+
+@pytest.fixture
+def objects(tmp_path: Path) -> LocalExportObjects:
+    return LocalExportObjects(tmp_path / "exports")
+
+
+def export(
+    con: duckdb.DuckDBPyConnection,
+    objects: LocalExportObjects,
+    job: ExportJob,
+    as_of: datetime = AS_OF,
+    sources: DataSources = SOURCES,
+) -> tuple[dict[str, Any], str]:
+    """The manifest of ``job`` written by :func:`run_job`, and the prefix it wrote under."""
+    prefix = objects.prefix(job.holder, job.id, job.attempts)
+    return run_job(con, job, sources, prefix=prefix, as_of=as_of, objects=objects), prefix
+
+
+def route_page(client: TestClient, ctx: ApiContext, holder: str, name: str, fmt: str) -> bytes:
+    """The whole of ``holder``'s ``name`` in one settled page of their own route, in ``fmt``."""
+    key, _ = ctx.keys.create("holder", holder, "phone")
+    params = {"format": fmt, "limit": 10_000}
+    path = "/me/sessions" if name == SESSIONS else "/me/data"
+    if name != SESSIONS:
+        params["type"] = name
+    response = client.get(path, params=params, headers=bearer(key))
+    assert response.status_code == 200, response.text
+    assert "x-next-cursor" not in response.headers  # all in one page
+    return response.content
+
+
+# --- one export -------------------------------------------------------------------------------
+
+
+def test_an_export_writes_one_file_per_type_and_its_manifest_beside_them(
+    con: duckdb.DuckDBPyConnection, objects: LocalExportObjects
+) -> None:
+    manifest, prefix = export(con, objects, a_job())
+
+    written = {Path(name).name: data for name, data in objects.files().items()}
+    assert sorted(written) == sorted(
+        [*(f"{name}.parquet" for name in GRANT_SCOPES), "manifest.json"]
+    )
+    assert json.loads(written["manifest.json"]) == manifest
+    assert manifest == {
+        "export_id": str(JOB_ID),
+        "format": "parquet",
+        "as_of": utc_text(AS_OF),
+        "schema_version": SCHEMA_VERSION,
+        "types": {
+            name: {
+                "object": f"{name}.parquet",
+                "rows": len(SESSIONS_OF[HOLDER_A]) if name == SESSIONS else ROWS[HOLDER_A][name],
+                "sha256": hashlib.sha256(written[f"{name}.parquet"]).hexdigest(),
+            }
+            for name in GRANT_SCOPES
+        },
+    }
+    assert list(manifest["types"]) == list(GRANT_SCOPES)  # in the order asked for
+    assert prefix == f"{objects.root}/holders/{HOLDER_A}/{JOB_ID}/1/"
+
+
+def test_an_export_holds_only_the_types_asked_for(
+    con: duckdb.DuckDBPyConnection, objects: LocalExportObjects
+) -> None:
+    manifest, _ = export(con, objects, a_job(types=("sessions", "meter_values")))
+
+    assert list(manifest["types"]) == ["sessions", "meter_values"]
+    assert sorted(Path(name).name for name in objects.files()) == [
+        "manifest.json",
+        "meter_values.parquet",
+        "sessions.parquet",
+    ]
+
+
+def test_an_export_holds_its_holder_s_rows_alone_and_every_one_of_them(
+    con: duckdb.DuckDBPyConnection, objects: LocalExportObjects
+) -> None:
+    _, prefix = export(con, objects, a_job())
+
+    for name in GRANT_SCOPES:
+        table = pq.read_table(f"{prefix}{name}.parquet")
+        assert set(table["driver_pseudo_id"].to_pylist()) == {HOLDER_A}, name
+    sessions = pq.read_table(f"{prefix}sessions.parquet")
+    assert sessions["session_id"].to_pylist() == SESSIONS_OF[HOLDER_A]
+
+
+@pytest.mark.parametrize("name", GRANT_SCOPES)
+def test_the_parquet_of_an_export_is_the_parquet_of_the_holder_s_route(
+    con: duckdb.DuckDBPyConnection,
+    objects: LocalExportObjects,
+    client: TestClient,
+    ctx: ApiContext,
+    name: str,
+) -> None:
+    """The same columns in the same order and of the same types, the same rows in the same order:
+    the cut of a settled page asked for now is the export's ``as_of``."""
+    _, prefix = export(con, objects, a_job(types=(name,)))
+    route = pq.read_table(io.BytesIO(route_page(client, ctx, HOLDER_A, name, "parquet")))
+
+    exported = pq.read_table(f"{prefix}{name}.parquet")
+
+    assert [(field.name, field.type) for field in exported.schema] == [
+        (field.name, field.type) for field in route.schema
+    ]
+    assert exported.equals(route)
+    assert exported.num_rows > 0
+    if name != SESSIONS:
+        assert exported.column_names == list(RECORD_SPECS[RecordType(name)].columns)
+
+
+@pytest.mark.parametrize("name", GRANT_SCOPES)
+def test_the_csv_of_an_export_is_the_csv_of_the_holder_s_route(
+    con: duckdb.DuckDBPyConnection,
+    objects: LocalExportObjects,
+    client: TestClient,
+    ctx: ApiContext,
+    name: str,
+) -> None:
+    """Byte for byte: the header, each value's text (times in UTC with six digits and ``Z``,
+    amounts with their scale, booleans as ``true``/``false``, nulls empty), the quoting and the
+    ``\\r\\n`` at the end of each line."""
+    _, prefix = export(con, objects, a_job(export_format="csv", types=(name,)))
+
+    exported = Path(f"{prefix}{name}.csv").read_bytes()
+
+    assert exported == route_page(client, ctx, HOLDER_A, name, "csv")
+    assert exported.count(b"\r\n") > 1
+
+
+@pytest.mark.parametrize("export_format", ["parquet", "csv"])
+def test_a_type_without_rows_gives_an_empty_file_with_its_columns(
+    con: duckdb.DuckDBPyConnection, objects: LocalExportObjects, export_format: str
+) -> None:
+    nobody = secrets.token_hex(32)
+
+    manifest, prefix = export(con, objects, a_job(nobody, export_format, ("meter_values",)))
+
+    assert manifest["types"]["meter_values"]["rows"] == 0
+    columns = list(RECORD_SPECS[RecordType.meter_values].columns)
+    path = f"{prefix}meter_values.{export_format}"
+    if export_format == "parquet":
+        table = pq.read_table(path)
+        assert (table.column_names, table.num_rows) == (columns, 0)
+        assert table.schema.field("event_time").type == pa.timestamp("us", tz="UTC")
+    else:
+        assert Path(path).read_bytes() == ",".join(columns).encode() + b"\r\n"
+
+
+def test_an_export_cuts_at_its_as_of(
+    con: duckdb.DuckDBPyConnection, objects: LocalExportObjects
+) -> None:
+    manifest, prefix = export(con, objects, a_job(), as_of=SECOND_DAY)
+
+    readings = pq.read_table(f"{prefix}meter_values.parquet")
+    assert 0 < readings.num_rows < ROWS[HOLDER_A]["meter_values"]
+    assert max(readings["event_time"].to_pylist()) < SECOND_DAY
+    sessions = pq.read_table(f"{prefix}sessions.parquet")
+    starts = [start for start in sessions["started_at"].to_pylist() if start is not None]
+    assert starts
+    assert all(start < SECOND_DAY for start in starts)
+    assert manifest["as_of"] == "2026-11-02T00:00:00.000000Z"
+
+
+def test_an_export_of_a_table_that_is_not_there_fails(
+    con: duckdb.DuckDBPyConnection, objects: LocalExportObjects, tmp_path: Path
+) -> None:
+    with pytest.raises(duckdb.Error):
+        export(con, objects, a_job(), sources=DataSources.from_root(tmp_path / "nothing"))
+
+
+@settings(max_examples=25, deadline=None)  # DuckDB on a loaded machine: no deadline
+@given(
+    holder=st.sampled_from([HOLDER_A, HOLDER_B]),
+    types=st.lists(st.sampled_from(GRANT_SCOPES), min_size=1, unique=True),
+    export_format=st.sampled_from(["parquet", "csv"]),
+)
+def test_no_export_of_one_holder_holds_a_row_of_another(
+    pool: DuckPool, holder: str, types: list[str], export_format: str
+) -> None:
+    """Whatever the types and the format, each file holds every row of its holder up to the cut,
+    and only theirs."""
+    with tempfile.TemporaryDirectory() as root, pool.cursor() as con:
+        objects = LocalExportObjects(Path(root))
+        manifest, prefix = export(con, objects, a_job(holder, export_format, tuple(types)))
+
+        assert list(manifest["types"]) == types
+        for name in types:
+            path = f"{prefix}{name}.{export_format}"
+            if export_format == "parquet":
+                owners = pq.read_table(path)["driver_pseudo_id"].to_pylist()
+            else:
+                text = Path(path).read_text(encoding="utf-8")
+                owners = [row["driver_pseudo_id"] for row in csv.DictReader(io.StringIO(text))]
+            expected = len(SESSIONS_OF[holder]) if name == SESSIONS else ROWS[holder][name]
+            assert (set(owners), len(owners)) == ({holder}, expected), name
+            assert manifest["types"][name]["rows"] == expected
+
+
+# --- the queue --------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def store(engine: Engine, clock: FakeClock) -> ExportJobStore:
+    return ExportJobStore(engine, AuditLog(clock), clock)
+
+
+def requested(
+    store: ExportJobStore, holder: str = HOLDER_A, types: list[str] | None = None
+) -> ExportJob:
+    actor = replace(ACTOR, subject=holder)
+    return store.request(holder, ExportRequest(types=types), actor)
+
+
+def run(
+    store: ExportJobStore,
+    pool: DuckPool,
+    objects: LocalExportObjects,
+    clock: FakeClock,
+    *,
+    sources: DataSources = SOURCES,
+    max_jobs: int = 10,
+) -> RunSummary:
+    return run_pending(
+        store,
+        pool,
+        sources,
+        objects,
+        clock=clock,
+        settle_seconds=SETTLE_SECONDS,
+        retention_days=7,
+        max_jobs=max_jobs,
+    )
+
+
+def without_table(name: RecordType, root: Path) -> DataSources:
+    """The fixtures, but the table of ``name`` is missing."""
+    return replace(SOURCES, silver={**SOURCES.silver, name: str(root / "missing")})
+
+
+def test_an_empty_queue_claims_nothing(
+    store: ExportJobStore, pool: DuckPool, objects: LocalExportObjects, clock: FakeClock
+) -> None:
+    assert run(store, pool, objects, clock) == RunSummary(claimed=0, succeeded=0, failed=0)
+
+
+def test_a_job_that_fails_stops_none_of_the_rest_and_leaves_no_files(
+    store: ExportJobStore,
+    pool: DuckPool,
+    objects: LocalExportObjects,
+    clock: FakeClock,
+    tmp_path: Path,
+) -> None:
+    failing = requested(store, types=["sessions", "meter_values"])  # sessions, then a failure
+    working = requested(store, HOLDER_B, ["sessions"])
+
+    summary = run(
+        store, pool, objects, clock, sources=without_table(RecordType.meter_values, tmp_path)
+    )
+
+    assert summary == RunSummary(claimed=2, succeeded=1, failed=1)
+    failed = store.get(failing.id, HOLDER_A)
+    assert failed is not None
+    assert failed.status == "failed"
+    assert failed.error is not None
+    assert failed.error.startswith(("IOException:", "InvalidInputException:")), failed.error
+    assert str(tmp_path) not in failed.error  # no place of the store
+    assert objects.deleted == [objects.prefix(HOLDER_A, failing.id, 1)]
+    done = store.get(working.id, HOLDER_B)
+    assert done is not None
+    assert done.status == "succeeded"
+    assert [Path(name).name for name in objects.files()] == ["manifest.json", "sessions.parquet"]
+
+
+def test_a_completed_export_says_where_its_files_are_until_its_retention_ends(
+    store: ExportJobStore, pool: DuckPool, objects: LocalExportObjects, clock: FakeClock
+) -> None:
+    job = requested(store, types=["sessions"])
+
+    run(store, pool, objects, clock)
+
+    done = store.get(job.id, HOLDER_A)
+    assert done is not None
+    assert done.status == "succeeded"
+    assert done.object_prefix == objects.prefix(HOLDER_A, job.id, 1)
+    assert done.expires_at == START + timedelta(days=7)
+    assert done.manifest is not None
+    assert done.manifest["as_of"] == utc_text(AS_OF)  # settled data only
+    assert done.manifest == json.loads(Path(f"{done.object_prefix}manifest.json").read_bytes())
+
+
+def test_the_queue_is_run_up_to_max_jobs(
+    store: ExportJobStore, pool: DuckPool, objects: LocalExportObjects, clock: FakeClock
+) -> None:
+    jobs = [requested(store, types=["sessions"]) for _ in range(3)]
+
+    assert run(store, pool, objects, clock, max_jobs=2) == RunSummary(2, 2, 0)
+    left = store.get(jobs[2].id, HOLDER_A)
+    assert left is not None
+    assert left.status == "pending"
+
+
+class Overtaking(LocalExportObjects):
+    """Local objects that, while the first file is read back, let the job be taken back as stale
+    and claimed again by another worker: the attempt under way has been overtaken."""
+
+    def __init__(self, root: Path, store: ExportJobStore, clock: FakeClock) -> None:
+        super().__init__(root)
+        self._store, self._clock = store, clock
+        self.claimed_again: list[ExportJob] = []
+
+    def sha256(self, uri: str) -> str:
+        if not self.claimed_again:
+            self._clock.advance(timedelta(hours=1))
+            self._store.requeue_stale(self._clock.now(), timedelta(minutes=30))
+            again = self._store.claim_next()
+            assert again is not None
+            self.claimed_again.append(again)
+        return super().sha256(uri)
+
+
+def test_an_overtaken_attempt_deletes_what_it_wrote_and_is_no_success(
+    store: ExportJobStore, pool: DuckPool, clock: FakeClock, tmp_path: Path
+) -> None:
+    job = requested(store, types=["sessions"])
+    objects = Overtaking(tmp_path / "exports", store, clock)
+
+    summary = run(store, pool, objects, clock)
+
+    assert summary == RunSummary(claimed=1, succeeded=0, failed=0)
+    assert objects.deleted == [objects.prefix(HOLDER_A, job.id, 1)]
+    assert objects.files() == {}
+    current = store.get(job.id, HOLDER_A)
+    assert current is not None
+    assert (current.status, current.attempts) == ("running", 2)  # the other attempt's
+
+
+class FailingDeletion(LocalExportObjects):
+    def delete_under(self, prefix: str) -> int:
+        raise OSError(f"permission denied: '{prefix}'")
+
+
+def test_a_deletion_that_fails_is_logged_and_changes_nothing_else(
+    store: ExportJobStore, pool: DuckPool, clock: FakeClock, tmp_path: Path
+) -> None:
+    job = requested(store, types=["sessions", "meter_values"])
+    objects = FailingDeletion(tmp_path / "exports")
+    sources = without_table(RecordType.meter_values, tmp_path)
+
+    with capture_logs() as logs:
+        summary = run(store, pool, objects, clock, sources=sources)
+
+    assert summary == RunSummary(1, 0, 1)
+    failed = store.get(job.id, HOLDER_A)
+    assert failed is not None
+    assert failed.status == "failed"
+    [cleanup] = [log for log in logs if log["event"] == "export_cleanup_failed"]
+    assert (cleanup["export_id"], cleanup["attempt"]) == (str(job.id), 1)
+    assert cleanup["error"] == "OSError"
+    assert str(tmp_path) not in json.dumps(logs, default=str)
+
+
+def test_a_failure_is_logged_with_the_export_and_without_any_place(
+    store: ExportJobStore,
+    pool: DuckPool,
+    objects: LocalExportObjects,
+    clock: FakeClock,
+    tmp_path: Path,
+) -> None:
+    job = requested(store, types=["meter_values"])
+    sources = without_table(RecordType.meter_values, tmp_path)
+
+    with capture_logs() as logs:
+        run(store, pool, objects, clock, sources=sources)
+
+    [failure] = [log for log in logs if log["event"] == "export_failed"]
+    assert (failure["export_id"], failure["attempt"], failure["log_level"]) == (
+        str(job.id),
+        1,
+        "error",
+    )
+    failed = store.get(job.id, HOLDER_A)
+    assert failed is not None
+    assert failure["message"] in failed.error  # the line the holder reads, the same failure
+    everything = json.dumps(logs, default=str)
+    assert str(tmp_path) not in everything
+    assert HOLDER_A not in everything  # the export's id is enough: no pseudonym in a log
+
+
+def test_a_success_is_logged_with_the_export_and_its_rows(
+    store: ExportJobStore, pool: DuckPool, objects: LocalExportObjects, clock: FakeClock
+) -> None:
+    job = requested(store, types=["sessions", "payment_receipts"])
+
+    with capture_logs() as logs:
+        run(store, pool, objects, clock)
+
+    [success] = [log for log in logs if log["event"] == "export_succeeded"]
+    assert (success["export_id"], success["attempt"], success["rows"]) == (
+        str(job.id),
+        1,
+        len(SESSIONS_OF[HOLDER_A]) + ROWS[HOLDER_A]["payment_receipts"],
+    )
+    assert HOLDER_A not in json.dumps(logs, default=str)
+
+
+def fail_audit_of(engine: Engine, action: str, error: Callable[[], Exception]) -> None:
+    """Make each append of an ``action`` row to the audit log raise ``error()``."""
+
+    @event.listens_for(engine, "do_execute")
+    def _fail(cursor: Any, statement: str, parameters: Any, context: Any) -> None:
+        if statement.startswith("INSERT INTO audit_log") and action in parameters:
+            raise error()
+
+
+def test_a_completion_that_cannot_be_audited_fails_the_export_and_deletes_its_files(
+    store: ExportJobStore,
+    pool: DuckPool,
+    objects: LocalExportObjects,
+    clock: FakeClock,
+    engine: Engine,
+) -> None:
+    job = requested(store, types=["sessions"])
+    fail_audit_of(engine, "export.succeeded", lambda: sqlite3.OperationalError("disk I/O error"))
+
+    summary = run(store, pool, objects, clock)
+
+    assert summary == RunSummary(1, 0, 1)
+    failed = store.get(job.id, HOLDER_A)
+    assert failed is not None
+    assert failed.status == "failed"
+    assert failed.error == "OperationalError: (sqlite3.OperationalError) disk I/O error"
+    assert objects.files() == {}
+
+
+def test_when_neither_completion_nor_failure_is_recorded_the_files_stay_for_the_sweep(
+    store: ExportJobStore,
+    pool: DuckPool,
+    objects: LocalExportObjects,
+    clock: FakeClock,
+    engine: Engine,
+) -> None:
+    """The completion may have been committed after all (an answer lost on the way back): the
+    files are left, and the job, still running if it was not, is taken back later as stale."""
+    job = requested(store, types=["sessions"])
+    for action in ("export.succeeded", "export.failed"):
+        fail_audit_of(engine, action, lambda: sqlite3.OperationalError("disk I/O error"))
+
+    with capture_logs() as logs:
+        summary = run(store, pool, objects, clock)
+
+    assert summary == RunSummary(1, 0, 1)
+    running = store.get(job.id, HOLDER_A)
+    assert running is not None
+    assert running.status == "running"
+    assert [Path(name).name for name in objects.files()] == ["manifest.json", "sessions.parquet"]
+    assert objects.deleted == []
+    events = [log["event"] for log in logs]
+    assert "export_outcome_unknown" in events
+
+
+def test_a_failure_that_cannot_be_recorded_still_deletes_the_attempt_s_files(
+    store: ExportJobStore,
+    pool: DuckPool,
+    objects: LocalExportObjects,
+    clock: FakeClock,
+    engine: Engine,
+    tmp_path: Path,
+) -> None:
+    """Nothing was completed, so the files are no one's; the job stays running until it is taken
+    back as stale."""
+    job = requested(store, types=["sessions", "meter_values"])
+    fail_audit_of(engine, "export.failed", lambda: sqlite3.OperationalError("disk I/O error"))
+    sources = without_table(RecordType.meter_values, tmp_path)
+
+    with capture_logs() as logs:
+        summary = run(store, pool, objects, clock, sources=sources)
+
+    assert summary == RunSummary(1, 0, 1)
+    running = store.get(job.id, HOLDER_A)
+    assert running is not None
+    assert running.status == "running"
+    assert objects.files() == {}
+    [unrecorded] = [log for log in logs if log["event"] == "export_failure_not_recorded"]
+    assert unrecorded["error"] == "OperationalError"
+
+
+class RefusingStore(ExportJobStore):
+    """A store whose failures raise an error that is no database's."""
+
+    def fail(self, claimed: ExportJob, error: BaseException) -> ExportJob | None:
+        raise RuntimeError(f"cannot fail '{claimed.object_prefix}' at s3://exports/x")
+
+
+def test_a_failure_refused_for_any_reason_is_logged_without_any_place(
+    engine: Engine, pool: DuckPool, objects: LocalExportObjects, clock: FakeClock, tmp_path: Path
+) -> None:
+    store = RefusingStore(engine, AuditLog(clock), clock)
+    requested(store, types=["meter_values"])
+
+    with capture_logs() as logs:
+        summary = run(
+            store, pool, objects, clock, sources=without_table(RecordType.meter_values, tmp_path)
+        )
+
+    assert summary == RunSummary(1, 0, 1)
+    [refused] = [log for log in logs if log["event"] == "export_failure_not_recorded"]
+    assert refused["error"] == "RuntimeError"
+    assert refused["message"] == "cannot fail <location> at <location>"
+
+
+def test_a_failure_of_an_overtaken_attempt_deletes_its_files_too(
+    store: ExportJobStore, pool: DuckPool, clock: FakeClock, tmp_path: Path
+) -> None:
+    job = requested(store, types=["sessions", "meter_values"])
+    objects = Overtaking(tmp_path / "exports", store, clock)
+    sources = without_table(RecordType.meter_values, tmp_path)
+
+    summary = run(store, pool, objects, clock, sources=sources)
+
+    assert summary == RunSummary(1, 0, 1)
+    assert objects.deleted == [objects.prefix(HOLDER_A, job.id, 1)]
+    current = store.get(job.id, HOLDER_A)
+    assert current is not None
+    assert (current.status, current.attempts, current.error) == ("running", 2, None)
+
+
+def test_a_database_that_does_not_answer_ends_the_run(
+    store: ExportJobStore,
+    pool: DuckPool,
+    objects: LocalExportObjects,
+    clock: FakeClock,
+    engine: Engine,
+) -> None:
+    requested(store, types=["sessions"])
+
+    @event.listens_for(engine, "do_execute")
+    def _down(cursor: Any, statement: str, parameters: Any, context: Any) -> None:
+        raise sqlite3.OperationalError("unable to open database file")
+
+    with pytest.raises(OperationalError, match="unable to open database file"):
+        run(store, pool, objects, clock)

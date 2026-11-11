@@ -1,5 +1,6 @@
 """The S3 client factory: nothing here talks to the network (presigning is a local operation)."""
 
+import boto3.session
 import pytest
 
 from streamhouse.config import S3Settings
@@ -31,6 +32,27 @@ def test_client_uses_path_style_addressing_and_signature_v4(settings: S3Settings
     assert "X-Amz-Algorithm=AWS4-HMAC-SHA256" in url
     assert "Credential=clave-de-acceso%2F" in url
     assert "clave-secreta" not in url
+
+
+def test_each_client_comes_from_a_session_of_its_own(
+    settings: S3Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """boto3's default session is not safe to make clients from in two threads at once, and the
+    API makes them lazily in a request's thread and in the export worker's."""
+    sessions: list[boto3.session.Session] = []
+    real_session = boto3.session.Session
+
+    def session() -> boto3.session.Session:
+        sessions.append(real_session())
+        return sessions[-1]
+
+    monkeypatch.setattr(boto3.session, "Session", session)
+
+    clients = [make_s3_client(settings), make_s3_client(settings)]
+
+    assert len(sessions) == 2
+    assert sessions[0] is not sessions[1]
+    assert [client.meta.endpoint_url for client in clients] == ["http://almacen.local:9000"] * 2
 
 
 def test_client_has_bounded_timeouts_and_standard_retries(settings: S3Settings) -> None:
