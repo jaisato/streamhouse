@@ -446,40 +446,50 @@ def test_each_page_read_under_a_grant_is_audited_with_the_grant_and_its_holder(
 # --- a grant that is not there for the organisation -------------------------------------------
 
 
-def _another_organisation_s(ctx: ApiContext, clock: FakeClock) -> tuple[UUID, ApiKey]:
-    return grant(ctx).id, organisation_key(ctx, OTHER_ORGANISATION)
+Scope = tuple[str, ...]
 
 
-def _revoked(ctx: ApiContext, clock: FakeClock) -> tuple[UUID, ApiKey]:
-    made = grant(ctx)
+def _another_organisation_s(ctx: ApiContext, clock: FakeClock, scope: Scope) -> tuple[UUID, ApiKey]:
+    return grant(ctx, scope=scope).id, organisation_key(ctx, OTHER_ORGANISATION)
+
+
+def _revoked(ctx: ApiContext, clock: FakeClock, scope: Scope) -> tuple[UUID, ApiKey]:
+    made = grant(ctx, scope=scope)
     ctx.grants.revoke(made.id, HOLDER_A, Principal("0123456789abcdef", "holder", HOLDER_A))
     return made.id, organisation_key(ctx)
 
 
-def _expired(ctx: ApiContext, clock: FakeClock) -> tuple[UUID, ApiKey]:
-    made = grant(ctx, expires_at=START + timedelta(hours=1))
+def _expired(ctx: ApiContext, clock: FakeClock, scope: Scope) -> tuple[UUID, ApiKey]:
+    made = grant(ctx, scope=scope, expires_at=START + timedelta(hours=1))
     clock.advance(timedelta(hours=1))
     return made.id, organisation_key(ctx)
 
 
-def _unknown(ctx: ApiContext, clock: FakeClock) -> tuple[UUID, ApiKey]:
+def _unknown(ctx: ApiContext, clock: FakeClock, scope: Scope) -> tuple[UUID, ApiKey]:
     return uuid4(), organisation_key(ctx)
 
 
-Situation = Callable[[ApiContext, FakeClock], tuple[UUID, ApiKey]]
+Situation = Callable[[ApiContext, FakeClock, Scope], tuple[UUID, ApiKey]]
 
 
+@pytest.mark.parametrize(
+    "scope",
+    [GRANT_SCOPES, ("payment_receipts",)],
+    ids=["in-scope", "out-of-scope"],  # what is asked below: meter_values and the sessions
+)
 @pytest.mark.parametrize(
     "situation",
     [_another_organisation_s, _revoked, _expired, _unknown],
     ids=["another-organisation", "revoked", "expired", "unknown"],
 )
 def test_a_grant_not_in_force_for_the_organisation_is_not_found_whatever_the_reason(
-    client: TestClient, ctx: ApiContext, clock: FakeClock, situation: Situation
+    client: TestClient, ctx: ApiContext, clock: FakeClock, situation: Situation, scope: Scope
 ) -> None:
     """The same answer, body and all, whether it is another's, revoked, expired or unknown: the
-    organisation learns nothing of a grant that is not its own in force. Nothing is audited."""
-    grant_id, key = situation(ctx, clock)
+    organisation learns nothing of a grant that is not its own in force. Nothing is audited. That
+    comes before the scope: asked for what the grant does not cover, it is still a 404, never a
+    403 that would tell the grant exists and what it covers."""
+    grant_id, key = situation(ctx, clock, scope)
     before = len(audit_rows(ctx))
 
     answers = [
@@ -572,6 +582,27 @@ def test_a_grant_serves_until_a_microsecond_before_it_expires_and_not_at_its_exp
     at = statuses()
 
     assert (before, at) == ([200, 200, 1], [404, 404, 0])
+
+
+def test_a_page_under_a_grant_that_cannot_be_audited_is_refused_with_no_data(
+    client: TestClient, ctx: ApiContext
+) -> None:
+    key = organisation_key(ctx)
+    made = grant(ctx)
+    fail_audit_inserts(ctx.engine)
+
+    answers = [
+        client.get(data_of(made.id), params={"type": "meter_values"}, headers=bearer(key)),
+        client.get(sessions_of(made.id), headers=bearer(key)),
+    ]
+
+    for response in answers:
+        assert (response.status_code, response.headers["retry-after"]) == (503, "5")
+        assert response.json() == {
+            "error": "audit_unavailable",
+            "detail": "the request could not be audited, so it was refused; try again later",
+        }
+        assert "cache-control" not in response.headers
 
 
 # --- the grant read again before a page goes out ---------------------------------------------
@@ -689,10 +720,19 @@ def test_data_since_cuts_the_rows_before_it_on_every_page_of_a_walk(
             "2026-11-02T11:00",
             ("2026-11-02T11:00:00.000000Z", None),
         ),
+        ("2026-11-02T00:00:00Z", None, SECOND_DAY, (SECOND_DAY, None)),
+        (None, None, SECOND_DAY, (SECOND_DAY, None)),
         (None, "2026-11-01T12:00:00Z", None, (SECOND_DAY, SECOND_DAY)),
         (None, "2026-11-02T00:00:00Z", None, (SECOND_DAY, SECOND_DAY)),
     ],
-    ids=["since-before-it", "since-after-it", "until-before-it", "until-at-it"],
+    ids=[
+        "since-before-it",
+        "since-after-it",
+        "since-at-it",
+        "no-since",
+        "until-before-it",
+        "until-at-it",
+    ],
 )
 def test_the_later_of_since_and_data_since_bounds_the_page_and_an_until_before_it_empties_it(
     client: TestClient,
