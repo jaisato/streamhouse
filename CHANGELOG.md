@@ -16,8 +16,9 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   `api migrate` con una línea y salida 1, sin traza.
 - **`audit verify` cuenta todas las roturas** ([Verificar la cadena](docs/api.md#verificar-la-cadena)). Ya no se
   detiene en la primera fila rota: sigue hasta el final, enlazando con el `row_hash` guardado de cada fila rota, y el
-  resultado gana `breaks`. `first_broken_id` y `reason` siguen describiendo la primera rotura, y `rows` las filas
-  intactas antes de ella. La CLI (`… 2 breaks in all: …` y `--json`) y `POST /admin/audit/verify` muestran
+  resultado gana `breaks`, las comprobaciones que fallan: dos por fila e independientes, el enlace con la anterior y
+  el hash propio (editar una fila suma 1; editar sus hashes, 2; borrar una fila o una racha seguida, 1).
+  `first_broken_id` y `reason` describen la primera comprobación que falla, y `rows` las filas intactas antes de ella. La CLI (`… 2 breaks in all: …` y `--json`) y `POST /admin/audit/verify` muestran
   `breaks`; `docs/openapi.json` cambia con el modelo de la respuesta.
 - **Mensajes de la CLI de la API**: si el bloqueo de la cadena de auditoría no llega en su plazo (`LockNotAvailable`),
   `keys create|revoke|demo` dicen `the audit chain is busy, try again in a moment: …` en vez de `the API database did

@@ -95,16 +95,21 @@ class AuditVerification(BaseModel):
         " que la cadena no puede mostrar."
     )
     first_broken_id: int | None = Field(
-        description="La primera fila que no sigue a la anterior; `null` si la cadena está entera."
+        description="La fila de la primera comprobación que falla; `null` si la cadena está entera."
     )
     reason: BreakReason | None = Field(
-        description="Por qué se rompe ahí: `prev_hash_mismatch` (se quitó o se editó una fila"
-        " anterior) o `row_hash_mismatch` (se editó esa misma fila); `null` si la cadena está"
-        " entera."
+        description="Qué comprobación falla ahí: `prev_hash_mismatch` (el enlace: se quitó una"
+        " fila anterior o se editaron los hashes guardados) o `row_hash_mismatch` (el hash"
+        " propio: se editó esa misma fila); si fallan las dos, el enlace. `null` si la cadena"
+        " está entera."
     )
     breaks: int = Field(
-        description="Cuántas filas de toda la cadena no siguen a la anterior: la verificación"
-        " sigue tras cada rotura, enlazando con el `row_hash` que guarda la fila rota. 0 si la"
+        description="Cuántas comprobaciones fallan en toda la cadena. Cada fila tiene dos,"
+        " independientes: su enlace (su `prev_hash` es el `row_hash` que guarda la anterior) y"
+        " su hash propio (su `row_hash` es el hash de su `prev_hash` y su contenido). La"
+        " verificación sigue tras cada rotura, enlazando con el `row_hash` que guarda la fila"
+        " rota. Editar el contenido de una fila suma 1; editar su `row_hash` o su `prev_hash`,"
+        " 2; borrar una fila o una racha seguida, 1; recortar el final de la cadena, 0. 0 si la"
         " cadena está entera."
     )
 

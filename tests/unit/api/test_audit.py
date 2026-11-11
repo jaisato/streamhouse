@@ -443,6 +443,95 @@ def test_a_deleted_row_and_a_later_edited_one_both_count(
     assert (result.first_broken_id, result.reason, result.rows) == (11, "prev_hash_mismatch", 9)
 
 
+@pytest.mark.parametrize("batch", [3, 10_000])
+@pytest.mark.parametrize(
+    ("statements", "breaks", "first", "reason", "rows"),
+    [
+        pytest.param([], 0, None, None, 10, id="intact"),
+        pytest.param(
+            ["UPDATE audit_log SET outcome = 'denied' WHERE id = 5"],
+            1,  # its own hash
+            5,
+            "row_hash_mismatch",
+            4,
+            id="content-edited",
+        ),
+        pytest.param(
+            ["UPDATE audit_log SET row_hash = randomblob(32) WHERE id = 5"],
+            2,  # its own hash and the link of the next row
+            5,
+            "row_hash_mismatch",
+            4,
+            id="row-hash-edited",
+        ),
+        pytest.param(
+            ["UPDATE audit_log SET prev_hash = randomblob(32) WHERE id = 5"],
+            2,  # its link and its own hash
+            5,
+            "prev_hash_mismatch",
+            4,
+            id="prev-hash-edited",
+        ),
+        pytest.param(
+            ["DELETE FROM audit_log WHERE id = 5"],
+            1,  # the link of the next row
+            6,
+            "prev_hash_mismatch",
+            4,
+            id="row-deleted",
+        ),
+        pytest.param(
+            ["DELETE FROM audit_log WHERE id IN (5, 6, 7)"],
+            1,  # one gap: how many rows it held cannot be told
+            8,
+            "prev_hash_mismatch",
+            4,
+            id="run-of-rows-deleted",
+        ),
+        pytest.param(
+            [
+                "DELETE FROM audit_log WHERE id = 5",
+                "UPDATE audit_log SET outcome = 'denied' WHERE id = 6",
+            ],
+            2,  # the link of the next row and its own hash
+            6,
+            "prev_hash_mismatch",
+            4,
+            id="row-deleted-and-the-next-edited",
+        ),
+        pytest.param(
+            ["DELETE FROM audit_log WHERE id >= 8"],
+            0,  # a shorter chain is still whole: only a head kept elsewhere tells
+            None,
+            None,
+            7,
+            id="rows-cut-from-the-end",
+        ),
+    ],
+)
+def test_breaks_counts_each_failed_check_the_link_and_the_own_hash_of_every_row(
+    engine: Engine,
+    clock: FakeClock,
+    statements: list[str],
+    breaks: int,
+    first: int | None,
+    reason: str | None,
+    rows: int,
+    batch: int,
+) -> None:
+    """Two checks per row, each on its own: its prev_hash is the row_hash kept by the row before
+    (the genesis for the first), and its row_hash is the hash of that prev_hash and its content.
+    When both fail in the first broken row, the link is the reason given."""
+    fill(engine, clock, 10)
+    for statement in statements:
+        tamper(engine, statement)
+
+    result = AuditLog(clock).verify(engine, batch=batch)
+
+    assert (result.ok, result.breaks) == (breaks == 0, breaks)
+    assert (result.first_broken_id, result.reason, result.rows) == (first, reason, rows)
+
+
 @pytest.mark.parametrize(
     ("column", "value", "reason", "breaks"),
     [
@@ -455,9 +544,10 @@ def test_a_deleted_row_and_a_later_edited_one_both_count(
         ("grant_id", uuid.uuid4().hex, "row_hash_mismatch", 1),
         ("outcome", "denied", "row_hash_mismatch", 1),
         ("details", '{"n": 1.5}', "row_hash_mismatch", 1),  # a float append would have refused
-        # The next row links to the hash the row had: the edit shows at both.
+        # Its own hash fails, and so does the link of the next row, made to the hash it had.
         ("row_hash", b"\x01" * 32, "row_hash_mismatch", 2),
-        ("prev_hash", b"\x01" * 32, "prev_hash_mismatch", 1),
+        # Its link fails, and so does its own hash, which covers the prev_hash it keeps.
+        ("prev_hash", b"\x01" * 32, "prev_hash_mismatch", 2),
     ],
 )
 def test_a_change_to_any_column_of_a_row_is_found(

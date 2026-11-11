@@ -90,12 +90,14 @@ class AuditEntry:
 class VerifyResult:
     """What :meth:`AuditLog.verify` found.
 
-    ``rows`` counts the rows found intact from the start of the chain and ``head_hash`` is the
-    ``row_hash`` (hex) of the last of them, ``None`` if there is none. ``breaks`` counts the rows
-    of the whole chain that do not follow the row before them. On a break, ``first_broken_id`` is
-    the first of those rows and ``reason`` says why: ``prev_hash_mismatch`` (a row before it was
-    removed or edited) or ``row_hash_mismatch`` (the row itself was edited). ``ok`` is ``breaks``
-    being 0.
+    ``rows`` counts the rows found intact from the start of the chain up to its first break and
+    ``head_hash`` is the ``row_hash`` (hex) of the last of them, ``None`` if there is none.
+    ``breaks`` counts the checks that failed in the whole chain, two per row and each on its own:
+    its link (``prev_hash_mismatch``: its ``prev_hash`` is not the ``row_hash`` the row before
+    keeps, as when a row before it was removed or the hashes edited) and its own hash
+    (``row_hash_mismatch``: its ``row_hash`` is not the hash of its ``prev_hash`` and content, as
+    when the row was edited). ``first_broken_id`` is the row of the first failed check and
+    ``reason`` that check, the link if both failed there. ``ok`` is ``breaks`` being 0.
     """
 
     ok: bool
@@ -211,11 +213,12 @@ class AuditLog:
     def verify(self, engine: Engine, *, batch: int = 10_000) -> VerifyResult:
         """Walk the whole chain from its first row, ``batch`` rows per query, counting its breaks.
 
-        Past a broken row the walk takes the ``row_hash`` that row keeps as the link to the next,
-        so one break does not break every row after it, and the rest of the chain is still
-        checked: an edited or a removed row is one break, an edited ``row_hash`` two (that row and
-        the next). The order is that of the ids, never their count: a gap that a rolled back
-        append left in the identity is not a break.
+        Each row gets two checks, its link and its own hash (:class:`VerifyResult`), and the next
+        row is linked to the ``row_hash`` this one keeps, broken or not: one break does not break
+        every row after it, and the rest of the chain is still checked. An edited row fails one
+        check; an edited ``row_hash`` or ``prev_hash`` two; a run of removed rows, one (a single
+        gap); rows cut from the end, none. The order is that of the ids, never their count: a gap
+        that a rolled back append left in the identity is not a break.
         """
         if batch < 1:
             raise ValueError(f"batch must be at least 1, not {batch}")
@@ -231,11 +234,11 @@ class AuditLog:
                     .limit(batch)
                 ).all()
                 for row in page:
-                    reason = _break_in(row, expected)
-                    if reason is not None:
-                        breaks += 1
+                    failed = _failed_checks(row, expected)
+                    if failed:
+                        breaks += len(failed)
                         if first is None:
-                            first = (row.id, reason)
+                            first = (row.id, failed[0])
                     elif first is None:
                         rows, head = rows + 1, row.row_hash
                     expected = row.row_hash
@@ -301,10 +304,15 @@ class AuditLog:
         ]
 
 
-def _break_in(row: Row[Any], expected_prev: bytes) -> BreakReason | None:
-    """Tell why ``row`` does not follow a row whose ``row_hash`` is ``expected_prev``, if so."""
+def _failed_checks(row: Row[Any], expected_prev: bytes) -> list[BreakReason]:
+    """The checks ``row`` fails after a row whose ``row_hash`` is ``expected_prev``, link first.
+
+    The link and the row's own hash are checked each on its own: a row that fails its link is
+    still checked against the ``prev_hash`` it keeps, so an edit of its content shows too.
+    """
+    failed: list[BreakReason] = []
     if row.prev_hash != expected_prev:
-        return "prev_hash_mismatch"
+        failed.append("prev_hash_mismatch")
     entry = AuditEntry(
         occurred_at=row.occurred_at,
         request_id=row.request_id,
@@ -320,7 +328,9 @@ def _break_in(row: Row[Any], expected_prev: bytes) -> BreakReason | None:
         intact = chain_hash(row.prev_hash, entry) == row.row_hash
     except TypeError:  # a float in the details: append refuses those, so someone edited the row
         intact = False
-    return None if intact else "row_hash_mismatch"
+    if not intact:
+        failed.append("row_hash_mismatch")
+    return failed
 
 
 def _timestamp(value: datetime) -> str:

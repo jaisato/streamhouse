@@ -313,6 +313,22 @@ def test_verify_counts_a_deleted_row_and_a_later_edited_one(pg_engine: Engine) -
     assert (result.first_broken_id, result.reason, result.rows) == (ids[2], "prev_hash_mismatch", 1)
 
 
+def test_verify_counts_a_deleted_row_and_the_next_one_edited_as_two_failed_checks(
+    pg_engine: Engine,
+) -> None:
+    """The next row fails its link and its own hash: an edit there does not hide behind the gap."""
+    ids = [append(pg_engine, n) for n in range(6)]
+    tamper_behind_the_triggers(pg_engine, "DELETE FROM audit_log WHERE id = :id", id=ids[1])
+    tamper_behind_the_triggers(
+        pg_engine, "UPDATE audit_log SET outcome = 'denied' WHERE id = :id", id=ids[2]
+    )
+
+    result = AuditLog(CLOCK).verify(pg_engine)
+
+    assert (result.ok, result.breaks) == (False, 2)
+    assert (result.first_broken_id, result.reason, result.rows) == (ids[2], "prev_hash_mismatch", 1)
+
+
 def test_a_key_lives_and_dies_in_postgres_with_its_audit_trail(pg_engine: Engine) -> None:
     store = KeyStore(pg_engine, secrets.token_bytes(32), CLOCK)
     key, record = store.create("holder", secrets.token_hex(32), "phone")
