@@ -218,6 +218,19 @@ def test_creating_a_grant_is_audited_with_who_whose_to_whom_what_and_why(
         "expires_at": "2026-11-17T12:00:00.000000Z",
         "data_since": "2026-11-01",
     }
+    assert row["request_id"] is None
+
+
+def test_making_and_revoking_a_grant_are_audited_with_the_id_of_the_request_that_asked(
+    store: GrantStore, engine: Engine
+) -> None:
+    grant = store.create(HOLDER, a_request(), ACTOR, request_id="req-1a2b")
+    store.revoke(grant.id, HOLDER, ACTOR, request_id="req-3c4d")
+
+    assert [(row["action"], row["request_id"]) for row in audit_rows(engine)] == [
+        ("grant.created", "req-1a2b"),
+        ("grant.revoked", "req-3c4d"),
+    ]
 
 
 def test_two_grants_never_share_an_id(store: GrantStore) -> None:
@@ -263,6 +276,7 @@ def test_a_revocation_is_audited_with_who_revoked_whose_grant(
     assert (row["actor_key_id"], row["actor_role"]) == (ACTOR.key_id, "holder")
     assert (row["holder"], row["grant_id"]) == (HOLDER, str(grant.id))
     assert row["details"] == {"grantee": ORGANISATION}
+    assert row["request_id"] is None
 
 
 def test_another_holder_cannot_revoke_a_grant_and_leaves_no_trail(

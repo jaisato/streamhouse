@@ -175,6 +175,7 @@ def test_a_holder_grants_an_organisation_some_of_their_data_and_the_grant_is_aud
         "status": "active",
     }
     (created,) = audit_rows(ctx, "grant.created")
+    assert created["request_id"] == response.headers["x-request-id"]
     assert (created["actor_key_id"], created["actor_role"]) == (key.key_id, "holder")
     assert (created["holder"], created["grant_id"]) == (HOLDER_A, made["id"])
     assert created["details"]["purpose"] == PURPOSE
@@ -300,6 +301,7 @@ def test_a_holder_revokes_a_grant_at_once_and_the_revocation_is_audited_once(
     assert again.status_code == 204  # revoking a grant that ended changes nothing
     assert after.status_code == 404  # from the next request on
     (revoked,) = audit_rows(ctx, "grant.revoked")
+    assert revoked["request_id"] == first.headers["x-request-id"]
     assert (revoked["actor_key_id"], revoked["holder"]) == (key.key_id, HOLDER_A)
     assert revoked["grant_id"] == str(made.id)
 

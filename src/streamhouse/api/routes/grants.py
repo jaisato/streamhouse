@@ -41,6 +41,7 @@ from streamhouse.api.auth import (
 )
 from streamhouse.api.context import ApiContext, Ctx
 from streamhouse.api.errors import ApiError, error_responses
+from streamhouse.api.middleware import request_id_of
 from streamhouse.api.personal import legal_basis_only, personal_data
 from streamhouse.api.portability.cursor import Freshness
 from streamhouse.api.portability.formats import Format
@@ -84,12 +85,16 @@ ThirdParty = Annotated[Principal, Depends(require_role("third_party"))]
     responses=error_responses(*ROLE_ERRORS, "invalid_request"),
     openapi_extra=personal_data(*docs.GRANTING_LEGAL_BASIS),  # the grant names its holder
 )
-def create_grant(ctx: Ctx, holder: Holder, body: docs.GrantBody) -> docs.GrantView:
+def create_grant(
+    request: Request, ctx: Ctx, holder: Holder, body: docs.GrantBody
+) -> docs.GrantView:
     """Grant ``body.grantee`` what ``body`` says of the key's holder's data; 422 for an expiry not
     after now or beyond the longest grant, which only the clock can tell."""
     try:
         with refused_unless_audited(AuditAction.GRANT_CREATED):
-            made = ctx.grants.create(subject_of(holder), body, holder)
+            made = ctx.grants.create(
+                subject_of(holder), body, holder, request_id=request_id_of(request)
+            )
     except ValueError as error:
         problem = {"type": "value_error", "loc": ["body", "expires_at"], "msg": str(error)}
         raise ApiError(422, "invalid_request", [problem]) from None
@@ -123,13 +128,16 @@ def my_grants(ctx: Ctx, holder: Holder) -> list[docs.GrantView]:
     openapi_extra=legal_basis_only(*docs.GRANTING_LEGAL_BASIS),  # no body: nothing to cache
 )
 def revoke_grant(
+    request: Request,
     ctx: Ctx,
     holder: Holder,
     grant_id: Annotated[UUID, Path(description=docs.MY_GRANT_ID)],
 ) -> Response:
     """End the key's holder's grant ``grant_id`` now; 404 if they have none with that id."""
     with refused_unless_audited(AuditAction.GRANT_REVOKED):
-        revoked = ctx.grants.revoke(grant_id, subject_of(holder), holder)
+        revoked = ctx.grants.revoke(
+            grant_id, subject_of(holder), holder, request_id=request_id_of(request)
+        )
     if revoked is None:
         raise ApiError(404, "not_found", "you have no grant with that id")
     return Response(status_code=204)

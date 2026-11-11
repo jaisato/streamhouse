@@ -133,11 +133,14 @@ class GrantStore:
         self._audit = audit
         self._clock = clock
 
-    def create(self, holder: str, req: GrantRequest, actor: Principal) -> Grant:
+    def create(
+        self, holder: str, req: GrantRequest, actor: Principal, *, request_id: str | None = None
+    ) -> Grant:
         """Write a grant of ``holder`` as ``req`` asks and audit ``grant.created``; return it.
 
         :class:`ValueError`, and nothing written, unless it expires after now and within
-        :data:`MAX_GRANT_DAYS` of now.
+        :data:`MAX_GRANT_DAYS` of now. The audit row carries ``request_id``, the id of the request
+        that asked, if there is one.
         """
         now = self._clock.now()
         expires_at = (
@@ -161,6 +164,7 @@ class GrantStore:
         entry = self._audit.entry(
             AuditAction.GRANT_CREATED,
             "allowed",
+            request_id=request_id,
             actor_key_id=actor.key_id,
             actor_role=actor.role,
             holder=holder,
@@ -211,12 +215,14 @@ class GrantStore:
         """Return the grants made to ``grantee`` that are in force at ``now``, newest first."""
         return self._list(*_in_force(grantee, now))
 
-    def revoke(self, grant_id: UUID, holder: str, actor: Principal) -> Grant | None:
+    def revoke(
+        self, grant_id: UUID, holder: str, actor: Principal, *, request_id: str | None = None
+    ) -> Grant | None:
         """End the grant ``grant_id`` of ``holder`` now; return it as it is afterwards.
 
         ``None`` if ``holder`` has no grant with that id, whoever else may. A grant that already
         ended, revoked or expired, is returned as it is: only ending one that was in force is
-        written and audited (``grant.revoked``).
+        written and audited (``grant.revoked``), with ``request_id`` as :meth:`create` does.
         """
         now = self._clock.now()
         theirs = (grants.c.id == grant_id, grants.c.holder == holder)
@@ -234,6 +240,7 @@ class GrantStore:
             entry = self._audit.entry(
                 AuditAction.GRANT_REVOKED,
                 "allowed",
+                request_id=request_id,
                 actor_key_id=actor.key_id,
                 actor_role=actor.role,
                 holder=holder,
