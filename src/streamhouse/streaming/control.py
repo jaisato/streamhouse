@@ -3,7 +3,10 @@
 :class:`ControlServer` is a stdlib :class:`~http.server.ThreadingHTTPServer` in a daemon thread of
 the driver, on ``control_port`` (every interface inside the container; compose publishes it on
 the host's loopback only). Every request needs ``Authorization: Bearer <control_token>``, compared
-in constant time; every answer is JSON, errors included.
+in constant time; every answer is JSON, errors included. If ``control_read_token`` is set, that
+token is taken too, but only on the ``GET`` routes: on the routes of an operation it is a 403
+``{"error": "forbidden"}`` (the token is known, it just cannot run anything). The dashboard reads
+the health with it and never holds the token that runs the maintenance.
 
 - ``GET /health``: per requested query ``healthy`` (started, active and progressing within the
   heartbeat's window), ``active``, ``last_progress`` and ``status``, plus ``maintenance.running``
@@ -35,6 +38,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import timedelta
+from enum import Enum
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Protocol
@@ -95,6 +99,13 @@ class Operations(Protocol):
         """Backfill the late events of the last ``hours``."""
 
 
+class _Access(Enum):
+    """What a request's token may do: everything, or only the ``GET`` routes."""
+
+    ALL = "all"
+    READ = "read"
+
+
 class _BadParameter(ValueError):
     """A query parameter the route does not take, or out of its range."""
 
@@ -120,7 +131,8 @@ class ControlServer:
     read. ``queries`` are the names the driver was asked to run: ``/health`` reports each of them,
     started or not. ``within`` is the health window (the heartbeat's). ``port`` 0 picks a free port
     (tests); by default it is ``control_port``. It takes no Spark session: health reads only the
-    listener and the handles, and the operations hold their own.
+    listener and the handles, and the operations hold their own. ``read_token``, if given, is the
+    read-only token: not blank, and not ``token``.
     """
 
     def __init__(
@@ -135,9 +147,14 @@ class ControlServer:
         queries: Sequence[str] = (),
         host: str = "0.0.0.0",  # noqa: S104 - inside the container; compose publishes loopback
         port: int | None = None,
+        read_token: str | None = None,
     ) -> None:
         if not token.strip():
             raise ValueError("the control token must not be empty")
+        if read_token is not None and not read_token.strip():
+            raise ValueError("the read-only token must not be empty")
+        if read_token == token:
+            raise ValueError("the read-only token must differ from the control token")
         self.ctx = ctx
         self.queries = tuple(queries)
         self.listener = listener
@@ -147,6 +164,7 @@ class ControlServer:
         self.host = host
         self.port = ctx.settings.control_port if port is None else port
         self._token = token
+        self._read_token = read_token
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         retain = _Param(DEFAULT_RETAIN_HOURS, DEFAULT_RETAIN_HOURS, MAX_RETAIN_HOURS)
@@ -191,12 +209,15 @@ class ControlServer:
 
     def handle(self, method: str, target: str, authorization: str | None) -> Answer:
         """Answer one request: status, JSON body and extra headers."""
-        if not self._authorized(authorization):
+        access = self._access(authorization)
+        if access is None:
             return 401, {"error": "unauthorized"}, {"WWW-Authenticate": "Bearer"}
         parsed = urlsplit(target)
         route = self._routes.get(parsed.path)
         if route is None:
             return 404, {"error": "not_found"}, {}
+        if access is _Access.READ and route.method != "GET":
+            return 403, {"error": "forbidden", "detail": "read-only token"}, {}
         if method != route.method:
             return (
                 405,
@@ -209,11 +230,23 @@ class ControlServer:
             return 400, {"error": "invalid_parameter", "detail": str(error)}, {}
         return route.action(params)
 
-    def _authorized(self, authorization: str | None) -> bool:
+    def _access(self, authorization: str | None) -> _Access | None:
+        """What the bearer token may do; ``None`` without one, or with one that is not known.
+
+        With a read-only token configured, both comparisons always run, in constant time: the
+        outcome of the first never skips the second, so the timing tells neither token apart.
+        """
         scheme, _, provided = (authorization or "").partition(" ")
         if scheme.lower() != "bearer" or not provided:  # RFC 7235: schemes ignore case
-            return False
-        return hmac.compare_digest(provided.encode(), self._token.encode())
+            return None
+        given = provided.encode()
+        full = hmac.compare_digest(given, self._token.encode())
+        if self._read_token is None:
+            return _Access.ALL if full else None
+        read = hmac.compare_digest(given, self._read_token.encode())
+        if full:
+            return _Access.ALL
+        return _Access.READ if read else None
 
     def _health(self, _params: dict[str, int]) -> Answer:
         queries: dict[str, dict[str, Any]] = {}
@@ -385,7 +418,17 @@ def control_plane(
     within: timedelta,
     queries: Sequence[str],
 ) -> ControlServer:
-    """The control plane of a driver run: the real operations and the token of the settings."""
+    """The control plane of a driver run: the real operations and the tokens of the settings."""
     ops = MaintenanceOps(spark, ctx)
     token = ctx.settings.control_token.get_secret_value()
-    return ControlServer(ctx, listener, running_handles, ops, token, within, queries=queries)
+    read = ctx.settings.control_read_token
+    return ControlServer(
+        ctx,
+        listener,
+        running_handles,
+        ops,
+        token,
+        within,
+        queries=queries,
+        read_token=None if read is None else read.get_secret_value(),
+    )

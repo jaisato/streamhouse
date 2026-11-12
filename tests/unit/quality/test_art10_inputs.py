@@ -30,7 +30,7 @@ from streamhouse.quality import art10_inputs
 from streamhouse.quality.art10 import Art10Inputs, build_report
 from streamhouse.quality.art10_inputs import load_inputs
 from streamhouse.quality.frames import load_layer
-from tests.unit.quality.conftest import Gold
+from tests.unit.conftest import Gold
 
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "lakehouse"
 DAY = date(2026, 11, 3)

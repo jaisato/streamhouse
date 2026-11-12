@@ -1,7 +1,8 @@
 """``streamhouse gold build``: dbt's environment, its arguments and a real build of staging.
 
 A fake ``dbtRunner`` records what it would run and the environment it saw; the last tests run
-dbt for real on the ``ci`` target, over ``tests/fixtures/lakehouse``.
+dbt for real on the ``ci`` target, over ``tests/fixtures/lakehouse``. A scripted clock checks that a
+system clock stepping back while dbt parses neither breaks the build nor goes unnoticed.
 """
 
 from __future__ import annotations
@@ -13,12 +14,15 @@ import secrets
 import shutil
 import signal
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import pytest
+from dbt.parser.manifest import ManifestLoader
 from pydantic import SecretStr
 from structlog.testing import capture_logs
 from typer.testing import CliRunner
@@ -316,6 +320,204 @@ def test_failed_nodes_without_an_exception_are_logged_as_such(
     assert [(log["target"], log["error"]) for log in logs] == [("prod", "NodesFailed")]
 
 
+# --- a wall clock that steps back while dbt runs ----------------------------------------------
+
+
+class SteppingClock:
+    """A ``time.time`` replacement whose reading the test sets by hand."""
+
+    def __init__(self, now: float) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> SteppingClock:
+    scripted = SteppingClock(1_000.0)
+    monkeypatch.setattr(time, "time", scripted)
+    return scripted
+
+
+def test_inside_the_block_the_clock_never_reads_less_than_it_already_did(
+    clock: SteppingClock,
+) -> None:
+    readings = []
+    with dbt_runner._clock_never_goes_back("ci"):
+        for now in (1_000.0, 1_001.0, 998.0, 999.0, 1_002.0, 990.0):
+            clock.now = now
+            readings.append(time.time())
+
+    assert readings == [1_000.0, 1_001.0, 1_001.0, 1_001.0, 1_002.0, 1_002.0]
+
+
+def test_the_real_clock_is_back_after_the_block_and_after_an_error(clock: SteppingClock) -> None:
+    before = time.time
+
+    with dbt_runner._clock_never_goes_back("ci"):
+        assert time.time is not before
+    assert time.time is before
+
+    with pytest.raises(RuntimeError), dbt_runner._clock_never_goes_back("ci"):
+        raise RuntimeError("dbt blew up")
+    assert time.time is before
+    clock.now = 5.0
+    assert time.time() == 5.0
+
+
+def test_another_thread_sees_a_clock_that_does_not_go_back_and_is_not_blocked(
+    clock: SteppingClock,
+) -> None:
+    seen: list[float] = []
+    stepped_back = threading.Event()
+    done = threading.Event()
+
+    def reader() -> None:
+        seen.append(time.time())
+        stepped_back.wait(timeout=10)
+        seen.extend(time.time() for _ in range(100))
+        done.set()
+
+    thread = threading.Thread(target=reader)
+    with dbt_runner._clock_never_goes_back("ci"):
+        thread.start()
+        while not seen:
+            time.sleep(0.001)
+        clock.now = 900.0
+        stepped_back.set()
+        assert done.wait(timeout=10), "the reader was blocked"
+        main_reading = time.time()
+    thread.join(timeout=10)
+
+    assert seen == [1_000.0] * 101
+    assert main_reading == 1_000.0
+
+
+def test_two_threads_reading_at_once_are_not_a_step_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A thread that read the clock first and is slower to take its turn holds an older reading than
+    the other thread already returned; the clock never went back, so nothing is logged.
+
+    No time limit decides it: the first thread's reading waits until the second is about to take
+    the lock. With the reading under the lock the second thread is kept out until the first is
+    done, so the first reads the older value first; with the reading outside it the second reads,
+    takes the lock and returns first, and the first thread's older reading is taken for a step back.
+    """
+    first_reading = threading.Event()
+    second_taking_the_lock = threading.Event()
+
+    class WatchedLock:
+        """A lock that says when the second thread comes for it, just before it asks."""
+
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+
+        def __enter__(self) -> None:
+            if threading.current_thread().name == "second":
+                second_taking_the_lock.set()
+            self._lock.acquire()
+
+        def __exit__(self, *exc: object) -> None:
+            self._lock.release()
+
+    def clock() -> float:
+        name = threading.current_thread().name
+        if name == "first":
+            first_reading.set()
+            second_taking_the_lock.wait()
+            return 1_000.0
+        return 1_001.0 if name == "second" else 999.0
+
+    def read(waits_for_the_first: bool) -> None:
+        if waits_for_the_first:
+            first_reading.wait()
+        time.time()
+
+    monkeypatch.setattr(time, "time", clock)
+    monkeypatch.setattr(dbt_runner, "threading", SimpleNamespace(Lock=WatchedLock))
+    with capture_logs() as logs, dbt_runner._clock_never_goes_back("ci"):
+        threads = [
+            threading.Thread(target=read, args=(False,), name="first", daemon=True),
+            threading.Thread(target=read, args=(True,), name="second", daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+
+    assert not any(thread.is_alive() for thread in threads)
+    assert logs == []
+
+
+def _stepping_runner(clock: SteppingClock, readings: list[float]) -> type[FakeRunner]:
+    class SteppingRunner(FakeRunner):
+        def invoke(self, args: list[str]) -> FakeResult:
+            for now in readings:
+                clock.now = now
+                time.time()
+            return super().invoke(args)
+
+    return SteppingRunner
+
+
+def test_a_step_back_during_the_build_is_logged_once_with_the_largest(
+    fake: type[FakeRunner],
+    clock: SteppingClock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(
+        dbt_runner, "dbtRunner", _stepping_runner(clock, [1_010.0, 1_007.0, 1_003.0])
+    )
+
+    with capture_logs() as logs:
+        code = dbt_runner.build_gold(target="ci", project_dir=tmp_path, environ={})
+
+    assert code == 0
+    assert logs == [
+        {
+            "event": "gold_build_clock_stepped_back",
+            "log_level": "warning",
+            "target": "ci",
+            "seconds": 7.0,
+        }
+    ]
+
+
+def test_a_clock_that_only_moves_forward_logs_nothing(
+    fake: type[FakeRunner],
+    clock: SteppingClock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(
+        dbt_runner, "dbtRunner", _stepping_runner(clock, [1_001.0, 1_001.0, 1_005.0])
+    )
+
+    with capture_logs() as logs:
+        code = dbt_runner.build_gold(target="ci", project_dir=tmp_path, environ={})
+
+    assert code == 0
+    assert logs == []
+
+
+def test_a_step_back_is_logged_even_when_dbt_raises(
+    fake: type[FakeRunner],
+    clock: SteppingClock,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(dbt_runner, "dbtRunner", _stepping_runner(clock, [1_010.0, 1_004.0]))
+    fake.raises = RuntimeError("x")
+
+    with capture_logs() as logs, pytest.raises(RuntimeError):
+        dbt_runner.build_gold(target="ci", project_dir=tmp_path, environ={})
+
+    assert [(log["event"], log["seconds"]) for log in logs] == [
+        ("gold_build_clock_stepped_back", 6.0)
+    ]
+
+
 # --- the command -----------------------------------------------------------------------------
 
 
@@ -552,3 +754,39 @@ def test_no_mart_and_no_singular_test_reads_a_source_directly() -> None:
 
     assert readers
     assert [path.name for path in readers if "source(" in path.read_text()] == []
+
+
+def test_a_clock_that_steps_back_while_dbt_parses_leaves_every_node_its_parents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """dbt links only the nodes created after its loader started, comparing ``time.time()`` stamps:
+    a clock that goes back right after the loader starts used to leave the nodes made meanwhile
+    with no parents, and their tests ran before their models."""
+    real = time.time
+    back = 0.0
+    monkeypatch.setattr(time, "time", lambda: real() - back)
+    loader_init = ManifestLoader.__init__
+
+    def init(self: ManifestLoader, *args: Any, **kwargs: Any) -> None:
+        nonlocal back
+        loader_init(self, *args, **kwargs)  # takes started_at = time.time()
+        back = 60.0  # and then the clock goes back a minute
+
+    monkeypatch.setattr(ManifestLoader, "__init__", init)
+    target = tmp_path / "dbt-target"
+    monkeypatch.setenv("DBT_TARGET_PATH", str(target))
+    monkeypatch.setenv("DBT_LOG_PATH", str(tmp_path / "dbt-logs"))
+    monkeypatch.chdir(tmp_path)  # the ci marts go to ./target/gold
+
+    result = runner.invoke(app, ["gold", "build", "--target", "ci", "--select", "staging"])
+
+    manifest = json.loads((target / "manifest.json").read_text())
+    # A node that refs or reads a source, and every unit test, has parents.
+    orphans = sorted(
+        uid
+        for uid, node in [*manifest["nodes"].items(), *manifest["unit_tests"].items()]
+        if (node.get("refs") or node.get("sources") or uid.startswith("unit_test."))
+        and not node["depends_on"]["nodes"]
+    )
+    assert orphans == []
+    assert result.exit_code == 0, result.output

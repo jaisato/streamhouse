@@ -1,0 +1,230 @@
+"""The dashboard's cache, what its pages may read and what they share, without running the app.
+
+How long each source is cached is read from what the decorators recorded, so a change of a
+decorator, not only of a constant, shows here. The pages are scripts that ``st.navigation`` runs,
+so what they import is read from their source; whether those imports load PySpark is asked of a
+fresh interpreter, as this one has it loaded for the Spark tests.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import secrets
+import subprocess
+import sys
+from collections.abc import Callable
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import pandas as pd
+import pytest
+from pydantic import SecretStr
+from streamlit.runtime.caching.cache_type import CacheType
+from streamlit.runtime.caching.cache_utils import CachedFunc
+from streamlit.runtime.pages_manager import PagesManager
+
+from streamhouse.api.context import HTTP_RETRIES, HTTP_TIMEOUT_S
+from streamhouse.config import DashboardSettings, S3Settings
+from streamhouse.dashboard import cache, duck, views
+
+DASHBOARD = Path(cache.__file__).parent
+#: What ``streamlit run`` is given, the pages it navigates and what they share.
+SCRIPTS = (
+    DASHBOARD / "app.py",
+    *sorted((DASHBOARD / "screens").glob("*.py")),
+    DASHBOARD / "cache.py",
+    DASHBOARD / "duck.py",
+    DASHBOARD / "views.py",
+)
+
+GOLD_READS = (
+    cache.network,
+    cache.sessions_by_region,
+    cache.charge_point_ids,
+    cache.charge_point_energy,
+    cache.sessions,
+    cache.gold_last_update,
+)
+
+
+def _info(func: Callable[..., Any]) -> Any:
+    """What ``st.cache_data`` or ``st.cache_resource`` recorded of ``func``."""
+    assert isinstance(func, CachedFunc), f"{func} is not cached"
+    return func._info
+
+
+def test_each_source_has_its_time_in_the_cache_and_its_most_answers() -> None:
+    assert (cache.GOLD_TTL_S, cache.HEALTH_TTL_S, cache.QUALITY_TTL_S) == (300, 15, 3600)
+    assert cache.MAX_ENTRIES == 64
+
+
+def test_no_directory_next_to_the_app_is_one_streamlit_discovers_on_its_own() -> None:
+    # Streamlit looks for a ``pages`` directory beside the main script when its first session
+    # starts and, if there is one, lists its files as the menu until ``st.navigation`` replaces
+    # it. The pages live in a directory it does not look for: ask its own page manager.
+    before = PagesManager.uses_pages_directory
+    PagesManager.uses_pages_directory = None
+    try:
+        PagesManager(str(DASHBOARD / "app.py"))
+        discovered = PagesManager.uses_pages_directory
+    finally:
+        PagesManager.uses_pages_directory = before
+
+    assert discovered is False
+    assert not (DASHBOARD / "pages").exists()
+    assert (DASHBOARD / "screens").is_dir()
+
+
+@pytest.mark.parametrize(
+    ("func", "ttl"),
+    [
+        *((func, cache.GOLD_TTL_S) for func in GOLD_READS),
+        (cache.quality_snapshot, cache.QUALITY_TTL_S),
+        (cache.control_plane_health, cache.HEALTH_TTL_S),
+    ],
+    ids=lambda value: value.__name__ if callable(value) else str(value),
+)
+def test_each_read_is_cached_for_the_time_of_its_source(func: Callable[..., Any], ttl: int) -> None:
+    info = _info(func)
+
+    assert info.cache_type is CacheType.DATA
+    assert (info.ttl, info.max_entries) == (ttl, cache.MAX_ENTRIES)
+
+
+@pytest.mark.parametrize(
+    "func",
+    [cache.connection, cache.control_client, cache.dashboard_settings, cache.s3_settings],
+    ids=lambda func: func.__name__,
+)
+def test_the_connection_the_control_client_and_the_settings_are_one_per_process(
+    func: Callable[..., Any],
+) -> None:
+    info = _info(func)
+
+    assert info.cache_type is CacheType.RESOURCE
+    assert (info.ttl, info.max_entries) == (None, None)
+
+
+def test_the_connection_keeps_to_the_memory_limit_and_to_short_network_timeouts() -> None:
+    s3 = S3Settings(
+        endpoint="http://127.0.0.1:1",  # nothing listens: setting up a connection never asks it
+        access_key=SecretStr(secrets.token_hex(10)),
+        secret_key=SecretStr(secrets.token_hex(20)),
+        _env_file=None,
+    )
+    settings = DashboardSettings(duckdb_memory_limit="100MB", _env_file=None)
+    limits = (
+        "SELECT current_setting('memory_limit'), current_setting('threads'),"
+        " current_setting('http_timeout'), current_setting('http_retries'),"
+        " current_setting('httpfs_connection_caching')"
+    )
+    with duckdb.connect() as reference:
+        reference.execute("SET memory_limit = '100MB'")
+        [(hundred_mb,)] = reference.execute("SELECT current_setting('memory_limit')").fetchall()
+
+    con = duck.open_connection(settings, s3)
+    try:
+        # A query's cursor sees them too: they are the database's, not the connection's.
+        with con.cursor() as cursor:
+            assert cursor.execute(limits).fetchall() == [
+                (hundred_mb, duck.DUCKDB_THREADS, HTTP_TIMEOUT_S, HTTP_RETRIES, True)
+            ]
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        (
+            [0.0, 1.0, 1.5, 4.0, None],
+            {"Duración (min)": ["0.0-2.0", "2.0-4.0"], "Sesiones": [3, 1]},
+        ),
+        # 0.2 + (0.9 - 0.2) falls short of 0.9 in floating point: the largest value still counts.
+        ([0.2, 0.9], {"Duración (min)": ["0.2-0.6", "0.6-0.9"], "Sesiones": [1, 1]}),
+        ([2.5, 2.5], {"Duración (min)": ["2.5"], "Sesiones": [2]}),
+        # A few units in the last place apart: edges that would repeat are one interval.
+        ([0.3, 0.30000000000000004], {"Duración (min)": ["0.3-0.3"], "Sesiones": [2]}),
+        ([None, None], {"Duración (min)": [], "Sesiones": []}),
+    ],
+    ids=["intervals", "largest-value", "all-equal", "nearly-equal", "only-nulls"],
+)
+def test_a_histogram_counts_the_values_in_equal_intervals_in_order(
+    values: list[float | None], expected: dict[str, list[Any]]
+) -> None:
+    frame = views.histogram(pd.Series(values, dtype="float64"), "Duración (min)", bins=2)
+
+    assert frame.to_dict("list") == expected
+
+
+@pytest.mark.parametrize("values", [[123.456, 123.45600000000015], [1000000.1, 1000000.1000000013]])
+def test_a_histogram_counts_values_whose_intervals_round_to_the_same_name(
+    values: list[float],
+) -> None:
+    # Edges a few units in the last place apart are distinct, but pandas would name the ten
+    # intervals alike and merge them: each value is still counted once, in its own interval.
+    frame = views.histogram(pd.Series(values, dtype="float64"), "Energía (kWh)")
+
+    assert len(frame) == 10
+    assert frame["Sesiones"].tolist() == [1, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+
+
+@pytest.mark.parametrize(
+    ("age", "text"),
+    [
+        (timedelta(seconds=59), "menos de 1 min"),
+        (timedelta(hours=-3), "menos de 1 min"),  # a clock behind Gold's
+        (timedelta(minutes=7, seconds=30), "7 min"),
+        (timedelta(hours=1, minutes=5), "1 h 05 min"),
+        (timedelta(days=2, hours=3, minutes=59), "2 d 3 h"),
+    ],
+)
+def test_the_age_of_gold_reads_in_days_hours_or_minutes(age: timedelta, text: str) -> None:
+    assert views.format_age(age) == text
+
+
+def _imports(script: Path) -> tuple[set[str], set[tuple[str, str]]]:
+    """The modules ``script`` imports, and each ``(module, name)`` of its ``from`` imports: the
+    name may be a submodule (``from streamhouse.dashboard import cache``) or not."""
+    modules: set[str] = set()
+    names: set[tuple[str, str]] = set()
+    for node in ast.walk(ast.parse(script.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            modules.add(node.module)
+            names.update((node.module, alias.name) for alias in node.names)
+    return modules, names
+
+
+def test_no_page_imports_pyspark_nor_reads_silver() -> None:
+    modules: set[str] = set()
+    names: set[tuple[str, str]] = set()
+    for script in SCRIPTS:
+        script_modules, script_names = _imports(script)
+        modules |= script_modules
+        names |= script_names
+
+    spelt = modules | {f"{module}.{name}" for module, name in names}
+    assert not {module for module in spelt if module.split(".")[0] in {"pyspark", "delta"}}
+    assert [script.name for script in SCRIPTS if "silver" in script.read_text().lower()] == []
+    # Nor through what they import, submodules named in a ``from`` import among it: asked of an
+    # interpreter that has loaded nothing yet.
+    probe = (
+        "import importlib, importlib.util, json, sys\n"
+        f"for module in {sorted(modules)!r}:\n"
+        "    importlib.import_module(module)\n"
+        f"for package, name in {sorted(names)!r}:\n"
+        "    if hasattr(sys.modules[package], '__path__') and importlib.util.find_spec(\n"
+        "        f'{package}.{name}'\n"
+        "    ):\n"
+        "        importlib.import_module(f'{package}.{name}')\n"
+        "print(json.dumps(sorted(m for m in sys.modules if m.split('.')[0] == 'pyspark')))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, check=True, timeout=120
+    )
+    assert json.loads(result.stdout) == []

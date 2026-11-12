@@ -247,8 +247,12 @@ def test_the_rendered_environment_refuses_names_that_look_secret(
 
 
 def _secret_variables() -> set[str]:
-    """``<PREFIX><FIELD>`` of every ``SecretStr`` setting in ``streamhouse.config``."""
+    """``<PREFIX><FIELD>`` of every ``SecretStr`` setting in ``streamhouse.config``.
+
+    The optional ones (``SecretStr | None``) too.
+    """
     import inspect
+    import typing
 
     from pydantic import SecretStr
     from pydantic_settings import BaseSettings
@@ -261,7 +265,7 @@ def _secret_variables() -> set[str]:
             continue
         prefix = str(model.model_config.get("env_prefix") or "")
         for field, info in model.model_fields.items():
-            if info.annotation is SecretStr:
+            if info.annotation is SecretStr or SecretStr in typing.get_args(info.annotation):
                 names.add(f"{prefix}{field}".upper())
     return names
 
@@ -271,6 +275,7 @@ def test_every_secret_of_the_settings_looks_secret_to_the_operator(operators: Mo
     secrets_ = _secret_variables()
 
     assert "STREAMHOUSE_PRODUCER_PEPPER" in secrets_
+    assert "STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN" in secrets_  # SecretStr | None
     assert {name for name in secrets_ if not operators.SECRET_LIKE.search(name)} == set()
 
 

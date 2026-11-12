@@ -14,6 +14,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 import typer.main
@@ -22,6 +23,7 @@ import yaml
 from streamhouse.cli import app
 from streamhouse.config import (
     ApiSettings,
+    DashboardSettings,
     S3Settings,
     StreamingLocationSettings,
     StreamingSettings,
@@ -316,7 +318,7 @@ def test_producer_reaches_kafka_and_the_object_store_through_the_compose_network
         assert environment[secret].startswith(f"${{{secret}:?"), f"{secret} debe ser obligatorio"
 
 
-@pytest.mark.parametrize("name", ["producer", "topics-init", "api-migrate", "api"])
+@pytest.mark.parametrize("name", ["producer", "topics-init", "api-migrate", "api", "dashboard"])
 def test_the_services_of_the_app_image_are_hardened(name: str) -> None:
     service = _load("compose.yaml")["services"][name]
 
@@ -531,6 +533,32 @@ def test_the_streaming_driver_runs_the_five_queries_against_the_cluster() -> Non
         "STREAMHOUSE_S3_SECRET_KEY",
     ):
         assert environment[secret].startswith(f"${{{secret}:?"), f"{secret} debe ser obligatorio"
+
+
+def test_the_driver_takes_an_optional_read_only_token_that_airflow_never_gets() -> None:
+    services = _load("compose.yaml")["services"]
+    variable = "STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN"
+
+    # Optional: unset, compose passes it empty, and the driver runs without a read-only token.
+    assert services["streaming"]["environment"][variable] == f"${{{variable}:-}}"
+    # The scheduler keeps the full token: it is the one that runs the maintenance.
+    for name, service in services.items():
+        if name.startswith("airflow"):
+            assert variable not in service.get("environment", {}), name
+
+
+def test_env_example_declares_the_read_only_token_empty_next_to_the_full_one() -> None:
+    lines = (ROOT / ".env.example").read_text().splitlines()
+    full = lines.index("STREAMHOUSE_STREAMING_CONTROL_TOKEN=")
+    read = lines.index("STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN=")
+
+    # Empty among the secrets, so `make env` generates it as it does the full one (compose still
+    # takes it as optional, for a .env made before it). Only comments stand between the two, and
+    # one of them says how to add it to such a .env by hand.
+    between = lines[full + 1 : read]
+    assert full < read
+    assert all(line.startswith("#") for line in between)
+    assert any("openssl rand -hex" in line for line in between)
 
 
 def test_the_streaming_command_uses_options_the_cli_has() -> None:
@@ -1033,14 +1061,14 @@ def test_env_example_documents_that_dags_start_paused_by_default() -> None:
     assert re.search(r"^# AIRFLOW_DAGS_PAUSED=true$", (ROOT / ".env.example").read_text(), re.M)
 
 
-# --- Profile serving: the API and the migration of its database ---------------------------------
+# --- Profile serving: the API, the migration of its database and the dashboard ------------------
 
-SERVING_SERVICES = ("api-migrate", "api")
+SERVING_SERVICES = ("api-migrate", "api", "dashboard")
 APP_IMAGE = "${STREAMHOUSE_IMAGE:-streamhouse-app}:${IMAGE_TAG:-local}"
 API_PEPPER = "STREAMHOUSE_API_KEY_PEPPER"
 
 
-def test_the_serving_profile_holds_the_api_and_the_migration_of_its_database() -> None:
+def test_the_serving_profile_holds_the_api_its_migration_and_the_dashboard() -> None:
     in_profile = {name for name, svc in _services().items() if "serving" in svc.get("profiles", [])}
 
     assert in_profile == set(SERVING_SERVICES)
@@ -1194,7 +1222,9 @@ def test_the_api_starts_once_its_database_is_migrated_and_the_buckets_exist() ->
     }
 
 
-@pytest.mark.parametrize(("name", "limit"), [("api", "1536M"), ("api-migrate", "256M")])
+@pytest.mark.parametrize(
+    ("name", "limit"), [("api", "1536M"), ("api-migrate", "256M"), ("dashboard", "512M")]
+)
 def test_the_serving_services_have_a_memory_limit(name: str, limit: str) -> None:
     """``api`` runs two DuckDB, the queries' and the export worker's, each within its own
     memory limit, besides the process, the buffers of the pages and the uploads, and what the
@@ -1238,16 +1268,36 @@ def test_the_api_gives_up_on_a_name_that_does_not_resolve_within_seconds() -> No
 
 
 class _HealthEndpoint(http.server.BaseHTTPRequestHandler):
-    """Answers ``/health`` with :attr:`status`, as the API would."""
+    """Answers :attr:`path_answered` with :attr:`status`, as the API (or Streamlit) would."""
 
+    path_answered = "/health"
     status = 200
 
     def do_GET(self) -> None:
-        self.send_response(self.status if self.path == "/health" else 404)
+        self.send_response(self.status if self.path == self.path_answered else 404)
         self.end_headers()
 
     def log_message(self, format: str, *args: Any) -> None:
         pass
+
+
+def _check_passes(code: str, url: str, status: int) -> bool:
+    """Whether the healthcheck's Python ``code``, which asks ``url``, passes against a server that
+    answers the path of ``url`` with ``status``."""
+    path = urlsplit(url).path
+    handler = type("Handler", (_HealthEndpoint,), {"path_answered": path, "status": status})
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            local = code.replace(url, f"http://127.0.0.1:{server.server_port}{path}")
+            result = subprocess.run(
+                [sys.executable, "-c", local], capture_output=True, check=False, timeout=30
+            )
+        finally:
+            server.shutdown()
+            thread.join()
+    return result.returncode == 0
 
 
 @pytest.mark.parametrize(("status", "healthy"), [(200, True), (503, False)])
@@ -1262,20 +1312,7 @@ def test_the_api_is_healthy_only_while_its_health_endpoint_answers(
     # The check gives up on its own (3 s) before docker kills it (5 s): a slow answer is unhealthy.
     assert check["timeout"] == "5s"
 
-    handler = type("Handler", (_HealthEndpoint,), {"status": status})
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            code = command[3].replace(url, f"http://127.0.0.1:{server.server_port}/health")
-            result = subprocess.run(
-                [sys.executable, "-c", code], capture_output=True, check=False, timeout=30
-            )
-        finally:
-            server.shutdown()
-            thread.join()
-
-    assert (result.returncode == 0) is healthy
+    assert _check_passes(command[3], url, status) is healthy
 
 
 def test_local_override_publishes_the_api_on_localhost_only() -> None:
@@ -1291,3 +1328,139 @@ def test_env_example_documents_the_public_address_of_the_store_commented_out() -
         (ROOT / ".env.example").read_text(),
         re.M,
     )
+
+
+# The dashboard: Streamlit over Gold and the quality artefacts, the control plane and the API.
+
+FULL_TOKEN = "STREAMHOUSE_STREAMING_CONTROL_TOKEN"
+READ_TOKEN = "STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN"
+DEMO_KEY = "STREAMHOUSE_DASHBOARD_DEMO_API_KEY"
+DASHBOARD_ENVIRONMENT = {
+    "STREAMHOUSE_DASHBOARD_BIND_HOST",
+    DEMO_KEY,
+    "STREAMHOUSE_ORCHESTRATION_CONTROL_URL",
+    READ_TOKEN,
+    "STREAMHOUSE_S3_ENDPOINT",
+    "STREAMHOUSE_S3_ACCESS_KEY",
+    "STREAMHOUSE_S3_SECRET_KEY",
+    "STREAMHOUSE_S3_REGION",
+    "STREAMHOUSE_S3_LAKEHOUSE_BUCKET",
+    "STREAMHOUSE_S3_QUALITY_BUCKET",
+    "STREAMHOUSE_LOG_LEVEL",
+    "HOME",
+}
+
+
+def test_the_dashboard_gets_the_store_the_read_only_token_and_the_demo_key_and_nothing_else() -> (
+    None
+):
+    """It reads Gold and the quality artefacts from the store, asks the control plane with the
+    read-only token and the API with the demo key: neither the pepper of the API keys, nor the
+    database's password, nor the full token of the control plane, which runs the maintenance."""
+    environment = _environment("dashboard")
+
+    assert environment.keys() == DASHBOARD_ENVIRONMENT
+    assert {API_PEPPER, "STREAMHOUSE_DB_PASSWORD", FULL_TOKEN}.isdisjoint(environment)
+
+
+def test_only_the_driver_and_the_scheduler_get_the_full_token_of_the_control_plane() -> None:
+    holders = {name for name in _services() if FULL_TOKEN in _environment(name)}
+
+    assert holders == {"streaming", "airflow-scheduler"}
+
+
+def test_the_demo_key_and_the_read_only_token_are_optional_for_the_dashboard() -> None:
+    # Unset, compose passes them empty, which the dashboard takes as not configured: it starts,
+    # and the portability and health pages say so.
+    environment = _environment("dashboard")
+
+    for variable in (DEMO_KEY, READ_TOKEN):
+        assert environment[variable] == f"${{{variable}:-}}", variable
+
+
+def test_the_dashboard_serves_on_every_interface_and_reaches_the_store_the_api_and_the_driver() -> (
+    None
+):
+    service = _services()["dashboard"]
+    environment = _environment("dashboard")
+    control_port = StreamingSettings.model_fields["control_port"].default
+
+    assert service["command"] == ["dashboard", "serve"]
+    assert service["restart"] == "unless-stopped"
+    # Inside the container only: the host sees the port on 127.0.0.1 (compose.override.yaml).
+    assert environment["STREAMHOUSE_DASHBOARD_BIND_HOST"] == "0.0.0.0"  # noqa: S104
+    assert environment["STREAMHOUSE_S3_ENDPOINT"] == "http://objectstore:8333"
+    assert (
+        environment["STREAMHOUSE_ORCHESTRATION_CONTROL_URL"] == f"http://streaming:{control_port}"
+    )
+    # The API by the default of its setting: the service api, on its port.
+    assert DashboardSettings.model_fields["api_url"].default == (
+        f"http://api:{ApiSettings.model_fields['port'].default}"
+    )
+    for secret in ("STREAMHOUSE_S3_ACCESS_KEY", "STREAMHOUSE_S3_SECRET_KEY"):
+        assert environment[secret].startswith(f"${{{secret}:?"), f"{secret} debe ser obligatorio"
+    # Read-only filesystem: DuckDB and Streamlit look for their files under $HOME, the tmpfs.
+    assert environment["HOME"] == "/tmp"  # noqa: S108
+
+
+def test_the_forwarded_defaults_of_the_dashboard_are_the_settings_defaults() -> None:
+    environment = _environment("dashboard")
+    s3 = S3Settings(access_key="a", secret_key="b", _env_file=None)
+    defaults = {
+        f"STREAMHOUSE_S3_{field.upper()}": str(getattr(s3, field))
+        for field in ("region", "lakehouse_bucket", "quality_bucket")
+    }
+    defaults["STREAMHOUSE_LOG_LEVEL"] = "INFO"
+
+    for name, default in defaults.items():
+        assert environment[name] == f"${{{name}:-{default}}}", name
+    # The same knobs as the API reads Gold with.
+    for name in ("STREAMHOUSE_S3_REGION", "STREAMHOUSE_S3_LAKEHOUSE_BUCKET"):
+        assert environment[name] == _environment("api")[name]
+
+
+def test_the_dashboard_starts_once_the_api_is_healthy() -> None:
+    assert _services()["dashboard"]["depends_on"] == {"api": {"condition": "service_healthy"}}
+
+
+def test_the_dashboard_gives_up_on_a_name_that_does_not_resolve_within_seconds() -> None:
+    """As the API, measured there: with a container stopped, resolving its name took about 5 s a
+    try. The dashboard resolves the store, the API and the driver (absent without the streaming
+    profile), and a page must say that its source does not answer within seconds."""
+    assert _services()["dashboard"]["dns_opt"] == ["timeout:1", "attempts:1"]
+
+
+@pytest.mark.parametrize(("status", "healthy"), [(200, True), (503, False)])
+def test_the_dashboard_is_healthy_only_while_streamlit_says_it_is_ready(
+    status: int, healthy: bool
+) -> None:
+    # Streamlit answers /_stcore/health 200 once it takes browser connections, 503 before.
+    check = _services()["dashboard"]["healthcheck"]
+    command = check["test"]
+    url = f"http://127.0.0.1:{DashboardSettings.model_fields['port'].default}/_stcore/health"
+    assert command[:3] == ["CMD", "python", "-c"]
+    assert f"urlopen('{url}', timeout=3)" in command[3]
+    assert check["timeout"] == "5s"
+
+    assert _check_passes(command[3], url, status) is healthy
+
+
+def test_local_override_publishes_the_dashboard_on_localhost_only() -> None:
+    services = _load("compose.override.yaml")["services"]
+
+    assert services["dashboard"]["ports"] == ["127.0.0.1:8501:8501"]
+
+
+def test_env_example_documents_the_demo_key_commented_out_with_the_command_that_makes_it() -> None:
+    lines = (ROOT / ".env.example").read_text().splitlines()
+    index = lines.index(f"# {DEMO_KEY}=")
+    comments = []
+    for line in reversed(lines[:index]):
+        if not line.startswith("# "):
+            break
+        comments.append(line)
+
+    # Optional, so commented out and outside the secrets that `make env` fills in: the key is
+    # made by the API and shown once.
+    assert any("make api-keys" in line for line in comments), comments
+    assert index > lines.index("# --- Opcionales ---")

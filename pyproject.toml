@@ -64,6 +64,15 @@ serving = [
   "duckdb>=1.5.6,<2",
   "pyarrow>=26,<27",
 ]
+# The Streamlit dashboard: DuckDB over the gold Parquet, and pandas for the frames of its pages.
+# DuckDB and pandas as in the quality extra; numpy, which the histogram of the views counts with
+# (pandas and Streamlit bring it anyway).
+dashboard = [
+  "streamlit==1.67.0",
+  "duckdb>=1.5.6,<2",
+  "pandas>=2.2,<3",
+  "numpy>=2.5,<3",
+]
 
 [dependency-groups]
 dev = [
@@ -150,7 +159,10 @@ xfail_strict = true
 
 [tool.coverage.run]
 branch = true
-source = ["streamhouse"]
+# The package by its modules, and the dashboard also by its files: Streamlit runs app.py and each
+# page as ``__main__``, a module name that the package alone would not measure.
+source_pkgs = ["streamhouse"]
+source = ["src/streamhouse/dashboard"]
 
 [tool.coverage.report]
 fail_under = 85

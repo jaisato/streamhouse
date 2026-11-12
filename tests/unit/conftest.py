@@ -1,15 +1,22 @@
-"""One Spark session for the whole run: starting the JVM costs seconds, the Ivy download minutes."""
+"""One Spark session and one Gold build for the whole run.
+
+Starting the JVM costs seconds and the Ivy download minutes; ``dbt build`` takes seconds too.
+"""
 
 from __future__ import annotations
 
 import os
 import secrets
 from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 from pydantic import SecretStr
 from pyspark.sql import SparkSession
+from typer.testing import CliRunner
 
+from streamhouse.cli import app
 from streamhouse.config import S3Settings, StreamingSettings
 from streamhouse.streaming.session import build_spark_session
 from streamhouse.streaming.versions import SPARK_PACKAGES
@@ -62,3 +69,29 @@ def spark(
         os.environ.pop("SPARK_LOCAL_IP", None)
     else:
         os.environ["SPARK_LOCAL_IP"] = previous_ip
+
+
+@dataclass(frozen=True)
+class Gold:
+    root: Path
+    exit_code: int
+    output: str
+
+
+@pytest.fixture(scope="session")
+def gold(tmp_path_factory: pytest.TempPathFactory) -> Gold:
+    """One real ``gold build --target ci`` for the session: marts in ``<tmp>/target/gold``.
+
+    Built in its own directory, as in ``tests/unit/gold/test_marts.py``, and shared by the tests
+    that read Gold (the quality checks and the dashboard).
+    """
+    root = tmp_path_factory.mktemp("gold")
+    with pytest.MonkeyPatch.context() as patch:
+        for name in list(os.environ):
+            if name.startswith("STREAMHOUSE_"):
+                patch.delenv(name)
+        patch.chdir(root)
+        patch.setenv("DBT_TARGET_PATH", str(root / "dbt-target"))
+        patch.setenv("DBT_LOG_PATH", str(root / "dbt-logs"))
+        result = CliRunner().invoke(app, ["gold", "build", "--target", "ci"])
+    return Gold(root / "target" / "gold", result.exit_code, result.output)

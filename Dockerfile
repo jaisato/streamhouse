@@ -1,7 +1,8 @@
 # Imagen de la aplicación (CLI `streamhouse`): la usan `topics-init` y `producer` en compose.yaml, `api-migrate`
-# y `api` en el perfil serving (FastAPI, uvicorn, SQLAlchemy y Alembic: extra serving), y las tareas Docker
-# de Airflow (`lakehouse_reconcile` lee Silver con DuckDB: extra lakehouse; Gold con dbt y el proyecto dbt/,
-# y las validaciones con Great Expectations: extra quality).
+# y `api` en el perfil serving (FastAPI, uvicorn, SQLAlchemy y Alembic: extra serving), `dashboard` en el mismo
+# perfil (Streamlit: extra dashboard), y las tareas Docker de Airflow (`lakehouse_reconcile` lee Silver con
+# DuckDB: extra lakehouse; Gold con dbt y el proyecto dbt/, y las validaciones con Great Expectations: extra
+# quality).
 # Dos etapas: la primera instala las dependencias con uv desde uv.lock; la segunda copia solo el
 # entorno virtual, sin uv, sin compiladores y sin caché. Sin JVM: Spark corre en su propia imagen.
 
@@ -23,7 +24,7 @@ WORKDIR /app
 # lectura y un usuario sin $HOME (el defecto de DuckDB es ~/.duckdb). STREAMHOUSE_DUCKDB_EXTENSION_DIRECTORY
 # apunta `duck.connect` a este directorio; su INSTALL las encuentra instaladas y no descarga nada.
 COPY pyproject.toml uv.lock ./
-RUN uv sync --locked --no-dev --no-install-project --no-editable --extra producer --extra serving --extra lakehouse --extra quality \
+RUN uv sync --locked --no-dev --no-install-project --no-editable --extra producer --extra serving --extra lakehouse --extra quality --extra dashboard \
     && /app/.venv/bin/python -c "import duckdb; con = duckdb.connect(); \
 con.execute(\"SET extension_directory='/app/duckdb-extensions'\"); \
 con.execute('INSTALL delta'); con.execute('INSTALL httpfs')"
@@ -31,14 +32,14 @@ con.execute('INSTALL delta'); con.execute('INSTALL httpfs')"
 # Después el proyecto, instalado en el entorno virtual (no editable, para no depender de src/).
 COPY README.md LICENSE ./
 COPY src ./src
-RUN uv sync --locked --no-dev --no-editable --extra producer --extra serving --extra lakehouse --extra quality
+RUN uv sync --locked --no-dev --no-editable --extra producer --extra serving --extra lakehouse --extra quality --extra dashboard
 
 
 FROM python:3.12-slim-bookworm
 
 LABEL org.opencontainers.image.source="https://github.com/jaisato/streamhouse" \
       org.opencontainers.image.title="streamhouse" \
-      org.opencontainers.image.description="CLI de streamhouse: simulador de la red de carga, topics de Kafka, productor y API de portabilidad"
+      org.opencontainers.image.description="CLI de streamhouse: simulador de la red de carga, topics de Kafka, productor, API de portabilidad y cuadro de mando"
 
 # Usuario de sistema sin shell ni directorio personal; el uid fijo permite fijarlo en Kubernetes.
 RUN useradd --system --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin streamhouse
@@ -54,14 +55,15 @@ COPY config ./config
 COPY dbt ./dbt
 
 # dbt escribe target/ y logs/: van a /tmp, que en los servicios de compose es un tmpfs (los contenedores de tarea
-# aún tienen capa escribible; la PR 18 los endurece). GX no
-# envía analítica de uso.
+# aún tienen capa escribible; la PR 18 los endurece). Ni GX ni Streamlit envían
+# analítica de uso.
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     STREAMHOUSE_DUCKDB_EXTENSION_DIRECTORY=/app/duckdb-extensions \
     DBT_TARGET_PATH=/tmp/dbt/target \
     DBT_LOG_PATH=/tmp/dbt/logs \
-    GX_ANALYTICS_ENABLED=false
+    GX_ANALYTICS_ENABLED=false \
+    STREAMLIT_BROWSER_GATHER_USAGE_STATS=false
 
 USER 10001
 

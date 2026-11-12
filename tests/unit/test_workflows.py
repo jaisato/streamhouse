@@ -316,6 +316,11 @@ def test_the_api_targets_run_the_api_commands_of_the_cli(target: str, command: s
     )
 
 
+def test_the_dashboard_target_serves_it_from_the_host() -> None:
+    assert _recipe("dashboard").strip() == "$(UV) run streamhouse dashboard serve"
+    assert re.search(r"^\.PHONY:.* dashboard( |$)", (ROOT / "Makefile").read_text(), re.M)
+
+
 def test_ci_does_not_build_images() -> None:
     # In a private repository every minute is paid: pull requests only lint the Dockerfile.
     text = (ROOT / ".github" / "workflows" / "ci.yml").read_text()

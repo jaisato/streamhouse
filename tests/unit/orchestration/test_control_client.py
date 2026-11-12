@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import secrets
+
 import pytest
 
 from streamhouse.orchestration.control_client import (
+    CONTROL_READ_TOKEN_ENV,
     CONTROL_TOKEN_ENV,
     CONTROL_URL_ENV,
     DEFAULT_CONTROL_URL,
@@ -107,8 +110,13 @@ def test_other_error_answers_raise_with_the_status_and_the_body(
     assert TOKEN not in str(caught.value)
 
 
-def test_an_error_body_that_is_not_json_raises_without_a_body(stub: Stub) -> None:
-    stub.status, stub.body = 500, b"<html>"
+#: Brackets nested far past the interpreter's recursion limit: ``json.loads`` raises RecursionError.
+TOO_DEEP = b"[" * 100_000 + b"]" * 100_000
+
+
+@pytest.mark.parametrize("raw", [b"<html>", TOO_DEEP], ids=["html", "too_deep"])
+def test_an_error_body_that_is_not_json_raises_without_a_body(stub: Stub, raw: bytes) -> None:
+    stub.status, stub.body = 500, raw
 
     with pytest.raises(ControlPlaneError) as caught:
         client_for(stub).optimize()
@@ -118,7 +126,7 @@ def test_an_error_body_that_is_not_json_raises_without_a_body(stub: Stub) -> Non
     assert "500" in str(caught.value)
 
 
-@pytest.mark.parametrize("raw", [b"<html>", b"[1, 2]"])
+@pytest.mark.parametrize("raw", [b"<html>", b"[1, 2]", TOO_DEEP], ids=["html", "list", "too_deep"])
 def test_a_success_that_is_not_a_json_object_raises(stub: Stub, raw: bytes) -> None:
     stub.body = raw
 
@@ -222,12 +230,54 @@ def test_a_blank_token_is_refused(token: str) -> None:
         ControlClient("http://127.0.0.1:8090", token)
 
 
+#: Secrets ``http.client`` would refuse in a header with an error that quotes them (a line break,
+#: which could also inject a header), or could not encode; and spaces around one, from a file.
+UNSAFE_SUFFIXES = {
+    "newline": "\n",
+    "carriage-return": "\r",
+    "injected-header": "\nX-Evil: 1",
+    "tab": "\t",
+    "space": " ",
+    "not-ascii": "é",
+    "not-latin-1": "€",
+}
+
+
+@pytest.mark.parametrize("suffix", UNSAFE_SUFFIXES.values(), ids=UNSAFE_SUFFIXES.keys())
+def test_a_token_that_cannot_go_in_a_header_as_it_is_is_refused_without_echoing_it(
+    suffix: str,
+) -> None:
+    with pytest.raises(ValueError, match="token") as excinfo:
+        ControlClient("http://127.0.0.1:8090", TOKEN + suffix)
+
+    assert TOKEN not in str(excinfo.value)
+
+
+def test_from_env_refuses_a_token_with_a_line_break_too() -> None:
+    environ = {CONTROL_READ_TOKEN_ENV: TOKEN + "\n", CONTROL_TOKEN_ENV: " " + TOKEN}
+
+    for build in (ControlClient.read_only_from_env, ControlClient.from_env):
+        with pytest.raises(ValueError, match="token") as excinfo:
+            build(environ)
+        assert TOKEN not in str(excinfo.value)
+
+
 def test_the_token_is_not_in_the_repr() -> None:
     client = ControlClient("http://127.0.0.1:8090", TOKEN)
 
     assert TOKEN not in repr(client)
     assert TOKEN not in str(client)
     assert "http://127.0.0.1:8090" in repr(client)
+
+
+def test_the_repr_leaves_out_the_credentials_of_the_url() -> None:
+    password = secrets.token_hex(8)
+
+    client = ControlClient(f"http://ops:{password}@streaming:8090/", TOKEN)
+
+    assert password not in repr(client)
+    assert "ops@" not in repr(client)
+    assert "base_url='http://streaming:8090'" in repr(client)
 
 
 def test_from_env_reads_the_url_and_the_token(stub: Stub) -> None:
@@ -260,6 +310,46 @@ def test_from_env_reads_the_process_environment_by_default(
     assert ControlClient.from_env().base_url == "http://127.0.0.1:9"
 
 
+def test_read_only_from_env_sends_the_read_only_token_to_the_same_url(stub: Stub) -> None:
+    read_token = secrets.token_hex(16)
+    client = ControlClient.read_only_from_env(
+        {CONTROL_URL_ENV: stub.url, CONTROL_READ_TOKEN_ENV: read_token, CONTROL_TOKEN_ENV: TOKEN}
+    )
+
+    client.health()
+
+    assert stub.requests[0]["authorization"] == f"Bearer {read_token}"
+    assert read_token not in repr(client)
+
+
+def test_read_only_from_env_defaults_to_the_streaming_service() -> None:
+    client = ControlClient.read_only_from_env({CONTROL_READ_TOKEN_ENV: secrets.token_hex(16)})
+
+    assert client.base_url == DEFAULT_CONTROL_URL
+
+
+@pytest.mark.parametrize(
+    "environ",
+    [{}, {CONTROL_READ_TOKEN_ENV: ""}, {CONTROL_READ_TOKEN_ENV: "  "}, {CONTROL_TOKEN_ENV: TOKEN}],
+)
+def test_read_only_from_env_without_its_token_names_the_variable(
+    environ: dict[str, str],
+) -> None:
+    # The full token is never a fallback: the read-only client only ever sends its own.
+    with pytest.raises(ValueError, match=CONTROL_READ_TOKEN_ENV):
+        ControlClient.read_only_from_env(environ)
+
+
+def test_read_only_from_env_reads_the_process_environment_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(CONTROL_READ_TOKEN_ENV, secrets.token_hex(16))
+    monkeypatch.setenv(CONTROL_URL_ENV, "http://127.0.0.1:9")
+
+    assert ControlClient.read_only_from_env().base_url == "http://127.0.0.1:9"
+
+
 def test_the_variable_names() -> None:
     assert CONTROL_URL_ENV == "STREAMHOUSE_ORCHESTRATION_CONTROL_URL"
     assert CONTROL_TOKEN_ENV == "STREAMHOUSE_STREAMING_CONTROL_TOKEN"
+    assert CONTROL_READ_TOKEN_ENV == "STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN"

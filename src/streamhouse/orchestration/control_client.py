@@ -11,9 +11,13 @@ Bodies pass through untouched, so fields the client does not know (``max_offsets
 ``status`` of each query, ``silver_watermark_ms`` of a backfill) reach the caller as the driver
 sent them, ``null`` included.
 
-The token never leaves the ``Authorization`` header: redirects are not followed (a ``Location``
-could point anywhere), and neither the errors nor :func:`repr` mention it. Both the Airflow tasks
-(:mod:`.tasks`) and ``streamhouse streaming control`` use this client.
+The token never leaves the ``Authorization`` header: redirects are not followed
+(:func:`streamhouse.http.send`; a ``Location`` could point anywhere, so a 3xx is an error like any
+other non-2xx), and neither the errors nor :func:`repr` mention it. Both the Airflow tasks
+(:mod:`.tasks`) and ``streamhouse streaming control`` use this client with the full token
+(:meth:`ControlClient.from_env`); the dashboard, with the read-only one
+(:meth:`ControlClient.read_only_from_env`), which the control plane takes on its ``GET`` routes
+only.
 """
 
 from __future__ import annotations
@@ -28,10 +32,14 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode
 
+from streamhouse.http import header_safe, send, without_credentials
+
 #: Variable with the control plane's URL, as the scheduler reaches it.
 CONTROL_URL_ENV = "STREAMHOUSE_ORCHESTRATION_CONTROL_URL"
 #: Variable with the control plane's token (the driver reads the same one).
 CONTROL_TOKEN_ENV = "STREAMHOUSE_STREAMING_CONTROL_TOKEN"  # noqa: S105 - a name, not a secret
+#: Variable with the read-only token, which reads ``/health`` and ``/queries`` and runs nothing.
+CONTROL_READ_TOKEN_ENV = "STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN"  # noqa: S105 - a name
 #: The streaming service on the compose network.
 DEFAULT_CONTROL_URL = "http://streaming:8090"
 #: ``retain_hours`` of a VACUUM when none is given: Delta's minimum.
@@ -70,23 +78,14 @@ class ControlPlaneBusy(ControlPlaneError):
         self.running: str | None = None if running is None else str(running)
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Never follow a redirect: it would send the token to wherever the ``Location`` points."""
-
-    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
-        return None
-
-
-#: urllib's opener without redirects: a 3xx answer is an error like any other non-2xx.
-_OPENER = urllib.request.build_opener(_NoRedirect)
-
-
 class ControlClient:
     """One HTTP call per method to the control plane at ``base_url``.
 
     Reads (``health``, ``queries``) wait ``read_timeout_s`` for the answer; operations wait
     ``operation_timeout_s`` (an OPTIMIZE or a backfill takes minutes). Every method takes a
-    ``timeout_s`` that overrides the default for that call.
+    ``timeout_s`` that overrides the default for that call. The token must be printable ASCII
+    without spaces or line breaks around it (:func:`streamhouse.http.header_safe`); otherwise the
+    client is refused at once, with an error that does not repeat it.
     """
 
     def __init__(
@@ -103,6 +102,11 @@ class ControlClient:
             )
         if not token.strip():
             raise ValueError("the control plane token must not be empty")
+        if not header_safe(token):
+            raise ValueError(
+                "the control plane token must be printable ASCII, without spaces or line breaks "
+                "around it"
+            )
         self._base_url = base_url.rstrip("/")
         self._token = token
         self._read_timeout_s = read_timeout_s
@@ -115,9 +119,23 @@ class ControlClient:
         The URL defaults to :data:`DEFAULT_CONTROL_URL`; a missing or empty token is a
         :class:`ValueError` that names its variable.
         """
-        token = environ.get(CONTROL_TOKEN_ENV, "")
+        return cls._from_env(environ, CONTROL_TOKEN_ENV)
+
+    @classmethod
+    def read_only_from_env(cls, environ: Mapping[str, str] = os.environ) -> ControlClient:
+        """As :meth:`from_env`, with the read-only token of :data:`CONTROL_READ_TOKEN_ENV`.
+
+        The full token is never a fallback: without the read-only one, or with it empty, it is a
+        :class:`ValueError` that names its variable. The control plane answers this client's
+        ``health`` and ``queries`` and refuses its operations with a 403.
+        """
+        return cls._from_env(environ, CONTROL_READ_TOKEN_ENV)
+
+    @classmethod
+    def _from_env(cls, environ: Mapping[str, str], token_variable: str) -> ControlClient:
+        token = environ.get(token_variable, "")
         if not token.strip():
-            raise ValueError(f"{CONTROL_TOKEN_ENV} is not set: the control plane needs its token")
+            raise ValueError(f"{token_variable} is not set: the control plane needs its token")
         return cls(environ.get(CONTROL_URL_ENV) or DEFAULT_CONTROL_URL, token)
 
     @property
@@ -126,8 +144,10 @@ class ControlClient:
         return self._base_url
 
     def __repr__(self) -> str:
+        """Neither the token nor the credentials a URL might carry."""
         return (
-            f"ControlClient(base_url={self._base_url!r}, read_timeout_s={self._read_timeout_s}, "
+            f"ControlClient(base_url={without_credentials(self._base_url)!r}, "
+            f"read_timeout_s={self._read_timeout_s}, "
             f"operation_timeout_s={self._operation_timeout_s})"
         )
 
@@ -176,7 +196,7 @@ class ControlClient:
             headers={"Authorization": f"Bearer {self._token}"},
         )
         try:
-            status, raw = _send(request, timeout_s)
+            status, raw = send(request, timeout_s)
         except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
             reason = getattr(error, "reason", None) or error
             raise ControlPlaneError(
@@ -208,26 +228,10 @@ class ControlClient:
         )
 
 
-def _send(request: urllib.request.Request, timeout_s: float) -> tuple[int, bytes]:
-    """Status and raw body of the answer, error statuses included.
-
-    A failure to connect or to read, also while reading an error's body, raises
-    :class:`urllib.error.URLError` or :class:`OSError` for the caller to wrap; a reply that
-    breaks off (a driver restarting mid-answer: a bad status line, a body shorter than its
-    length) raises :class:`http.client.HTTPException`.
-    """
-    try:
-        with _OPENER.open(request, timeout=timeout_s) as response:
-            return response.status, response.read()
-    except urllib.error.HTTPError as error:
-        with error:
-            return error.code, error.read()
-
-
 def _json_object(raw: bytes) -> dict[str, Any] | None:
     """``raw`` as a JSON object, or ``None`` if it is not one."""
     try:
         body = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):  # not JSON, or nested past the recursion limit
         return None
     return body if isinstance(body, dict) else None

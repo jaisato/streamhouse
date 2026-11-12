@@ -6,11 +6,14 @@ import subprocess
 import sys
 
 MODULES = ("versions", "control_client", "schedules", "tasks")
+#: Modules outside orchestration that it imports: they are stdlib only too.
+SHARED = ("streamhouse.http",)
 THIRD_PARTY = ("pydantic", "pydantic_settings", "typer", "structlog", "pyspark", "duckdb")
 
 
 def test_importing_orchestration_loads_no_third_party_package() -> None:
-    imports = "\n".join(f"import streamhouse.orchestration.{name}" for name in MODULES)
+    names = [*SHARED, *(f"streamhouse.orchestration.{name}" for name in MODULES)]
+    imports = "\n".join(f"import {name}" for name in names)
     code = (
         "import sys\n"
         f"{imports}\n"

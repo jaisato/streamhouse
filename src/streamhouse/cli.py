@@ -21,6 +21,7 @@ from streamhouse.config import (
     load_settings,
 )
 from streamhouse.contracts import export_schemas
+from streamhouse.dashboard.cli import dashboard_app
 from streamhouse.gold.cli import gold_app
 from streamhouse.lakehouse.cli import lakehouse_app
 from streamhouse.logging import configure_logging
@@ -50,6 +51,8 @@ app.add_typer(gold_app, name="gold")
 app.add_typer(quality_app, name="quality")
 # FastAPI, uvicorn and SQLAlchemy load inside the commands of `api`, never for the help.
 app.add_typer(api_app, name="api")
+# Streamlit loads in the process `dashboard serve` hands over to, never in this one.
+app.add_typer(dashboard_app, name="dashboard")
 
 
 def _print_version(value: bool) -> None:

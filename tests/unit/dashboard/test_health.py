@@ -1,0 +1,333 @@
+"""The health of the streaming platform as the dashboard shows it, from the control plane.
+
+``platform_health`` is fed a fake client that answers what a test sets (the shapes are those of
+``GET /health`` in :mod:`streamhouse.streaming.control`), and once the real client against a port
+nobody listens on.
+"""
+
+from __future__ import annotations
+
+import secrets
+from datetime import UTC, datetime
+from typing import Any, cast
+
+import pytest
+from structlog.testing import capture_logs
+
+from streamhouse.dashboard.health import (
+    NOT_CONFIGURED,
+    UNREACHABLE,
+    HealthSnapshot,
+    QueryRow,
+    platform_health,
+    read_only_client,
+)
+from streamhouse.orchestration.control_client import (
+    CONTROL_READ_TOKEN_ENV,
+    CONTROL_TOKEN_ENV,
+    CONTROL_URL_ENV,
+    ControlClient,
+    ControlPlaneError,
+    ControlResponse,
+)
+
+TOKEN = secrets.token_hex(16)  # runtime-generated: no credential-shaped literal in the repository
+
+
+class FakeClient:
+    """``health`` answers ``answer``, or raises it; the timeouts it was given are kept."""
+
+    def __init__(self, answer: ControlResponse | Exception) -> None:
+        self.answer = answer
+        self.timeouts: list[float | None] = []
+
+    def health(self, *, timeout_s: float | None = None) -> ControlResponse:
+        self.timeouts.append(timeout_s)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+def _health(client: FakeClient) -> HealthSnapshot:
+    return platform_health(cast(ControlClient, client))
+
+
+def _query(
+    *, healthy: bool = True, behind: int | None = None, status: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    return {
+        "healthy": healthy,
+        "active": True,
+        "last_progress": {
+            "at": "2026-11-12T10:00:05.250000+00:00",
+            "batch_id": 41,
+            "input_rows": 120,
+            "batch_duration_ms": 950,
+            "max_offsets_behind_latest": behind,
+            "healthy": healthy,
+        },
+        "status": status,
+    }
+
+
+HEALTHY = {
+    "status": "ok",
+    "queries": {
+        "bronze": _query(
+            behind=3,
+            status={
+                "is_trigger_active": False,
+                "is_data_available": True,
+                "message": "Waiting for next trigger",
+            },
+        ),
+        "silver": _query(),
+    },
+    "maintenance": {"running": None, "last": {"op": "vacuum", "duration_ms": 9}},
+}
+
+
+def test_a_200_is_ok_with_each_query_in_the_order_the_driver_gives() -> None:
+    client = FakeClient(ControlResponse(200, HEALTHY))
+
+    snapshot = _health(client)
+
+    assert snapshot.ok is True
+    assert snapshot.error is None
+    assert snapshot.maintenance_running is None
+    assert snapshot.queries == (
+        QueryRow(
+            name="bronze",
+            healthy=True,
+            active=True,
+            last_progress_at=datetime(2026, 11, 12, 10, 0, 5, 250000, tzinfo=UTC),
+            batch_id=41,
+            input_rows=120,
+            batch_duration_ms=950,
+            max_offsets_behind_latest=3,
+            message="Waiting for next trigger",
+        ),
+        QueryRow(
+            name="silver",
+            healthy=True,
+            active=True,
+            last_progress_at=datetime(2026, 11, 12, 10, 0, 5, 250000, tzinfo=UTC),
+            batch_id=41,
+            input_rows=120,
+            batch_duration_ms=950,
+            max_offsets_behind_latest=None,
+            message=None,
+        ),
+    )
+
+
+def test_the_answer_is_awaited_five_seconds_unless_told_otherwise() -> None:
+    # The client's own default for a read is half a minute: too long for a page.
+    client = FakeClient(ControlResponse(200, HEALTHY))
+
+    _health(client)
+    platform_health(cast(ControlClient, client), timeout_s=1.5)
+
+    assert client.timeouts == [5.0, 1.5]
+
+
+def test_a_503_is_not_ok_but_keeps_the_queries_and_the_running_operation() -> None:
+    body = {
+        "status": "unhealthy",
+        "queries": {
+            "bronze": _query(healthy=False),
+            # Requested but not started: no handle, no progress.
+            "silver": {"healthy": False, "active": False, "last_progress": None, "status": None},
+        },
+        "maintenance": {"running": "optimize", "last": None},
+    }
+
+    snapshot = _health(FakeClient(ControlResponse(503, body)))
+
+    assert snapshot.ok is False
+    assert snapshot.error is None
+    assert snapshot.maintenance_running == "optimize"
+    assert [(q.name, q.healthy, q.active) for q in snapshot.queries] == [
+        ("bronze", False, True),
+        ("silver", False, False),
+    ]
+    silver = snapshot.queries[1]
+    assert (silver.last_progress_at, silver.batch_id, silver.message) == (None, None, None)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        # What the real client says when the driver is down: its URL, here with credentials.
+        ControlPlaneError(
+            f"cannot reach the control plane at http://dashboard:{TOKEN}@streaming:8090 "
+            f"(GET /health): [Errno 111] Connection refused {TOKEN}"
+        ),
+        ControlPlaneError(
+            f"the control plane answered 401 to GET /health: unauthorized {TOKEN}",
+            status=401,
+            body={"error": "unauthorized"},
+        ),
+    ],
+    ids=["unreachable", "refused"],
+)
+def test_a_control_plane_that_fails_is_not_ok_with_a_fixed_text_and_no_secret(
+    error: ControlPlaneError,
+) -> None:
+    with capture_logs() as logs:
+        snapshot = _health(FakeClient(error))
+
+    assert snapshot == HealthSnapshot(
+        ok=False, queries=(), maintenance_running=None, error=UNREACHABLE
+    )
+    assert UNREACHABLE == "No se ha podido consultar el plano de control."
+    assert TOKEN not in f"{snapshot!r}{logs!r}"
+    assert "streaming:8090" not in repr(logs)
+    [warning] = [entry for entry in logs if entry["log_level"] == "warning"]
+    assert warning["event"] == "dashboard_control_plane_unreachable"
+    assert (warning["method"], warning["error"]) == ("health", "ControlPlaneError")
+    assert warning["status"] == error.status
+
+
+def test_the_real_client_against_a_driver_that_is_down_gives_the_same_text(
+    closed_url: str,
+) -> None:
+    snapshot = platform_health(ControlClient(closed_url, TOKEN))
+
+    assert (snapshot.ok, snapshot.queries, snapshot.error) == (False, (), UNREACHABLE)
+
+
+def test_a_body_with_unexpected_values_gives_what_it_can_and_never_raises() -> None:
+    body = {
+        "queries": {
+            "bronze": "not an object",
+            "silver": {
+                "healthy": "yes",
+                "active": 1,
+                "last_progress": {
+                    "at": "yesterday",
+                    "batch_id": "41",
+                    "input_rows": True,
+                    "max_offsets_behind_latest": 2.5,
+                },
+                "status": {"message": 7},
+            },
+        },
+        "maintenance": "busy",
+    }
+
+    snapshot = _health(FakeClient(ControlResponse(200, body)))
+
+    assert snapshot.ok is True
+    assert snapshot.maintenance_running is None
+    assert snapshot.queries == (
+        QueryRow(
+            name="silver",
+            healthy=False,
+            active=False,
+            last_progress_at=None,
+            batch_id=None,
+            input_rows=None,
+            batch_duration_ms=None,
+            max_offsets_behind_latest=None,
+            message=None,
+        ),
+    )
+
+
+@pytest.mark.parametrize("body", [{}, {"queries": []}, {"queries": None, "maintenance": None}])
+def test_a_body_without_queries_has_none(body: dict[str, Any]) -> None:
+    snapshot = _health(FakeClient(ControlResponse(503, body)))
+
+    assert (snapshot.ok, snapshot.queries, snapshot.maintenance_running) == (False, (), None)
+
+
+# --- the read-only client --------------------------------------------------------------------
+
+
+def test_the_client_is_built_with_the_read_only_token_and_the_url() -> None:
+    client = read_only_client(
+        {CONTROL_READ_TOKEN_ENV: TOKEN, CONTROL_URL_ENV: "http://streaming:8090"}
+    )
+
+    assert isinstance(client, ControlClient)
+    assert client.base_url == "http://streaming:8090"
+
+
+@pytest.mark.parametrize(
+    "environ",
+    [{}, {CONTROL_READ_TOKEN_ENV: ""}, {CONTROL_READ_TOKEN_ENV: "  "}, {CONTROL_TOKEN_ENV: TOKEN}],
+    ids=["unset", "empty", "blank", "only-the-full-token"],
+)
+def test_without_the_read_only_token_there_is_no_client_and_nothing_raises(
+    environ: dict[str, str],
+) -> None:
+    with capture_logs() as logs:
+        assert read_only_client(environ) is None
+
+    assert NOT_CONFIGURED == "Plano de control sin configurar."
+    assert TOKEN not in repr(logs)
+    assert [entry["missing"] for entry in logs] == [CONTROL_READ_TOKEN_ENV]
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    ["\n", "\r", "\nX-Evil: 1", "é", "€", " "],
+    ids=["newline", "carriage-return", "injected-header", "not-ascii", "not-latin-1", "space"],
+)
+def test_a_read_only_token_that_cannot_go_in_a_header_is_not_configured(suffix: str) -> None:
+    # A secret mounted from a file often ends in a newline: http.client would refuse it in the
+    # header with an error that quotes it, and a page would show that error.
+    environ = {CONTROL_READ_TOKEN_ENV: TOKEN + suffix, CONTROL_URL_ENV: "http://streaming:8090"}
+
+    with capture_logs() as logs:
+        assert read_only_client(environ) is None
+
+    assert [entry["invalid"] for entry in logs] == [CONTROL_READ_TOKEN_ENV]
+    assert TOKEN not in repr(logs)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValueError(f"Invalid header value b'Bearer {TOKEN}\\n'"),
+        UnicodeEncodeError("latin-1", f"Bearer {TOKEN}€", 40, 41, "ordinal not in range(256)"),
+    ],
+    ids=["invalid-header", "unencodable-header"],
+)
+def test_platform_health_never_raises_even_on_an_error_that_quotes_the_token(
+    error: ValueError,
+) -> None:
+    # What http.client raises for a header value it refuses; the client is built so it cannot
+    # happen, and the page must not fall over, nor show the token, if it ever did.
+    with capture_logs() as logs:
+        snapshot = _health(FakeClient(error))
+
+    assert snapshot == HealthSnapshot(
+        ok=False, queries=(), maintenance_running=None, error=UNREACHABLE
+    )
+    assert TOKEN not in f"{snapshot!r}{logs!r}"
+    assert [(entry["event"], entry["error"]) for entry in logs] == [
+        ("dashboard_control_plane_unreachable", type(error).__name__)
+    ]
+
+
+def test_a_url_the_client_refuses_is_not_configured_and_is_not_logged() -> None:
+    url = f"streaming:8090/{TOKEN}"  # no scheme: refused, and it would carry the token
+
+    with capture_logs() as logs:
+        assert read_only_client({CONTROL_READ_TOKEN_ENV: TOKEN, CONTROL_URL_ENV: url}) is None
+
+    assert [entry["invalid"] for entry in logs] == [CONTROL_URL_ENV]
+    assert TOKEN not in repr(logs)
+
+
+def test_the_client_reads_the_process_environment_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(CONTROL_READ_TOKEN_ENV, TOKEN)
+
+    client = read_only_client()
+
+    assert client is not None
+    assert TOKEN not in repr(client)

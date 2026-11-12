@@ -29,7 +29,7 @@ PERF_RATES ?= 500,1000,2000
 SOAK ?= 0
 PERF_ARGS = --rates=$(PERF_RATES) --minutes $(MINUTES) --soak $(SOAK) --env-file $(ENV_FILE)
 
-.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf audit repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize vacuum retention backfill streaming-health chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi
+.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf audit repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize vacuum retention backfill streaming-health chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -221,6 +221,13 @@ export-run: ## Escribe a mano hasta 10 exportaciones pendientes, sin esperar al 
 
 api-sweep: ## Barre una vez: caducidades, exportaciones abandonadas, ficheros de las caducadas y fallidas y ancla de la auditoría (lee .env; requiere make up)
 	$(UV) run streamhouse api sweep
+
+# Cuadro de mando desde el host, contra el almacén de `make up` (perfil core). Para llegar a la API y al plano de
+# control tal como los ve el host: STREAMHOUSE_DASHBOARD_API_URL=http://localhost:8000 en .env y, en el entorno (su
+# cliente no lee .env), STREAMHOUSE_ORCHESTRATION_CONTROL_URL=http://localhost:8090 y el token de solo lectura. Con el
+# perfil serving levantado, el contenedor `dashboard` ya ocupa 127.0.0.1:8501.
+dashboard: ## Sirve el cuadro de mando en 127.0.0.1:8501 desde el host (lee .env; requiere make up)
+	$(UV) run streamhouse dashboard serve
 
 # PySpark, delta-spark y DuckDB vienen con el extra `streaming` (fase 2); `--with` los fija a las versiones
 # con las que se midió esta prueba (DuckDB 1.5.5; el extra pide 1.5.6 o posterior). La primera ejecución
