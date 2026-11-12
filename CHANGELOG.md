@@ -57,6 +57,12 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
+- **DAG `portability_sweep`**, cada hora al minuto 15 (UTC): ejecuta `streamhouse api sweep --json` en un contenedor
+  de la imagen de la aplicación, que caduca concesiones y exportaciones, recupera las exportaciones abandonadas,
+  borra los ficheros de las caducadas y fallidas y escribe el ancla diaria de la auditoría. Dos reintentos y 10
+  minutos por intento; si la cadena incumple su ancla, el DAG queda en rojo hasta que un operador actúe, y no se
+  silencia. El scheduler de Airflow recibe ahora `STREAMHOUSE_DB_HOST` y `STREAMHOUSE_DB_PASSWORD` (esta, obligatoria
+  en `.env` y copiada solo en privado al contenedor de la tarea); ningún otro servicio de Airflow las recibe.
 - **Concesiones a terceros en la API**, sobre la revisión `0002`. El titular concede (`POST /me/grants`), lista sus
   concesiones con su estado (`GET /me/grants`: `active`, `revoked` o `expired`) y revoca al momento (`DELETE
   /me/grants/{grant_id}`). La organización lista las vigentes hechas a ella (`GET /grants`) y lee con cada una los

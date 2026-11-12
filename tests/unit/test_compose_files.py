@@ -675,6 +675,9 @@ SCHEDULER_ONLY = (
     "STREAMHOUSE_ORCHESTRATION_CONTROL_URL",
     *schedules.FORWARDED_ENV,
 )
+#: What the scheduler forwards of the application database besides its host and password: the
+#: model's own defaults give the port, name and user, as they do for the ``api`` service.
+DATABASE_DEFAULTED = ("STREAMHOUSE_DB_PORT", "STREAMHOUSE_DB_NAME", "STREAMHOUSE_DB_USER")
 UI_PASSWORDS = ("AIRFLOW_ADMIN_PASSWORD", "AIRFLOW_DEMO_PASSWORD")
 
 
@@ -826,11 +829,25 @@ def test_only_the_scheduler_gets_the_token_the_object_store_and_the_docker_setti
             assert not [key for key in _environment(name) if key.startswith("STREAMHOUSE_")], name
 
     environment = _environment("airflow-scheduler")
-    assert set(SCHEDULER_ONLY) <= set(environment)
+    assert set(SCHEDULER_ONLY) - set(DATABASE_DEFAULTED) <= set(environment)
     assert set(environment) - set(COMMON_AIRFLOW_ENV) == {
         *SCHEDULER_ONLY,
         "STREAMHOUSE_STREAMING_BUCKET",
-    }
+    } - set(DATABASE_DEFAULTED)
+
+
+def test_only_the_scheduler_gets_the_database_of_the_api() -> None:
+    environment = _environment("airflow-scheduler")
+
+    assert environment["STREAMHOUSE_DB_HOST"] == "postgres"
+    assert environment["STREAMHOUSE_DB_HOST"] == _environment("api")["STREAMHOUSE_DB_HOST"]
+    # The same interpolation as the api service: required, with the same message.
+    assert environment["STREAMHOUSE_DB_PASSWORD"] == _environment("api")["STREAMHOUSE_DB_PASSWORD"]
+    assert environment["STREAMHOUSE_DB_PASSWORD"].startswith("${STREAMHOUSE_DB_PASSWORD:?")
+    for name in AIRFLOW_SERVICES:
+        if name != "airflow-scheduler":
+            database = [key for key in _environment(name) if key.startswith("STREAMHOUSE_DB_")]
+            assert not database, name
 
 
 def test_the_scheduler_reaches_the_driver_the_proxy_and_the_app_image() -> None:

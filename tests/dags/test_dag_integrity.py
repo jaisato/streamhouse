@@ -52,6 +52,7 @@ DOCKER_TASKS = {
     ("silver_to_gold_dbt", "dbt_build"),
     ("quality_gx", "validate_layers"),
     ("art10_bias_report", "art10_report"),
+    ("portability_sweep", "sweep"),
 }
 
 #: The layer each DAG is tagged with, besides ``streamhouse``.
@@ -65,6 +66,7 @@ LAYERS = {
     "silver_to_gold_dbt": "gold",
     "quality_gx": "quality",
     "art10_bias_report": "quality",
+    "portability_sweep": "portability",
 }
 
 #: Expected ``upstream → downstream`` edges of each DAG.
@@ -81,6 +83,7 @@ EDGES = {
     "silver_to_gold_dbt": set(),
     "quality_gx": set(),
     "art10_bias_report": set(),
+    "portability_sweep": set(),
 }
 
 
@@ -427,6 +430,32 @@ def test_the_quality_dags_are_documented_in_spanish_and_staggered(dagbag: Any) -
     assert "Great Expectations" in gx.doc_md
     assert "Art. 10" in report.doc_md
     assert (gx.schedule, report.schedule) == ("0 4 * * *", "30 4 * * *")
+
+
+# --- portability_sweep -------------------------------------------------------------------------
+
+
+def test_the_sweep_runs_the_api_sweep_hourly_with_two_retries_and_ten_minutes(
+    dagbag: Any,
+) -> None:
+    dag = _dag(dagbag, "portability_sweep")
+    task = dag.get_task("sweep")
+
+    assert [t.task_id for t in dag.tasks] == ["sweep"]
+    assert_schedule(dag, "15 * * * *")
+    assert task.command == ["api", "sweep", "--json"]
+    assert task.pool == DOCKER_TASKS_POOL
+    assert task.retries == 2
+    assert task.execution_timeout == timedelta(minutes=10)
+    assert dag.max_active_runs == 1
+    assert dag.catchup is False
+
+
+def test_the_sweep_is_documented_in_spanish_and_points_to_the_runbook(dagbag: Any) -> None:
+    doc = _dag(dagbag, "portability_sweep").doc_md
+
+    assert "ancla" in doc
+    assert "docs/api.md" in doc
 
 
 # --- lakehouse_reconcile -----------------------------------------------------------------------

@@ -20,7 +20,7 @@ make airflow-logs                                            # init, api-server,
 |---|---|---|---|
 | `airflow-init` | Trabajo de un solo uso: `airflow db migrate`, el fichero de contraseñas de la UI (permisos 600, volumen `airflow-auth`) y los pools `control_plane` y `docker_tasks`. Se repite en cada `make up` sin efecto: migrar es idempotente y reescribe el fichero y los pools. | `streamhouse` | 512 MiB |
 | `airflow-apiserver` | UI y API REST (`/api/v2`) y la API de ejecución que usan las tareas. En local, `127.0.0.1:8088`. | `streamhouse` | 1 GiB |
-| `airflow-scheduler` | Planifica y ejecuta las tareas (`LocalExecutor`, `PARALLELISM=4`). Es el único con el token del plano de control, los ajustes S3 y la red `docker-api`. Sin puertos publicados. | `streamhouse`, `docker-api` | 1 GiB |
+| `airflow-scheduler` | Planifica y ejecuta las tareas (`LocalExecutor`, `PARALLELISM=4`). Es el único con el token del plano de control, los ajustes S3, la conexión a la base de la API (`STREAMHOUSE_DB_*`) y la red `docker-api`. Sin puertos publicados. | `streamhouse`, `docker-api` | 1 GiB |
 | `airflow-dag-processor` | Analiza los DAG horneados en la imagen (`/opt/airflow/dags`). No necesita ningún secreto de streamhouse. | `streamhouse` | 768 MiB |
 | `docker-socket-proxy` | El único que monta el socket de Docker, de solo lectura; deja pasar las familias de la API que usa el operador Docker (contenedores e imágenes, con escritura), lo que incluye más de lo que el operador pide: descargar imágenes y parar, borrar o leer los logs de cualquier contenedor (ver [Seguridad](#seguridad-del-socket-y-del-proxy)). | `docker-api` (interna) | 64 MiB |
 
@@ -43,6 +43,7 @@ añadirlas, o compose no arranca ningún perfil):
 | `AIRFLOW_DB_PASSWORD` | Postgres y los cuatro | El rol `airflow` (ya existía para Postgres). |
 | `STREAMHOUSE_STREAMING_CONTROL_TOKEN` | el driver y el scheduler | El token del plano de control (ya existía). |
 | `STREAMHOUSE_S3_ACCESS_KEY`, `STREAMHOUSE_S3_SECRET_KEY` | el scheduler | Se copian en privado a cada contenedor de tarea. |
+| `STREAMHOUSE_DB_PASSWORD` | la API y el scheduler | La contraseña de la base de la API; el scheduler la copia en privado al contenedor de `portability_sweep`. |
 
 Opcional: `AIRFLOW_DAGS_PAUSED` (`true` por defecto; los DAG nacen en pausa). El scheduler recibe además de compose,
 con valores fijos o los de `.env`:
@@ -53,6 +54,7 @@ con valores fijos o los de `.env`:
 | `STREAMHOUSE_APP_IMAGE` | `${STREAMHOUSE_IMAGE:-streamhouse-app}:${IMAGE_TAG:-local}` | La imagen de las tareas Docker; nunca se descarga: si falta, la tarea falla y pide `make docker-build`. |
 | `STREAMHOUSE_DOCKER_URL` | `tcp://docker-socket-proxy:2375` | El proxy del socket. |
 | `STREAMHOUSE_DOCKER_NETWORK` | `streamhouse` | La red de los contenedores de tarea (la red por defecto de compose tiene ese nombre fijo). Un proyecto que renombre esa red (como hacen `make chaos` y `make perf`) y active `orchestration` tiene que cambiar también este valor, o las tareas Docker arrancarán en una red equivocada. |
+| `STREAMHOUSE_DB_HOST`, `STREAMHOUSE_DB_PASSWORD` | `postgres` y la de `.env` (obligatoria, como en el servicio `api`) | La base de la API para `api sweep`. El puerto, el nombre y el usuario (`STREAMHOUSE_DB_PORT`, `_NAME` y `_USER`) no se fijan en compose: salen de los valores por defecto de `DatabaseSettings`, como en el servicio `api`. Solo el scheduler las recibe; ningún otro servicio de Airflow. |
 | `STREAMHOUSE_S3_*`, `STREAMHOUSE_STREAMING_BUCKET`, `STREAMHOUSE_STREAMING_REFERENCE_PREFIX`, `STREAMHOUSE_LOG_LEVEL` | los de `.env` o los valores por defecto de `S3Settings`, `StreamingSettings` y `StreamingLocationSettings` | Se copian en privado a cada contenedor de tarea (`schedules.FORWARDED_ENV`); el token del plano de control no se copia nunca. El prefijo de la referencia es el mismo mando que leen el productor (dónde la escribe) y el driver; `gold build` lee la referencia ahí; el bucket de streaming es también donde lee los agregados. |
 
 El token y la URL del plano de control viven en el entorno del scheduler, no en Variables ni Connections de Airflow:
@@ -75,6 +77,7 @@ Todos en UTC, con `catchup=False`, `max_active_runs=1`, `start_date` 2026-11-01 
 | `silver_to_gold_dbt` | asset `silver` (tras cada `streaming_backfill`) | `dbt_build` | `docker_tasks` | 45 min | 2, a 10 min | contenedor con `gold build --target prod`: `dbt build` de los ocho marts de Gold y sus 89 tests (85 de datos y 4 unitarios); actualiza el asset `gold` |
 | `quality_gx` | `0 4 * * *` | `validate_layers` | `docker_tasks` | 45 min | 2, a 10 min | contenedor con `quality validate --layer all --date <ayer>`: las ocho suites de Great Expectations sobre las cuatro capas, resultados y Data Docs en `s3://quality/`; falla si falla una expectativa `critical` ([quality.md](quality.md)) |
 | `art10_bias_report` | `30 4 * * *` | `art10_report` | `docker_tasks` | 30 min | 0 | contenedor con `quality art10-report --date <ayer> --fail-on-breach`: el informe del Art. 10 en `s3://quality/art10/`; falla con 3 si alguna métrica está en `breach`, no reintenta ([ai-act-art10-audit.md](ai-act-art10-audit.md)) |
+| `portability_sweep` | `15 * * * *` | `sweep` | `docker_tasks` | 10 min | 2, a 10 min | contenedor con `api sweep --json`: caduca concesiones y exportaciones, recupera las exportaciones abandonadas, borra los ficheros de las caducadas y fallidas y escribe el ancla diaria de la cadena de auditoría ([api.md](api.md)) |
 
 - **`wait_for_driver`**, el sensor antes de cada operación: `GET /health` cada 60 s, en modo `reschedule` (libera el
   hueco entre comprobaciones), hasta 15 minutos. Un 503 o un driver que no contesta es «todavía no»; un 401 (token
@@ -100,6 +103,18 @@ borra de sus registros). dbt escribe su `target/` y sus logs en `/tmp/dbt` del c
 el resumen (`Done. PASS=… ERROR=…`) y el nombre de cada test fallido quedan en el log de la tarea. Si un test falla,
 la tarea falla y los marts que dependen de él conservan su versión anterior; los reintentos (2, a 10 minutos) cubren
 un fallo pasajero del almacén. Qué protege cada test: [data-model.md](data-model.md#tests).
+
+### `portability_sweep` y un DAG en rojo que no se arregla solo
+
+La tarea ejecuta `streamhouse api sweep --json` en la imagen de la aplicación. Lee la base de la API (`STREAMHOUSE_DB_*`,
+con la contraseña en privado, como las claves S3) y los ajustes del almacén: el bucket de exportaciones, de donde
+borra los ficheros, y el de calidad, donde escribe el ancla. Sale con 1 si algún paso falla (un borrado de ficheros, por
+ejemplo): la tarea falla y reintenta dos veces, y lo que no se hizo lo repite el barrido de la hora siguiente.
+
+Hay un fallo que no es pasajero: si la cadena de auditoría incumple su ancla anterior (un recorte, o una base restaurada
+desde una copia) o esa ancla no se puede leer, el paso del ancla falla en cada pasada y el DAG queda en rojo hora tras
+hora hasta que un operador actúe. Es un aviso y no una avería del DAG: no se le añaden reintentos ni se silencia. Qué
+hacer está en el runbook de [api.md](api.md).
 
 ### `lakehouse_reconcile` y sus parámetros
 

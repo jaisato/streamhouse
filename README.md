@@ -78,7 +78,7 @@ Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md
   Data Docs, cómo leer un fallo y cómo añadir una expectativa.
 - [Auditoría del Art. 10](docs/ai-act-art10-audit.md): qué mira el informe de representatividad y sesgos, su
   metodología y sus límites (sin valor de asesoramiento legal).
-- [Orquestación](docs/orchestration.md): Airflow, sus nueve DAG, los pools y el 409, el proxy del socket de Docker,
+- [Orquestación](docs/orchestration.md): Airflow, sus diez DAG, los pools y el 409, el proxy del socket de Docker,
   los usuarios `admin` y `demo`, la memoria medida y qué hacer cuando un DAG se atasca.
 - [API de portabilidad](docs/api.md): claves con roles, errores, límite de peticiones, auditoría encadenada con su
   verificación y sus límites, el acceso del titular a sus datos (formatos, frescura, cursor), la memoria y el

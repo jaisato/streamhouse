@@ -6,6 +6,7 @@ records what it would have sent to the daemon.
 
 from __future__ import annotations
 
+import secrets
 from types import ModuleType
 from typing import Any
 
@@ -320,6 +321,27 @@ def test_execute_forwards_only_the_object_store_settings_privately(
     # The rendered field (stored in the metadata database and shown in the UI) has no secret.
     assert SECRET not in str(op.environment)
     assert set(op.environment) == {"HOME"}
+
+
+@pytest.mark.usefixtures("docker_env")
+def test_the_database_password_travels_privately_and_never_in_the_rendered_environment(
+    operators: ModuleType, fake_api: FakeDockerAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Built at run time: no secret is written in the tests.
+    password = secrets.token_hex(16)
+    monkeypatch.setenv("STREAMHOUSE_DB_HOST", "postgres")
+    monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", password)
+    op = _operator(operators)
+
+    op.execute({})
+
+    assert op._private_environment["STREAMHOUSE_DB_PASSWORD"] == password
+    assert op._private_environment["STREAMHOUSE_DB_HOST"] == "postgres"
+    assert fake_api.container["environment"]["STREAMHOUSE_DB_PASSWORD"] == password
+    assert password not in str(op.environment)
+    assert set(op.environment) == {"HOME"}
+    with pytest.raises(ValueError, match="STREAMHOUSE_DB_PASSWORD"):
+        _operator(operators, environment={"STREAMHOUSE_DB_PASSWORD": password})
 
 
 @pytest.mark.usefixtures("docker_env")

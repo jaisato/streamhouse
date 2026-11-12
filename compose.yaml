@@ -586,6 +586,9 @@ services:
       STREAMHOUSE_STREAMING_BUCKET: ${STREAMHOUSE_STREAMING_BUCKET:-lakehouse}
       STREAMHOUSE_STREAMING_REFERENCE_PREFIX: ${STREAMHOUSE_STREAMING_REFERENCE_PREFIX:-reference}
       STREAMHOUSE_LOG_LEVEL: ${STREAMHOUSE_LOG_LEVEL:-INFO}
+      # Para `api sweep` (DAG portability_sweep); el puerto, el nombre y el usuario son los del modelo.
+      STREAMHOUSE_DB_HOST: postgres
+      STREAMHOUSE_DB_PASSWORD: ${STREAMHOUSE_DB_PASSWORD:?define STREAMHOUSE_DB_PASSWORD en .env (make env)}
     networks: [default, docker-api]
     depends_on:
       postgres:
