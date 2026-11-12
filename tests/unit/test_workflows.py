@@ -329,7 +329,7 @@ def test_ci_does_not_build_images() -> None:
 
 
 ACTIONS_CACHE = "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
-SPARK_JOBS = [("ci.yml", "quality", 30), ("integration.yml", "integration", 40)]
+SPARK_JOBS = [("ci.yml", "quality", 45), ("integration.yml", "integration", 40)]
 
 
 def _spark_job(workflow: str, job: str) -> dict[str, Any]:
@@ -426,7 +426,7 @@ def test_ci_builds_the_gold_project_on_the_fixtures_after_the_dag_tests() -> Non
     assert dbt["name"] == "dbt build --target ci"
     assert dbt["run"] == "make dbt-test"
     assert names.index("dags") < names.index("dbt") < names.index("bench")
-    assert job["timeout-minutes"] == 30
+    assert job["timeout-minutes"] == 45
 
 
 def test_the_makefile_runs_the_dag_tests_by_path_with_the_airflow_group() -> None:
