@@ -267,7 +267,7 @@ def test_serve_with_a_memory_limit_that_duckdb_refuses_says_so_without_it_and_st
     assert _log(result.stdout, "dashboard_connection_not_set_up") | {"timestamp": None} == {
         "event": "dashboard_connection_not_set_up",
         "error": type(refused.value).__name__,
-        "duckdb_error": type(refused.value).__name__,
+        "cause": type(refused.value).__name__,
         "level": "error",
         "logger": "streamhouse.dashboard.cli",
         "timestamp": None,
@@ -291,7 +291,7 @@ def test_serve_when_duckdb_cannot_set_up_the_store_says_so_and_starts_nothing(
     assert result.exit_code == 1
     assert result.stderr.splitlines() == [dashboard_cli.CONNECTION_NOT_SET_UP]
     entry = _log(result.stdout, "dashboard_connection_not_set_up")
-    assert (entry["error"], entry["duckdb_error"]) == ("DuckDBSetupError", "IOException")
+    assert (entry["error"], entry["cause"]) == ("DuckDBSetupError", "IOException")
     assert execv == []
 
 

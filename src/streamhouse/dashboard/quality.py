@@ -35,6 +35,7 @@ from typing import Any
 
 import duckdb
 
+from streamhouse.api.error_text import log_fields
 from streamhouse.dashboard.duck import Cursors, QueryWaitTimeout
 from streamhouse.lakehouse.duck import NOT_FOUND
 from streamhouse.logging import get_logger
@@ -114,10 +115,11 @@ def latest_run(
         raise ValueError("lookback_days must be at least 1")
     for back in range(lookback_days):
         day = today - timedelta(days=back)
-        files = _list(con, f"{root}/gx/results/date={day.isoformat()}/*.json")
-        suites = [row for file in files if (row := _suite(con, day, file)) is not None]
+        files = _list(con, root, f"{root}/gx/results/date={day.isoformat()}/*.json")
+        suites = [row for file in files if (row := _suite(con, root, day, file)) is not None]
         if suites:
-            status, metrics = _art10(con, day, f"{root}/art10/date={day.isoformat()}/report.json")
+            report = f"{root}/art10/date={day.isoformat()}/report.json"
+            status, metrics = _art10(con, root, day, report)
             return QualitySnapshot(day, _in_layer_order(suites), status, metrics)
     return None
 
@@ -128,8 +130,8 @@ def _in_layer_order(suites: Sequence[SuiteRow]) -> tuple[SuiteRow, ...]:
     return tuple(sorted(suites, key=lambda row: (rank.get(row.layer, len(rank)), row.suite)))
 
 
-def _suite(con: Cursors, day: date, file: str) -> SuiteRow | None:
-    document = _json(con, day, file)
+def _suite(con: Cursors, root: str, day: date, file: str) -> SuiteRow | None:
+    document = _json(con, root, day, file)
     if document is None:
         return None
     row = _suite_row(document)
@@ -171,13 +173,15 @@ def _is_count(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def _art10(con: Cursors, day: date, path: str) -> tuple[str | None, tuple[dict[str, Any], ...]]:
+def _art10(
+    con: Cursors, root: str, day: date, path: str
+) -> tuple[str | None, tuple[dict[str, Any], ...]]:
     """``status`` and ``metrics`` of the day's report; ``None`` and empty without a readable one.
 
     It is read without listing it first: an object store's ``glob`` of an exact key finds it
     whether or not it is there, so only the read can say that it is not.
     """
-    document = _json(con, day, path)
+    document = _json(con, root, day, path)
     if document is None:
         return None, ()
     status = document.get("status") if isinstance(document, dict) else None
@@ -191,9 +195,9 @@ def _art10(con: Cursors, day: date, path: str) -> tuple[str | None, tuple[dict[s
     return status, tuple(metrics)
 
 
-def _json(con: Cursors, day: date, file: str) -> object | None:
+def _json(con: Cursors, root: str, day: date, file: str) -> object | None:
     """The parsed content of ``file``; ``None`` if it is gone, or (with a warning) not JSON."""
-    content = _content(con, day, file)
+    content = _content(con, root, day, file)
     if content is None:
         return None
     try:
@@ -204,15 +208,15 @@ def _json(con: Cursors, day: date, file: str) -> object | None:
     return document
 
 
-def _list(con: Cursors, pattern: str) -> list[str]:
+def _list(con: Cursors, root: str, pattern: str) -> list[str]:
     """The files that match ``pattern``, in order; none if nothing matches."""
     try:
         return [str(file) for (file,) in _query(con, _LIST, pattern)]
     except duckdb.Error as error:
-        raise _unreadable(error) from None
+        raise _unreadable(error, root) from None
 
 
-def _content(con: Cursors, day: date, file: str) -> str | None:
+def _content(con: Cursors, root: str, day: date, file: str) -> str | None:
     """The text of ``file``; ``None`` if it is not there, or (with a warning) not UTF-8.
 
     Not there is no row on a local file system and the store's 404 on an object store, the same
@@ -228,9 +232,9 @@ def _content(con: Cursors, day: date, file: str) -> str | None:
     except duckdb.IOException as error:
         if NOT_FOUND.search(str(error)):
             return None
-        raise _unreadable(error) from None
+        raise _unreadable(error, root) from None
     except duckdb.Error as error:
-        raise _unreadable(error) from None
+        raise _unreadable(error, root) from None
     return str(rows[0][0]) if rows else None
 
 
@@ -244,9 +248,10 @@ def _query(con: Cursors, sql: str, parameter: str) -> list[tuple[Any, ...]]:
         raise QualityUnreadable(type(timeout).__name__) from None
 
 
-def _unreadable(error: duckdb.Error) -> QualityUnreadable:
-    # The type alone: DuckDB's text names the file and can quote the store's answer.
-    _log.warning("dashboard_quality_unreadable", error=type(error).__name__)
+def _unreadable(error: duckdb.Error, root: str) -> QualityUnreadable:
+    # What failed, without where, as Gold's reads log it: log_fields takes out the root and any
+    # other place DuckDB's text names (a file, the store's URL).
+    _log.warning("dashboard_quality_unreadable", **log_fields(error, root))
     return QualityUnreadable(type(error).__name__)
 
 

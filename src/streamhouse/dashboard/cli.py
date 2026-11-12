@@ -129,11 +129,12 @@ def _check_connection(settings: DashboardSettings, s3: S3Settings) -> None:
     try:
         duck.open_connection(settings, s3).close()
     except (DuckDBSetupError, duckdb.Error) as error:
-        # The types alone: the texts may name the endpoint or quote a value.
+        # The types alone: the texts may name the endpoint or quote a value. ``cause`` is the
+        # type of DuckDB's error, under the setup error, as the pages' reads name it.
         _log.error(
             "dashboard_connection_not_set_up",
             error=type(error).__name__,
-            duckdb_error=getattr(error, "duckdb_error", type(error).__name__),
+            cause=getattr(error, "duckdb_error", type(error).__name__),
         )
         typer.echo(CONNECTION_NOT_SET_UP, err=True)
         raise typer.Exit(code=1) from None

@@ -361,6 +361,30 @@ def test_a_store_that_refuses_is_one_typed_error_with_a_fixed_text(tmp_path: Pat
         "dashboard_quality_unreadable",
         "PermissionException",
     )
+    # What failed, as Gold's warning says it: the first line of DuckDB's text, without where.
+    assert warning["message"].startswith("Permission Error: ")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file without permissions")
+def test_the_warning_of_a_file_that_cannot_be_read_says_what_failed_and_not_where(
+    tmp_path: Path, con: duckdb.DuckDBPyConnection
+) -> None:
+    # Only the root given to ``log_fields`` as a known place takes out the whole of it: the
+    # cleaning alone would cut the quoted path at the first quote inside it.
+    root = tmp_path / 'calidad del "doble"'
+    locked = write_suite(root, TODAY, "bronze_events", "bronze")
+    locked.chmod(0)
+    try:
+        with capture_logs() as logs, pytest.raises(QualityUnreadable):
+            latest_run(con, str(root), TODAY)
+    finally:
+        locked.chmod(0o600)
+
+    [warning] = logs
+    assert (warning["event"], warning["error"]) == ("dashboard_quality_unreadable", "IOException")
+    assert warning["message"].startswith("IO Error: ")
+    assert "doble" not in repr(warning)
+    assert str(tmp_path) not in repr(warning)
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file without permissions")
@@ -490,8 +514,8 @@ def test_a_file_gone_by_the_time_it_is_read_is_left_out_quietly(
     gone = str(_results_dir(tmp_path, TODAY) / "silver_meter_values.json")
     real_list = quality._list
 
-    def listing(con: duckdb.DuckDBPyConnection, pattern: str) -> list[str]:
-        files = real_list(con, pattern)
+    def listing(con: duckdb.DuckDBPyConnection, root: str, pattern: str) -> list[str]:
+        files = real_list(con, root, pattern)
         return [*files, gone] if pattern.endswith("/*.json") else files
 
     monkeypatch.setattr(quality, "_list", listing)
@@ -524,8 +548,8 @@ def test_a_query_that_finds_no_slot_within_the_wait_is_the_typed_error_and_says_
     else:
         real_list = quality._list
 
-        def listing(con: Cursors, pattern: str) -> list[str]:
-            files = real_list(con, pattern)
+        def listing(con: Cursors, root: str, pattern: str) -> list[str]:
+            files = real_list(con, root, pattern)
             held.enter_context(gate.cursor())
             return files
 

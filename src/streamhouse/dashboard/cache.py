@@ -30,6 +30,7 @@ import duckdb
 import pandas as pd  # type: ignore[import-untyped]  # no stubs in the dev group
 import streamlit as st
 
+from streamhouse.api.error_text import log_fields
 from streamhouse.config import DashboardSettings, S3Settings
 from streamhouse.dashboard import duck
 from streamhouse.dashboard.data import GoldReader, NetworkKpis
@@ -202,13 +203,9 @@ def quality_results(today: date) -> QualitySnapshot:
     try:
         con = connection()
     except (DuckDBSetupError, duckdb.Error) as error:
-        # The types alone, as the reads of the quality artefacts log theirs: the texts name
-        # where, or quote a value of the settings.
-        _log.warning(
-            "dashboard_quality_unreadable",
-            error=type(error).__name__,
-            duckdb_error=getattr(error, "duckdb_error", type(error).__name__),
-        )
+        # As GoldReader logs the same failure, and the reads of the quality artefacts theirs:
+        # what failed, without where (a setup error gives the type of DuckDB's error, as cause).
+        _log.warning("dashboard_quality_unreadable", **log_fields(error, root))
         raise QualityUnreadable(type(error).__name__) from None
     snapshot = latest_run(con, root, today, lookback_days=QUALITY_LOOKBACK_DAYS)
     if snapshot is None:

@@ -32,7 +32,8 @@ from streamhouse.config import DashboardSettings, S3Settings
 from streamhouse.dashboard import cache, duck, views
 from streamhouse.dashboard.data import GoldUnreadable
 from streamhouse.dashboard.quality import QualityUnreadable
-from streamhouse.lakehouse.duck import HTTP_RETRIES, HTTP_TIMEOUT_S
+from streamhouse.lakehouse import duck as lakehouse_duck
+from streamhouse.lakehouse.duck import HTTP_RETRIES, HTTP_TIMEOUT_S, DuckDBSetupError
 from tests.unit.conftest import Gold
 from tests.unit.dashboard.test_quality import write_suite
 
@@ -242,6 +243,37 @@ def test_every_read_of_the_store_waits_for_a_slot_of_the_connection(
     for read, args in STORE_READS.values():
         read(*args)
     assert connection.made > len(STORE_READS)
+
+
+@pytest.mark.parametrize("cause", ["extension-or-secret", "memory-limit-duckdb-refuses"])
+@pytest.mark.usefixtures("store")
+def test_a_connection_that_cannot_be_set_up_is_logged_alike_by_gold_and_by_quality(
+    cause: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One way to say it in both, so the runbook tells the causes apart in both.
+    def refuse(s3: object = None, **_: object) -> None:
+        raise DuckDBSetupError("objectstore:8333", "IOException")
+
+    if cause == "extension-or-secret":
+        monkeypatch.setattr(lakehouse_duck, "connect", refuse)
+    else:  # it fits the settings' pattern, and the connection's SET is DuckDB's own error
+        monkeypatch.setenv("STREAMHOUSE_DASHBOARD_DUCKDB_MEMORY_LIMIT", "99999999999GB")
+
+    with capture_logs() as logs:
+        with pytest.raises(GoldUnreadable):
+            cache.charge_point_ids()
+        with pytest.raises(QualityUnreadable):
+            cache.quality_snapshot(DAY)
+
+    gold, quality = logs
+    assert (gold["event"], quality["event"]) == (
+        "dashboard_gold_unreadable",
+        "dashboard_quality_unreadable",
+    )
+    assert gold.pop("query") == "charge_point_ids"
+    assert {**gold, "event": None} == {**quality, "event": None}
+    assert ("cause" in quality) is (cause == "extension-or-secret")
+    assert "objectstore" not in repr(logs)
 
 
 @pytest.mark.usefixtures("store")
