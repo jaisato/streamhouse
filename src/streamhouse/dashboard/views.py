@@ -104,16 +104,18 @@ def show_sessions(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 def histogram(values: pd.Series, label: str, bins: int = 10) -> pd.DataFrame:
-    """How many of ``values`` (nulls left out) fall in each of ``bins`` equal intervals.
+    """How many of the finite ``values`` fall in each of ``bins`` equal intervals.
 
     One row per interval, in order: ``label`` names it (``"<from>-<to>"``) and ``Sesiones``
     counts its values. The edges have the decimals the intervals' width needs for each name to
     read apart from the next (:func:`_decimals`): one while the intervals are 0.2 wide or more,
     as with ranges of tens. Values all equal, or too close for ``bins`` intervals named apart
     with :data:`HISTOGRAM_DECIMALS`, are one interval named by their value (by its edges if they
-    read apart); no values, no rows.
+    read apart); no finite values, no rows. Nulls and infinities are left out: with an infinity
+    the edges would not be numbers.
     """
-    present = values.dropna().astype(float)
+    numbers = values.dropna().astype(float)
+    present = numbers[np.isfinite(numbers)]
     if present.empty:
         return pd.DataFrame({label: pd.Series(dtype=str), "Sesiones": pd.Series(dtype=int)})
     low, high = float(present.min()), float(present.max())
@@ -144,7 +146,8 @@ def _decimals(scale: float) -> int:
     Rounding moves a number half a unit of its last decimal at most, so two numbers ``scale``
     apart still read a unit apart at least, wherever they fall: with only one unit between them
     they could read alike (0.05 and 0.15 both read 0.1). A value read with the decimals of its own
-    size reads apart from 0.
+    size reads apart from 0 down to the cap of :data:`HISTOGRAM_DECIMALS`: one under half a unit
+    of the last of them reads 0 (4e-7 reads 0.00000).
     """
     return next(
         (places for places in range(1, HISTOGRAM_DECIMALS + 1) if scale >= 2 / 10**places),

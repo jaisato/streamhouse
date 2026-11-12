@@ -110,7 +110,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   (`checkip.amazonaws.com`) para conocer su IP, y eso lo cerrará el proxy de producción. El menú de Streamlit es el de
   quien mira (`client.toolbarMode=viewer`), sin «Clear cache». Los histogramas de Sesiones reparten la duración y la
   energía de las filas de su tabla en diez intervalos iguales, nombrados con los decimales que pide su ancho (uno con
-  rangos de decenas, hasta cinco con los estrechos): dos intervalos nunca se llaman igual ni se juntan en una barra.
+  rangos de decenas, hasta cinco con los estrechos): dos intervalos nunca se llaman igual ni se juntan en una barra;
+  si los valores son iguales o están demasiado juntos para nombrar diez distintos, sale uno solo.
   Salud enseña del estado de cada query solo la frase con que Spark lo empieza, nunca la ubicación ni el error que pone
   detrás, y los nombres solo si son simples. «Sin resultados de calidad» no se guarda en la caché: los primeros salen al
   recargar la página. Un fallo de lectura de Gold o de calidad deja en el log el tipo del error y su primera línea sin

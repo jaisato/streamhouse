@@ -317,6 +317,29 @@ def test_a_histogram_counts_the_values_in_equal_intervals_in_order(
     assert frame.to_dict("list") == expected
 
 
+@pytest.mark.parametrize(
+    "values",
+    [
+        [0.0, 1.0, float("inf"), 1.5, 4.0],
+        [0.0, 1.0, float("-inf"), 1.5, 4.0],
+        [float("-inf"), 0.0, 1.0, None, 1.5, 4.0, float("inf")],
+    ],
+    ids=["infinity", "minus-infinity", "both-and-a-null"],
+)
+def test_a_histogram_leaves_out_infinities_as_it_does_nulls(values: list[float | None]) -> None:
+    frame = views.histogram(pd.Series(values, dtype="float64"), "Duración (min)", bins=2)
+
+    assert frame.to_dict("list") == {"Duración (min)": ["0.0-2.0", "2.0-4.0"], "Sesiones": [3, 1]}
+
+
+def test_a_histogram_of_only_infinities_and_nulls_has_no_rows() -> None:
+    values = pd.Series([float("inf"), float("-inf"), None], dtype="float64")
+
+    frame = views.histogram(values, "Duración (min)")
+
+    assert frame.to_dict("list") == {"Duración (min)": [], "Sesiones": []}
+
+
 def test_a_histogram_of_a_narrow_range_names_each_interval_apart_by_its_own_edges() -> None:
     # With one decimal, the ten intervals of 0.001 to 0.009 would all be named 0.0-0.0, and the
     # chart would draw them as one bar. Their width, 0.0008, takes four decimals.
