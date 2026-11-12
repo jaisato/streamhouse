@@ -78,7 +78,8 @@ personales) y Gold.
     inicio es posterior al `as_of`, no sale en ese recorrido. Lo segundo es lo habitual en `settled`, porque el inicio
     llega casi en tiempo real, después del corte: la sesión, que salía sin inicio, deja de salir en las páginas
     `settled` y vuelve, ya en su sitio, cuando el corte alcanza su inicio. Un cliente que sincroniza vuelve a leer las
-    sesiones con `is_complete` falso: desde el inicio de la más antigua o, si alguna no tenía inicio, sin `since`.
+    sesiones con `is_complete` falso: desde el inicio de la más antigua o, si alguna tenía `started_at` nulo, sin
+    `since`.
   - `freshness=live`: `as_of = ahora` y `complete_until = as_of − settle_seconds`. Llega hasta el último micro-lote de
     Silver; lo que llegue tarde puede aparecer después, detrás del cursor.
   - `partial` es `as_of > complete_until`. Las páginas siguientes de un recorrido toman `as_of` del cursor, y

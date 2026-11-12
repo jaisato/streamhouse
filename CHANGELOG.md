@@ -177,8 +177,9 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   api-sweep`), pensado para correr cada hora, audita `grant.expired` una vez por concesión caducada, devuelve a la cola
   las exportaciones que llevan más de 30 minutos en curso (fallidas en su tercer intento), marca `expired` las que han
   pasado su plazo, borra del bucket el directorio entero de cada exportación caducada, o fallida desde hace más de 30
-  minutos (todos sus intentos), y solo después anota el borrado, y escribe el ancla de la auditoría. Un paso que falla
-  no impide los siguientes, y un borrado que falla no se anota: el barrido siguiente lo repite. De las terminadas que
+  minutos (todos sus intentos), y solo después anota el borrado en la fila del trabajo (`files_deleted_at`, que no se
+  audita: se auditan la caducidad y el fallo), y escribe el ancla de la auditoría. Un paso que falla no impide los
+  siguientes, y un borrado que falla no se anota: el barrido siguiente lo repite. De las terminadas que
   caducan, que guardan su prefijo, tampoco anota el borrado si sus ficheros están fuera del directorio que borra (tras
   cambiar el bucket de exportaciones); las fallidas no guardan dónde escribieron. Lee la base y el almacén, nunca el
   pepper; imprime un resumen en texto o en JSON (`--json`) y sale con 1 si falla un paso o la base no responde.
