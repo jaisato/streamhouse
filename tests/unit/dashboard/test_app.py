@@ -64,7 +64,9 @@ def _info(func: Callable[..., Any]) -> Any:
 
 
 def test_each_source_has_its_time_in_the_cache_and_its_most_answers() -> None:
-    assert (cache.GOLD_TTL_S, cache.HEALTH_TTL_S, cache.QUALITY_TTL_S) == (300, 15, 3600)
+    # The health within 10 s: a driver that stops shows on its page within the 15 s asked of it,
+    # its answer's 10 s plus the call that fails.
+    assert (cache.GOLD_TTL_S, cache.HEALTH_TTL_S, cache.QUALITY_TTL_S) == (300, 10, 3600)
     assert cache.MAX_ENTRIES == 64
 
 

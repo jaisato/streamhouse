@@ -186,7 +186,7 @@ def test_the_app_runs_and_opens_each_of_its_six_pages_without_an_exception() -> 
                 assert app.warning.values == [NOT_CONFIGURED]
             elif page == PORTABILITY:
                 assert app.warning.values == ["Clave de demo sin configurar"]
-        # Again once the health's answer is gone, as it is after its 15 s: the client is asked.
+        # Again once the health's answer is gone, as it is after its 10 s: the client is asked.
         cache.control_plane_health.clear()
         opened(app, HEALTH)
         assert app.warning.values == [NOT_CONFIGURED]
@@ -508,7 +508,7 @@ def test_the_health_page_shows_the_queries_that_are_not_healthy_and_the_age_of_g
     ]
     assert token not in page_text(app)
 
-    # Every query healthy and no maintenance, once the 15 s of the last answer are over.
+    # Every query healthy and no maintenance, once the 10 s of the last answer are over.
     stub.status = 200
     stub.body = {
         "status": "ok",

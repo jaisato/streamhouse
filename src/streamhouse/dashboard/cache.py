@@ -38,9 +38,10 @@ from streamhouse.orchestration.control_client import ControlClient
 
 _log = get_logger(__name__)
 
-#: Seconds each source's answers are kept.
+#: Seconds each source's answers are kept. The health's are 10: a driver that stops shows on its
+#: page within about 11 s, those 10 and the call that fails.
 GOLD_TTL_S = 300
-HEALTH_TTL_S = 15
+HEALTH_TTL_S = 10
 QUALITY_TTL_S = 3600
 #: Answers kept per read: one per combination of its arguments (days, region, charge point...).
 MAX_ENTRIES = 64
