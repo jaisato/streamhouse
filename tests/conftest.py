@@ -12,6 +12,13 @@ import structlog
 
 from streamhouse.config import get_settings
 
+# dbt loads a .env into os.environ when it is imported and on every dbtRunner.invoke, looking for
+# one from the working directory upwards: from a checkout with a .env, or a worktree inside one,
+# the suite would see the variables of whoever runs it. pytest imports this file before any test
+# module, and nothing imported above brings dbt in. Assigned, not defaulted, so that a value in
+# the caller's environment cannot turn the loading back on.
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+
 
 @pytest.fixture(autouse=True)
 def _isolated_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:

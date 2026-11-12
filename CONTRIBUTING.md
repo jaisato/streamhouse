@@ -28,6 +28,10 @@ make ci                      # lo mismo que el CI: lint, tipos, tests (también 
    `airflow/dags/`, `make test-dags` (parte de `make ci`) comprueba que los DAG se cargan y sus horarios, pools y
    plazos; para verlos en marcha, `make docker-build-airflow` y el perfil `orchestration`
    ([docs/orchestration.md](docs/orchestration.md)).
+   Los tests no leen tu configuración: `_isolated_environment` (`tests/conftest.py`) esconde las variables
+   `STREAMHOUSE_*` y ejecuta cada test en su propio directorio temporal, y la suite fija `PYTHON_DOTENV_DISABLED=1`
+   para que dbt no cargue el `.env` que encuentra subiendo desde el directorio de trabajo (el del clon, también desde
+   un worktree dentro de él).
 5. PR contra `main` con la plantilla completa. Se fusiona con squash cuando el CI está en verde y la revisión está
    aprobada; el título de la PR pasa a ser el mensaje del commit en `main`.
 6. Cada decisión con alternativas reales queda en un ADR en `docs/adr/`, y cada cambio visible en `CHANGELOG.md`
