@@ -392,6 +392,19 @@ def test_with_the_read_only_token_each_method_on_each_route_reads_or_is_refused(
     assert read_plane.ops.calls == []
 
 
+def test_the_routes_of_the_server_are_exactly_those_the_read_only_token_is_tried_on(
+    plane: Plane,
+) -> None:
+    # The read-only token is let through on any GET route: one added to the server without being
+    # added here would be open to it, and no test above would try it.
+    routes = {path: route.method for path, route in plane.server._routes.items()}
+
+    assert routes == {
+        **dict.fromkeys(READ_ROUTES, "GET"),
+        **dict.fromkeys(OPERATION_ROUTES, "POST"),
+    }
+
+
 # --- routing ---------------------------------------------------------------------------------
 
 

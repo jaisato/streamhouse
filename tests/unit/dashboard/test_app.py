@@ -48,6 +48,8 @@ SCRIPTS = (
     DASHBOARD / "duck.py",
     DASHBOARD / "views.py",
 )
+#: Every module and script of the dashboard: ``serve``, the app, its pages and what they share.
+EVERY_FILE = tuple(sorted(DASHBOARD.rglob("*.py")))
 
 GOLD_READS = (
     cache.network,
@@ -291,24 +293,6 @@ def test_no_quality_results_are_not_kept_and_the_first_ones_are(tmp_path: Path) 
     assert cache.quality_snapshot(DAY) == found
 
 
-def test_the_cache_opens_its_connection_without_loading_the_api_s_packages() -> None:
-    """It opens DuckDB with the lakehouse's connections to the store, not through the API's
-    package: the dashboard's process loads neither FastAPI, SQLAlchemy, Alembic nor boto3. Asked
-    of an interpreter that has loaded nothing yet, as this one has them for the API's tests."""
-    packages = ("fastapi", "sqlalchemy", "alembic", "boto3")
-    probe = (
-        "import json, sys\n"
-        "import streamhouse.dashboard.cache\n"
-        f"loaded = {{module.split('.')[0] for module in sys.modules}} & set({packages!r})\n"
-        "print(json.dumps(sorted(loaded)))\n"
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", probe], capture_output=True, text=True, check=True, timeout=120
-    )
-
-    assert json.loads(result.stdout) == []
-
-
 @pytest.mark.parametrize(
     ("values", "expected"),
     [
@@ -373,19 +357,22 @@ def _imports(script: Path) -> tuple[set[str], set[tuple[str, str]]]:
     return modules, names
 
 
-def test_no_page_imports_pyspark_nor_reads_silver() -> None:
+def _imported_by(scripts: tuple[Path, ...]) -> tuple[set[str], set[tuple[str, str]]]:
+    """What :func:`_imports` finds in each of ``scripts``, together."""
     modules: set[str] = set()
     names: set[tuple[str, str]] = set()
-    for script in SCRIPTS:
+    for script in scripts:
         script_modules, script_names = _imports(script)
         modules |= script_modules
         names |= script_names
+    return modules, names
 
-    spelt = modules | {f"{module}.{name}" for module, name in names}
-    assert not {module for module in spelt if module.split(".")[0] in {"pyspark", "delta"}}
-    assert [script.name for script in SCRIPTS if "silver" in script.read_text().lower()] == []
-    # Nor through what they import, submodules named in a ``from`` import among it: asked of an
-    # interpreter that has loaded nothing yet.
+
+def _loaded(scripts: tuple[Path, ...], packages: tuple[str, ...]) -> list[str]:
+    """Which of ``packages`` are loaded once what ``scripts`` import is, submodules named in a
+    ``from`` import among it: asked of an interpreter that has loaded nothing yet (the scripts
+    themselves are not run: a page is a script of Streamlit's)."""
+    modules, names = _imported_by(scripts)
     probe = (
         "import importlib, importlib.util, json, sys\n"
         f"for module in {sorted(modules)!r}:\n"
@@ -395,9 +382,31 @@ def test_no_page_imports_pyspark_nor_reads_silver() -> None:
         "        f'{package}.{name}'\n"
         "    ):\n"
         "        importlib.import_module(f'{package}.{name}')\n"
-        "print(json.dumps(sorted(m for m in sys.modules if m.split('.')[0] == 'pyspark')))\n"
+        f"loaded = {{module.split('.')[0] for module in sys.modules}} & set({packages!r})\n"
+        "print(json.dumps(sorted(loaded)))\n"
     )
     result = subprocess.run(
         [sys.executable, "-c", probe], capture_output=True, text=True, check=True, timeout=120
     )
-    assert json.loads(result.stdout) == []
+    loaded: list[str] = json.loads(result.stdout)
+    return loaded
+
+
+def test_no_page_imports_pyspark_nor_reads_silver() -> None:
+    modules, names = _imported_by(SCRIPTS)
+
+    spelt = modules | {f"{module}.{name}" for module, name in names}
+    assert not {module for module in spelt if module.split(".")[0] in {"pyspark", "delta"}}
+    assert [script.name for script in SCRIPTS if "silver" in script.read_text().lower()] == []
+    # Nor through what they import.
+    assert _loaded(SCRIPTS, ("pyspark",)) == []
+
+
+def test_no_module_nor_page_of_the_dashboard_loads_the_api_s_packages() -> None:
+    """The dashboard opens DuckDB with the lakehouse's connections to the store, and the
+    portability page takes the API's record types alone: neither the module of ``serve`` nor the
+    app, its pages and what they share load FastAPI, SQLAlchemy, Alembic or boto3 (the dashboard
+    extra does not install them). Every file of the package, a new one among them."""
+    assert {script.name for script in EVERY_FILE} >= {"cli.py", "app.py", "portability.py"}
+
+    assert _loaded(EVERY_FILE, ("fastapi", "sqlalchemy", "alembic", "boto3")) == []
