@@ -339,7 +339,7 @@ MEMORY_LIMIT_PATTERN = r"^[1-9][0-9]*(KB|MB|GB)$"
 #: unless the limit is within 0.7 % of the rows it expects, DuckDB sorts every row of the holder,
 #: and the memory of that sort grows with the holder (with four pages at once, a holder of about
 #: 250 000 readings filled the 256MB of the queries' DuckDB). A test reads the plan of the query of
-#: the largest page, so a version of DuckDB that moves the bound is found.
+#: the largest page, so a version of DuckDB that lowers the bound is found.
 PAGE_QUERY_MAX_ROWS = 5_000
 
 
