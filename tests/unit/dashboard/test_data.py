@@ -21,6 +21,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from streamhouse.dashboard.data import GoldReader, GoldUnreadable, NetworkKpis
+from streamhouse.dashboard.duck import QueryGate
 from streamhouse.lakehouse.duck import DuckDBSetupError
 from tests.unit.conftest import Gold
 from tests.unit.dashboard.conftest import MARTS
@@ -596,3 +597,37 @@ def test_the_warning_of_a_connection_that_cannot_be_set_up_gives_its_cause(built
     (line,) = logs
     assert (line["error"], line["cause"]) == ("DuckDBSetupError", "HTTPException")
     assert "objectstore" not in repr(line)
+
+
+# --- a read that waits its turn for too long ---------------------------------------------------
+
+
+@pytest.mark.parametrize(("query", "call"), CALLS.items(), ids=list(CALLS))
+def test_a_read_that_finds_no_slot_within_the_wait_is_the_same_error_and_says_so_once(
+    built: Gold,
+    con: duckdb.DuckDBPyConnection,
+    query: str,
+    call: Callable[[GoldReader], object],
+) -> None:
+    # Every slot of the gate taken for the whole wait: the read gives up before any query, on a
+    # Gold it would have read.
+    gate = QueryGate(con, 1, wait_s=0.01)
+    reader = GoldReader(lambda: gate, str(built.root))
+
+    with gate.cursor(), capture_logs() as logs, pytest.raises(GoldUnreadable) as excinfo:
+        call(reader)
+
+    assert str(excinfo.value) == "No se ha podido leer Gold."
+    assert excinfo.value.cause == "QueryWaitTimeout"
+    assert excinfo.value.__suppress_context__
+    assert logs == [
+        {
+            "event": "dashboard_query_wait_timeout",
+            "log_level": "warning",
+            "source": "gold",
+            "query": query,
+            "waited_s": 0.01,
+        }
+    ]
+    # The slot it waited for, once free, reads Gold as ever.
+    call(reader)

@@ -16,9 +16,11 @@ read (no row locally, the store's 404) is left out quietly. The paths are always
 ``*`` and ``?`` for a pattern, so a root that holds one is refused before any query (a
 :class:`ValueError`): left alone, a root such as ``q*``, ``q?`` or ``q[1]`` would list the
 root itself and its siblings (``q1``, ``qa``...), so it could read the results of another root.
-The JSON is parsed here. A file that is not UTF-8, not JSON or not of the expected shape is left
-out with a warning that names it (its name alone, never the root): it never takes the page down. A
-store that cannot be listed or read is a :class:`QualityUnreadable`.
+The JSON is parsed here, once the query that read it has given its cursor (and, in the app, its
+slot of the connection's gate) back. A file that is not UTF-8, not JSON or not of the expected
+shape is left out with a warning that names it (its name alone, never the root): it never takes
+the page down. A store that cannot be listed or read is a :class:`QualityUnreadable`, and so is a
+query that finds no slot of the gate within its wait.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ from typing import Any
 
 import duckdb
 
+from streamhouse.dashboard.duck import Cursors, QueryWaitTimeout
 from streamhouse.lakehouse.duck import NOT_FOUND
 from streamhouse.logging import get_logger
 
@@ -91,13 +94,14 @@ class QualitySnapshot:
 
 
 def latest_run(
-    con: duckdb.DuckDBPyConnection, quality_uri: str, today: date, lookback_days: int = 7
+    con: Cursors, quality_uri: str, today: date, lookback_days: int = 7
 ) -> QualitySnapshot | None:
     """The most recent of ``today`` and the ``lookback_days - 1`` days before it with a suite.
 
     ``con`` is the process's one connection, set up for where the artefacts are; each query takes
-    a cursor of it. ``None`` if no day of the window has a readable suite. A ``quality_uri`` that
-    is blank or holds ``[``, ``*`` or ``?`` is a :class:`ValueError`, before any query.
+    a cursor of it (in the app, through its gate, with a slot). ``None`` if no day of the window
+    has a readable suite. A ``quality_uri`` that is blank or holds ``[``, ``*`` or ``?`` is a
+    :class:`ValueError`, before any query.
     """
     root = quality_uri.strip().rstrip("/")
     if not root:
@@ -122,7 +126,7 @@ def _in_layer_order(suites: Sequence[SuiteRow]) -> tuple[SuiteRow, ...]:
     return tuple(sorted(suites, key=lambda row: (rank.get(row.layer, len(rank)), row.suite)))
 
 
-def _suite(con: duckdb.DuckDBPyConnection, day: date, file: str) -> SuiteRow | None:
+def _suite(con: Cursors, day: date, file: str) -> SuiteRow | None:
     document = _json(con, day, file)
     if document is None:
         return None
@@ -165,9 +169,7 @@ def _is_count(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def _art10(
-    con: duckdb.DuckDBPyConnection, day: date, path: str
-) -> tuple[str | None, tuple[dict[str, Any], ...]]:
+def _art10(con: Cursors, day: date, path: str) -> tuple[str | None, tuple[dict[str, Any], ...]]:
     """``status`` and ``metrics`` of the day's report; ``None`` and empty without a readable one.
 
     It is read without listing it first: an object store's ``glob`` of an exact key finds it
@@ -187,7 +189,7 @@ def _art10(
     return status, tuple(metrics)
 
 
-def _json(con: duckdb.DuckDBPyConnection, day: date, file: str) -> object | None:
+def _json(con: Cursors, day: date, file: str) -> object | None:
     """The parsed content of ``file``; ``None`` if it is gone, or (with a warning) not JSON."""
     content = _content(con, day, file)
     if content is None:
@@ -200,7 +202,7 @@ def _json(con: duckdb.DuckDBPyConnection, day: date, file: str) -> object | None
     return document
 
 
-def _list(con: duckdb.DuckDBPyConnection, pattern: str) -> list[str]:
+def _list(con: Cursors, pattern: str) -> list[str]:
     """The files that match ``pattern``, in order; none if nothing matches."""
     try:
         return [str(file) for (file,) in _query(con, _LIST, pattern)]
@@ -208,7 +210,7 @@ def _list(con: duckdb.DuckDBPyConnection, pattern: str) -> list[str]:
         raise _unreadable(error) from None
 
 
-def _content(con: duckdb.DuckDBPyConnection, day: date, file: str) -> str | None:
+def _content(con: Cursors, day: date, file: str) -> str | None:
     """The text of ``file``; ``None`` if it is not there, or (with a warning) not UTF-8.
 
     Not there is no row on a local file system and the store's 404 on an object store, the same
@@ -230,9 +232,14 @@ def _content(con: duckdb.DuckDBPyConnection, day: date, file: str) -> str | None
     return str(rows[0][0]) if rows else None
 
 
-def _query(con: duckdb.DuckDBPyConnection, sql: str, parameter: str) -> list[tuple[Any, ...]]:
-    with con.cursor() as cursor:
-        return cursor.execute(sql, [parameter]).fetchall()
+def _query(con: Cursors, sql: str, parameter: str) -> list[tuple[Any, ...]]:
+    try:
+        with con.cursor() as cursor:
+            return cursor.execute(sql, [parameter]).fetchall()
+    except QueryWaitTimeout as timeout:
+        # The store was not asked: the other queries kept every slot of the connection.
+        _log.warning("dashboard_query_wait_timeout", source="quality", waited_s=timeout.waited_s)
+        raise QualityUnreadable(type(timeout).__name__) from None
 
 
 def _unreadable(error: duckdb.Error) -> QualityUnreadable:

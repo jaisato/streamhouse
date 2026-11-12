@@ -4,7 +4,8 @@ Gold is one Parquet file per mart under a root, ``<gold_uri>/<mart>.parquet``
 (``s3://<lakehouse>/gold`` in the stack). Only Gold is read here: never Silver, Delta or Postgres,
 and no answer carries a column of the driver; a holder's own data are seen only through the API.
 
-Each query takes a cursor of the process's one connection, which ``con_factory`` hands out, and
+Each query takes a cursor of the process's one connection, which ``con_factory`` hands out (in the
+app, behind its :class:`~streamhouse.dashboard.duck.QueryGate`: the cursor waits for a slot), and
 first puts that cursor on UTC: a cursor does not inherit its connection's settings, and DuckDB
 truncates ``TIMESTAMP WITH TIME ZONE`` values, and returns them, in the zone of the session.
 Values, the paths of the marts among them, are always parameters (``?``, ``read_parquet(?)``) and
@@ -22,6 +23,7 @@ import duckdb
 import pandas as pd  # type: ignore[import-untyped]  # no stubs in the dev group
 
 from streamhouse.api.error_text import log_fields
+from streamhouse.dashboard.duck import Cursors, QueryWaitTimeout
 from streamhouse.lakehouse.duck import DuckDBSetupError
 from streamhouse.logging import get_logger
 
@@ -133,12 +135,13 @@ class GoldReader:
     """The dashboard's questions to Gold, one query each (see the module docstring).
 
     ``con_factory`` returns the process's one connection, set up for where Gold is (the S3 secret
-    and its extensions, for ``s3://``); every query takes a cursor of it. ``gold_uri`` is the root
-    of the marts, without a trailing ``/``, which an object store would read as part of the key.
-    Whatever stops a query from reading Gold is a :class:`GoldUnreadable`.
+    and its extensions, for ``s3://``); every query takes a cursor of it, and of the app's gate a
+    slot with it. ``gold_uri`` is the root of the marts, without a trailing ``/``, which an object
+    store would read as part of the key. Whatever stops a query from reading Gold is a
+    :class:`GoldUnreadable`, a slot that does not free up within the gate's wait among it.
     """
 
-    def __init__(self, con_factory: Callable[[], duckdb.DuckDBPyConnection], gold_uri: str) -> None:
+    def __init__(self, con_factory: Callable[[], Cursors], gold_uri: str) -> None:
         root = gold_uri.strip().rstrip("/")
         if not root:
             raise ValueError("gold_uri must name the root of Gold, such as s3://lakehouse/gold")
@@ -292,6 +295,15 @@ class GoldReader:
                 cursor.execute("SET TimeZone = 'UTC'")
                 cursor.execute(sql, params)
                 return fetch(cursor)
+        except QueryWaitTimeout as timeout:
+            # Gold was not asked: the other queries kept every slot of the connection.
+            _log.warning(
+                "dashboard_query_wait_timeout",
+                source="gold",
+                query=query,
+                waited_s=timeout.waited_s,
+            )
+            raise GoldUnreadable(type(timeout).__name__) from None
         except (duckdb.Error, DuckDBSetupError) as error:
             # What failed, without where: log_fields takes out the root of Gold and any other
             # place DuckDB's text names (a file, the store's URL).

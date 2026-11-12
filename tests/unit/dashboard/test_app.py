@@ -13,24 +13,31 @@ import json
 import secrets
 import subprocess
 import sys
-from collections.abc import Callable
-from datetime import timedelta
+from collections.abc import Callable, Iterator
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
 import duckdb
 import pandas as pd
 import pytest
+import streamlit as st
 from pydantic import SecretStr
 from streamlit.runtime.caching.cache_type import CacheType
 from streamlit.runtime.caching.cache_utils import CachedFunc
 from streamlit.runtime.pages_manager import PagesManager
+from structlog.testing import capture_logs
 
 from streamhouse.config import DashboardSettings, S3Settings
 from streamhouse.dashboard import cache, duck, views
+from streamhouse.dashboard.data import GoldUnreadable
+from streamhouse.dashboard.quality import QualityUnreadable
 from streamhouse.lakehouse.duck import HTTP_RETRIES, HTTP_TIMEOUT_S
+from tests.unit.conftest import Gold
 
 DASHBOARD = Path(cache.__file__).parent
+#: A day of the fixtures with sessions.
+DAY = date(2026, 11, 2)
 #: What ``streamlit run`` is given, the pages it navigates and what they share.
 SCRIPTS = (
     DASHBOARD / "app.py",
@@ -134,6 +141,103 @@ def test_the_connection_keeps_to_the_memory_limit_and_to_short_network_timeouts(
             ]
     finally:
         con.close()
+
+
+#: Every read of the store in the cache, and what each is asked here.
+STORE_READS: dict[str, tuple[Callable[..., Any], tuple[Any, ...]]] = {
+    "network": (cache.network, (24,)),
+    "sessions_by_region": (cache.sessions_by_region, (DAY, DAY)),
+    "charge_point_ids": (cache.charge_point_ids, ()),
+    "charge_point_energy": (cache.charge_point_energy, ("CP-ES-BIO-0003", DAY, DAY)),
+    "sessions": (cache.sessions, (DAY, DAY, None, None)),
+    "gold_last_update": (cache.gold_last_update, ()),
+    "quality_snapshot": (cache.quality_snapshot, (DAY,)),
+}
+
+
+def test_the_reads_of_the_store_are_every_cached_read_but_the_control_plane_s() -> None:
+    # A read added to the cache shows here, and must then show that it waits for the gate.
+    reads = {
+        name
+        for name, value in vars(cache).items()
+        if isinstance(value, CachedFunc) and value._info.cache_type is CacheType.DATA
+    }
+
+    assert reads == {*STORE_READS, "control_plane_health"}
+
+
+class _Cursors:
+    """The app's connection with a count of the cursors made of it: of the queries run on it."""
+
+    def __init__(self, con: duckdb.DuckDBPyConnection) -> None:
+        self._con = con
+        self.made = 0
+
+    def cursor(self) -> duckdb.DuckDBPyConnection:
+        self.made += 1
+        return self._con.cursor()
+
+
+@pytest.fixture
+def store(built: Gold, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The cache over the Gold build and an empty quality root; its caches empty, then emptied."""
+    monkeypatch.setenv("STREAMHOUSE_S3_ENDPOINT", "http://127.0.0.1:1")  # nobody listens
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", secrets.token_hex(10))
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", secrets.token_hex(20))
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_GOLD_URI", str(built.root))
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_QUALITY_URI", str(tmp_path))
+    st.cache_data.clear()
+    st.cache_resource.clear()
+    yield
+    st.cache_data.clear()
+    st.cache_resource.clear()
+
+
+@pytest.mark.usefixtures("store")
+def test_the_connection_of_the_app_is_a_gate_with_the_slots_of_its_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES", "3")
+
+    gate = cache.connection()
+
+    assert isinstance(gate, duck.QueryGate)
+    assert gate.slots == 3
+
+
+@pytest.mark.usefixtures("store")
+def test_every_read_of_the_store_waits_for_a_slot_of_the_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # One slot, held here, and no wait: a read that queried without a slot of its own would
+    # answer from Gold, or from the quality root, instead of failing at once.
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES", "1")
+    monkeypatch.setattr(duck, "QUERY_WAIT_S", 0.0)
+    connections: list[_Cursors] = []
+    open_connection = duck.open_connection
+
+    def counted(settings: DashboardSettings, s3: S3Settings) -> _Cursors:
+        connections.append(_Cursors(open_connection(settings, s3)))
+        return connections[-1]
+
+    monkeypatch.setattr(duck, "open_connection", counted)
+    gate = cache.connection()
+
+    with gate.cursor():
+        for name, (read, args) in STORE_READS.items():
+            expected = QualityUnreadable if read is cache.quality_snapshot else GoldUnreadable
+            with capture_logs() as logs, pytest.raises(expected):
+                read(*args)
+            assert [(log["event"], log["waited_s"]) for log in logs] == [
+                ("dashboard_query_wait_timeout", 0.0)
+            ], name
+
+    [connection] = connections
+    assert connection.made == 1  # the slot held here
+    # Once it is free, each read queries, through the gate, and answers.
+    for read, args in STORE_READS.values():
+        read(*args)
+    assert connection.made > len(STORE_READS)
 
 
 def test_the_cache_opens_its_connection_without_loading_the_api_s_packages() -> None:

@@ -3,9 +3,11 @@
 One DuckDB connection per process (:func:`connection`, ``st.cache_resource``), opened by
 :func:`streamhouse.dashboard.duck.open_connection` as ``streamhouse dashboard serve`` opens its
 own: the S3 secret, the memory limit of the settings and short network timeouts, so a store that
-does not answer holds a page a few seconds, not minutes. Every query takes a cursor of it. The
-settings and the control plane's read-only client are one per process too: the client's builder
-warns about a missing token once, not on every run of a page.
+does not answer holds a page a few seconds, not minutes. Every query takes a cursor of it through
+its gate (:class:`~streamhouse.dashboard.duck.QueryGate`), so the browser sessions' queries wait
+their turn instead of sharing out its one memory limit. The settings and the control plane's
+read-only client are one per process too: the client's builder warns about a missing token once,
+not on every run of a page.
 
 Each read keeps its answers for the time of its source (``st.cache_data``, at most
 :data:`MAX_ENTRIES` answers each): Gold, rebuilt every hour, for :data:`GOLD_TTL_S`; the control
@@ -68,14 +70,22 @@ def s3_settings() -> S3Settings:
 
 
 @st.cache_resource(show_spinner="Conectando con el almacén…")
-def connection() -> duckdb.DuckDBPyConnection:
-    """The process's one connection (:func:`streamhouse.dashboard.duck.open_connection`); a
-    failure is not kept.
+def connection() -> duck.QueryGate:
+    """The process's one connection (:func:`streamhouse.dashboard.duck.open_connection`) behind
+    its gate; a failure is not kept.
 
+    The gate is all the reads get of it: every query of every browser session takes one of the
+    ``max_concurrent_queries`` slots of the settings for as long as its cursor is open, and waits
+    its turn, up to :data:`~streamhouse.dashboard.duck.QUERY_WAIT_S`, when they are all taken.
     A :class:`~streamhouse.lakehouse.duck.DuckDBSetupError` if it cannot be set up, DuckDB's own
     error if it refuses the memory limit, a ``ValidationError`` if the settings are not valid.
     """
-    return duck.open_connection(dashboard_settings(), s3_settings())
+    settings = dashboard_settings()
+    return duck.QueryGate(
+        duck.open_connection(settings, s3_settings()),
+        settings.max_concurrent_queries,
+        wait_s=duck.QUERY_WAIT_S,
+    )
 
 
 @st.cache_resource(show_spinner=False)

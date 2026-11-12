@@ -490,8 +490,10 @@ class DashboardSettings(BaseSettings):
     link, as nothing serves them unless told where (they are published in the quality bucket,
     under ``data_docs/``). The server listens on ``bind_host`` and ``port``, and its
     DuckDB keeps within ``duckdb_memory_limit``, a positive whole number of ``KB``, ``MB`` or
-    ``GB`` checked at start, as the API's. Nothing here is secret: the key of the portability demo
-    lives apart, in :class:`DashboardDemoSettings`.
+    ``GB`` checked at start, as the API's. At most ``max_concurrent_queries`` queries (at least 1)
+    run on that DuckDB at a time, whatever the number of browser sessions: the others wait their
+    turn instead of sharing out the memory limit until one fails. Nothing here is secret: the key
+    of the portability demo lives apart, in :class:`DashboardDemoSettings`.
     """
 
     model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_DASHBOARD_")
@@ -503,6 +505,7 @@ class DashboardSettings(BaseSettings):
     bind_host: str = "127.0.0.1"
     port: int = 8501
     duckdb_memory_limit: str = Field(default="256MB", pattern=MEMORY_LIMIT_PATTERN)
+    max_concurrent_queries: int = Field(default=4, ge=1)
 
     @field_validator("api_url")
     @classmethod

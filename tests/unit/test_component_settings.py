@@ -1028,6 +1028,7 @@ def test_dashboard_settings_need_no_secret_and_default_to_the_compose_network() 
         "bind_host": "127.0.0.1",
         "port": 8501,
         "duckdb_memory_limit": "256MB",
+        "max_concurrent_queries": 4,
     }
 
 
@@ -1040,6 +1041,7 @@ def test_dashboard_settings_read_the_prefixed_variables(monkeypatch: pytest.Monk
         "BIND_HOST": "10.0.0.5",
         "PORT": "8600",
         "DUCKDB_MEMORY_LIMIT": "1GB",
+        "MAX_CONCURRENT_QUERIES": "6",
     }.items():
         monkeypatch.setenv(f"STREAMHOUSE_DASHBOARD_{variable}", value)
 
@@ -1051,7 +1053,23 @@ def test_dashboard_settings_read_the_prefixed_variables(monkeypatch: pytest.Monk
         "bind_host": "10.0.0.5",
         "port": 8600,
         "duckdb_memory_limit": "1GB",
+        "max_concurrent_queries": 6,
     }
+
+
+@pytest.mark.parametrize(("value", "valid"), [("1", True), ("0", False), ("-1", False)])
+def test_the_dashboard_runs_at_least_one_query_at_a_time(
+    monkeypatch: pytest.MonkeyPatch, value: str, valid: bool
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES", value)
+
+    if valid:
+        assert DashboardSettings().max_concurrent_queries == int(value)
+        return
+    with pytest.raises(ValidationError) as excinfo:
+        DashboardSettings()
+    [line] = describe_settings_error(excinfo.value, DashboardSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES: ")
 
 
 @pytest.mark.parametrize("value", ["256", "256 MB", "256mb", "1.5GB", "0MB", "2TB"])

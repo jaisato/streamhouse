@@ -1340,6 +1340,7 @@ READ_TOKEN = "STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN"
 DEMO_KEY = "STREAMHOUSE_DASHBOARD_DEMO_API_KEY"
 DASHBOARD_ENVIRONMENT = {
     "STREAMHOUSE_DASHBOARD_BIND_HOST",
+    "STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES",
     DEMO_KEY,
     "STREAMHOUSE_ORCHESTRATION_CONTROL_URL",
     READ_TOKEN,
@@ -1414,6 +1415,11 @@ def test_the_forwarded_defaults_of_the_dashboard_are_the_settings_defaults() -> 
         for field in ("region", "lakehouse_bucket", "quality_bucket")
     }
     defaults["STREAMHOUSE_LOG_LEVEL"] = "INFO"
+    # The queries that run on its DuckDB at a time: four of the sessions of a month fit in its
+    # memory limit, with room to spare.
+    defaults["STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES"] = str(
+        DashboardSettings.model_fields["max_concurrent_queries"].default
+    )
 
     for name, default in defaults.items():
         assert environment[name] == f"${{{name}:-{default}}}", name

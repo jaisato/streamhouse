@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+from contextlib import ExitStack
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -21,6 +22,7 @@ from typer.testing import CliRunner
 
 from streamhouse.cli import app
 from streamhouse.dashboard import quality
+from streamhouse.dashboard.duck import Cursors, QueryGate
 from streamhouse.dashboard.quality import (
     LAYER_ORDER,
     QualitySnapshot,
@@ -500,6 +502,54 @@ def test_a_file_gone_by_the_time_it_is_read_is_left_out_quietly(
     assert snapshot is not None
     assert [row.suite for row in snapshot.suites] == ["bronze_events"]
     assert logs == []
+
+
+# --- a query that waits its turn for too long ---------------------------------------------------
+
+
+@pytest.mark.parametrize("taken_before", ["the-listing", "the-read-of-a-file"])
+def test_a_query_that_finds_no_slot_within_the_wait_is_the_typed_error_and_says_so_once(
+    tmp_path: Path,
+    con: duckdb.DuckDBPyConnection,
+    monkeypatch: pytest.MonkeyPatch,
+    taken_before: str,
+) -> None:
+    # Every slot of the gate taken for the whole wait, from the first query or once the day is
+    # listed: never a day without results, nor a suite left out as if its file were gone.
+    write_suite(tmp_path, TODAY, "bronze_events", "bronze")
+    gate = QueryGate(con, 1, wait_s=0.01)
+    held = ExitStack()
+    if taken_before == "the-listing":
+        held.enter_context(gate.cursor())
+    else:
+        real_list = quality._list
+
+        def listing(con: Cursors, pattern: str) -> list[str]:
+            files = real_list(con, pattern)
+            held.enter_context(gate.cursor())
+            return files
+
+        monkeypatch.setattr(quality, "_list", listing)
+
+    with held, capture_logs() as logs, pytest.raises(QualityUnreadable) as excinfo:
+        latest_run(gate, str(tmp_path), TODAY)
+
+    assert str(excinfo.value) == "No se han podido leer los resultados de calidad."
+    assert excinfo.value.cause == "QueryWaitTimeout"
+    assert excinfo.value.__suppress_context__
+    assert logs == [
+        {
+            "event": "dashboard_query_wait_timeout",
+            "log_level": "warning",
+            "source": "quality",
+            "waited_s": 0.01,
+        }
+    ]
+    # Once the slot is free, the same day is read.
+    monkeypatch.undo()
+    snapshot = latest_run(gate, str(tmp_path), TODAY)
+    assert snapshot is not None
+    assert [row.suite for row in snapshot.suites] == ["bronze_events"]
 
 
 # --- what the commands really write ----------------------------------------------------------

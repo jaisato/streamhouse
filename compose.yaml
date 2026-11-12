@@ -503,6 +503,9 @@ services:
     command: ["dashboard", "serve"]
     environment:
       STREAMHOUSE_DASHBOARD_BIND_HOST: 0.0.0.0
+      # Consultas que corren a la vez en su DuckDB, sean cuantas sean las sesiones del navegador; las demás
+      # esperan su turno. En sus 256MB caben cinco de la tabla de sesiones con un mes de Gold: cuatro dejan margen.
+      STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES: ${STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES:-4}
       # Vacía equivale a no definida: la página de portabilidad dice «sin configurar».
       STREAMHOUSE_DASHBOARD_DEMO_API_KEY: ${STREAMHOUSE_DASHBOARD_DEMO_API_KEY:-}
       STREAMHOUSE_ORCHESTRATION_CONTROL_URL: http://streaming:8090
