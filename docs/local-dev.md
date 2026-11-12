@@ -434,7 +434,7 @@ demostración de la API de portabilidad. Páginas, caché, ajustes, memoria medi
 [dashboard.md](dashboard.md); las decisiones, en el [ADR-0014](adr/0014-cuadro-de-mando-streamlit-sobre-gold.md).
 
 ```bash
-make docker-build
+make docker-build docker-build-spark   # con una imagen de Spark anterior al token de lectura, Salud recibe un 401
 COMPOSE_PROFILES=core,streaming,serving make up   # dashboard queda healthy tras api
 # http://localhost:8501
 ```

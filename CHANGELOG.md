@@ -108,15 +108,17 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   dashboard` desde el host. Sin estadísticas de uso, sin consultar su IP pública al arrancar y sin favicon ni iconos de
   terceros; queda una salida: ante un WebSocket de otro origen, Streamlit consulta una dirección externa
   (`checkip.amazonaws.com`) para conocer su IP, y eso lo cerrará el proxy de producción. El menú de Streamlit es el de
-  quien mira (`client.toolbarMode=viewer`), sin «Clear cache». Salud enseña del estado de cada query solo la frase con
-  que Spark lo empieza, nunca la ubicación ni el error que pone detrás, y los nombres solo si son simples. «Sin
-  resultados de calidad» no se guarda en la caché: los primeros salen al recargar la página. Un fallo de lectura de
-  Gold o de calidad deja en el log el tipo del error y su primera línea sin ubicaciones. **768 MiB de límite**: con
-  512 MiB y un mes de Gold, el contenedor ya usado llegaba al 87 % y la carga de DuckDB sola tocaba el límite; con 768,
-  la medida de referencia (seis sesiones con el contenedor ya usado) queda en el 61 % (465 MiB), doce sesiones en el
-  69 % y la carga de DuckDB sola en el 76 % ([memoria](docs/dashboard.md#memoria)). Salud pregunta al plano de control
-  al abrirla o recargarla, con 10 s de caché, y no se refresca sola: repintada cada medio segundo, enseñó la parada del
-  driver en 11,2 s como mucho.
+  quien mira (`client.toolbarMode=viewer`), sin «Clear cache». Los histogramas de Sesiones reparten la duración y la
+  energía de las filas de su tabla en diez intervalos iguales, nombrados con los decimales que pide su ancho (uno con
+  rangos de decenas, hasta cinco con los estrechos): dos intervalos nunca se llaman igual ni se juntan en una barra.
+  Salud enseña del estado de cada query solo la frase con que Spark lo empieza, nunca la ubicación ni el error que pone
+  detrás, y los nombres solo si son simples. «Sin resultados de calidad» no se guarda en la caché: los primeros salen al
+  recargar la página. Un fallo de lectura de Gold o de calidad deja en el log el tipo del error y su primera línea sin
+  ubicaciones. **768 MiB de límite**: con 512 MiB y un mes de Gold, el contenedor ya usado llegaba al 87 % y la carga de
+  DuckDB sola tocaba el límite; con 768, la medida de referencia (seis sesiones con el contenedor ya usado) queda en el
+  61 % (465 MiB), doce sesiones en el 69 % y la carga de DuckDB sola en el 76 % ([memoria](docs/dashboard.md#memoria)).
+  Salud pregunta al plano de control al abrirla o recargarla, con 10 s de caché, y no se refresca sola: repintada cada
+  medio segundo, enseñó la parada del driver en 11,2 s como mucho.
 - **Token de solo lectura del plano de control** (`STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN`, opcional y distinto del
   completo): el driver lo acepta en `GET /health` y `GET /queries`, y con él cualquier ruta de operación responde 403
   sin ejecutar nada. El cuadro de mando solo recibe este; Airflow conserva el completo

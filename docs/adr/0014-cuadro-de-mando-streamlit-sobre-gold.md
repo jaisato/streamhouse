@@ -26,8 +26,9 @@ Las condiciones son las del resto del proyecto:
 ### Streamlit, con navegación propia
 
 - **Streamlit 1.67** en la imagen de la aplicación (extra `dashboard`: `streamlit`, `duckdb`, `pandas` y `numpy`).
-  `streamhouse dashboard serve` valida los ajustes, monta una vez la conexión de DuckDB para fallar al arrancar si no
-  se puede, y cede el proceso a `streamlit run` (`os.execv`), así que las señales del contenedor llegan al servidor.
+  `streamhouse dashboard serve` valida los ajustes (el puerto, de 1 a 65535), monta una vez la conexión de DuckDB para
+  fallar al arrancar si no se puede, y cede el proceso a `streamlit run` (`os.execv`), así que las señales del
+  contenedor llegan al servidor.
 - **Seis páginas con `st.navigation`**: Red, Punto de carga, Sesiones, Calidad, Salud y Portabilidad, con rutas en
   castellano (`/`, `/punto-de-carga`, `/sesiones`, `/calidad`, `/salud`, `/portabilidad`). Red es la de inicio y solo
   vive en `/`. Ninguna ruta toma `/quality/`, que queda para quien sirva las Data Docs.
@@ -35,11 +36,13 @@ Las condiciones son las del resto del proyecto:
   exactamente `pages` junto al guion principal: con él, la primera sesión tras arrancar recibía antes un menú con los
   nombres de los ficheros y después el de `st.navigation`. Un test comprueba que la versión instalada sigue buscando
   ese nombre y que el directorio no lo lleva.
-- **Nada sale de la máquina**: sin estadísticas de uso, sin vigilar ficheros, con `browser.serverAddress=localhost`
-  (escuchando en todas las interfaces sin él, Streamlit pregunta a un servicio de Internet la IP pública de la
-  máquina para escribirla en su arranque) y con un emoji como favicon (un icono de Material de la página se pediría a
-  `fonts.gstatic.com` en cada visita). Un error que una página no captura llega al navegador como un mensaje genérico
-  (`client.showErrorDetails=none`); su traza, solo al log.
+- **Nada sale de la máquina**, salvo una consulta que queda para producción ([Consecuencias](#consecuencias)): ante
+  un WebSocket de otro origen, Streamlit consulta una dirección externa para conocer su IP. Por lo demás, sin
+  estadísticas de uso, sin vigilar ficheros, con `browser.serverAddress=localhost` (escuchando en todas las interfaces
+  sin él, Streamlit pregunta a un servicio de Internet la IP pública de la máquina para escribirla en su arranque) y
+  con un emoji como favicon (un icono de Material de la página se pediría a `fonts.gstatic.com` en cada visita). Un
+  error que una página no captura llega al navegador como un mensaje genérico (`client.showErrorDetails=none`); su
+  traza, solo al log.
 - **Un menú de quien mira** (`client.toolbarMode=viewer`): sin «Clear cache» ni «Deploy». Vaciar la caché de recursos
   abriría una segunda instancia de DuckDB, con su propia puerta, junto a la que retienen las consultas en curso (y
   cerrar la vieja después apagaría el hilo de purga del asignador para todo el proceso, abajo).

@@ -128,10 +128,11 @@ La caché es de Streamlit, del proceso y **compartida por todas las sesiones del
 - **Cada lectura guarda como mucho 64 respuestas** (una por combinación de ventana, días, región y punto): Gold, 5
   minutos; la salud del plano de control, 10 s; la calidad, una hora y por día (un día nuevo se consulta en el acto).
   **Una lectura de Gold o de calidad que falla no se guarda**, ni tampoco «Sin resultados de calidad»: el siguiente
-  repintado vuelve a intentarlo, así que los primeros resultados salen en cuanto existen (mientras no hay ninguno, cada
-  repintado de Calidad lista hasta siete días del almacén). **Salud sí guarda su fallo**: un plano de control que no
-  responde es una respuesta más, que se queda sus 10 s, así que al volver el driver la página sigue diciendo «No se ha
-  podido consultar el plano de control.» hasta 10 s.
+  repintado vuelve a intentarlo, así que los primeros resultados salen en cuanto existen (mientras no hay ninguno
+  legible, cada repintado de Calidad vuelve a listar hasta siete días del almacén y, si hay ficheros ilegibles, a
+  leerlos y a registrar `dashboard_quality_file_skipped` por cada uno). **Salud sí guarda su fallo**: un plano de
+  control que no responde es una respuesta más, que se queda sus 10 s, así que al volver el driver la página sigue
+  diciendo «No se ha podido consultar el plano de control.» hasta 10 s.
 - **Portabilidad no tiene caché**: cada repintado hace tres llamadas, que cuentan contra el límite de la clave (120
   por minuto, ráfaga de 30, por defecto).
 
@@ -308,8 +309,8 @@ Con 768 MiB, la medida de referencia (seis sesiones con el contenedor ya usado) 
 
 **Lo que no se midió:** más de 30 días de historia y más de doce sesiones a la vez. **La memoria por consulta depende de
 los ficheros de Gold**, que crecen con la historia: Silver y los agregados no tienen retención todavía y Gold se
-reconstruye entero desde ellos. Con 30 días, el hecho de sesiones tenía seis grupos de filas de unas 123 000 sesiones
-(menos de una semana al ritmo del simulador cada uno); con más historia, las consultas leen más grupos y tardan más, y
+reconstruye entero desde ellos. Con 30 días, el hecho de sesiones tenía seis grupos de filas, el mayor de unas 123 000
+sesiones (menos de una semana al ritmo del simulador); con más historia, las consultas leen más grupos y tardan más, y
 la caché de ficheros puede crecer hasta el `memory_limit`. Cuánto pide entonces cada consulta no se ha medido.
 
 ### Con unas horas de datos
