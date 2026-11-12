@@ -57,6 +57,7 @@ from streamhouse.lakehouse.specs import CHARGING_SESSIONS
 from tests.unit.api.support import (
     HOLDERS,
     LAKEHOUSE_FIXTURES,
+    LARGEST_PAGE,
     ORGANISATION,
     FakeClock,
     WithoutHttpfs,
@@ -77,7 +78,8 @@ RECORD_TYPES = [str(record_type) for record_type in RecordType]
 MIDNIGHT = datetime(2026, 11, 3, tzinfo=UTC)
 #: The cut of a settled page asked for at the clock's start: two hours (the settling time) before.
 SETTLED_AS_OF = "2026-11-10T10:00:00.000000Z"
-ALL = 10_000
+#: A page that holds every row of a holder of the fixtures.
+ALL = LARGEST_PAGE
 DATA_READS = ("data.read", "sessions.read", "grant.data.read")
 
 
@@ -194,7 +196,7 @@ def test_without_a_key_the_data_are_unauthorized(client: TestClient) -> None:
         {"type": "status_notifications"},
         {"type": "sessions"},
         {"type": "meter_values", "limit": "0"},
-        {"type": "meter_values", "limit": "10001"},
+        {"type": "meter_values", "limit": str(LARGEST_PAGE + 1)},
         {"type": "meter_values", "format": "xml"},
         {"type": "meter_values", "format": "JSON"},
         {"type": "meter_values", "freshness": "fresh"},
@@ -261,6 +263,35 @@ def test_the_largest_page_is_the_setting_and_a_page_without_a_limit_has_the_defa
                 }
             ],
         }
+
+
+@pytest.mark.parametrize(
+    ("path", "params"),
+    [("/me/data", {"type": "meter_values"}), ("/me/sessions", {})],
+    ids=["data", "sessions"],
+)
+def test_the_largest_page_of_the_service_is_served_and_one_row_more_is_an_invalid_request(
+    client: TestClient, ctx: ApiContext, path: str, params: dict[str, str]
+) -> None:
+    headers = bearer(key_of(ctx, HOLDER_A))
+
+    largest = client.get(path, params={**params, "limit": LARGEST_PAGE}, headers=headers)
+    beyond = client.get(path, params={**params, "limit": LARGEST_PAGE + 1}, headers=headers)
+
+    assert largest.status_code == 200, largest.text
+    assert beyond.status_code == 422
+    assert beyond.json() == {
+        "error": "invalid_request",
+        "detail": [
+            {
+                "type": "less_than_equal",
+                "loc": ["query", "limit"],
+                "msg": f"Input should be less than or equal to {LARGEST_PAGE}",
+                "ctx": {"le": LARGEST_PAGE},
+            }
+        ],
+    }
+    assert len(reads(ctx)) == 1
 
 
 def test_a_time_bound_keeps_the_records_and_sessions_that_start_within_it(
@@ -849,12 +880,12 @@ def test_a_since_after_until_is_an_invalid_request_that_reads_nothing(
             },
         ),
         (
-            10_001,
+            LARGEST_PAGE + 1,
             {
                 "type": "less_than_equal",
                 "loc": ["query", "limit"],
-                "msg": "Input should be less than or equal to 10000",
-                "ctx": {"le": 10_000},
+                "msg": f"Input should be less than or equal to {LARGEST_PAGE}",
+                "ctx": {"le": LARGEST_PAGE},
             },
         ),
     ],

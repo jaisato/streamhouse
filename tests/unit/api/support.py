@@ -44,6 +44,9 @@ HOLDERS: dict[str, Any] = json.loads(
 HOLDER = secrets.token_hex(32)
 #: The slug of the organisation of the third-party keys.
 ORGANISATION = "acme-fleet"
+#: The largest page the service serves unless configured otherwise: more rows than any holder of
+#: the fixtures has.
+LARGEST_PAGE = 4_000
 #: The object store of a test context, with credentials made now: the export links are signed
 #: for it, and nothing here reaches it.
 STORE = S3Settings(
@@ -103,8 +106,8 @@ def api_context(
     probe_timeout_s: float = PROBE_TIMEOUT_S,
     per_minute: int = 120,
     burst: int = 30,
-    default_page_size: int = 1_000,
-    max_page_size: int = 10_000,
+    default_page_size: int | None = None,
+    max_page_size: int | None = None,
     request_threads: int = 16,
     pool: DuckPool | None = None,
     sources: DataSources | None = None,
@@ -115,7 +118,8 @@ def api_context(
     """A context assembled as the service's is, on test doubles; its engine and pool closed after.
 
     The database is a new :func:`thread_safe_engine` unless ``engine`` is given; the pepper is
-    made now, for this context only. The data are ``sources``, or else the fixtures of the
+    made now, for this context only. The page sizes are the service's unless given. The data are
+    ``sources``, or else the fixtures of the
     lakehouse, read through ``pool`` or else a pool of the settings' size over local DuckDB
     connections, which opens its connection on its first query only. ``monotonic`` is the clock
     of the probes' deadlines and of their results kept. The store is :data:`STORE` (presigning
@@ -123,13 +127,20 @@ def api_context(
     own pool, closed after with the rest. The chain is verified against the anchors of
     ``anchors`` (such as :class:`KeptAnchors`), and without an anchor if none is given.
     """
+    sizes: dict[str, Any] = {
+        name: size
+        for name, size in (
+            ("default_page_size", default_page_size),
+            ("max_page_size", max_page_size),
+        )
+        if size is not None
+    }
     settings = ApiSettings(
         key_pepper=SecretStr(secrets.token_hex(24)),
         rate_limit_per_minute=per_minute,
         rate_limit_burst=burst,
-        default_page_size=default_page_size,
-        max_page_size=max_page_size,
         request_threads=request_threads,
+        **sizes,
     )
     database = engine if engine is not None else thread_safe_engine()
     queries = pool if pool is not None else DuckPool(duck.connect, settings.max_concurrent_queries)

@@ -6,7 +6,10 @@ until)``, starting after the key ``after``. The query reads one row more than th
 probe row says whether a next page exists, and the page's last key, signed into a
 :class:`~.cursor.Cursor` with the same ``as_of`` and the same way in (the grant read under, or
 none), is where the next one starts. So a page never holds more than ``limit + 1`` rows in memory,
-whatever the holder has.
+whatever the holder has, and nor does DuckDB while it reads them: up to
+:data:`~streamhouse.config.PAGE_QUERY_MAX_ROWS` rows asked for, it answers the ``LIMIT`` with a
+Top-N, which keeps only those, where a larger one makes it sort every row of the holder. The
+settings keep the largest page within that bound.
 
 The holder is the ``holder`` argument, which the route takes from the key or from the grant it
 reads under: never a cursor. Every

@@ -8,6 +8,10 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Cambiado
 
+- **Una página trae como mucho 4 000 filas** (el máximo de `limit` era 10 000), y `STREAMHOUSE_API_MAX_PAGE_SIZE` no
+  admite más de 4 999: por encima de 5 000 filas pedidas (la página y una más, para saber si hay otra), DuckDB ya no
+  se queda solo con las de la página (Top-N) y ordena todas las del titular, así que la memoria de una consulta crecía
+  con el titular y los de unas 250 000 lecturas o más recibían 503 `lakehouse_unavailable`.
 - **La API vuelve atrás sin bajar la base** ([runbook](docs/api.md#volver-a-una-imagen-anterior),
   [ADR-0011](docs/adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md)). Los cambios de esquema solo añaden, y
   las revisiones son cuatro cifras que se comparan como números. Con la base en una revisión posterior a la del

@@ -69,6 +69,7 @@ from streamhouse.lakehouse.duck import DuckDBSetupError
 from tests.unit.api.support import (
     HOLDERS,
     LAKEHOUSE_FIXTURES,
+    LARGEST_PAGE,
     START,
     FakeClock,
     LocalExportObjects,
@@ -151,7 +152,7 @@ def export(
 def route_page(client: TestClient, ctx: ApiContext, holder: str, name: str, fmt: str) -> bytes:
     """The whole of ``holder``'s ``name`` in one settled page of their own route, in ``fmt``."""
     key, _ = ctx.keys.create("holder", holder, "phone")
-    params = {"format": fmt, "limit": 10_000}
+    params = {"format": fmt, "limit": LARGEST_PAGE}
     path = "/me/sessions" if name == SESSIONS else "/me/data"
     if name != SESSIONS:
         params["type"] = name

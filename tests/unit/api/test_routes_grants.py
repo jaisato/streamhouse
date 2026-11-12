@@ -37,6 +37,7 @@ from streamhouse.api.security import ApiKey
 from streamhouse.api.sharing.grants import Grant, GrantRequest
 from tests.unit.api.support import (
     HOLDERS,
+    LARGEST_PAGE,
     ORGANISATION,
     START,
     FakeClock,
@@ -54,7 +55,8 @@ OTHER_ORGANISATION = "otra-org"
 PURPOSE = "Gestión de la flota: recargas, sesiones y pagos de los conductores"
 #: The start of 2026-11-02 in UTC: before it, A has one session of 2026-11-01 (seven readings).
 SECOND_DAY = "2026-11-02T00:00:00.000000Z"
-ALL = 10_000
+#: A page that holds every row of a holder of the fixtures.
+ALL = LARGEST_PAGE
 MICROSECOND = timedelta(microseconds=1)
 
 
@@ -450,6 +452,39 @@ def test_each_page_read_under_a_grant_is_audited_with_the_grant_and_its_holder(
         last["event_id"],
     )
     assert ctx.audit.verify(ctx.engine).ok
+
+
+@pytest.mark.parametrize(
+    ("path_of", "params"),
+    [(data_of, {"type": "meter_values"}), (sessions_of, {})],
+    ids=["data", "sessions"],
+)
+def test_the_largest_page_of_the_service_is_served_under_a_grant_and_one_row_more_is_invalid(
+    client: TestClient,
+    ctx: ApiContext,
+    path_of: Callable[[UUID], str],
+    params: dict[str, str],
+) -> None:
+    key = organisation_key(ctx)
+    path = path_of(grant(ctx).id)
+
+    largest = client.get(path, params={**params, "limit": LARGEST_PAGE}, headers=bearer(key))
+    beyond = client.get(path, params={**params, "limit": LARGEST_PAGE + 1}, headers=bearer(key))
+
+    assert largest.status_code == 200, largest.text
+    assert beyond.status_code == 422
+    assert beyond.json() == {
+        "error": "invalid_request",
+        "detail": [
+            {
+                "type": "less_than_equal",
+                "loc": ["query", "limit"],
+                "msg": f"Input should be less than or equal to {LARGEST_PAGE}",
+                "ctx": {"le": LARGEST_PAGE},
+            }
+        ],
+    }
+    assert len(audit_rows(ctx, "grant.data.read")) == 1
 
 
 # --- a grant that is not there for the organisation -------------------------------------------

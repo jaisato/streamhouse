@@ -319,7 +319,7 @@ def test_the_worker_of_the_api_writes_an_export_asked_for_whose_csv_is_the_route
         if answer["status"] in {"succeeded", "failed"} or time.monotonic() > deadline:
             break
         time.sleep(0.2)
-    route = client.get("/me/sessions", params={"format": "csv", "limit": 10_000}, headers=headers)
+    route = client.get("/me/sessions", params={"format": "csv", "limit": 4_000}, headers=headers)
 
     assert answer["status"] == "succeeded", answer
     assert route.status_code == 200, route.text

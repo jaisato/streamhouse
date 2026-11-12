@@ -88,7 +88,7 @@ CURSOR = (
 )
 LIMIT = (
     "Cuántos registros trae la página como mucho: al menos 1 y no más que la página más grande del"
-    " servicio (10 000 salvo otra configuración). Sin él, el tamaño por defecto (1 000 salvo otra"
+    " servicio (4 000 salvo otra configuración). Sin él, el tamaño por defecto (1 000 salvo otra"
     " configuración)."
 )
 _NOT_AFTER_UNTIL = " No puede ser posterior a `until`."

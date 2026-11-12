@@ -333,6 +333,14 @@ class DatabaseSettings(BaseSettings):
 
 #: A memory limit of DuckDB as the settings take one: a positive whole number of KB, MB or GB.
 MEMORY_LIMIT_PATTERN = r"^[1-9][0-9]*(KB|MB|GB)$"
+#: The most rows the query of a page may ask DuckDB for, the one row more than the page included
+#: (:mod:`streamhouse.api.portability.query`), and still be answered with a Top-N, which keeps only
+#: those rows while it reads. It is DuckDB's own bound (1.5.6), which no setting moves: above it,
+#: unless the limit is within 0.7 % of the rows it expects, DuckDB sorts every row of the holder,
+#: and the memory of that sort grows with the holder (with four pages at once, a holder of about
+#: 250 000 readings filled the 256MB of the queries' DuckDB). A test reads the plan of the query of
+#: the largest page, so a version of DuckDB that moves the bound is found.
+PAGE_QUERY_MAX_ROWS = 5_000
 
 
 class ApiSettings(BaseSettings):
@@ -348,8 +356,9 @@ class ApiSettings(BaseSettings):
     The settings of the holder's queries are checked here, so a bad value stops the service at
     start instead of failing every request: at least one query at a time and one DuckDB thread,
     a DuckDB memory limit of a positive whole number of ``KB``, ``MB`` or ``GB``, pages of at
-    least one row and a largest page no smaller than the default one, and a settling time that
-    is not negative. ``request_threads`` (4 to 64) are the threads that run the synchronous routes
+    least one row and a largest page no smaller than the default one and smaller than
+    :data:`PAGE_QUERY_MAX_ROWS` (its query asks for one row more), and a settling time that is
+    not negative. ``request_threads`` (4 to 64) are the threads that run the synchronous routes
     and dependencies, each of which may hold a page: anyio's default of 40 is too many for the
     memory of ``api``. An export is kept ``export_retention_days`` (at least 1) once written, and
     a holder may have ``max_open_exports`` (at least 1) pending or running. Unless
@@ -366,7 +375,7 @@ class ApiSettings(BaseSettings):
     rate_limit_per_minute: int = Field(default=120, gt=0)
     rate_limit_burst: int = Field(default=30, gt=0)
     default_page_size: int = Field(default=1000, ge=1)
-    max_page_size: int = Field(default=10_000, ge=1)
+    max_page_size: int = Field(default=4_000, ge=1)
     settle_seconds: int = Field(default=7200, ge=0)
     max_concurrent_queries: int = Field(default=4, ge=1)
     duckdb_memory_limit: str = Field(default="256MB", pattern=MEMORY_LIMIT_PATTERN)
@@ -392,6 +401,17 @@ class ApiSettings(BaseSettings):
         default = info.data.get("default_page_size")
         if default is not None and value < default:
             raise ValueError(f"must be at least STREAMHOUSE_API_DEFAULT_PAGE_SIZE ({default})")
+        return value
+
+    @field_validator("max_page_size")
+    @classmethod
+    def _largest_page_is_read_with_a_top_n(cls, value: int) -> int:
+        """The query of a page asks for one row more than the page (:data:`PAGE_QUERY_MAX_ROWS`)."""
+        if value + 1 > PAGE_QUERY_MAX_ROWS:
+            raise ValueError(
+                f"must be at most {PAGE_QUERY_MAX_ROWS - 1}: DuckDB reads a larger page without a "
+                "Top-N, sorting every row of the holder, so its memory grows with the holder"
+            )
         return value
 
     @field_validator("public_s3_endpoint", mode="before")

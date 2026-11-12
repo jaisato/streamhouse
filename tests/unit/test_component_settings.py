@@ -9,6 +9,7 @@ from psycopg.conninfo import conninfo_to_dict
 from pydantic import ValidationError
 
 from streamhouse.config import (
+    PAGE_QUERY_MAX_ROWS,
     ApiSettings,
     DatabaseSettings,
     KafkaSettings,
@@ -653,7 +654,7 @@ def test_api_settings_defaults_and_a_pepper_kept_out_of_the_repr(
         "rate_limit_per_minute": 120,
         "rate_limit_burst": 30,
         "default_page_size": 1000,
-        "max_page_size": 10_000,
+        "max_page_size": 4_000,
         "settle_seconds": 7200,
         "max_concurrent_queries": 4,
         "duckdb_memory_limit": "256MB",
@@ -860,6 +861,34 @@ def test_the_largest_page_is_at_least_the_default_one(monkeypatch: pytest.Monkey
     [line] = describe_settings_error(excinfo.value, ApiSettings)
     assert line.startswith("Valor no válido en STREAMHOUSE_API_MAX_PAGE_SIZE: ")
     assert "STREAMHOUSE_API_DEFAULT_PAGE_SIZE (500)" in line
+
+
+def test_the_largest_page_may_be_one_row_less_than_a_page_s_query_may_ask_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The query of a page asks for one row more than the page: up to PAGE_QUERY_MAX_ROWS, DuckDB
+    answers it with a Top-N (its plan is read in tests/unit/api/portability/test_query_plan.py)."""
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+    monkeypatch.setenv("STREAMHOUSE_API_MAX_PAGE_SIZE", str(PAGE_QUERY_MAX_ROWS - 1))
+
+    assert ApiSettings().max_page_size == PAGE_QUERY_MAX_ROWS - 1
+
+
+@pytest.mark.parametrize("value", [str(PAGE_QUERY_MAX_ROWS), "10000"])
+def test_a_larger_page_is_refused_naming_its_variable_and_why_without_its_value(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+    monkeypatch.setenv("STREAMHOUSE_API_MAX_PAGE_SIZE", value)
+
+    with pytest.raises(ValidationError) as excinfo:
+        ApiSettings()
+
+    [line] = describe_settings_error(excinfo.value, ApiSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_API_MAX_PAGE_SIZE: ")
+    assert "Top-N" in line
+    assert "every row of the holder" in line
+    assert value not in line
 
 
 def test_the_query_settings_accept_their_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
