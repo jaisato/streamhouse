@@ -204,6 +204,25 @@ def test_a_missing_token_names_the_variable_and_calls_nothing(
     assert stub.requests == []
 
 
+@pytest.mark.parametrize("variable", ["CONTROL_TOKEN", "CONTROL_READ_TOKEN"])
+@pytest.mark.parametrize("command", [["control", "health"], ["run"]])
+def test_a_malformed_token_is_a_settings_error_not_one_of_the_client_or_the_driver(
+    monkeypatch: pytest.MonkeyPatch, stub: Stub, command: list[str], variable: str
+) -> None:
+    bad = f" {TOKEN}\n"
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", TOKEN)
+    monkeypatch.setenv(f"STREAMHOUSE_STREAMING_{variable}", bad)
+    args = [*command, "--url", stub.url] if command[0] == "control" else command
+
+    result = runner.invoke(app, ["streaming", *args])
+
+    assert result.exit_code == 1
+    assert f"Valor no válido en STREAMHOUSE_STREAMING_{variable}" in result.output
+    assert "--url:" not in result.output
+    assert TOKEN not in result.output
+    assert stub.requests == []
+
+
 @pytest.mark.parametrize("args", [["backfill", "--hours", "0"], ["vacuum", "--retain-hours", "1"]])
 def test_out_of_range_options_are_usage_errors(token_env: None, args: list[str]) -> None:
     assert control(*args).exit_code == 2

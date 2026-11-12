@@ -19,6 +19,8 @@ from pydantic import (
 from pydantic_core import PydanticCustomError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from streamhouse.http import header_safe
+
 Environment = Literal["local", "ci", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 
@@ -108,6 +110,11 @@ class ProducerSettings(BaseSettings):
 
 
 _ENDPOINT_FORMAT = "debe ser una URL http:// o https:// con host, por ejemplo http://localhost:8333"
+_API_URL_FORMAT = "debe ser una URL http:// o https:// con host, por ejemplo http://api:8000"
+_DATA_DOCS_URL_FORMAT = (
+    "debe estar vacía, ser una ruta que empiece por / o una URL http:// o https:// con host, "
+    "por ejemplo https://calidad.example.com/"
+)
 
 
 def _require_http_url_without_credentials(value: str) -> str:
@@ -125,6 +132,10 @@ def _require_http_url_without_credentials(value: str) -> str:
         raise PydanticCustomError("endpoint_url", _ENDPOINT_FORMAT) from None
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise PydanticCustomError("endpoint_url", _ENDPOINT_FORMAT)
+    try:
+        parts.port  # noqa: B018 - reading it checks that a port is a number from 0 to 65535
+    except ValueError:
+        raise PydanticCustomError("endpoint_url", _ENDPOINT_FORMAT) from None
     if "@" in parts.netloc:
         raise PydanticCustomError(
             "endpoint_credentials",
@@ -175,6 +186,13 @@ DEFAULT_REFERENCE_PREFIX = "reference"
 DEFAULT_STREAMING_BUCKET = "lakehouse"
 
 
+def _control_token_is_header_safe(token: str, value: SecretStr) -> SecretStr:
+    """``value`` if its clients can send it as a bearer token; the error never quotes it."""
+    if not header_safe(token):
+        raise ValueError("must be printable ASCII, without spaces or line breaks around it")
+    return value
+
+
 def _not_only_dots(value: str) -> str:
     """``.`` and ``..`` match :data:`PATH_SEGMENT_PATTERN` but point at the prefix or above it."""
     if set(value) == {"."}:
@@ -187,8 +205,10 @@ class StreamingSettings(BaseSettings):
 
     ``control_token`` has no default and must not be blank: the driver's control plane
     (:mod:`streamhouse.streaming.control`, on ``control_port``; 0 turns it off) refuses every
-    request without it. ``driver_memory`` only takes effect when the
-    session starts the JVM (see :func:`streamhouse.streaming.session.build_spark_session`).
+    request without it. ``control_read_token`` is optional (empty means none) and must differ from
+    it: the control plane takes it for its ``GET`` routes only, so the dashboard reads the health
+    of the queries without being able to run the maintenance. ``driver_memory`` only takes effect
+    when the session starts the JVM (see :func:`streamhouse.streaming.session.build_spark_session`).
     ``fail_on_data_loss`` is the ``failOnDataLoss`` of the Kafka source: turn it off only for the
     one restart after Kafka retention deleted offsets the job had not read (``docs/streaming.md``).
     Counts and durations must be positive, and an empty ``driver_host`` means none.
@@ -227,6 +247,8 @@ class StreamingSettings(BaseSettings):
     fail_on_data_loss: bool = True
     control_port: int = Field(default=8090, ge=0, le=65535)
     control_token: SecretStr
+    # After control_token: its validator compares the two.
+    control_read_token: SecretStr | None = None
     driver_memory: str = "1500m"
     shuffle_partitions: int = Field(default=4, gt=0)
     ui: bool = False
@@ -274,8 +296,35 @@ class StreamingSettings(BaseSettings):
     @classmethod
     def _control_token_is_not_blank(cls, value: SecretStr) -> SecretStr:
         """A blank token would let ``Authorization: Bearer`` (with nothing after it) through."""
-        if not value.get_secret_value().strip():
+        token = value.get_secret_value()
+        if not token.strip():
             raise ValueError("must not be empty")
+        return _control_token_is_header_safe(token, value)
+
+    @field_validator("control_read_token", mode="before")
+    @classmethod
+    def _empty_control_read_token_is_none(cls, value: object) -> object:
+        """Compose passes ``${STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN:-}``: empty when unset."""
+        text = value.get_secret_value() if isinstance(value, SecretStr) else value
+        return None if isinstance(text, str) and not text.strip() else value
+
+    @field_validator("control_read_token")
+    @classmethod
+    def _control_read_token_is_header_safe(cls, value: SecretStr | None) -> SecretStr | None:
+        """The same rule as ``control_token``'s: the read-only clients refuse what breaks it."""
+        if value is None:
+            return None
+        return _control_token_is_header_safe(value.get_secret_value(), value)
+
+    @field_validator("control_read_token")
+    @classmethod
+    def _control_read_token_is_another_token(
+        cls, value: SecretStr | None, info: ValidationInfo
+    ) -> SecretStr | None:
+        """The same value would give the read-only clients the right to run the maintenance."""
+        full = info.data.get("control_token")
+        if value is not None and full is not None and value == full:
+            raise ValueError("must differ from STREAMHOUSE_STREAMING_CONTROL_TOKEN")
         return value
 
     @field_validator("driver_host", mode="before")
@@ -425,6 +474,129 @@ class ApiSettings(BaseSettings):
         cls, value: str | None
     ) -> str | None:
         return None if value is None else _require_http_url_without_credentials(value)
+
+
+class DashboardSettings(BaseSettings):
+    """The Streamlit dashboard (``STREAMHOUSE_DASHBOARD_*``).
+
+    ``api_url`` is where it reaches the portability API (the ``api`` service of compose unless
+    told otherwise): an ``http://`` or ``https://`` URL with a host and without a user or a
+    password, which would travel to the logs and to the ``curl`` the portability page shows.
+    ``gold_uri`` is the root of the Gold marts (``<gold_uri>/<mart>.parquet``) and
+    ``quality_uri`` that of the quality checks' artefacts; empty or blank, they are
+    ``s3://<lakehouse bucket>/gold`` and ``s3://<quality bucket>`` of :class:`S3Settings`
+    (:meth:`resolved_gold_uri` and :meth:`resolved_quality_uri`). Neither may hold ``*``, ``?``
+    or ``[``: DuckDB reads a path with one as a pattern, so a root such as ``…/gold*`` would read
+    the root beside it too. ``data_docs_url`` is the link
+    to the Great Expectations Data Docs; empty or blank (the default), the quality page shows no
+    link, as nothing serves them unless told where (they are published in the quality bucket,
+    under ``data_docs/``). The server listens on ``bind_host`` and ``port`` (1 to 65535), and its
+    DuckDB keeps within ``duckdb_memory_limit``, a positive whole number of ``KB``, ``MB`` or
+    ``GB`` checked at start, as the API's. At most ``max_concurrent_queries`` queries (at least 1)
+    run on that DuckDB at a time, whatever the number of browser sessions: the others wait their
+    turn instead of sharing out the memory limit until one fails. The two go together: a query of
+    the sessions table takes about 46 MiB with a month of Gold, so more queries at a time need a
+    larger ``duckdb_memory_limit``, and the container's memory limit raised with it. Nothing here
+    is secret: the key of the portability demo lives apart, in :class:`DashboardDemoSettings`.
+    """
+
+    model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_DASHBOARD_")
+
+    api_url: str = "http://api:8000"
+    gold_uri: str = ""
+    quality_uri: str = ""
+    data_docs_url: str = ""
+    bind_host: str = "127.0.0.1"
+    port: int = Field(default=8501, ge=1, le=65535)
+    duckdb_memory_limit: str = Field(default="256MB", pattern=MEMORY_LIMIT_PATTERN)
+    max_concurrent_queries: int = Field(default=4, ge=1)
+
+    @field_validator("gold_uri", "quality_uri")
+    @classmethod
+    def _root_is_not_a_pattern(cls, value: str) -> str:
+        """No ``*``, ``?`` nor ``[``, which DuckDB's ``read_parquet`` and ``glob`` take for a
+        pattern: the root itself and its siblings (``gold-old``, ``q1``...) would be read."""
+        if any(char in value for char in "*?["):
+            raise PydanticCustomError(
+                "root_pattern",
+                "no debe llevar *, ? ni [: DuckDB la leería como un patrón y leería también "
+                "otras raíces",
+            )
+        return value
+
+    @field_validator("api_url")
+    @classmethod
+    def _api_url_is_an_http_url_without_credentials(cls, value: str) -> str:
+        """The rule of the store's endpoints, saying where the API's credential goes instead."""
+        try:
+            return _require_http_url_without_credentials(value)
+        except PydanticCustomError as error:
+            if error.type == "endpoint_credentials":
+                raise PydanticCustomError(
+                    "endpoint_credentials",
+                    "no debe incluir usuario ni contraseña: la clave de la API va en "
+                    "STREAMHOUSE_DASHBOARD_DEMO_API_KEY",
+                ) from None
+            # The shared text's example is the store's port; the API's is another.
+            raise PydanticCustomError("endpoint_url", _API_URL_FORMAT) from None
+
+    @field_validator("data_docs_url")
+    @classmethod
+    def _data_docs_url_is_empty_a_path_or_an_http_url_without_credentials(cls, value: str) -> str:
+        """Empty (no link), a path of this host (``/...``) or an http(s) URL with a host.
+
+        Whoever opens the quality page sees the link, so it must not carry a user or a password. A
+        path that starts with ``//`` or ``/\\`` is a host for a browser, not a path.
+        """
+        link = value.strip()
+        if not link:
+            return value
+        # A browser drops tabs and line breaks from a URL (``/<tab>/host`` becomes ``//host``).
+        if any(char <= " " or char == "\x7f" for char in link):
+            raise PydanticCustomError("data_docs_url", _DATA_DOCS_URL_FORMAT)
+        if link.startswith("/"):
+            if link.startswith(("//", "/\\")):
+                raise PydanticCustomError("data_docs_url", _DATA_DOCS_URL_FORMAT)
+            return link
+        try:
+            _require_http_url_without_credentials(link)
+        except PydanticCustomError as error:
+            if error.type == "endpoint_credentials":
+                raise PydanticCustomError(
+                    "endpoint_credentials", "no debe incluir usuario ni contraseña"
+                ) from None
+            raise PydanticCustomError("data_docs_url", _DATA_DOCS_URL_FORMAT) from None
+        return link
+
+    def resolved_gold_uri(self, s3: S3Settings) -> str:
+        """``gold_uri``; if blank, ``s3://<lakehouse bucket>/gold``, where ``gold build`` writes."""
+        return self.gold_uri.strip() or f"s3://{s3.lakehouse_bucket}/gold"
+
+    def resolved_quality_uri(self, s3: S3Settings) -> str:
+        """``quality_uri``; if blank, ``s3://<quality bucket>``, where the quality checks write."""
+        return self.quality_uri.strip() or f"s3://{s3.quality_bucket}"
+
+
+class DashboardDemoSettings(BaseSettings):
+    """The API key of the dashboard's portability demo (``STREAMHOUSE_DASHBOARD_DEMO_API_KEY``).
+
+    Apart from :class:`DashboardSettings`, so the dashboard starts without it. It has no default,
+    and an empty or blank value counts as missing (compose passes
+    ``${STREAMHOUSE_DASHBOARD_DEMO_API_KEY:-}``, empty when unset): :func:`describe_settings_error`
+    names the variable as missing in every case.
+    """
+
+    model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_DASHBOARD_")
+
+    demo_api_key: SecretStr
+
+    @field_validator("demo_api_key", mode="before")
+    @classmethod
+    def _empty_key_is_missing(cls, value: object) -> object:
+        text = value.get_secret_value() if isinstance(value, SecretStr) else value
+        if isinstance(text, str) and not text.strip():
+            raise PydanticCustomError("missing", "Field required")
+        return value
 
 
 def describe_settings_error(error: ValidationError, model: type[BaseSettings]) -> list[str]:

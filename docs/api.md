@@ -222,7 +222,8 @@ docker compose exec api streamhouse api keys revoke <key_id>
   con la etiqueta `demo`. Escribe en stdout una línea `<rol> <clave>` por clave, una sola vez. Con `--holder
   <driver_pseudo_id>` no lee el almacén. Si falla una, revoca las que ya había creado y no imprime ninguna. No es
   idempotente: cada ejecución crea tres claves más, y las anteriores siguen valiendo hasta que se revocan
-  (`keys list`, `keys revoke`).
+  (`keys list`, `keys revoke`). La clave `holder` es la que usa la demostración del cuadro de mando
+  ([abajo](#la-demostración-del-cuadro-de-mando)).
 - **Un error de la base acaba el comando con una línea y salida 1**, nunca con una traza. En una base sin migrar,
   `keys create|list|revoke` y `audit verify` dicen
   ``the API database has no tables yet: run `streamhouse api migrate` first``; `migrate` no da ese consejo, porque
@@ -244,6 +245,24 @@ y rol en los detalles, y la organización en `subject` si la clave es de un terc
 editar después). La etiqueta no se audita, porque es texto libre y podría llevar datos personales. **Estas filas no
 tienen actor**: la CLI no tiene identidad propia, así que la fila no dice quién creó o revocó la clave. Lo dice, fuera
 de la cadena, quién tenía acceso al contenedor (`docker compose exec`) en ese momento.
+
+### La demostración del cuadro de mando
+
+La página Portabilidad del [cuadro de mando](dashboard.md) es un cliente más de esta API, con la clave de un titular
+(`STREAMHOUSE_DASHBOARD_DEMO_API_KEY`, la línea `holder` de `make api-keys`):
+
+- llama a `/me`, `/me/sessions?limit=10` y `/me/data?type=<tipo>&limit=10`, muy por debajo del máximo de una página
+  (4 000), y enseña cada respuesta con su `curl` equivalente, con la clave enmascarada (`shk_…****`);
+- un estado que no es 200 (un 401 de una clave revocada, un 429 del límite, un 503 sin lakehouse) se enseña con su
+  código y su cuerpo; si la API no responde, la página dice «No se ha podido llamar a la API de portabilidad.»;
+- el cliente no sigue redirecciones y espera 5 s como mucho; no tiene caché, así que cada repintado de la página son
+  tres peticiones que cuentan contra el límite de la clave (120 por minuto, ráfaga de 30) y dos filas en la
+  auditoría (`sessions.read` y `data.read`, del titular de la demostración; `/me` no se audita).
+
+El cuadro de mando no lee nada más a través de la API: lo agregado de la red lo lee de Gold con DuckDB
+([ADR-0014](adr/0014-cuadro-de-mando-streamlit-sobre-gold.md)). En el stack de verificación, sus peticiones con la
+clave de demostración fueron todas 200 (`/me`, `/me/sessions` y `/me/data`), con 2 sesiones y 10 lecturas del
+titular, y con `api` parada la página dio su texto fijo en 1,0 s.
 
 ## Los datos del titular
 
@@ -685,13 +704,11 @@ Los distingue `anchor_consulted`:
   ni la dirección del almacén). Mientras dure, la comprobación del final de la cadena está apagada
   ([qué mirar](#la-verificación-no-consulta-el-ancla)).
 
-Las anclas tienen su propio cliente, que espera
-2 s a conectar y 5 s cada respuesta y no reintenta (el cliente común del almacén reintenta 3 veces: 4 intentos de hasta
-30 s cada uno): un almacén colgado cuesta a la verificación unos segundos (14 como
-mucho, entre listar y leer, mientras las anclas quepan en una página de listado: menos de 1 000), no minutos con su
-turno tomado. La CLI la lee con los ajustes del almacén
-(`STREAMHOUSE_S3_*`), nunca con el pepper; sin esos ajustes verifica la cadena sola, lo dice en stderr y su línea
-termina en `; anchor not consulted`.
+Las anclas tienen su propio cliente, que espera 2 s a conectar y 5 s cada respuesta y no reintenta (el cliente común
+del almacén reintenta 3 veces: 4 intentos de hasta 30 s cada uno): un almacén colgado cuesta a la verificación unos
+segundos (14 como mucho, entre listar y leer, mientras las anclas quepan en una página de listado: menos de 1 000), no
+minutos con su turno tomado. La CLI la lee con los ajustes del almacén (`STREAMHOUSE_S3_*`), nunca con el pepper; sin
+esos ajustes verifica la cadena sola, lo dice en stderr y su línea termina en `; anchor not consulted`.
 
 ```text
 audit chain whole: 58 rows, head 9c1e…77b0; anchor of 2026-11-18 holds
@@ -1053,8 +1070,8 @@ Los tiempos llevan la carga de otras pruebas que corrían en la misma máquina; 
    - 61 del jemalloc de Arrow;
    - y lo vivo: 233 contados por DuckDB, 52 en uso de glibc y 72 de la base del proceso.
 
-   Tras una exportación de 300 000 filas, el proceso se quedaba con 296 MiB más mientras DuckDB decía usar 7, y a los
-   60 s seguían ahí.
+   Aparte, en un proceso con solo la conexión del trabajador de exportaciones (no con el camino de una página): tras una
+   exportación de 300 000 filas se quedaba con 296 MiB más mientras DuckDB decía usar 7, y a los 60 s seguían ahí.
 
 **Por qué 4 000 filas por página, y no más.**
 
@@ -1083,12 +1100,13 @@ Los tiempos llevan la carga de otras pruebas que corrían en la misma máquina; 
   - Lo que no hace: **no arranca el hilo de purga**. En DuckDB 1.5.6, `background_thread:true` en esa variable deja el
     hilo apagado, como se ve al leer el estado del asignador con el `duckdb_je_mallctl` que exporta la librería.
 - **El ajuste de DuckDB `allocator_background_threads`**, que fija la función que monta cada instancia de DuckDB del
-  servicio (`store_connections`: la de las consultas y la del trabajador).
+  servicio (`store_connections`, que vive en `streamhouse.lakehouse.duck` y monta también la conexión del cuadro de
+  mando: aquí, la de las consultas y la del trabajador).
   - Qué hace: arranca el hilo de purga de ese jemalloc, que devuelve al sistema en segundos lo que DuckDB suelta.
   - Medido en el stack: tras una exportación de 300 000 filas, la memoria anónima del proceso pasa de 178 MiB en
     reposo a 242, y a los 10 s se queda en 230: 52 MiB más. Antes del arreglo, en el mismo stack, la misma exportación
-    dejaba 129 MiB más (de 257 a 386), que no bajaron en 180 s. Los 296 de arriba se midieron en un proceso aparte,
-    con solo la conexión del trabajador, durante 60 s.
+    dejaba 129 MiB más (de 257 a 386), que no bajaron en 180 s. Los 296 de arriba son de otra medida, en un proceso
+    aparte con solo la conexión del trabajador.
 - **Cuándo se apaga el hilo de purga.**
   - El hilo es del proceso, y lo decide la última instancia de DuckDB que se abre o se cierra: una abierta sin el
     ajuste, o cerrar una de las dos mientras la otra sigue abierta, lo apaga para todo el proceso.
@@ -1208,8 +1226,8 @@ salen de contenedores efímeros en la red del proyecto.
 
 Los arreglos que llegaron después de esta verificación (el plazo del bloqueo de la cadena, `busy` en la verificación,
 `HEAD /health` sin hilos, la ruta con barra final, los errores de la CLI y de SQL sin datos) los comprueban los tests
-unitarios y los de integración con Postgres real, no el stack de compose. La
-imagen que construye el CI de integración genera además el OpenAPI dentro de ella (`api openapi`).
+unitarios y los de integración con Postgres real, no el stack de compose. La imagen que construye el CI de integración
+genera además el OpenAPI dentro de ella (`api openapi`).
 
 ### Lo verificado en el acceso a los datos (PR 14)
 
@@ -1516,8 +1534,8 @@ no cuenta cuántas lleva de ventaja la base, pero nadie ha comprobado que funcio
 ### Las lecturas de datos fallan o tardan
 
 - **503 `busy` en `/me/data`, `/me/sessions` o las rutas del tercero** (`/grants/{grant_id}/data` y `/sessions`): los
-  4 huecos de DuckDB siguieron ocupados 2 s. Con poca carga y muchos
-  `busy`, mira cuánto tarda una página. La causa habitual es el número de ficheros sin compactar de la partición del día
+  4 huecos de DuckDB siguieron ocupados 2 s. Con poca carga y muchos `busy`, mira cuánto tarda una página. La causa
+  habitual es el número de ficheros sin compactar de la partición del día
   ([el límite](#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)). `make optimize` compacta en el driver; el DAG de
   mantenimiento lo hace a las 02:30. Ese remedio vale para `/me/data` (Silver), no para `/me/sessions`: en
   `charging_sessions`, `OPTIMIZE` no toca la partición de hoy, que el `MERGE` reescribe en cada micro-lote, ni la de

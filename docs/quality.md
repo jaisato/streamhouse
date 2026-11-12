@@ -175,6 +175,12 @@ servirá en `/quality/` en la PR 18:
 aws --endpoint-url http://localhost:8333 s3 sync s3://quality/data_docs/ ./data_docs/
 ```
 
+La página Calidad del [cuadro de mando](dashboard.md) lee estos mismos ficheros: el día más reciente con resultados de
+los últimos siete (hoy incluido), con sus suites, sus fallos críticos y de aviso, y el informe del Art. 10 de ese día
+si existe. Un fichero roto se deja fuera con un aviso `dashboard_quality_file_skipped` en su log, y un almacén que no
+se puede leer da «No se han podido leer los resultados de calidad.». Enlaza las Data Docs solo si
+`STREAMHOUSE_DASHBOARD_DATA_DOCS_URL` dice dónde se sirven.
+
 ## Cómo leer un fallo
 
 `quality validate` imprime una línea por suite y termina con el veredicto:

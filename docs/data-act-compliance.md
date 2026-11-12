@@ -147,10 +147,11 @@ ninguna de las tres cosas.
   cotas de lo entregado: `since` y `until` efectivos y la clave de la primera y la última fila. Las concesiones, sus
   revocaciones y caducidades, las exportaciones y cada entrega de enlaces firmados tienen su fila
   ([api.md](api.md#auditoría-encadenada)).
-- **Qué no guarda**: los datos entregados, las URL firmadas, las listas de concesiones y exportaciones, los 404 de una
-  concesión que no vale, el 409 de una exportación de más ni el 410 de una caducada, el borrado de los ficheros de una
-  exportación (lo anota la columna `files_deleted_at` de su fila, fuera de la cadena), ni la lectura de la auditoría
-  por un operador.
+- **Qué no guarda**: los datos entregados, las URL firmadas, las listas de concesiones y exportaciones, la consulta de
+  una exportación que aún no tiene enlaces, los 404 de una concesión o una exportación que no vale, el 409 de una
+  exportación de más ni el 410 de una caducada, el reclamo de un trabajo de exportación por el trabajador y su vuelta a
+  la cola, el borrado de los ficheros de una exportación (lo anota la columna `files_deleted_at` de su fila, fuera de
+  la cadena), ni la lectura de la auditoría por un operador ([la lista entera](api.md#auditoría-encadenada)).
 - **El ancla diaria**: el barrido guarda cada día, en el bucket de calidad, cuántas filas tiene la cadena y el hash de
   la última, y no escribe una nueva sobre una cadena que incumple la anterior. `audit verify` compara la cadena con la
   más reciente.

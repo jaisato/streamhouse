@@ -63,7 +63,7 @@ SESSIONS_DESCRIPTION = (
     " `until`), sea cual sea el corte, y cuando reciben su inicio pasan a su sitio en el orden: en"
     " un recorrido en curso, una de ellas puede quedarse sin salir. Un cliente que sincroniza"
     " vuelve a leer las sesiones con `is_complete` falso: desde el inicio de la más antigua"
-    " (`since`) o, si alguna no tenía inicio, sin `since`." + _THE_REST_OF_A_PAGE
+    " (`since`) o, si alguna tenía `started_at` nulo, sin `since`." + _THE_REST_OF_A_PAGE
 )
 SCHEMA_SUMMARY = "Describir el formato de tus datos"
 SCHEMA_DESCRIPTION = (
@@ -139,7 +139,7 @@ class DataPage(BaseModel):
     as_of: str = Field(
         description="El corte de la página, en UTC, el mismo en todas las páginas de un recorrido."
         " En `/me/data` solo trae registros anteriores a este instante; en `/me/sessions`, sesiones"
-        " que empezaron antes (y las que aún no tienen inicio), cada una con su estado actual.",
+        " que empezaron antes (y las que tienen `started_at` nulo), cada una con su estado actual.",
         json_schema_extra={"format": "date-time"},
     )
     complete_until: str = Field(

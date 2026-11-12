@@ -25,7 +25,7 @@ from pandas.testing import assert_frame_equal
 from streamhouse.lakehouse import duck
 from streamhouse.quality import frames
 from streamhouse.quality.frames import load_layer
-from tests.unit.quality.conftest import Gold
+from tests.unit.conftest import Gold
 
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURES = ROOT / "tests" / "fixtures" / "lakehouse"

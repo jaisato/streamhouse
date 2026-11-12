@@ -59,8 +59,8 @@ class SweepSummary:
 
     ``grants_expired`` counts the grants audited as expired; ``stale_exports`` the exports taken
     as abandoned and recovered, back to the queue or failed at their last attempt (``requeued``
-    in the JSON of ``streamhouse api sweep``, a name the DAG and the docs keep); ``exports_expired``
-    those marked expired;
+    in the JSON of ``streamhouse api sweep``, a name the docs and the log of the DAG's task keep:
+    the DAG only runs the command); ``exports_expired`` those marked expired;
     ``exports_cleaned`` those whose files were deleted and the deletion recorded, and
     ``objects_deleted`` the objects (and unfinished uploads) deleted for them; ``cleanups_failed``
     the exports whose files could not be deleted, or whose deletion could not be recorded, which

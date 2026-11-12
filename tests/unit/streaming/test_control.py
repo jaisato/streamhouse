@@ -224,6 +224,187 @@ def test_an_empty_token_is_refused(ctx: StreamingContext) -> None:
         ControlServer(ctx, MagicMock(), {}, MagicMock(), "", WITHIN)
 
 
+# --- the read-only token ---------------------------------------------------------------------
+
+READ_TOKEN = secrets.token_hex(16)  # runtime-generated, as TOKEN
+#: Every route of an operation, and one of them asked with GET: none is open to the read token.
+OPERATION_REQUESTS = [
+    ("POST", "/maintenance/optimize"),
+    ("POST", "/maintenance/vacuum"),
+    ("POST", "/maintenance/retention"),
+    ("POST", "/backfill"),
+    ("POST", "/backfill?hours=0"),  # refused before its parameter is even looked at
+    ("GET", "/maintenance/optimize"),
+]
+
+
+@pytest.fixture
+def read_plane(ctx: StreamingContext) -> Iterator[Plane]:
+    """The plane with a read-only token besides the full one."""
+    listener = FakeListener({"bronze": progress(), "silver": progress()})
+    handles: dict[str, Any] = {
+        "bronze": SimpleNamespace(isActive=True),
+        "silver": SimpleNamespace(isActive=True),
+    }
+    ops = FakeOps()
+    server = ControlServer(
+        ctx,
+        cast(Any, listener),
+        cast(Any, handles),
+        cast(Any, ops),
+        TOKEN,
+        WITHIN,
+        read_token=READ_TOKEN,
+        host="127.0.0.1",
+        port=0,
+    )
+    server.start()
+    yield Plane(server, ops, listener, handles)
+    server.stop()
+
+
+@pytest.mark.parametrize("path", ["/health", "/queries"])
+def test_the_read_only_token_reads_what_the_full_one_reads(read_plane: Plane, path: str) -> None:
+    status, body, _ = call(read_plane, "GET", path, token=READ_TOKEN)
+
+    assert status == 200
+    assert (status, body) == call(read_plane, "GET", path)[:2]
+
+
+@pytest.mark.parametrize(("method", "path"), OPERATION_REQUESTS)
+def test_the_read_only_token_cannot_run_an_operation_403_json(
+    read_plane: Plane, method: str, path: str
+) -> None:
+    status, body, headers = call(read_plane, method, path, token=READ_TOKEN)
+
+    assert status == 403
+    assert body["error"] == "forbidden"
+    assert headers["Content-Type"] == "application/json"
+    assert "WWW-Authenticate" not in headers
+    assert read_plane.ops.calls == []
+
+
+def test_the_full_token_still_runs_the_operations_beside_a_read_only_one(
+    read_plane: Plane,
+) -> None:
+    status, body, _ = call(read_plane, "POST", "/maintenance/optimize")
+
+    assert status == 200
+    assert body["op"] == "optimize"
+    assert read_plane.ops.calls == [("optimize", {})]
+
+
+@pytest.mark.parametrize(
+    ("token", "scheme"),
+    [(None, "Bearer"), ("not-the-token", "Bearer"), (READ_TOKEN, "Basic"), ("", "Bearer")],
+)
+def test_beside_a_read_only_token_any_other_credential_is_still_401(
+    read_plane: Plane, token: str | None, scheme: str
+) -> None:
+    for method, path in (("GET", "/health"), ("POST", "/maintenance/optimize")):
+        status, body, headers = call(read_plane, method, path, token=token, scheme=scheme)
+
+        assert (status, body) == (401, {"error": "unauthorized"})
+        assert headers["WWW-Authenticate"] == "Bearer"
+    assert read_plane.ops.calls == []
+
+
+@pytest.mark.parametrize("token", [TOKEN, READ_TOKEN, "not-the-token"])
+def test_both_tokens_are_compared_in_constant_time_on_every_request(
+    read_plane: Plane, monkeypatch: pytest.MonkeyPatch, token: str
+) -> None:
+    compared: list[tuple[bytes, bytes]] = []
+    real = control.hmac.compare_digest
+
+    def spy(a: bytes, b: bytes) -> bool:
+        compared.append((a, b))
+        return real(a, b)
+
+    monkeypatch.setattr(control.hmac, "compare_digest", spy)
+
+    call(read_plane, "GET", "/queries", token=token)
+
+    # The second comparison runs whatever the first one gave: neither token is learnt from timing.
+    assert compared == [(token.encode(), TOKEN.encode()), (token.encode(), READ_TOKEN.encode())]
+
+
+def test_a_refused_operation_is_logged_as_403_without_either_token(read_plane: Plane) -> None:
+    with capture_logs() as logs:
+        call(read_plane, "POST", "/backfill?hours=2", token=READ_TOKEN)
+
+    lines = [entry for entry in logs if entry["event"] == "control_request"]
+    assert [(e["method"], e["path"], e["status"]) for e in lines] == [("POST", "/backfill", 403)]
+    assert TOKEN not in repr(logs)
+    assert READ_TOKEN not in repr(logs)
+
+
+@pytest.mark.parametrize("read_token", ["", "   "])
+def test_an_empty_read_only_token_is_refused(ctx: StreamingContext, read_token: str) -> None:
+    with pytest.raises(ValueError, match="read-only token"):
+        ControlServer(ctx, MagicMock(), {}, MagicMock(), TOKEN, WITHIN, read_token=read_token)
+
+
+def test_a_read_only_token_equal_to_the_full_one_is_refused(ctx: StreamingContext) -> None:
+    with pytest.raises(ValueError, match="read-only token") as excinfo:
+        ControlServer(ctx, MagicMock(), {}, MagicMock(), TOKEN, WITHIN, read_token=TOKEN)
+
+    assert TOKEN not in str(excinfo.value)
+
+
+METHODS = ("GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS")
+READ_ROUTES = ("/health", "/queries")
+OPERATION_ROUTES = (
+    "/maintenance/optimize",
+    "/maintenance/vacuum",
+    "/maintenance/retention",
+    "/backfill",
+)
+
+
+def _status(plane: Plane, method: str, path: str, token: str) -> int:
+    """The status alone: a HEAD answer has no body to parse."""
+    request = urllib.request.Request(  # noqa: S310 - http to the local test server
+        plane.base + path, method=method, headers={"Authorization": f"Bearer {token}"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:  # noqa: S310 - local http
+            return int(response.status)
+    except urllib.error.HTTPError as error:
+        with error:
+            return error.code
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("path", [*READ_ROUTES, *OPERATION_ROUTES, "/nope"])
+def test_with_the_read_only_token_each_method_on_each_route_reads_or_is_refused(
+    read_plane: Plane, method: str, path: str
+) -> None:
+    # A read route: GET answers and any other method is a 405, as with the full token. A route of
+    # an operation: 403 with any method. An unknown one: 404. Nothing ever runs.
+    if path in READ_ROUTES:
+        expected = 200 if method == "GET" else 405
+    elif path in OPERATION_ROUTES:
+        expected = 403
+    else:
+        expected = 404
+
+    assert _status(read_plane, method, path, READ_TOKEN) == expected
+    assert read_plane.ops.calls == []
+
+
+def test_the_routes_of_the_server_are_exactly_those_the_read_only_token_is_tried_on(
+    plane: Plane,
+) -> None:
+    # The read-only token is let through on any GET route: one added to the server without being
+    # added here would be open to it, and no test above would try it.
+    routes = {path: route.method for path, route in plane.server._routes.items()}
+
+    assert routes == {
+        **dict.fromkeys(READ_ROUTES, "GET"),
+        **dict.fromkeys(OPERATION_ROUTES, "POST"),
+    }
+
+
 # --- routing ---------------------------------------------------------------------------------
 
 
@@ -615,6 +796,18 @@ def test_control_plane_wires_the_real_operations_and_the_token_of_the_settings(
     assert server.queries == ("bronze", "silver")
     assert server.port == ctx.settings.control_port
     assert token not in repr(server)
+    assert server._read_token is None
+
+
+def test_control_plane_wires_the_read_only_token_of_the_settings(ctx: StreamingContext) -> None:
+    read_token = secrets.token_hex(8)
+    settings = ctx.settings.model_copy(update={"control_read_token": SecretStr(read_token)})
+    ctx = StreamingContext(settings, ctx.kafka, ctx.s3)
+
+    server = control_plane(ctx, MagicMock(), MagicMock(), {}, WITHIN, ["bronze"])
+
+    assert server._read_token == read_token
+    assert read_token not in repr(server)
 
 
 # --- edges: the scheme, methods and requests that are not served, health at start ------------

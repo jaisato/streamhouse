@@ -301,6 +301,8 @@ services:
       STREAMHOUSE_STREAMING_MASTER: spark://spark-master:7077
       STREAMHOUSE_STREAMING_DRIVER_HOST: streaming
       STREAMHOUSE_STREAMING_CONTROL_TOKEN: ${STREAMHOUSE_STREAMING_CONTROL_TOKEN:?define STREAMHOUSE_STREAMING_CONTROL_TOKEN en .env (make env)}
+      # Opcional: el token de solo lectura (GET /health y /queries), el del cuadro de mando.
+      STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN: ${STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN:-}
       STREAMHOUSE_STREAMING_UI: ${STREAMHOUSE_STREAMING_UI:-false}
       # Reinicio de los checkpoints (docs/streaming.md): todo cambiando el prefijo, o solo Silver con otro nombre.
       STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX: ${STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX:-_checkpoints}
@@ -469,14 +471,80 @@ services:
           # subidas al almacén dentro). Fuera de los dos, el proceso de Python, la memoria de Arrow
           # con la que se escriben las páginas y lo que los asignadores aún no han devuelto al
           # sistema (el de DuckDB, con las cuatro arenas de DUCKDB_JE_MALLOC_CONF, arriba, y el
-          # hilo de purga que arranca cada instancia). Un contenedor que ya ha trabajado guarda caliente la caché del DuckDB de las
-          # consultas, y una exportación suma lo suyo encima: con las dos instancias a la vez no
-          # cabía en 1 024 MiB, un límite de cuando el proceso tenía una sola. Las medidas, en
-          # docs/api.md.
+          # hilo de purga que arranca cada instancia). Un contenedor que ya ha trabajado guarda
+          # caliente la caché del DuckDB de las consultas, y una exportación suma lo suyo encima:
+          # con las dos instancias a la vez no cabía en 1 024 MiB, un límite de cuando el proceso
+          # tenía una sola. Las medidas, en docs/api.md.
           memory: 1536M
     healthcheck:
       # /health no pregunta a la base ni al almacén: dice que el proceso responde (/ready dice el resto).
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+  # El cuadro de mando (Streamlit, puerto 8501; en local, 127.0.0.1:8501). Escucha en todas las interfaces del
+  # contenedor; el host solo lo ve en 127.0.0.1 (compose.override.yaml). Lee con DuckDB solo Gold y los
+  # artefactos de calidad del almacén; pregunta al plano de control del driver con el token de solo lectura,
+  # nunca con el completo, y llama a la API (http://api:8000, el valor por defecto) con la clave de demo. Los
+  # dos son opcionales: sin ellos arranca, y sus páginas dicen que no están configurados. No recibe ni el
+  # pepper de las claves ni la contraseña de la base.
+  # De solo lectura: Streamlit guarda sus ficheros en $HOME, que apunta al tmpfs. DuckDB no vuelca a disco: su
+  # directorio temporal (.tmp, relativo a /app) no se puede crear, así que una consulta que no cabe en
+  # STREAMHOUSE_DASHBOARD_DUCKDB_MEMORY_LIMIT falla, y la página enseña su texto fijo («No se ha podido leer Gold.»).
+  dashboard:
+    <<: *restart
+    image: ${STREAMHOUSE_IMAGE:-streamhouse-app}:${IMAGE_TAG:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: [serving]
+    command: ["dashboard", "serve"]
+    environment:
+      STREAMHOUSE_DASHBOARD_BIND_HOST: 0.0.0.0
+      # Consultas que corren a la vez en su DuckDB, sean cuantas sean las sesiones del navegador (las demás
+      # esperan su turno), y la memoria de ese DuckDB. En 256MB caben cinco consultas de la tabla de sesiones con
+      # un mes de Gold, unos 46 MiB cada una: cuatro dejan margen. Si se suben las consultas hay que subir la
+      # memoria con ellas, y el límite de memoria del servicio (abajo) con ella.
+      STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES: ${STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES:-4}
+      STREAMHOUSE_DASHBOARD_DUCKDB_MEMORY_LIMIT: ${STREAMHOUSE_DASHBOARD_DUCKDB_MEMORY_LIMIT:-256MB}
+      # Dónde se sirven las Data Docs, para que la página de calidad las enlace; vacía, no enlaza nada.
+      STREAMHOUSE_DASHBOARD_DATA_DOCS_URL: ${STREAMHOUSE_DASHBOARD_DATA_DOCS_URL:-}
+      # Vacía equivale a no definida: la página de portabilidad dice «sin configurar».
+      STREAMHOUSE_DASHBOARD_DEMO_API_KEY: ${STREAMHOUSE_DASHBOARD_DEMO_API_KEY:-}
+      STREAMHOUSE_ORCHESTRATION_CONTROL_URL: http://streaming:8090
+      STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN: ${STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN:-}
+      STREAMHOUSE_S3_ENDPOINT: http://objectstore:8333
+      STREAMHOUSE_S3_ACCESS_KEY: ${STREAMHOUSE_S3_ACCESS_KEY:?define STREAMHOUSE_S3_ACCESS_KEY en .env (make env)}
+      STREAMHOUSE_S3_SECRET_KEY: ${STREAMHOUSE_S3_SECRET_KEY:?define STREAMHOUSE_S3_SECRET_KEY en .env (make env)}
+      STREAMHOUSE_S3_REGION: ${STREAMHOUSE_S3_REGION:-us-east-1}
+      STREAMHOUSE_S3_LAKEHOUSE_BUCKET: ${STREAMHOUSE_S3_LAKEHOUSE_BUCKET:-lakehouse}
+      STREAMHOUSE_S3_QUALITY_BUCKET: ${STREAMHOUSE_S3_QUALITY_BUCKET:-quality}
+      STREAMHOUSE_LOG_LEVEL: ${STREAMHOUSE_LOG_LEVEL:-INFO}
+      HOME: /tmp
+    depends_on:
+      api:
+        condition: service_healthy
+    read_only: true
+    tmpfs: ["/tmp"]
+    security_opt: ["no-new-privileges:true"]
+    # Como en api: con un contenedor parado, resolver su nombre costaba unos 5 s por intento. El cuadro de
+    # mando resuelve el almacén, la API y el driver (que sin el perfil streaming no está), y una página debe
+    # decir en segundos que su fuente no responde.
+    dns_opt: ["timeout:1", "attempts:1"]
+    deploy:
+      resources:
+        limits:
+          # Suma el proceso de Python con las cachés de Streamlit, el buffer de su DuckDB (que no pasa de
+          # STREAMHOUSE_DASHBOARD_DUCKDB_MEMORY_LIMIT, 256MB por defecto, y guarda las consultas en curso y la
+          # caché de los ficheros que lee) y lo que queda fuera de ese límite: las respuestas camino de pandas y
+          # lo que su asignador aún no ha devuelto. Bajar el memory_limit no lo reduce. Las cifras, en
+          # docs/dashboard.md.
+          memory: 768M
+    healthcheck:
+      # Streamlit responde 200 cuando acepta conexiones del navegador (503 antes), sin ejecutar ninguna página.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"]
       interval: 10s
       timeout: 5s
       retries: 6

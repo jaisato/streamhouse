@@ -386,8 +386,14 @@ def test_the_time_bounds_of_the_sessions_say_they_leave_out_a_session_without_a_
 
 def test_every_session_without_a_start_is_said_to_have_a_null_started_at(rendered: str) -> None:
     """«Sin inicio» alone could be read as a session whose start event has not arrived, which
-    the end's copy of ``started_at`` may hide: the document always says which it means."""
-    found = [match.end() for match in re.finditer(r"sin inicio", rendered)]
+    the end's copy of ``started_at`` may hide: the document always says which it means, however
+    it words the missing start («no tenía inicio» too)."""
+    found = [
+        match.end()
+        for match in re.finditer(
+            r"\b(?:sin|no tenía|no tiene|no tenían|no tienen) inicio", rendered
+        )
+    ]
 
     assert found
     for end in found:

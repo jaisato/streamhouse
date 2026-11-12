@@ -101,7 +101,7 @@ COMPOSE_PROFILES=core,ui make up    # core y Kafka UI
 | `ui` | `kafka-ui` | disponible |
 | `streaming` | `producer` (simulador de la red de carga), `spark-master`, `spark-worker` y `streaming` (el driver de Spark que escribe Bronze, Silver y los agregados) | disponible; ver [Simulador](#simulador-perfil-streaming) y [Streaming](#streaming-perfil-streaming) |
 | `orchestration` | `docker-socket-proxy`, `airflow-init` (trabajo de un solo uso), `airflow-apiserver`, `airflow-scheduler` y `airflow-dag-processor` | disponible; ver [Orquestación](#orquestación-perfil-orchestration) |
-| `serving` | `api-migrate` (trabajo de un solo uso que migra la base de la API) y `api` (la API de portabilidad) | disponible; ver [API](#api-perfil-serving). El cuadro de mando llega en la PR 16. |
+| `serving` | `api-migrate` (trabajo de un solo uso que migra la base de la API), `api` (la API de portabilidad) y `dashboard` (el cuadro de mando) | disponible; ver [API](#api-perfil-serving) y [Cuadro de mando](#cuadro-de-mando-perfil-serving) |
 
 ## Simulador (perfil `streaming`)
 
@@ -236,9 +236,10 @@ registros y cabe sin problema.
 y la imagen final solo lleva el entorno virtual, sin uv, sin compiladores y sin JVM). Lleva los extras `producer` (el
 simulador), `serving` (`ops smoke` y la API: FastAPI, uvicorn, SQLAlchemy, Alembic y psycopg) y `lakehouse` (DuckDB y
 PyArrow, sin Spark: `lakehouse show` y `reconcile`, que la tarea `lakehouse_reconcile` de Airflow ejecuta en esta
-imagen) y `quality` (dbt, Great Expectations, pandas y PyArrow), más el proyecto dbt (`/app/dbt`) y las extensiones
-`httpfs` y `delta` de DuckDB horneadas en `/app/duckdb-extensions`, para que las tareas de Airflow no necesiten red ni
-`$HOME`. Ocupa 1,70 GB: el extra `quality` añade cerca de 1 GB (las extensiones, 107 MB). El contexto de construcción
+imagen), `quality` (dbt, Great Expectations, pandas y PyArrow) y `dashboard` (Streamlit, para el cuadro de mando), más
+el proyecto dbt (`/app/dbt`) y las extensiones `httpfs` y `delta` de DuckDB horneadas en `/app/duckdb-extensions`,
+para que las tareas de Airflow no necesiten red ni `$HOME`. Ocupa 1,85 GB: el extra `quality` añade cerca de 1 GB (las
+extensiones, 107 MB) y el extra `dashboard`, unos 150 MB (la imagen ocupaba 1,70 GB sin él). El contexto de construcción
 lo cierra `.dockerignore`: ni `.env` ni `.git` entran en una capa. `make hadolint` comprueba el `Dockerfile`, y el CI lo
 hace en cada PR; la imagen solo se construye en `integration.yml`, que se lanza a mano.
 
@@ -426,6 +427,55 @@ curl -s -H "Authorization: Bearer $HOLDER" "http://127.0.0.1:8000/me/data?type=m
 - **Las páginas tardan más a lo largo del día.** Una consulta lee los ficheros sin compactar de la partición del día:
   unos 0,7 ms por fichero, y Silver escribe unos 12 por minuto hasta el `OPTIMIZE` de las 02:30 (o un `make optimize`).
 
+## Cuadro de mando (perfil `serving`)
+
+El cuadro de mando en Streamlit: la red, un punto de carga, las sesiones, la calidad, la salud del streaming y una
+demostración de la API de portabilidad. Páginas, caché, ajustes, memoria medida y runbook:
+[dashboard.md](dashboard.md); las decisiones, en el [ADR-0014](adr/0014-cuadro-de-mando-streamlit-sobre-gold.md).
+
+```bash
+make docker-build docker-build-spark   # con una imagen de Spark anterior al token de lectura, Salud recibe un 401
+COMPOSE_PROFILES=core,streaming,serving make up   # dashboard queda healthy tras api
+# http://localhost:8501
+```
+
+- **Lo que necesita para enseñar algo**: Gold construido (`make gold-build`, o el DAG `silver_to_gold_dbt`) para Red,
+  Punto de carga y Sesiones; los resultados de calidad (`make gx-validate DATE=<día>` y `make art10-report
+  DATE=<día>`) para Calidad; el perfil `streaming` y el token de solo lectura para Salud; la clave de demostración
+  para Portabilidad. Sin cada cosa, su página lo dice y las demás funcionan.
+- **El token de solo lectura del plano de control** (`STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN`): `make env` lo genera
+  en un `.env` nuevo. A uno anterior hay que añadirlo y recrear los dos servicios que lo leen, con imágenes de esta PR
+  o posteriores (el driver vive en la imagen de Spark):
+
+  ```bash
+  printf '\nSTREAMHOUSE_STREAMING_CONTROL_READ_TOKEN=%s\n' "$(openssl rand -hex 24)" >> .env
+  make docker-build docker-build-spark   # si las imágenes son de antes de esta PR
+  docker compose up -d streaming dashboard
+  ```
+
+  Sin él, la página Salud dice «Plano de control sin configurar.». Es distinto del token completo, que el cuadro de
+  mando nunca recibe ([streaming.md](streaming.md#el-token-de-solo-lectura)).
+- **La clave de demostración** (`STREAMHOUSE_DASHBOARD_DEMO_API_KEY`): con el perfil `serving` levantado y datos en el
+  lakehouse, `make api-keys` crea una clave de cada rol; la línea `holder` es la del conductor con más sesiones. Se
+  enseña una sola vez: cópiala a `.env` sin que pase por la pantalla y recrea el servicio:
+
+  ```bash
+  make api-keys | awk '$1 == "holder" {print "STREAMHOUSE_DASHBOARD_DEMO_API_KEY=" $2}' >> .env
+  docker compose up -d dashboard
+  ```
+
+  Las claves `third_party` y `operator` de esa misma ejecución se pierden así; si las quieres, guarda la salida entera
+  en un fichero con permisos 600. Cada `make api-keys` crea tres claves más, que siguen valiendo hasta que se revocan.
+- **Desde el host**, `make dashboard` sirve el mismo cuadro de mando en `127.0.0.1:8501` con el `.env` (con el perfil
+  `serving` levantado, el puerto ya lo ocupa el contenedor). Para la API hace falta
+  `STREAMHOUSE_DASHBOARD_API_URL=http://localhost:8000`, y para Salud, `STREAMHOUSE_ORCHESTRATION_CONTROL_URL` y el
+  token de lectura **exportados en el shell**, porque la página los lee del entorno del proceso, no de `.env`.
+- **Memoria.** Límite de 768 MiB, que deja sitio a un mes de Gold; lo medido y por qué, en
+  [dashboard.md](dashboard.md#memoria). `STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES` (4) y
+  `STREAMHOUSE_DASHBOARD_DUCKDB_MEMORY_LIMIT` (256MB) se fijan desde `.env` (están comentadas en `.env.example`) y van
+  atadas: más consultas a la vez piden más memoria para su DuckDB, y esta, más límite para el contenedor
+  ([la puerta](dashboard.md#la-puerta-de-consultas)).
+
 ## Puertos
 
 | Servicio | En el host | Perfil | Para qué |
@@ -440,6 +490,7 @@ curl -s -H "Authorization: Bearer $HOLDER" "http://127.0.0.1:8000/me/data?type=m
 | Plano de control del driver | `127.0.0.1:8090` | `streaming` | API JSON con token: salud, mantenimiento y backfill (`make streaming-health`, `make optimize`…). Entre contenedores, `streaming:8090`. |
 | Airflow (UI y API) | `127.0.0.1:8088` | `orchestration` | UI web y API REST de Airflow, usuarios `admin` y `demo`. El proxy del socket de Docker y el scheduler no publican nada. |
 | API de portabilidad | `127.0.0.1:8000` | `serving` | `/health`, `/ready`, `/docs`, `/openapi.json` y las rutas con clave ([api.md](api.md)). Entre contenedores, `api:8000`. |
+| Cuadro de mando | `127.0.0.1:8501` | `serving` | Streamlit, sin autenticación propia ([dashboard.md](dashboard.md)). Entre contenedores, `dashboard:8501`. |
 
 Todos se publican solo en `127.0.0.1` (`compose.override.yaml`): no se alcanzan desde otras máquinas. Los demás
 puertos de los contenedores (el master, el servidor de volúmenes y el filer de SeaweedFS, y los listeners internos de
@@ -459,6 +510,8 @@ del proyecto; una variable del entorno tiene prioridad sobre el fichero.
 | `STREAMHOUSE_DB_PASSWORD` y `AIRFLOW_DB_PASSWORD` | Los roles `streamhouse` y `airflow`, que crea `deploy/postgres/init/01-databases.sh`. |
 | `STREAMHOUSE_PRODUCER_PEPPER` | El secreto del HMAC que seudonimiza a los conductores en el simulador; `make env` lo genera. Ver [Simulador](#simulador-perfil-streaming). |
 | `STREAMHOUSE_API_KEY_PEPPER` | El secreto de los HMAC con que la API guarda sus claves; solo lo recibe el servicio `api`, y `make env` lo genera. Cambiarlo invalida todas las claves emitidas. Ver [API](#api-perfil-serving). |
+| `STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN` | El token de solo lectura del plano de control, opcional: lo reciben `streaming` y `dashboard`, nunca Airflow; `make env` lo genera. Ver [Cuadro de mando](#cuadro-de-mando-perfil-serving). |
+| `STREAMHOUSE_DASHBOARD_DEMO_API_KEY` (opcional) | La clave de API del titular de la demostración de portabilidad del cuadro de mando; la crea `make api-keys`. |
 | `STREAMHOUSE_S3_BUCKETS` (opcional) | Los buckets que crea `objectstore-init`, separados por espacios. Por defecto, `lakehouse exports quality`. |
 | `STREAMHOUSE_S3_LAKEHOUSE_BUCKET`, `STREAMHOUSE_S3_EXPORTS_BUCKET` y `STREAMHOUSE_S3_QUALITY_BUCKET` (opcionales) | Los buckets que usan los clientes (`make smoke`, `make s3-compat` y, más adelante, Spark y la API). Por defecto, `lakehouse`, `exports` y `quality`. |
 
@@ -572,8 +625,8 @@ docker compose exec postgres psql -U streamhouse -d streamhouse
   espacio o mueve los datos de Docker.
 - **`Falta la variable STREAMHOUSE_S3_ACCESS_KEY`** (u otra): no hay `.env`. Ejecuta `make env`.
 - **`address already in use`** (o `port is already allocated`). Otro proceso tiene el 9092, el 8333, el 5432, el 8089,
-  con el perfil `streaming`, el 8080, el 8081, el 4040 o el 8090, o con el perfil `serving`, el 8000 (por ejemplo, un
-  `make api-serve` en marcha; `ss -ltnp | grep 5432` dice cuál). Páralo, o
+  con el perfil `streaming`, el 8080, el 8081, el 4040 o el 8090, o con el perfil `serving`, el 8000 o el 8501 (por
+  ejemplo, un `make api-serve` o un `make dashboard` en marcha; `ss -ltnp | grep 5432` dice cuál). Páralo, o
   cambia el puerto del host en `compose.override.yaml` y la variable del cliente que corresponda
   (`STREAMHOUSE_DB_PORT`, `STREAMHOUSE_S3_ENDPOINT`...). Para el 8090, la variable es
   `STREAMHOUSE_STREAMING_CONTROL_PORT` (por ejemplo, `127.0.0.1:18090:8090` en el override y

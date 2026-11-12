@@ -637,7 +637,8 @@ def _spy_on_verify(ctx: ApiContext, monkeypatch: pytest.MonkeyPatch) -> list[int
 def test_the_verification_over_http_reads_a_thousand_rows_at_a_time(
     client: TestClient, ctx: ApiContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A tenth of the CLI's batch: about 3 MB at the peak instead of 33, in a 512M container."""
+    """A tenth of the CLI's batch: about 3 MB at the peak instead of 33, in the process that
+    serves the API's requests."""
     batches = _spy_on_verify(ctx, monkeypatch)
 
     response = client.post("/admin/audit/verify", headers=bearer(operator_key(ctx)))
@@ -967,7 +968,7 @@ def test_the_context_is_built_from_the_settings(
         )
         read.append((uri, list(con.execute(limits).fetchone() or ())))
 
-    monkeypatch.setattr(context_module, "connect", connect)
+    monkeypatch.setattr(duck, "connect", connect)
     monkeypatch.setattr(health, "read_log", read_log)
     pools: list[DuckPool] = []
     slots: list[int] = []

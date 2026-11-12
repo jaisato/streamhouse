@@ -60,6 +60,11 @@ con valores fijos o los de `.env`:
 El token y la URL del plano de control viven en el entorno del scheduler, no en Variables ni Connections de Airflow:
 `demo` no los ve, y el dag-processor tampoco los necesita, porque el cliente se construye dentro de la tarea.
 
+Airflow usa el token **completo**, porque lanza el mantenimiento y el backfill. Ningún servicio de Airflow recibe el
+[token de solo lectura](streaming.md#el-token-de-solo-lectura) (`STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN`): es el del
+[cuadro de mando](dashboard.md), que construye su cliente con `ControlClient.read_only_from_env` sobre la misma
+variable de la URL (`STREAMHOUSE_ORCHESTRATION_CONTROL_URL`) y nunca recibe el completo.
+
 ## Los DAG
 
 Todos en UTC, con `catchup=False`, `max_active_runs=1`, `start_date` 2026-11-01 y `default_args` `retries=4`,
@@ -370,3 +375,6 @@ El log de la tarea tiene la misma línea y, si falló, el error del contenedor.
 - `Could not import graphviz` al usar la CLI `airflow dags …`: la imagen no trae graphviz; solo hace falta para
   `airflow dags show`.
 - `determine_kwargs … is deprecated` en el log de las tareas `@task`: viene del provider `standard` de Airflow 3.3.2.
+- `gold_build_clock_stepped_back` (con `target` y `seconds`) en el log de `dbt_build`: el reloj del sistema retrocedió
+  mientras dbt corría y la compilación lo absorbió ([Gold y el reloj](data-model.md#gold-y-el-reloj)). La tarea
+  termina bien; si sale a menudo, revisa la sincronización del reloj de la máquina.

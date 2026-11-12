@@ -9,6 +9,8 @@ import re
 import tomllib
 from pathlib import Path
 
+from streamlit import config as streamlit_config
+
 ROOT = Path(__file__).resolve().parents[2]
 DOCKERFILE = (ROOT / "Dockerfile").read_text()
 INSTRUCTIONS = [
@@ -99,13 +101,22 @@ def test_hadolint_has_no_silenced_rules_without_a_reason() -> None:
 
 def test_both_syncs_install_the_extras_the_image_runs() -> None:
     """producer (simulator), serving (smoke, and the API: the services api and api-migrate),
-    lakehouse (DuckDB: the Airflow reconcile task) and quality (dbt and Great Expectations: the
-    Gold build and the validations)."""
+    lakehouse (DuckDB: the Airflow reconcile task), quality (dbt and Great Expectations: the
+    Gold build and the validations) and dashboard (Streamlit: the service dashboard)."""
     syncs = [line for line in INSTRUCTIONS if "uv sync" in line]
 
     assert [set(re.findall(r"--extra (\S+)", line)) for line in syncs] == [
-        {"producer", "serving", "lakehouse", "quality"}
+        {"producer", "serving", "lakehouse", "quality", "dashboard"}
     ] * 2
+
+
+def test_streamlit_sends_no_usage_statistics_from_the_image() -> None:
+    """``dashboard serve`` says so on its command line too; the variable covers any other
+    ``streamlit`` run in the image. Its name is the one Streamlit reads for that option."""
+    variable = streamlit_config._config_options_template["browser.gatherUsageStats"].env_var
+
+    assert variable == "STREAMLIT_BROWSER_GATHER_USAGE_STATS"
+    assert re.search(rf"\b{variable}=false\b", _runtime_stage())
 
 
 def test_the_serving_extra_brings_what_the_api_commands_import() -> None:

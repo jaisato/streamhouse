@@ -28,7 +28,7 @@ from streamhouse.quality import art10_inputs, docs, frames
 from streamhouse.quality import cli as quality_cli
 from streamhouse.quality.art10 import PSI_VARIABLES, REFERENCE_DAYS, Art10Inputs
 from streamhouse.quality.suites import SUITES
-from tests.unit.quality.conftest import Gold
+from tests.unit.conftest import Gold
 
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURES = ROOT / "tests" / "fixtures" / "lakehouse"

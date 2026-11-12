@@ -28,8 +28,8 @@ from streamhouse.quality.runner import (
     run_suites,
 )
 from streamhouse.quality.suites import SUITES
+from tests.unit.conftest import Gold
 from tests.unit.quality import datasets
-from tests.unit.quality.conftest import Gold
 from tests.unit.quality.datasets import BAD, GOOD
 
 PROFILE = frames.PROFILE_SUFFIX

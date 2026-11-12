@@ -11,6 +11,8 @@ from pydantic import ValidationError
 from streamhouse.config import (
     PAGE_QUERY_MAX_ROWS,
     ApiSettings,
+    DashboardDemoSettings,
+    DashboardSettings,
     DatabaseSettings,
     KafkaSettings,
     ProducerSettings,
@@ -617,6 +619,45 @@ def test_an_empty_control_token_is_refused_without_echoing_it(
     assert line.startswith("Valor no válido en STREAMHOUSE_STREAMING_CONTROL_TOKEN: ")
 
 
+#: What the clients refuse as a bearer token: blank around it, a line break, not printable ASCII.
+MALFORMED_TOKENS = ["abc123 ", " abc123", "abc123\n", "abc\r\n123", "tóken-123", "tok\x7fen"]
+
+
+@pytest.mark.parametrize("variable", ["CONTROL_TOKEN", "CONTROL_READ_TOKEN"])
+@pytest.mark.parametrize("value", MALFORMED_TOKENS)
+def test_a_control_token_the_clients_would_refuse_is_refused_naming_the_variable_only(
+    monkeypatch: pytest.MonkeyPatch, variable: str, value: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    monkeypatch.setenv(f"STREAMHOUSE_STREAMING_{variable}", value)
+
+    with pytest.raises(ValidationError) as excinfo:
+        StreamingSettings()
+
+    [line] = describe_settings_error(excinfo.value, StreamingSettings)
+    assert line.startswith(f"Valor no válido en STREAMHOUSE_STREAMING_{variable}: ")
+    everything = f"{line}\n{excinfo.value}\n{excinfo.value!r}"
+    assert value.strip() not in everything
+
+
+@pytest.mark.parametrize("variable", ["CONTROL_TOKEN", "CONTROL_READ_TOKEN"])
+def test_the_hexadecimal_tokens_the_env_script_generates_are_valid(
+    monkeypatch: pytest.MonkeyPatch, variable: str
+) -> None:
+    full, read = secrets.token_hex(32), secrets.token_hex(32)
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", full)
+    monkeypatch.setenv(f"STREAMHOUSE_STREAMING_{variable}", read)
+
+    settings = StreamingSettings()
+
+    assert settings.control_token.get_secret_value() == (
+        read if variable == "CONTROL_TOKEN" else full
+    )
+    if variable == "CONTROL_READ_TOKEN":
+        assert settings.control_read_token is not None
+        assert settings.control_read_token.get_secret_value() == read
+
+
 def test_streaming_settings_hide_the_token_in_their_repr(monkeypatch: pytest.MonkeyPatch) -> None:
     token = secrets.token_hex(8)
     monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", token)
@@ -625,6 +666,49 @@ def test_streaming_settings_hide_the_token_in_their_repr(monkeypatch: pytest.Mon
 
     assert token not in repr(settings)
     assert token not in str(settings)
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_the_read_only_control_token_is_optional_and_an_empty_one_is_none(
+    monkeypatch: pytest.MonkeyPatch, value: str | None
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    if value is not None:
+        monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN", value)
+
+    assert StreamingSettings().control_read_token is None
+
+
+def test_the_read_only_control_token_is_read_and_kept_out_of_the_repr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_token = secrets.token_hex(8)
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN", read_token)
+
+    settings = StreamingSettings()
+
+    assert settings.control_read_token is not None
+    assert settings.control_read_token.get_secret_value() == read_token
+    assert read_token not in repr(settings)
+    assert read_token not in str(settings)
+
+
+def test_a_read_only_token_equal_to_the_full_one_is_refused_without_echoing_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    token = secrets.token_hex(8)
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", token)
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN", token)
+
+    with pytest.raises(ValidationError) as excinfo:
+        StreamingSettings()
+
+    [line] = describe_settings_error(excinfo.value, StreamingSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN: ")
+    assert "STREAMHOUSE_STREAMING_CONTROL_TOKEN" in line
+    assert token not in line
+    assert token not in str(excinfo.value)
 
 
 # --- api --------------------------------------------------------------------------------------
@@ -930,3 +1014,361 @@ def test_the_export_worker_reads_its_prefixed_variables(monkeypatch: pytest.Monk
 
     assert settings.export_worker_enabled is False
     assert (settings.export_poll_seconds, settings.export_duckdb_memory_limit) == (0.5, "512MB")
+
+
+# --- dashboard --------------------------------------------------------------------------------
+
+
+def test_dashboard_settings_need_no_secret_and_default_to_the_compose_network() -> None:
+    assert DashboardSettings().model_dump() == {
+        "api_url": "http://api:8000",
+        "gold_uri": "",
+        "quality_uri": "",
+        "data_docs_url": "",
+        "bind_host": "127.0.0.1",
+        "port": 8501,
+        "duckdb_memory_limit": "256MB",
+        "max_concurrent_queries": 4,
+    }
+
+
+def test_dashboard_settings_read_the_prefixed_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    for variable, value in {
+        "API_URL": "http://localhost:8000",
+        "GOLD_URI": "s3://oro/marts",
+        "QUALITY_URI": "/srv/calidad",
+        "DATA_DOCS_URL": "https://calidad.example.com/",
+        "BIND_HOST": "10.0.0.5",
+        "PORT": "8600",
+        "DUCKDB_MEMORY_LIMIT": "1GB",
+        "MAX_CONCURRENT_QUERIES": "6",
+    }.items():
+        monkeypatch.setenv(f"STREAMHOUSE_DASHBOARD_{variable}", value)
+
+    assert DashboardSettings().model_dump() == {
+        "api_url": "http://localhost:8000",
+        "gold_uri": "s3://oro/marts",
+        "quality_uri": "/srv/calidad",
+        "data_docs_url": "https://calidad.example.com/",
+        "bind_host": "10.0.0.5",
+        "port": 8600,
+        "duckdb_memory_limit": "1GB",
+        "max_concurrent_queries": 6,
+    }
+
+
+@pytest.mark.parametrize(("value", "valid"), [("1", True), ("0", False), ("-1", False)])
+def test_the_dashboard_runs_at_least_one_query_at_a_time(
+    monkeypatch: pytest.MonkeyPatch, value: str, valid: bool
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES", value)
+
+    if valid:
+        assert DashboardSettings().max_concurrent_queries == int(value)
+        return
+    with pytest.raises(ValidationError) as excinfo:
+        DashboardSettings()
+    [line] = describe_settings_error(excinfo.value, DashboardSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES: ")
+
+
+@pytest.mark.parametrize(
+    ("value", "valid"),
+    [("1", True), ("65535", True), ("0", False), ("65536", False), ("70000", False), ("-1", False)],
+)
+def test_the_dashboard_listens_on_a_port_from_1_to_65535(
+    monkeypatch: pytest.MonkeyPatch, value: str, valid: bool
+) -> None:
+    # Out of range, Streamlit died with a traceback (70000) or listened on a random port (0).
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_PORT", value)
+
+    if valid:
+        assert DashboardSettings().port == int(value)
+        return
+    with pytest.raises(ValidationError) as excinfo:
+        DashboardSettings()
+    [line] = describe_settings_error(excinfo.value, DashboardSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_DASHBOARD_PORT: ")
+
+
+@pytest.mark.parametrize("variable", ["GOLD_URI", "QUALITY_URI"])
+@pytest.mark.parametrize("value", ["s3://lakehouse/gold*", "/srv/calidad?", "s3://q[1]", "/srv/**"])
+def test_a_gold_or_quality_root_with_a_wildcard_fails_at_start_naming_its_variable(
+    monkeypatch: pytest.MonkeyPatch, variable: str, value: str
+) -> None:
+    # DuckDB would take it for a pattern: a root such as gold* also read gold-old/ beside it.
+    monkeypatch.setenv(f"STREAMHOUSE_DASHBOARD_{variable}", value)
+
+    with pytest.raises(ValidationError) as excinfo:
+        DashboardSettings()
+
+    [line] = describe_settings_error(excinfo.value, DashboardSettings)
+    assert line.startswith(f"Valor no válido en STREAMHOUSE_DASHBOARD_{variable}: ")
+
+
+@pytest.mark.parametrize("value", ["256", "256 MB", "256mb", "1.5GB", "0MB", "2TB"])
+def test_a_dashboard_duckdb_memory_limit_duckdb_would_refuse_fails_at_start(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_DUCKDB_MEMORY_LIMIT", value)
+
+    with pytest.raises(ValidationError) as excinfo:
+        DashboardSettings()
+
+    [line] = describe_settings_error(excinfo.value, DashboardSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_DASHBOARD_DUCKDB_MEMORY_LIMIT: ")
+
+
+@pytest.mark.parametrize(
+    ("buckets", "expected"),
+    [
+        ({}, ("s3://lakehouse/gold", "s3://quality")),
+        (
+            {"LAKEHOUSE_BUCKET": "lago", "QUALITY_BUCKET": "calidad"},
+            ("s3://lago/gold", "s3://calidad"),
+        ),
+    ],
+    ids=["default-buckets", "configured-buckets"],
+)
+def test_empty_gold_and_quality_uris_are_those_of_the_buckets_of_the_store(
+    monkeypatch: pytest.MonkeyPatch, buckets: dict[str, str], expected: tuple[str, str]
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", secrets.token_hex(16))
+    for variable, value in buckets.items():
+        monkeypatch.setenv(f"STREAMHOUSE_S3_{variable}", value)
+    s3 = S3Settings()
+    settings = DashboardSettings()
+
+    assert (settings.resolved_gold_uri(s3), settings.resolved_quality_uri(s3)) == expected
+
+
+def test_gold_and_quality_uris_that_are_given_are_kept_as_they_are(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", secrets.token_hex(16))
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_GOLD_URI", "/srv/gold")
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_QUALITY_URI", "s3://otro/calidad")
+    s3 = S3Settings()
+    settings = DashboardSettings()
+
+    assert settings.resolved_gold_uri(s3) == "/srv/gold"
+    assert settings.resolved_quality_uri(s3) == "s3://otro/calidad"
+
+
+@pytest.mark.parametrize("value", ["", "   "], ids=["empty", "blank"])
+def test_blank_gold_and_quality_uris_count_as_empty(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", secrets.token_hex(16))
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_GOLD_URI", value)
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_QUALITY_URI", value)
+    s3 = S3Settings()
+    settings = DashboardSettings()
+
+    assert settings.resolved_gold_uri(s3) == "s3://lakehouse/gold"
+    assert settings.resolved_quality_uri(s3) == "s3://quality"
+
+
+@pytest.mark.parametrize(
+    "api_url",
+    ["localhost:8000", "ftp://api:8000", "https:///me", "http://api:abc/", "http://api:99999/"],
+)
+def test_an_api_url_without_http_scheme_or_host_is_reported_by_variable(
+    monkeypatch: pytest.MonkeyPatch, api_url: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_API_URL", api_url)
+
+    with pytest.raises(ValidationError) as excinfo:
+        DashboardSettings()
+
+    [line] = describe_settings_error(excinfo.value, DashboardSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_DASHBOARD_API_URL: ")
+    assert api_url not in f"{line}\n{excinfo.value}\n{excinfo.value!r}"
+
+
+def test_the_example_of_an_invalid_api_url_is_the_apis_not_the_stores() -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        DashboardSettings(api_url="localhost:8000")
+
+    [line] = describe_settings_error(excinfo.value, DashboardSettings)
+    assert "http://api:8000" in line
+    assert "8333" not in line
+
+
+@pytest.mark.parametrize(
+    "api_url",
+    [
+        *CREDENTIAL_ENDPOINTS,
+        # urlsplit's own error quotes the whole netloc, credentials included.
+        pytest.param("http://ana-admin:t0p-s3cr3t-clave@exa\uff03mple.com", id="parser_error"),
+    ],
+)
+def test_an_api_url_with_credentials_is_rejected_without_echoing_them(
+    monkeypatch: pytest.MonkeyPatch, api_url: str
+) -> None:
+    # It would end up in a log or in the curl the portability page shows.
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_API_URL", api_url)
+
+    with pytest.raises(ValidationError) as excinfo:
+        DashboardSettings()
+
+    [line] = describe_settings_error(excinfo.value, DashboardSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_DASHBOARD_API_URL: ")
+    everything = f"{line}\n{excinfo.value}\n{excinfo.value!r}"
+    assert [part for part in (*CREDENTIAL_PARTS, "exa\uff03mple") if part in everything] == []
+    # It says where the API's credential goes (the demo key, never the store's keys), or, when
+    # the URL does not even parse, what a valid one looks like.
+    assert ("http://" if "\uff03" in api_url else "STREAMHOUSE_DASHBOARD_DEMO_API_KEY") in line
+    assert "STREAMHOUSE_S3_ACCESS_KEY" not in line
+
+
+@pytest.mark.parametrize(
+    "data_docs_url",
+    [
+        "",
+        "   ",
+        "/data_docs/index.html",
+        "/",
+        "http://localhost:9000/data_docs/index.html",
+        "https://calidad.example.com/",
+    ],
+)
+def test_a_data_docs_url_that_is_empty_a_path_or_an_http_url_is_accepted(
+    monkeypatch: pytest.MonkeyPatch, data_docs_url: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_DATA_DOCS_URL", data_docs_url)
+
+    assert DashboardSettings().data_docs_url == data_docs_url
+
+
+@pytest.mark.parametrize(
+    "data_docs_url",
+    [
+        "docs/index.html",
+        "localhost:9000/data_docs",
+        "ftp://calidad.example.com/",
+        "javascript:alert(1)",
+        "https:///data_docs",
+        "//calidad.example.com/data_docs",
+        "/\\calidad.example.com/data_docs",
+        # A browser drops tabs and line breaks from a URL: ``/\t/host`` is ``//host`` to it.
+        "/\t/calidad.example.com",
+        "/\n/calidad.example.com",
+        "/\r/calidad.example.com",
+        "https://calidad .example.com/",
+        "https://calidad.example.com/\x01x",
+        "https://calidad.example.com:abc/",
+    ],
+)
+def test_a_data_docs_url_that_is_neither_a_path_nor_an_http_url_is_reported_by_variable(
+    monkeypatch: pytest.MonkeyPatch, data_docs_url: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_DATA_DOCS_URL", data_docs_url)
+
+    with pytest.raises(ValidationError) as excinfo:
+        DashboardSettings()
+
+    [line] = describe_settings_error(excinfo.value, DashboardSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_DASHBOARD_DATA_DOCS_URL: ")
+    assert data_docs_url not in f"{line}\n{excinfo.value}\n{excinfo.value!r}"
+
+
+@pytest.mark.parametrize(
+    "data_docs_url",
+    [
+        *CREDENTIAL_ENDPOINTS,
+        pytest.param("http://ana-admin:t0p-s3cr3t-clave@exa\uff03mple.com", id="parser_error"),
+    ],
+)
+def test_a_data_docs_url_with_credentials_is_rejected_without_echoing_them(
+    monkeypatch: pytest.MonkeyPatch, data_docs_url: str
+) -> None:
+    # Anyone who opens the quality page sees the link.
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_DATA_DOCS_URL", data_docs_url)
+
+    with pytest.raises(ValidationError) as excinfo:
+        DashboardSettings()
+
+    [line] = describe_settings_error(excinfo.value, DashboardSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_DASHBOARD_DATA_DOCS_URL: ")
+    everything = f"{line}\n{excinfo.value}\n{excinfo.value!r}"
+    assert [part for part in (*CREDENTIAL_PARTS, "exa\uff03mple") if part in everything] == []
+
+
+@pytest.mark.parametrize("value", [None, "", "   "], ids=["unset", "empty", "blank"])
+def test_the_demo_api_key_is_required_and_an_empty_one_counts_as_missing(
+    monkeypatch: pytest.MonkeyPatch, value: str | None
+) -> None:
+    # Compose passes the variable as ${STREAMHOUSE_DASHBOARD_DEMO_API_KEY:-}: empty when unset.
+    if value is not None:
+        monkeypatch.setenv("STREAMHOUSE_DASHBOARD_DEMO_API_KEY", value)
+
+    with pytest.raises(ValidationError) as excinfo:
+        DashboardDemoSettings()
+
+    assert describe_settings_error(excinfo.value, DashboardDemoSettings) == [
+        "Falta la variable STREAMHOUSE_DASHBOARD_DEMO_API_KEY"
+    ]
+
+
+def test_an_empty_demo_api_key_in_the_dotenv_counts_as_missing(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("STREAMHOUSE_DASHBOARD_DEMO_API_KEY=\n")
+
+    with pytest.raises(ValidationError) as excinfo:
+        DashboardDemoSettings()
+
+    assert describe_settings_error(excinfo.value, DashboardDemoSettings) == [
+        "Falta la variable STREAMHOUSE_DASHBOARD_DEMO_API_KEY"
+    ]
+
+
+def test_the_demo_api_key_is_read_and_kept_out_of_the_repr(monkeypatch: pytest.MonkeyPatch) -> None:
+    key = secrets.token_hex(16)
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_DEMO_API_KEY", key)
+
+    settings = DashboardDemoSettings()
+
+    assert settings.demo_api_key.get_secret_value() == key
+    assert key not in repr(settings)
+    assert key not in str(settings)
+
+
+def test_the_dashboard_settings_never_carry_the_demo_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_DEMO_API_KEY", secrets.token_hex(16))
+
+    assert "demo_api_key" not in DashboardSettings().model_dump()
+
+
+@pytest.mark.parametrize("endpoint", ["http://objectstore:abc", "http://objectstore:99999"])
+def test_an_s3_endpoint_with_a_port_that_is_not_one_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", "a")
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", "b")
+    monkeypatch.setenv("STREAMHOUSE_S3_ENDPOINT", endpoint)
+
+    with pytest.raises(ValidationError) as excinfo:
+        S3Settings()
+
+    [line] = describe_settings_error(excinfo.value, S3Settings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_S3_ENDPOINT: ")
+
+
+@pytest.mark.parametrize(
+    "api_url",
+    ["http://api", "http://api:8000", "https://api.example.com:443/x", "http://[::1]:8000"],
+)
+def test_service_urls_with_or_without_a_port_and_with_ipv6_stay_valid(
+    monkeypatch: pytest.MonkeyPatch, api_url: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_API_URL", api_url)
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_DATA_DOCS_URL", api_url)
+
+    settings = DashboardSettings()
+
+    assert (settings.api_url, settings.data_docs_url) == (api_url, api_url)

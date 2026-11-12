@@ -32,6 +32,10 @@ services:
   api:
     ports:
       - "127.0.0.1:8000:8000"
+  # Cuadro de mando (perfil serving): http://localhost:8501.
+  dashboard:
+    ports:
+      - "127.0.0.1:8501:8501"
   # UI y API de Airflow (perfil orchestration): http://localhost:8088, usuarios admin y demo.
   airflow-apiserver:
     ports:

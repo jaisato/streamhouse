@@ -172,7 +172,8 @@ La revisión `0002` sigue la política de vuelta atrás de la nota del ADR-0011:
   datos.
 - **La negativa por alcance** se audita como `access.denied` con el tipo, el titular y la concesión.
 - **No se auditan**:
-  - las listas (`GET /me/grants`, `GET /grants`, `GET /me/exports`), como `/me`;
+  - las listas (`GET /me/grants`, `GET /grants`, `GET /me/exports`), como `/me`, y la consulta de una exportación que
+    aún no tiene enlaces;
   - los 404 de una concesión o una exportación que no vale, el 409 `too_many_exports` (la petición no escribe nada) y
     el 410 `export_expired`;
   - el reclamo de un trabajo y su vuelta a la cola;

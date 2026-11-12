@@ -109,7 +109,7 @@ def test_importing_the_cli_loads_none_of_the_optional_extras() -> None:
     code = (
         "import sys, streamhouse.cli\n"
         "loaded = {'confluent_kafka', 'pyarrow', 'yaml', 'pyspark', 'delta', 'duckdb', 'dbt',"
-        " 'fastapi', 'starlette', 'uvicorn', 'sqlalchemy', 'alembic', 'psycopg'}"
+        " 'fastapi', 'starlette', 'uvicorn', 'sqlalchemy', 'alembic', 'psycopg', 'streamlit'}"
         " & set(sys.modules)\n"
         "assert not loaded, loaded\n"
     )
@@ -1035,6 +1035,27 @@ def test_the_api_help_imports_neither_fastapi_nor_sqlalchemy() -> None:
         "    assert 'api' in plain, plain\n"
         "loaded = {'fastapi', 'starlette', 'uvicorn', 'sqlalchemy', 'alembic', 'psycopg',"
         " 'duckdb'} & set(sys.modules)\n"
+        "assert not loaded, loaded\n"
+    )
+
+    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
+
+
+def test_the_dashboard_help_imports_neither_streamlit_duckdb_nor_pandas() -> None:
+    # The dashboard extra is optional: Streamlit and pandas load in the process that `dashboard
+    # serve` hands over to, DuckDB inside `serve` (its connection is checked), none for the help.
+    helps = [["--help"], ["dashboard", "--help"], ["dashboard", "serve", "--help"]]
+    code = (
+        "import re, sys\n"
+        "from typer.testing import CliRunner\n"
+        "from streamhouse.cli import app\n"
+        f"for arguments in {helps!r}:\n"
+        "    result = CliRunner().invoke(app, arguments)\n"
+        "    assert result.exit_code == 0, result.output\n"
+        # Typer forces colour on GitHub Actions and rich splits option names with ANSI codes.
+        f"    plain = re.sub({_ANSI.pattern!r}, '', result.output)\n"
+        "    assert 'dashboard' in plain, plain\n"
+        "loaded = {'streamlit', 'duckdb', 'pandas', 'pyarrow'} & set(sys.modules)\n"
         "assert not loaded, loaded\n"
     )
 

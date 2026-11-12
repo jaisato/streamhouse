@@ -11,6 +11,8 @@ or logs them.
 from __future__ import annotations
 
 import os
+import threading
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -90,6 +92,49 @@ def _applied(environ: Mapping[str, str]) -> Iterator[None]:
                 os.environ[name] = value
 
 
+@contextmanager
+def _clock_never_goes_back(target: str) -> Iterator[None]:
+    """``time.time`` never returns less than it already returned, for the block.
+
+    dbt's parser picks the nodes to link by wall-clock stamps: ``ManifestLoader`` takes
+    ``started_at = time.time()``, and ``process_refs``, ``process_sources``, ``process_unit_tests``,
+    ``process_docs``... skip every node whose ``created_at`` (another ``time.time()``) is earlier,
+    meant for the nodes of a saved manifest. If the system clock steps back while dbt parses (a
+    virtual machine's clock does, and so can an NTP correction or a resume), the nodes created
+    meanwhile keep an empty ``depends_on``: their tests run before their model and fail with
+    "dbt was unable to infer all dependencies".
+
+    The substitute is global to the process, like :func:`_applied`, and holds still while the system
+    clock catches up; ``time.time`` is put back on exit, also if dbt raises. If the clock stepped
+    back, one warning is logged at the end with how far behind what it had already returned it fell
+    at most, in seconds.
+    """
+    real = time.time
+    lock = threading.Lock()
+    latest = real()
+    furthest_behind = 0.0
+
+    def never_back() -> float:
+        nonlocal latest, furthest_behind
+        with lock:
+            # Read under the lock: a reading taken before it can be older than one another thread
+            # already returned, and would be taken for the clock going back.
+            now = real()
+            if now >= latest:
+                latest = now
+            else:
+                furthest_behind = max(furthest_behind, latest - now)
+            return latest
+
+    time.time = never_back
+    try:
+        yield
+    finally:
+        time.time = real
+        if furthest_behind > 0:
+            _log.warning("gold_build_clock_stepped_back", target=target, seconds=furthest_behind)
+
+
 def build_gold(
     *,
     target: Literal["prod", "ci"],
@@ -119,7 +164,7 @@ def build_gold(
     ]
     if select is not None:
         args += ["--select", select]
-    with _applied(environ), sigterm_interrupts():
+    with _applied(environ), sigterm_interrupts(), _clock_never_goes_back(target):
         result = dbtRunner().invoke(args)
     if result.success:
         return 0

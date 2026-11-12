@@ -1,10 +1,13 @@
-"""DuckDB access to the Delta tables: ``delta_scan`` over local paths or the S3 store."""
+"""DuckDB access to the Delta tables: ``delta_scan`` over local paths or the S3 store, and the
+connections to the store that the API and the dashboard read it with (:func:`store_connections`).
+"""
 
 from __future__ import annotations
 
 import json
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -22,9 +25,11 @@ _PROTOCOL_JSON = (
 )
 _PROTOCOL_CHECKPOINT = "SELECT protocol FROM read_parquet(?) WHERE protocol IS NOT NULL LIMIT 1"
 
-#: The phrases of a missing file: httpfs (S3) answers with a 404, the local file system with "No
-#: files found". A bare "404" is not enough: a request id or a byte count may contain one.
-_NOT_FOUND = re.compile(r"HTTP 404|\(404\)|404 Not Found|No files found|NoSuchKey", re.IGNORECASE)
+#: The phrases of a missing file in DuckDB's error, which a read takes for "does not exist": httpfs
+#: (S3) answers with a 404, the local file system with "No files found". A bare "404" is not
+#: enough: a request id or a byte count may contain one. The reads of the Delta logs here and
+#: those of the quality results of the dashboard (:mod:`streamhouse.dashboard.quality`) use it.
+NOT_FOUND = re.compile(r"HTTP 404|\(404\)|404 Not Found|No files found|NoSuchKey", re.IGNORECASE)
 #: Most commits read after a checkpoint (a checkpoint is written every 10, so this is never near).
 MAX_PROBES = 1_000
 #: Most commit files the listing fallback reads, the newest ones: without a usable checkpoint a
@@ -120,6 +125,57 @@ def connect(
     return con
 
 
+#: Seconds an operation of httpfs waits for the store (to connect, send or receive) before it
+#: fails, and the retries it gets. Resolving the store's name is not within them: with the
+#: resolver of compose (one try of 1 s), a page found its store gone in 2 to 4 s, measured.
+HTTP_TIMEOUT_S = 3
+HTTP_RETRIES = 1
+
+
+def store_connections(
+    s3: S3Settings, *, memory_limit: str, threads: int
+) -> Callable[[], duckdb.DuckDBPyConnection]:
+    """DuckDB connections to the store of ``s3``, in UTC and within ``memory_limit`` and
+    ``threads``.
+
+    They keep their connections to the store open from one file to the next
+    (``httpfs_connection_caching``): a query reads every file of its table that it
+    cannot prune, a few hundred in a day of Silver before its compaction, and without it opened a
+    connection for each one (690 per query on 688 files, 841 on 836, measured), which ran the
+    container out of ports within a minute of steady reads; with it, 3 to 7 (7 on 836 and on
+    1 020 files). It only reuses connections: no table's
+    state is cached, so a new commit is in the next query. An operation of httpfs that the store
+    does not answer within :data:`HTTP_TIMEOUT_S` fails after :data:`HTTP_RETRIES` retry
+    (DuckDB's defaults, 30 s and 3, held a slot for up to two minutes).
+
+    They also start the background thread of the jemalloc built into DuckDB
+    (``allocator_background_threads``), which gives back to the system the memory DuckDB lets go:
+    without it, what a large export or page had used stayed taken by the process. The thread is
+    the process's, and each new instance of DuckDB sets it to its own value as it opens (off
+    unless set), so every process that opens its instances here turns it on with each of them:
+    in the service ``api``, the queries' and the export worker's, which opens with the first
+    export; in the dashboard, its one connection, which opens with the first page that reads the
+    store. Closing an instance turns it off for the whole process, another still open
+    (measured): ``api`` closes no pool while the other serves (ADR-0013), and the dashboard keeps
+    its one open while it serves (its menu does not offer to empty Streamlit's cache, after which
+    the next query would open another instance and the old one could close after it).
+    """
+
+    def open_connection() -> duckdb.DuckDBPyConnection:
+        con = connect(s3)
+        con.execute("SET TimeZone = 'UTC'")
+        con.execute("SET memory_limit = ?", [memory_limit])
+        con.execute("SET threads = ?", [threads])
+        # GLOBAL: a plain SET is the connection's own, and the pool's cursors would not see it.
+        con.execute("SET GLOBAL httpfs_connection_caching = true")
+        con.execute("SET GLOBAL http_timeout = ?", [HTTP_TIMEOUT_S])
+        con.execute("SET GLOBAL http_retries = ?", [HTTP_RETRIES])
+        con.execute("SET GLOBAL allocator_background_threads = true")
+        return con
+
+    return open_connection
+
+
 def count_rows(con: duckdb.DuckDBPyConnection, uri: str) -> int:
     """The number of rows of the Delta table at ``uri``."""
     rows = con.execute("SELECT count(*) FROM delta_scan(?)", [delta_uri(uri)]).fetchall()
@@ -176,7 +232,7 @@ def _read_text(con: duckdb.DuckDBPyConnection, path: str) -> str | None:
     try:
         rows = con.execute("SELECT content FROM read_text(?)", [path]).fetchall()
     except duckdb.IOException as error:
-        if _NOT_FOUND.search(str(error)):
+        if NOT_FOUND.search(str(error)):
             return None
         raise
     return str(rows[0][0]) if rows else None
@@ -221,7 +277,7 @@ def _from_checkpoint(con: duckdb.DuckDBPyConnection, log_dir: str) -> DeltaLog |
     try:
         con.execute("SELECT 1 FROM read_parquet(?) LIMIT 1", [checkpoint]).fetchall()
     except duckdb.IOException as error:
-        if _NOT_FOUND.search(str(error)):
+        if NOT_FOUND.search(str(error)):
             return None
         raise
     protocol = None

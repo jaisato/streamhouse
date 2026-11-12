@@ -41,7 +41,7 @@ make optimize                             # mantenimiento dentro del driver; tam
 make docker-build-airflow   # imagen de Airflow con los DAG horneados (streamhouse-airflow:local)
 COMPOSE_PROFILES=core,streaming,orchestration WAIT_TIMEOUT=600 make up   # además, Airflow en 127.0.0.1:8088
 
-COMPOSE_PROFILES=core,serving make up     # la API de portabilidad en 127.0.0.1:8000
+COMPOSE_PROFILES=core,serving make up     # la API de portabilidad en 127.0.0.1:8000 y el cuadro de mando en 127.0.0.1:8501
 docker compose exec api streamhouse api keys create --role operator      # una clave, que se muestra una sola vez
 docker compose exec -T api streamhouse api keys demo                     # con datos: una clave de cada rol
 ```
@@ -63,6 +63,7 @@ final de esta README las pondrá al día. Método y condiciones: [docs/performan
 | Resistencia (45 minutos a 500 ev/s) | Latencia plana; el driver se queda en 2,1–2,65 GiB y el worker llega a 3,45 de 3,5 GB (pendiente) |
 | API base, 50 clientes a la vez sobre `/me` | 435–520 peticiones/s con p95 ≈ 136–155 ms y 131–143 MiB de memoria ([método](docs/api.md#memoria-y-rendimiento)) |
 | Datos del titular, 40 clientes × 5 páginas de 4 000 filas y exportaciones a la vez | 1 174–1 203 MiB de pico sobre 1 536 MiB con el contenedor ya usado, el peor caso (789 MiB recién creado); en la PR 14, con páginas de 10 000 y solo recién creado, 623–684 MiB sobre 1 024 ([detalle](docs/api.md#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)); `live` con 15–28 s de retraso en una ronda y 1,5–17 s en otra, sin contar el corte de emisión del simulador (PR 14); 200 consultas a 10/s sin ningún 503 del lakehouse, aunque 33 y 73 de 200, según la tanda, recibieron 503 `busy`: el semáforo, no el almacén (PR 14); una consulta cuesta ≈ 0,7 ms por fichero sin compactar del día (PR 14) ([detalle](docs/api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)) |
+| Cuadro de mando, seis sesiones a la vez con un mes de Gold | Ninguna página fallida; 465 MiB de pico sobre 768 con el contenedor ya usado (586 la carga de DuckDB sola); Salud, repintada cada medio segundo (no se refresca sola), enseñó la parada del driver en 11,2 s como mucho ([detalle](docs/dashboard.md#memoria)) |
 
 Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md#garantías-y-límites).
 
@@ -83,6 +84,8 @@ Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md
 - [API de portabilidad](docs/api.md): claves con roles, errores, límite de peticiones, auditoría encadenada con su
   verificación, su ancla diaria y sus límites, el acceso del titular a sus datos (formatos, frescura, cursor), las
   concesiones a terceros, las exportaciones, el barrido, la memoria y el rendimiento medidos y su runbook.
+- [Cuadro de mando](docs/dashboard.md): las seis páginas de Streamlit con sus fuentes, su caché y su frescura, los
+  ajustes, lo que enseña cuando una fuente falla, la memoria medida, sus límites y su runbook.
 - [Cumplimiento del Data Act y del RGPD](docs/data-act-compliance.md): qué artículo cubre cada operación, con su
   evidencia, qué es dato del titular, qué demuestra la auditoría y sus límites (sin valor de asesoramiento legal).
 - [Runbook](docs/runbook.md): arrancar y parar, salud, recuperación de cada pieza, backfill, reinicios, mantenimiento,
@@ -100,7 +103,7 @@ Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md
 | 1 Plataforma local, contratos de eventos y simulador | hecha |
 | 2 Streaming: Bronze, Silver, agregaciones, resiliencia | hecha (abierto: memoria del worker en ejecuciones largas) |
 | 3 Orquestación, modelado y calidad | hecha: Airflow con el backfill y el mantenimiento (PR 10), Gold con dbt tras cada backfill (PR 11) y calidad de datos con Great Expectations más el informe del Art. 10 (PR 12) |
-| 4 API de portabilidad y cuadro de mando | en curso: la base de la API, con claves, auditoría encadenada, `/health` y `/ready` (PR 13); el acceso del titular a sus datos en cuatro formatos (PR 14); y las concesiones a terceros, las exportaciones con enlaces firmados, el barrido y el ancla diaria de la auditoría (PR 15) |
+| 4 API de portabilidad y cuadro de mando | hecha: la base de la API, con claves, auditoría encadenada, `/health` y `/ready` (PR 13); el acceso del titular a sus datos en cuatro formatos (PR 14); las concesiones a terceros, las exportaciones con enlaces firmados, el barrido y el ancla diaria de la auditoría (PR 15); y el cuadro de mando en Streamlit sobre Gold, la calidad, la salud del streaming con un token de solo lectura y una demostración de la API (PR 16) |
 | 5 Producción: observabilidad, infraestructura, despliegue | pendiente |
 | 6 Databricks y cierre | pendiente |
 
