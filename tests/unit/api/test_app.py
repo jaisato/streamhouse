@@ -5,6 +5,7 @@ import json
 import secrets
 import shutil
 import sqlite3
+import sys
 import threading
 from collections.abc import Callable
 from dataclasses import asdict
@@ -1129,6 +1130,10 @@ def _allocator_purges_in_the_background() -> bool:
     return value.value
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="duckdb_je_mallctl is only there where DuckDB is built with its jemalloc: Linux",
+)
 @pytest.mark.parametrize("first", ["queries", "exports"])
 def test_each_duckdb_of_the_service_leaves_the_allocator_purging_in_the_background(
     first: str,

@@ -617,7 +617,7 @@ def test_control_plane_wires_the_real_operations_and_the_token_of_the_settings(
     assert token not in repr(server)
 
 
-# --- fix round 1 -----------------------------------------------------------------------------
+# --- edges: the scheme, methods and requests that are not served, health at start ------------
 
 
 @pytest.mark.parametrize("scheme", ["bearer", "BEARER", "BeArEr"])

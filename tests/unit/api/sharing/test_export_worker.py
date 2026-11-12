@@ -1327,8 +1327,10 @@ def test_a_failure_of_an_overtaken_attempt_deletes_its_files_too(
     current = store.get(job.id, HOLDER_A)
     assert current is not None
     assert (current.status, current.attempts, current.error) == ("running", 2, None)
-    [overtaken] = [log for log in logs if log["event"] == "export_overtaken"]
-    assert (overtaken["export_id"], overtaken["attempt"]) == (str(job.id), 1)
+    overtaken = [
+        (log["export_id"], log["attempt"]) for log in logs if log["event"] == "export_overtaken"
+    ]
+    assert overtaken == [(str(job.id), 1)], [log["event"] for log in logs]
 
 
 def test_a_database_that_does_not_answer_ends_the_run(

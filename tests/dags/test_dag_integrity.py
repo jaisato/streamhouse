@@ -446,6 +446,9 @@ def test_the_sweep_runs_the_api_sweep_hourly_with_two_retries_and_ten_minutes(
     assert task.command == ["api", "sweep", "--json"]
     assert task.pool == DOCKER_TASKS_POOL
     assert task.retries == 2
+    # Its doc_md and docs/orchestration.md say ten minutes between them: today the default of
+    # every DAG, pinned here so that a new default does not leave both wrong unnoticed.
+    assert task.retry_delay == timedelta(minutes=10)
     assert task.execution_timeout == timedelta(minutes=10)
     assert dag.max_active_runs == 1
     assert dag.catchup is False
