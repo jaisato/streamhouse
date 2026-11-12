@@ -111,7 +111,7 @@ GRANTED_RECORDS_UNTIL = data_docs.RECORDS_UNTIL + _EMPTY_BEFORE_DATA_SINCE
 GRANTED_SESSIONS_SINCE = (
     data_docs.SESSIONS_SINCE
     + _LATER_OF_THE_TWO
-    + " Con `data_since`, las sesiones sin inicio quedan siempre fuera."
+    + " Con `data_since`, las sesiones sin inicio (`started_at` nulo) quedan siempre fuera."
 )
 GRANTED_SESSIONS_UNTIL = data_docs.SESSIONS_UNTIL + _EMPTY_BEFORE_DATA_SINCE
 
@@ -122,7 +122,10 @@ _REQUEST_FIELDS = {
     "grantee": "La organización a la que concedes el acceso: el identificador de sus claves"
     " `third_party`.",
     "scope": "Lo que concedes, cada cosa una vez y al menos una: tipos de registro de `/me/data` y,"
-    " con `sessions`, las sesiones.",
+    " con `sessions`, las sesiones. `sessions` entrega cada sesión tal como la ves en"
+    " `/me/sessions`, con los campos de su fin y de su recibo (la energía, los importes, el medio"
+    " y el estado del pago y el id del recibo), aunque la concesión no incluya"
+    " `payment_receipts`.",
     "purpose": f"Para qué: la finalidad del acceso, de {MIN_PURPOSE_LENGTH} a {MAX_PURPOSE_LENGTH}"
     " caracteres, sin caracteres de control (tampoco saltos de línea ni tabuladores), sin"
     " separadores de línea ni de párrafo (U+2028, U+2029) y sin los controles de incrustación,"

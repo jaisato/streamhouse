@@ -52,18 +52,18 @@ SESSIONS_SUMMARY = "Leer tus sesiones de carga"
 SESSIONS_DESCRIPTION = (
     "Una página de tus sesiones de carga: el inicio, el final y el recibo de cada una fusionados"
     " en una fila, con `is_complete` (si han llegado los tres eventos), en el orden de"
-    " `started_at`, con las sesiones sin inicio al final, y `session_id`."
+    " `started_at`, con las sesiones sin inicio (`started_at` nulo) al final, y `session_id`."
     + _THE_HOLDER
     + " El corte acota el inicio: `freshness=settled` (por defecto) trae las sesiones que"
     " empezaron antes del momento de la primera página menos el tiempo de asentamiento (2 h por"
     " defecto), y `freshness=live`, las que empezaron hasta ese momento. Cada sesión sale con su"
     " estado actual (final, energía, recibo), aunque llegara después del corte, así que la misma"
     " página puede traer otra cosa si se vuelve a pedir; `is_complete` dice si una sesión todavía"
-    " puede cambiar. Las sesiones sin inicio salen siempre (sin `since` ni `until`), sea cual sea"
-    " el corte, y cuando reciben su inicio pasan a su sitio en el orden: en un recorrido en"
-    " curso, una de ellas puede quedarse sin salir. Un cliente que sincroniza vuelve a leer las"
-    " sesiones con `is_complete` falso: desde el inicio de la más antigua (`since`) o, si alguna"
-    " no tenía inicio, sin `since`." + _THE_REST_OF_A_PAGE
+    " puede cambiar. Las sesiones sin inicio (`started_at` nulo) salen siempre (sin `since` ni"
+    " `until`), sea cual sea el corte, y cuando reciben su inicio pasan a su sitio en el orden: en"
+    " un recorrido en curso, una de ellas puede quedarse sin salir. Un cliente que sincroniza"
+    " vuelve a leer las sesiones con `is_complete` falso: desde el inicio de la más antigua"
+    " (`since`) o, si alguna no tenía inicio, sin `since`." + _THE_REST_OF_A_PAGE
 )
 SCHEMA_SUMMARY = "Describir el formato de tus datos"
 SCHEMA_DESCRIPTION = (

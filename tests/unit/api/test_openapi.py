@@ -384,6 +384,32 @@ def test_the_time_bounds_of_the_sessions_say_they_leave_out_a_session_without_a_
         assert parameters[name]["schema"]["anyOf"][0] == {"type": "string", "format": "date-time"}
 
 
+def test_every_session_without_a_start_is_said_to_have_a_null_started_at(rendered: str) -> None:
+    """«Sin inicio» alone could be read as a session whose start event has not arrived, which
+    the end's copy of ``started_at`` may hide: the document always says which it means."""
+    found = [match.end() for match in re.finditer(r"sin inicio", rendered)]
+
+    assert found
+    for end in found:
+        assert rendered[end:].startswith(" (`started_at` nulo"), rendered[end - 60 : end + 40]
+
+
+def test_the_scope_of_a_grant_says_what_its_sessions_deliver(document: dict[str, Any]) -> None:
+    """A holder who grants ``sessions`` alone hands over the amounts and the means of payment
+    of each session too, as their own ``/me/sessions`` shows them."""
+    scope = document["components"]["schemas"]["GrantBody"]["properties"]["scope"]["description"]
+
+    assert "`/me/sessions`" in scope
+    assert "aunque la concesión no incluya `payment_receipts`" in scope
+
+
+def test_the_manifest_promises_no_order_of_its_files(document: dict[str, Any]) -> None:
+    """Postgres keeps the manifest as JSONB, which orders the keys its own way."""
+    types = document["components"]["schemas"]["Manifest"]["properties"]["types"]
+
+    assert "orden" not in types["description"]
+
+
 def test_the_limit_of_a_page_states_the_page_sizes_the_service_takes_by_default(
     document: dict[str, Any],
 ) -> None:

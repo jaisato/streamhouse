@@ -126,15 +126,13 @@ class Manifest(BaseModel):
     format: ExportFormat = Field(description="El formato de los ficheros.")
     as_of: UtcTime = Field(
         description="El corte, en UTC: los ficheros traen lo anterior a este instante (el inicio,"
-        " para las sesiones; las sesiones sin inicio, siempre)."
+        " para las sesiones). Las sesiones sin inicio (`started_at` nulo) salen siempre."
     )
     schema_version: str = Field(
         description="La versión de la forma de los datos: la del `$id` de los esquemas de"
         " `/me/data/schema`."
     )
-    types: dict[SchemaTypeName, ManifestFile] = Field(
-        description="El fichero de cada tipo, en el orden en que se pidieron."
-    )
+    types: dict[SchemaTypeName, ManifestFile] = Field(description="El fichero de cada tipo.")
 
 
 class ExportView(BaseModel):

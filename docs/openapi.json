@@ -597,7 +597,7 @@
             "type": "string"
           },
           "scope": {
-            "description": "Lo que concedes, cada cosa una vez y al menos una: tipos de registro de `/me/data` y, con `sessions`, las sesiones.",
+            "description": "Lo que concedes, cada cosa una vez y al menos una: tipos de registro de `/me/data` y, con `sessions`, las sesiones. `sessions` entrega cada sesión tal como la ves en `/me/sessions`, con los campos de su fin y de su recibo (la energía, los importes, el medio y el estado del pago y el id del recibo), aunque la concesión no incluya `payment_receipts`.",
             "items": {
               "enum": [
                 "meter_values",
@@ -751,7 +751,7 @@
         "description": "El manifiesto de la exportación: lo mismo que su `manifest.json`.",
         "properties": {
           "as_of": {
-            "description": "El corte, en UTC: los ficheros traen lo anterior a este instante (el inicio, para las sesiones; las sesiones sin inicio, siempre).",
+            "description": "El corte, en UTC: los ficheros traen lo anterior a este instante (el inicio, para las sesiones). Las sesiones sin inicio (`started_at` nulo) salen siempre.",
             "format": "date-time",
             "title": "As Of",
             "type": "string"
@@ -780,7 +780,7 @@
             "additionalProperties": {
               "$ref": "#/components/schemas/ManifestFile"
             },
-            "description": "El fichero de cada tipo, en el orden en que se pidieron.",
+            "description": "El fichero de cada tipo.",
             "propertyNames": {
               "enum": [
                 "meter_values",
@@ -1942,7 +1942,7 @@
             }
           },
           {
-            "description": "Solo las sesiones con `started_at` igual o posterior; con su zona. No puede ser posterior a `until`. Las sesiones sin inicio (`started_at` nulo: el recibo llegó antes que el inicio) quedan fuera, porque la cota es sobre el inicio; sin `since` ni `until`, salen al final. Si la concesión tiene `data_since`, cuenta el más tardío de los dos. Con `data_since`, las sesiones sin inicio quedan siempre fuera.",
+            "description": "Solo las sesiones con `started_at` igual o posterior; con su zona. No puede ser posterior a `until`. Las sesiones sin inicio (`started_at` nulo: el recibo llegó antes que el inicio) quedan fuera, porque la cota es sobre el inicio; sin `since` ni `until`, salen al final. Si la concesión tiene `data_since`, cuenta el más tardío de los dos. Con `data_since`, las sesiones sin inicio (`started_at` nulo) quedan siempre fuera.",
             "in": "query",
             "name": "since",
             "required": false,
@@ -1956,7 +1956,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Solo las sesiones con `started_at` igual o posterior; con su zona. No puede ser posterior a `until`. Las sesiones sin inicio (`started_at` nulo: el recibo llegó antes que el inicio) quedan fuera, porque la cota es sobre el inicio; sin `since` ni `until`, salen al final. Si la concesión tiene `data_since`, cuenta el más tardío de los dos. Con `data_since`, las sesiones sin inicio quedan siempre fuera.",
+              "description": "Solo las sesiones con `started_at` igual o posterior; con su zona. No puede ser posterior a `until`. Las sesiones sin inicio (`started_at` nulo: el recibo llegó antes que el inicio) quedan fuera, porque la cota es sobre el inicio; sin `since` ni `until`, salen al final. Si la concesión tiene `data_since`, cuenta el más tardío de los dos. Con `data_since`, las sesiones sin inicio (`started_at` nulo) quedan siempre fuera.",
               "title": "Since"
             }
           },
@@ -3756,7 +3756,7 @@
     },
     "/me/sessions": {
       "get": {
-        "description": "Una página de tus sesiones de carga: el inicio, el final y el recibo de cada una fusionados en una fila, con `is_complete` (si han llegado los tres eventos), en el orden de `started_at`, con las sesiones sin inicio al final, y `session_id`. El titular es siempre el de la clave: ningún parámetro ni cursor lo cambia. El corte acota el inicio: `freshness=settled` (por defecto) trae las sesiones que empezaron antes del momento de la primera página menos el tiempo de asentamiento (2 h por defecto), y `freshness=live`, las que empezaron hasta ese momento. Cada sesión sale con su estado actual (final, energía, recibo), aunque llegara después del corte, así que la misma página puede traer otra cosa si se vuelve a pedir; `is_complete` dice si una sesión todavía puede cambiar. Las sesiones sin inicio salen siempre (sin `since` ni `until`), sea cual sea el corte, y cuando reciben su inicio pasan a su sitio en el orden: en un recorrido en curso, una de ellas puede quedarse sin salir. Un cliente que sincroniza vuelve a leer las sesiones con `is_complete` falso: desde el inicio de la más antigua (`since`) o, si alguna no tenía inicio, sin `since`. Para seguir, repite la petición con el `cursor` que da cada página (`next_cursor` en JSON, `X-Next-Cursor` en los demás formatos): todas las páginas de un recorrido cortan en el mismo `as_of`. El formato lo da `format` o, sin él, la cabecera `Accept`: JSON, NDJSON, CSV o Parquet. Cada página queda en la auditoría, con su número de registros, antes de enviarse; si no puede auditarse, no se envía. Solo para el rol `holder`.",
+        "description": "Una página de tus sesiones de carga: el inicio, el final y el recibo de cada una fusionados en una fila, con `is_complete` (si han llegado los tres eventos), en el orden de `started_at`, con las sesiones sin inicio (`started_at` nulo) al final, y `session_id`. El titular es siempre el de la clave: ningún parámetro ni cursor lo cambia. El corte acota el inicio: `freshness=settled` (por defecto) trae las sesiones que empezaron antes del momento de la primera página menos el tiempo de asentamiento (2 h por defecto), y `freshness=live`, las que empezaron hasta ese momento. Cada sesión sale con su estado actual (final, energía, recibo), aunque llegara después del corte, así que la misma página puede traer otra cosa si se vuelve a pedir; `is_complete` dice si una sesión todavía puede cambiar. Las sesiones sin inicio (`started_at` nulo) salen siempre (sin `since` ni `until`), sea cual sea el corte, y cuando reciben su inicio pasan a su sitio en el orden: en un recorrido en curso, una de ellas puede quedarse sin salir. Un cliente que sincroniza vuelve a leer las sesiones con `is_complete` falso: desde el inicio de la más antigua (`since`) o, si alguna no tenía inicio, sin `since`. Para seguir, repite la petición con el `cursor` que da cada página (`next_cursor` en JSON, `X-Next-Cursor` en los demás formatos): todas las páginas de un recorrido cortan en el mismo `as_of`. El formato lo da `format` o, sin él, la cabecera `Accept`: JSON, NDJSON, CSV o Parquet. Cada página queda en la auditoría, con su número de registros, antes de enviarse; si no puede auditarse, no se envía. Solo para el rol `holder`.",
         "operationId": "list_my_sessions",
         "parameters": [
           {
