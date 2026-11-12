@@ -36,5 +36,9 @@ if not shown.empty:
         (duration, "duration_min", "Duración (min)"),
         (energy, "energy_kwh", "Energía (kWh)"),
     ):
-        column.bar_chart(views.histogram(shown[source], label), x=label, y="Sesiones", sort=False)
+        histogram = views.histogram(shown[source], label)
+        if histogram.empty:  # no row has it (sessions still open): no chart, which would be empty
+            column.caption(f"{label}: ninguna sesión de la tabla lo tiene.")
+        else:
+            column.bar_chart(histogram, x=label, y="Sesiones", sort=False)
     st.caption(views.DISTRIBUTION_NOTE)

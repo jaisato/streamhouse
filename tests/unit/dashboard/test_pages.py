@@ -16,6 +16,7 @@ import shutil
 import socket
 import threading
 import time
+import warnings
 from collections.abc import Iterator
 from dataclasses import asdict
 from datetime import UTC, date, datetime, timedelta
@@ -412,6 +413,31 @@ def test_the_sessions_page_filters_by_region_shows_no_driver_and_says_when_it_hi
     assert app.info.values == ["Elige también el último día."]
     assert not app.dataframe
     assert not app.exception
+
+
+@pytest.mark.usefixtures("dashboard")
+def test_the_sessions_page_draws_no_distribution_of_a_value_no_row_of_its_table_has(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Sessions still open have neither a duration nor a receipt: an empty chart would be drawn,
+    # and altair would leave a warning in the log.
+    sessions = GoldReader.sessions
+
+    def without_energy(self: GoldReader, *args: Any, **kwargs: Any) -> pd.DataFrame:
+        return sessions(self, *args, **kwargs).assign(energy_kwh=None)
+
+    monkeypatch.setattr(GoldReader, "sessions", without_energy)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        app = opened(started(), SESSIONS)
+
+    assert not app.dataframe[0].value.empty
+    assert len(charts(app)) == 1  # the duration's
+    assert app.caption.values == [
+        "Energía (kWh): ninguna sesión de la tabla lo tiene.",
+        views.DISTRIBUTION_NOTE,
+    ]
 
 
 # --- quality, health and portability -----------------------------------------------------------
