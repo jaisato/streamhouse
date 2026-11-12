@@ -1408,7 +1408,7 @@ class Sweep:
 #: What the fake sweep answers unless a test says otherwise.
 SWEPT = SweepSummary(
     grants_expired=2,
-    requeued=1,
+    stale_exports=1,
     exports_expired=3,
     exports_cleaned=4,
     objects_deleted=9,
@@ -1484,6 +1484,16 @@ def test_sweep_runs_once_on_the_database_and_the_store_without_the_pepper(
     assert (anchor.rows, [s3.quality_bucket for s3 in anchors.made_with]) == (1, ["calidad"])
     with migrated.engine.connect() as conn:
         assert conn.execute(select(export_jobs.c.id)).scalars().all() == [queued.id]
+
+
+def test_sweep_help_says_that_its_count_of_abandoned_exports_takes_in_the_failed_ones() -> None:
+    """The JSON keeps ``requeued``, the name the DAG and the docs read, though it counts the
+    exports failed at their last attempt too: the help says so."""
+    group = typer.main.get_command(app).commands["api"]  # type: ignore[attr-defined]
+    said = " ".join((group.commands["sweep"].help or "").split())
+
+    assert "back to the queue or failed once they have had their attempts" in said
+    assert '"exports taken back" ("requeued" in the JSON)' in said
 
 
 def test_sweep_json_is_the_summary_in_one_object(migrated: Database, sweeps: Sweeps) -> None:

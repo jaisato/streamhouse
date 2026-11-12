@@ -188,7 +188,7 @@ def test_a_sweep_expires_what_is_due_and_nothing_else(world: World) -> None:
 
     assert summary == SweepSummary(
         grants_expired=1,
-        requeued=0,
+        stale_exports=0,
         exports_expired=1,
         exports_cleaned=1,
         objects_deleted=2,
@@ -230,7 +230,7 @@ def test_a_sweep_with_nothing_due_changes_nothing_and_anchors_the_chain_as_it_is
 
     assert summary == SweepSummary(
         grants_expired=0,
-        requeued=0,
+        stale_exports=0,
         exports_expired=0,
         exports_cleaned=0,
         objects_deleted=0,
@@ -485,7 +485,7 @@ def test_an_abandoned_export_goes_back_to_the_queue_or_fails_at_its_last_attempt
 
     summary = world.sweep()
 
-    assert summary.requeued == 2
+    assert summary.stale_exports == 2
     assert world.now_of(abandoned).status == "pending"
     gave_up = world.now_of(last)
     assert (gave_up.status, gave_up.error, gave_up.attempts) == ("failed", GAVE_UP, MAX_ATTEMPTS)
@@ -526,7 +526,7 @@ def write_refused(anchor: Any) -> None:
 #: What each step's failure takes from the summary of the world of the test below.
 LOST: dict[str, dict[str, int]] = {
     "grant_expiry": {"grants_expired": 0},
-    "stale_exports": {"requeued": 0},
+    "stale_exports": {"stale_exports": 0},
     "export_expiry": {"exports_expired": 0, "exports_cleaned": 0, "objects_deleted": 0},
     "file_cleanup": {"exports_cleaned": 0, "objects_deleted": 0},
     "audit_anchor": {},
@@ -557,7 +557,7 @@ def test_a_step_that_fails_stops_none_of_the_others_and_the_summary_says_so(
 
     done = {
         "grants_expired": 1,
-        "requeued": 1,
+        "stale_exports": 1,
         "exports_expired": 1,
         "exports_cleaned": 1,
         "objects_deleted": 2,

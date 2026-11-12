@@ -317,9 +317,11 @@ def sweep(
 ) -> None:
     """Run the sweep once and print what it did; exit 1 if a step failed.
 
-    It audits the grants expired, takes back the exports abandoned, expires the exports past their
-    time, deletes the files of the expired and failed ones from the exports bucket and anchors the
-    audit chain in the quality bucket. A step that fails stops none of the others and is taken
+    It audits the grants expired, recovers the exports abandoned (running for more than half an
+    hour: their worker died), back to the queue or failed once they have had their attempts, all
+    counted as "exports taken back" ("requeued" in the JSON), expires the exports past their time,
+    deletes the files of the expired and failed ones from the exports bucket and anchors the audit
+    chain in the quality bucket. A step that fails stops none of the others and is taken
     again by the next sweep, which Airflow runs every hour; the anchor is the exception when the
     chain no longer holds the one before it or that one cannot be read: the runbook of
     ``docs/api.md`` says what to do.
@@ -394,7 +396,8 @@ def _sweep_line(summary: SweepSummary) -> str:
     anchor = summary.anchor
     anchored = "no anchor" if anchor is None else f"anchor {anchor.date} ({anchor.rows} rows)"
     return (
-        f"sweep: grants expired {summary.grants_expired}, exports taken back {summary.requeued},"
+        f"sweep: grants expired {summary.grants_expired}, exports taken back"
+        f" {summary.stale_exports},"
         f" exports expired {summary.exports_expired}, exports cleaned {summary.exports_cleaned}"
         f" ({summary.objects_deleted} objects), cleanups failed {summary.cleanups_failed};"
         f" {anchored}"
@@ -410,7 +413,7 @@ def _sweep_document(summary: SweepSummary) -> dict[str, object]:
         "ok": summary.ok,
         "failed": list(summary.failed),
         "grants_expired": summary.grants_expired,
-        "requeued": summary.requeued,
+        "requeued": summary.stale_exports,  # the name the DAG and the docs read
         "exports_expired": summary.exports_expired,
         "exports_cleaned": summary.exports_cleaned,
         "objects_deleted": summary.objects_deleted,

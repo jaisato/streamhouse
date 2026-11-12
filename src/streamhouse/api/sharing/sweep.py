@@ -57,8 +57,10 @@ _log = get_logger(__name__)
 class SweepSummary:
     """What a sweep did, and the steps of it that ``failed``, in their order.
 
-    ``grants_expired`` counts the grants audited as expired; ``requeued`` the exports taken back
-    as abandoned, to the queue or failed; ``exports_expired`` those marked expired;
+    ``grants_expired`` counts the grants audited as expired; ``stale_exports`` the exports taken
+    as abandoned and recovered, back to the queue or failed at their last attempt (``requeued``
+    in the JSON of ``streamhouse api sweep``, a name the DAG and the docs keep); ``exports_expired``
+    those marked expired;
     ``exports_cleaned`` those whose files were deleted and the deletion recorded, and
     ``objects_deleted`` the objects (and unfinished uploads) deleted for them; ``cleanups_failed``
     the exports whose files could not be deleted, or whose deletion could not be recorded, which
@@ -67,7 +69,7 @@ class SweepSummary:
     """
 
     grants_expired: int
-    requeued: int
+    stale_exports: int
     exports_expired: int
     exports_cleaned: int
     objects_deleted: int
@@ -121,7 +123,7 @@ def run_sweep(
             return nothing
 
     grants_expired = step("grant_expiry", lambda: len(grants.expire_due(now)), 0)
-    requeued = step(
+    stale_exports = step(
         "stale_exports", lambda: exports.requeue_stale(now, stale_after, max_attempts), 0
     )
     exports_expired = step("export_expiry", lambda: len(exports.expire_due(now)), 0)
@@ -135,7 +137,7 @@ def run_sweep(
     anchor = step("audit_anchor", lambda: write_anchor(now), None)
     return SweepSummary(
         grants_expired=grants_expired,
-        requeued=requeued,
+        stale_exports=stale_exports,
         exports_expired=exports_expired,
         exports_cleaned=cleanup.cleaned,
         objects_deleted=cleanup.deleted,
