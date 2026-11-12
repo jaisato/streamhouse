@@ -36,7 +36,8 @@ exportaciones. La causa y el arreglo son la última decisión de este ADR.
 - **Una concesión** (tabla `grants`, revisión `0002`) la crea el titular para una organización (`grantee`, el sujeto de
   sus claves `third_party`), con:
   - **alcance**: tipos de registro y, con `sessions`, las sesiones;
-  - **finalidad**: de 10 a 500 caracteres, sin caracteres de control, que queda en la auditoría de cada lectura;
+  - **finalidad**: de 10 a 500 caracteres, sin caracteres de control, que queda en la auditoría al crear la concesión
+    (y cada lectura lleva el id de la concesión);
   - **`data_since`** opcional;
   - **caducidad** de 90 días como mucho (30 por defecto).
 - **La caducidad se cuenta en horas absolutas**: Python lo valida y Postgres lo repite con un `CHECK` de 2 160 horas,

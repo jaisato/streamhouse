@@ -115,7 +115,7 @@ además, `region` y `event_date` del lakehouse, y `schema_version`.
 
 | Artículo | Qué pide (resumen propio) | Dónde | Evidencia |
 |---|---|---|---|
-| RGPD, Art. 5(2) | Responsabilidad proactiva: poder demostrar el cumplimiento | La auditoría encadenada, `GET /admin/audit`, `audit verify` y el ancla diaria | Cada página (del titular o del tercero), cada concesión y su revocación o caducidad, cada exportación y cada entrega de enlaces quedan en la cadena antes de responder; si no se pueden auditar, no se hacen (503). La cadena delata una fila editada o borrada, y el ancla diaria, fuera de la base, un recorte del final ([Lo que demuestra el registro](#lo-que-demuestra-el-registro-de-auditoría)). |
+| RGPD, Art. 5(2) | Responsabilidad proactiva: poder demostrar el cumplimiento | La auditoría encadenada, `GET /admin/audit`, `audit verify` y el ancla diaria | Cada página (del titular o del tercero), cada concesión y su revocación, cada exportación pedida y cada entrega de enlaces quedan en la cadena antes de responder, y si no se pueden auditar no se hacen (503); la caducidad de una concesión y el final de cada exportación, cuando ocurren. La cadena delata una fila editada o borrada, y el ancla diaria, fuera de la base, un recorte del final ([Lo que demuestra el registro](#lo-que-demuestra-el-registro-de-auditoría)). |
 
 ### La base legal en el OpenAPI
 

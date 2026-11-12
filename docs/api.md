@@ -387,7 +387,7 @@ curl -s -X DELETE -H "Authorization: Bearer $HOLDER" http://127.0.0.1:8000/me/gr
 |---|---|---|
 | `grantee` | el sujeto de las claves `third_party` de la organización (`^[a-z0-9][a-z0-9-]{2,62}$`) | A quién se concede. |
 | `scope` | uno o más de `meter_values`, `session_started`, `session_ended`, `payment_receipts` y `sessions`, sin repetir | Lo que puede leer. |
-| `purpose` | de 10 a 500 caracteres, sin caracteres de control (ni saltos de línea ni tabuladores) | La finalidad que declara el titular. Queda en la auditoría de cada lectura. |
+| `purpose` | de 10 a 500 caracteres, sin caracteres de control (ni saltos de línea ni tabuladores) | La finalidad que declara el titular. Queda en la auditoría (`grant.created`), y cada lectura lleva el id de la concesión. |
 | `expires_at` | hora con zona, después de ahora y como mucho 90 días después | Cuándo deja de valer. Sin ella, a los 30 días. |
 | `data_since` | una fecha | Desde las 00:00 UTC de ese día. Sin ella, todos los datos. |
 
@@ -462,11 +462,11 @@ Airflow: [ADR-0013](adr/0013-concesiones-exportaciones-y-barrido.md)).
   nombre del almacén) y terminaron solas 30 s después de volver a arrancarlo, con un solo intento.
 - **Su propia instancia de DuckDB**, de 256 MB (`STREAMHOUSE_API_EXPORT_DUCKDB_MEMORY_LIMIT`), salida de la misma fábrica
   de conexiones que la de las consultas: los mismos plazos cortos de httpfs, sin derrame a disco y con subidas en partes
-  de unos 5 MiB, cuatro a la vez. Escribe cada fichero con un `COPY (SELECT …) TO 's3://<exports>/holders/<titular>/
-  <trabajo>/<intento>/<tipo>.<formato>'` directo al almacén: un directorio por intento, para que dos intentos nunca
-  escriban los mismos objetos.
+  de unos 5 MiB, cuatro a la vez. Escribe cada fichero con un `COPY (SELECT …) TO …` directo al almacén, en
+  `s3://<exports>/holders/<titular>/<trabajo>/<intento>/<tipo>.<formato>`: un directorio por intento, para que dos
+  intentos nunca escriban los mismos objetos.
 - **Cuánto tarda**: en el stack, de 4,8 a 5,5 s desde el 202 hasta `succeeded` (peor caso visto, 5,46 s, en seis
-  exportaciones Parquet y CSV de un titular real), casi todo la espera del sondeo; la escritura, menos de un segundo. Con
+  exportaciones Parquet y CSV de un titular del simulador), casi todo la espera del sondeo; la escritura, menos de un segundo. Con
   la máquina cargada por otras pruebas.
 - **El límite de tamaño**: una exportación que no cabe en la memoria de su DuckDB falla limpia, con el texto
   `ExportTooLarge: the export does not fit in the memory of the service: ask for it with fewer types, or in CSV`, sin
