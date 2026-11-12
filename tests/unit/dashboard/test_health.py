@@ -16,6 +16,8 @@ from structlog.testing import capture_logs
 
 from streamhouse.dashboard.health import (
     NOT_CONFIGURED,
+    STATUS_PHRASES,
+    UNKNOWN_NAME,
     UNREACHABLE,
     HealthSnapshot,
     QueryRow,
@@ -240,6 +242,127 @@ def test_a_body_without_queries_has_none(body: dict[str, Any]) -> None:
     snapshot = _health(FakeClient(ControlResponse(503, body)))
 
     assert (snapshot.ok, snapshot.queries, snapshot.maintenance_running) == (False, (), None)
+
+
+# --- what of the status and of the names reaches a page ----------------------------------------
+
+#: A place and an error's text, as Spark puts them after two of its phrases: neither may reach a
+#: page, which has no authentication.
+PLACE = f"s3a://lakehouse-{secrets.token_hex(6)}/silver/meter_values"
+FAILURE = f"java.io.IOException: refused by objectstore:8333 {secrets.token_hex(6)}"
+
+
+def _with_status(message: object) -> dict[str, Any]:
+    return {"queries": {"silver": _query(status={"message": message})}}
+
+
+@pytest.mark.parametrize(
+    ("message", "shown"),
+    [
+        (f"Getting offsets from DeltaSource[{PLACE}]", "Getting offsets from"),
+        (f"Terminated with exception: {FAILURE}", "Terminated with exception"),
+        *((phrase, phrase) for phrase in STATUS_PHRASES),
+    ],
+    ids=["with-a-place", "with-an-error", *STATUS_PHRASES],
+)
+def test_a_status_is_shown_as_the_known_phrase_it_starts_with(message: str, shown: str) -> None:
+    snapshot = _health(FakeClient(ControlResponse(200, _with_status(message))))
+
+    [query] = snapshot.queries
+    assert query.message == shown
+    assert PLACE not in repr(snapshot)
+    assert FAILURE not in repr(snapshot)
+
+
+def test_the_known_phrases_are_those_of_spark_s_micro_batch_queries() -> None:
+    # Spark 4.1's literals (StreamExecution, MicroBatchExecution and the first status it reports):
+    # a closed list, so a status that starts otherwise is never shown.
+    assert STATUS_PHRASES == (
+        "Initializing StreamExecution",
+        "Initializing sources",
+        "Waiting for next trigger",
+        "Waiting for data to arrive",
+        "Processing new data",
+        "No new data but cleaning up state",
+        "Getting offsets from",
+        "Writing offsets to log",
+        "Stopped",
+        "Terminated with exception",
+    )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        f"Reading {PLACE}",
+        FAILURE,
+        "waiting for next trigger",  # the phrases as Spark writes them, not some other case
+        "Stopped at once",
+        "StoppedAt",
+        f"Getting offsets from{PLACE}",
+        "",
+        7,
+        None,
+    ],
+    ids=[
+        "a-place",
+        "an-error",
+        "lower-case",
+        "a-whole-phrase-that-goes-on",
+        "a-longer-word",
+        "no-space-before-the-place",
+        "empty",
+        "not-a-string",
+        "none",
+    ],
+)
+def test_a_status_that_starts_with_no_known_phrase_is_not_shown(message: object) -> None:
+    snapshot = _health(FakeClient(ControlResponse(200, _with_status(message))))
+
+    [query] = snapshot.queries
+    assert query.message is None
+
+
+@pytest.mark.parametrize(
+    ("running", "shown"),
+    [
+        ("optimize", "optimize"),
+        ("retention", "retention"),
+        ("optimize **x** [link](http://evil.example)", UNKNOWN_NAME),
+        ("vacuum\n# heading", UNKNOWN_NAME),
+        ("optimize_1", UNKNOWN_NAME),
+        ("x" * 33, UNKNOWN_NAME),
+        ("", UNKNOWN_NAME),
+        (3, None),
+    ],
+)
+def test_the_running_operation_is_shown_only_as_a_plain_name(running: object, shown: str) -> None:
+    # A page writes it into Markdown (st.info), where a link or an emphasis would render.
+    body = {"queries": {}, "maintenance": {"running": running}}
+
+    snapshot = _health(FakeClient(ControlResponse(503, body)))
+
+    assert snapshot.maintenance_running == shown
+
+
+@pytest.mark.parametrize(
+    ("name", "shown"),
+    [
+        ("cp_metrics_1m", "cp_metrics_1m"),
+        ("site_power_15m", "site_power_15m"),
+        ("silver **x** [link](http://evil.example)", UNKNOWN_NAME),
+        ("Silver", UNKNOWN_NAME),
+        ("q" * 33, UNKNOWN_NAME),
+    ],
+)
+def test_a_query_is_shown_by_its_name_only_if_it_is_a_plain_one(name: str, shown: str) -> None:
+    # The names of the queries that are not healthy go into Markdown too (st.error).
+    body = {"queries": {name: _query(healthy=False)}}
+
+    snapshot = _health(FakeClient(ControlResponse(503, body)))
+
+    assert [query.name for query in snapshot.queries] == [shown]
+    assert UNKNOWN_NAME == "(nombre no válido)"
 
 
 # --- the read-only client --------------------------------------------------------------------

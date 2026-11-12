@@ -33,7 +33,7 @@ from structlog.testing import capture_logs
 from streamhouse.dashboard import cache, views
 from streamhouse.dashboard.api_client import MASKED_KEY, ApiUnreachable, masked_curl
 from streamhouse.dashboard.data import GoldReader, GoldUnreadable
-from streamhouse.dashboard.health import NOT_CONFIGURED, UNREACHABLE
+from streamhouse.dashboard.health import NOT_CONFIGURED, UNKNOWN_NAME, UNREACHABLE
 from streamhouse.dashboard.quality import QualityUnreadable, latest_run
 from streamhouse.lakehouse import duck as lakehouse_duck
 from streamhouse.lakehouse.duck import DuckDBSetupError
@@ -153,8 +153,8 @@ def charts(app: AppTest) -> list[Any]:
     return list(app.get("vega_lite_chart"))
 
 
-def _query(name: str, *, healthy: bool) -> dict[str, Any]:
-    """A query as ``GET /health`` of the control plane reports it."""
+def _query(*, healthy: bool, message: str = "Waiting for next trigger") -> dict[str, Any]:
+    """A query as ``GET /health`` of the control plane reports it, ``message`` its status."""
     return {
         "healthy": healthy,
         "active": True,
@@ -166,7 +166,7 @@ def _query(name: str, *, healthy: bool) -> dict[str, Any]:
             "max_offsets_behind_latest": 0 if healthy else 1200,
             "healthy": healthy,
         },
-        "status": {"message": "Waiting for next trigger" if healthy else f"{name} is behind"},
+        "status": {"message": message},
     }
 
 
@@ -485,8 +485,8 @@ def test_the_health_page_shows_the_queries_that_are_not_healthy_and_the_age_of_g
     stub.body = {
         "status": "unhealthy",
         "queries": {
-            "bronze": _query("bronze", healthy=True),
-            "silver": _query("silver", healthy=False),
+            "bronze": _query(healthy=True),
+            "silver": _query(healthy=False, message="Processing new data"),
         },
         "maintenance": {"running": "optimize", "last": None},
     }
@@ -498,6 +498,7 @@ def test_the_health_page_shows_the_queries_that_are_not_healthy_and_the_age_of_g
     assert list(queries["name"]) == ["bronze", "silver"]
     assert list(queries["healthy"]) == [True, False]
     assert list(queries["max_offsets_behind_latest"]) == [0, 1200]
+    assert list(queries["message"]) == ["Waiting for next trigger", "Processing new data"]
     assert app.info.values == ["Mantenimiento en curso: optimize"]
     age = reader.gold_age(later)
     assert age is not None
@@ -512,7 +513,7 @@ def test_the_health_page_shows_the_queries_that_are_not_healthy_and_the_age_of_g
     stub.status = 200
     stub.body = {
         "status": "ok",
-        "queries": {"bronze": _query("bronze", healthy=True)},
+        "queries": {"bronze": _query(healthy=True)},
         "maintenance": {"running": None, "last": None},
     }
     cache.control_plane_health.clear()
@@ -531,6 +532,48 @@ def test_the_health_page_shows_the_queries_that_are_not_healthy_and_the_age_of_g
 
     assert app.error.values == ["El plano de control dice que no está sano."]
     assert not app.dataframe
+
+
+@pytest.mark.usefixtures("dashboard")
+def test_the_health_page_shows_no_place_nor_error_of_a_status_nor_markdown_in_a_name(
+    stub: Stub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Spark goes on after "Getting offsets from" with the Delta source a query reads, its place in
+    # the store, and after "Terminated with exception" with the error the query died of; the
+    # names go into Markdown (st.error, st.info). The page has no authentication.
+    marker = secrets.token_hex(8)
+    monkeypatch.setenv(CONTROL_READ_TOKEN_ENV, secrets.token_hex(16))
+    monkeypatch.setenv(CONTROL_URL_ENV, stub.url)
+    place = f"DeltaSource[s3a://lakehouse/{marker}/silver/meter_values]"
+    stub.status = 503
+    stub.body = {
+        "status": "unhealthy",
+        "queries": {
+            "cp_metrics_1m": _query(healthy=True, message=f"Getting offsets from {place}"),
+            "silver": _query(
+                healthy=False,
+                message=f"Terminated with exception: refused by objectstore:8333 {marker}",
+            ),
+            f"bronze **{marker}** [link](http://{marker}.example)": _query(healthy=False),
+        },
+        "maintenance": {"running": f"optimize **x** [{marker}](http://evil.example)"},
+    }
+
+    app = opened(started(), HEALTH)
+
+    queries = app.dataframe[0].value
+    assert list(queries["message"]) == [
+        "Getting offsets from",
+        "Terminated with exception",
+        "Waiting for next trigger",
+    ]
+    assert list(queries["name"]) == ["cp_metrics_1m", "silver", UNKNOWN_NAME]
+    assert app.error.values == [f"Queries no sanas: silver, {UNKNOWN_NAME}"]
+    assert app.info.values == [f"Mantenimiento en curso: {UNKNOWN_NAME}"]
+    page = page_text(app)
+    assert marker not in page
+    assert "s3a" not in page
+    assert "objectstore" not in page
 
 
 @pytest.mark.usefixtures("dashboard")
