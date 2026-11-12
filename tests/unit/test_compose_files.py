@@ -1204,16 +1204,16 @@ def test_the_serving_services_have_a_memory_limit(name: str, limit: str) -> None
 
 
 def test_the_api_writes_with_arrow_s_jemalloc_pool() -> None:
-    """Measured: with Arrow's default pool (mimalloc), each request thread kept what
-    writing its Parquet pages took, and 40 clients x 5 pages of 10 000 rows peaked at about
-    800 MiB; with jemalloc, at about 670 MiB. Only the variable reaches Arrow's own C++ default:
-    ``pyarrow.set_memory_pool`` changes the pool of the Python calls alone."""
+    """Measured (docs/api.md): with Arrow's default pool (mimalloc), each request thread kept
+    what writing its Parquet pages took; with jemalloc, less. Only the variable reaches Arrow's
+    own C++ default: ``pyarrow.set_memory_pool`` changes the pool of the Python calls alone."""
     assert _environment("api")["ARROW_DEFAULT_MEMORY_POOL"] == "jemalloc"
 
 
 def test_duckdb_s_allocator_keeps_less_with_four_arenas() -> None:
     """Measured (docs/api.md): the jemalloc built into DuckDB kept the pages DuckDB had freed, a
-    big share of the peak of ``api``; with four arenas instead of four per CPU, it keeps less.
+    big share of the peak of ``api``; with four arenas instead of one per CPU of the machine
+    (the container's limit does not lower that number), it keeps less.
     The variable is read by DuckDB's own jemalloc, not by Arrow's nor glibc's. Its
     ``background_thread`` does not leave the purging thread on with DuckDB 1.5.6 (read from the
     allocator): the API starts it with DuckDB's own setting in each of its instances."""

@@ -54,9 +54,10 @@ class ApiContext:
     ``probes`` are the checks of ``/ready``, each waited for ``probe_timeout_s`` from the start of
     its execution; ``readiness`` runs them for every call of ``/ready``, with at most one
     execution of each in flight and each result kept two seconds by ``monotonic``
-    (:class:`~streamhouse.api.health.ProbeRunner`). ``duck`` is the one DuckDB connection of the
-    process and the bound on the queries in flight on it, the lakehouse probe's included;
-    ``sources`` says where each holder's data are read from. ``grants`` keeps the holders' grants
+    (:class:`~streamhouse.api.health.ProbeRunner`). ``duck`` is the DuckDB connection of the
+    queries and the bound on the queries in flight on it, the lakehouse probe's included (the
+    export worker writes with another instance of DuckDB, its own); ``sources`` says where each
+    holder's data are read from. ``grants`` keeps the holders' grants
     to third parties and ``exports`` the queue of their exports, both audited in ``audit``;
     ``presigner`` signs the links to the files of an export. ``export_worker`` runs that queue in
     a thread that the app starts and stops with itself; ``None`` when the process runs none.
@@ -281,7 +282,9 @@ def store_connections(
     without it, what a large export or page had used stayed taken by the process. The thread is
     the process's, and each new instance of DuckDB sets it to its own value as it opens (off
     unless set), so every instance of the service turns it on: the queries' and the export
-    worker's, which opens with the first export.
+    worker's, which opens with the first export. Closing either instance turns it off for the
+    whole process, the other still open (measured): no pool is closed while the other serves
+    (ADR-0013).
     """
 
     def open_connection() -> duckdb.DuckDBPyConnection:

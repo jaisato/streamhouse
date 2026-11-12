@@ -431,13 +431,14 @@ services:
       STREAMHOUSE_LOG_LEVEL: ${STREAMHOUSE_LOG_LEVEL:-INFO}
       HOME: /tmp
       # El pool por defecto de Arrow (mimalloc) retenía en cada hilo lo que costaba escribir sus
-      # páginas Parquet: 40 × 5 páginas de 10 000 filas llegaban a unos 800 MiB, y con jemalloc a
-      # unos 670 MiB. Solo la variable llega al pool por defecto del C++ de Arrow.
+      # páginas Parquet; con jemalloc retiene menos. Solo la variable llega al pool por defecto del
+      # C++ de Arrow. Medido en docs/api.md.
       ARROW_DEFAULT_MEMORY_POOL: jemalloc
       # El jemalloc que DuckDB lleva dentro se quedaba con la memoria que DuckDB soltaba: con cuatro
-      # arenas en vez de cuatro por CPU, retiene menos en el pico. Solo lo lee el jemalloc de
-      # DuckDB. Su hilo de purga, que devuelve al sistema lo soltado, no se arranca desde aquí: lo
-      # arranca la API con un ajuste de DuckDB en cada una de sus instancias. Medido en docs/api.md.
+      # arenas en vez de una por CPU de la máquina (también con el contenedor limitado), retiene
+      # menos en el pico. Solo lo lee el jemalloc de DuckDB. Su hilo de purga, que devuelve al
+      # sistema lo soltado, no se arranca desde aquí: lo arranca la API con un ajuste de DuckDB en
+      # cada una de sus instancias. Medido en docs/api.md.
       DUCKDB_JE_MALLOC_CONF: "narenas:4"
     depends_on:
       api-migrate:
@@ -467,8 +468,8 @@ services:
           # titular) y el del trabajador de exportaciones (otros 256MB, con los búferes de sus
           # subidas al almacén dentro). Fuera de los dos, el proceso de Python, la memoria de Arrow
           # con la que se escriben las páginas y lo que los asignadores aún no han devuelto al
-          # sistema (el de DuckDB, con cuatro arenas y su hilo de purga: DUCKDB_JE_MALLOC_CONF,
-          # arriba). Un contenedor que ya ha trabajado guarda caliente la caché del DuckDB de las
+          # sistema (el de DuckDB, con las cuatro arenas de DUCKDB_JE_MALLOC_CONF, arriba, y el
+          # hilo de purga que arranca cada instancia). Un contenedor que ya ha trabajado guarda caliente la caché del DuckDB de las
           # consultas, y una exportación suma lo suyo encima: con las dos instancias a la vez no
           # cabía en 1 024 MiB, un límite de cuando el proceso tenía una sola. Las medidas, en
           # docs/api.md.
@@ -575,8 +576,9 @@ services:
       start_period: 60s
 
   # Scheduler con LocalExecutor: ejecuta las tareas, así que es el único que recibe el token del plano
-  # de control, los ajustes S3 (que copia en privado a cada contenedor de tarea, schedules.FORWARDED_ENV)
-  # y los del operador Docker, y el único que entra en la red docker-api para hablar con el proxy.
+  # de control, los ajustes S3 y el host y la contraseña de la base de la API (para el barrido), que
+  # copia en privado a cada contenedor de tarea (schedules.FORWARDED_ENV), y los del operador Docker,
+  # y el único que entra en la red docker-api para hablar con el proxy.
   # Los valores por defecto son los de S3Settings y StreamingSettings (lo comprueba
   # tests/unit/test_compose_files.py).
   airflow-scheduler:
