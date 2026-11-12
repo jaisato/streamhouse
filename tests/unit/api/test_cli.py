@@ -62,7 +62,12 @@ from streamhouse.api.sharing.grants import GrantStore
 from streamhouse.api.sharing.sweep import SweepSummary
 from streamhouse.cli import app
 from streamhouse.clock import SystemClock
-from streamhouse.config import DatabaseSettings, S3Settings, StreamingLocationSettings
+from streamhouse.config import (
+    ApiSettings,
+    DatabaseSettings,
+    S3Settings,
+    StreamingLocationSettings,
+)
 from streamhouse.lakehouse import duck
 from tests.unit.api.support import (
     HOLDER,
@@ -1259,7 +1264,13 @@ def test_exports_run_runs_the_queue_of_the_database_without_the_pepper(
     assert run.sources == DataSources.from_settings(StreamingLocationSettings(bucket="flujo"))
     assert run.objects.bucket == "descargas"
     assert isinstance(run.options.pop("clock"), SystemClock)
-    assert run.options == {"settle_seconds": 7200, "retention_days": 7, "max_jobs": 10}
+    # The defaults of the worker of serve, from its settings.
+    fields = ApiSettings.model_fields
+    assert run.options == {
+        "settle_seconds": fields["settle_seconds"].default,
+        "retention_days": fields["export_retention_days"].default,
+        "max_jobs": 10,
+    }
     # The worker's DuckDB of the API, with the defaults of its settings: in UTC, 256MB (244.1
     # MiB to DuckDB), two threads, nowhere to spill, small parts, the short waits of the store.
     assert run.duckdb == ["UTC", "244.1 MiB", 2, "", "50GB", 4, 3]

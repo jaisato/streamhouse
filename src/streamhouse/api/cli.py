@@ -242,11 +242,11 @@ def run_exports(
         typer.Option(
             "--settle-seconds", min=0, help="How far back each export cuts: settled data alone."
         ),
-    ] = 7200,
+    ] = ApiSettings.model_fields["settle_seconds"].default,
     retention_days: Annotated[
         int,
         typer.Option("--retention-days", min=1, help="Days an export is kept once written."),
-    ] = 7,
+    ] = ApiSettings.model_fields["export_retention_days"].default,
     duckdb_memory_limit: Annotated[
         str,
         typer.Option(
