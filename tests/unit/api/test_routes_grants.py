@@ -44,6 +44,7 @@ from tests.unit.api.support import (
     api_context,
     bearer,
     operator_key,
+    stored_grant,
 )
 
 HOLDER_A: str = HOLDERS["HOLDER_A"]
@@ -163,7 +164,7 @@ def test_a_holder_grants_an_organisation_some_of_their_data_and_the_grant_is_aud
     assert response.status_code == 201, response.text
     assert response.headers["cache-control"] == "no-store"  # it names the holder
     made = response.json()
-    stored = ctx.grants.get(UUID(made["id"]), HOLDER_A)
+    stored = stored_grant(ctx.grants, UUID(made["id"]), HOLDER_A)
     assert stored is not None
     assert made == view(stored)
     assert made | {"id": None} == {
@@ -282,7 +283,7 @@ def test_a_holder_lists_their_grants_newest_first_with_the_state_of_each(
 
     assert mine.status_code == 200
     assert mine.headers["cache-control"] == "no-store"
-    now_revoked = ctx.grants.get(revoked.id, HOLDER_A)
+    now_revoked = stored_grant(ctx.grants, revoked.id, HOLDER_A)
     assert now_revoked is not None
     assert mine.json() == [
         view(active),
@@ -327,7 +328,7 @@ def test_another_holder_neither_sees_nor_revokes_a_grant_nor_learns_that_it_exis
     assert (listed.status_code, listed.json()) == (200, [])
     assert (revoked.status_code, revoked.json()["error"]) == (404, "not_found")
     assert revoked.json() == unknown.json()
-    assert ctx.grants.get(of_a.id, HOLDER_A) == of_a  # still in force
+    assert stored_grant(ctx.grants, of_a.id, HOLDER_A) == of_a  # still in force
     assert client.get(sessions_of(of_a.id), headers=bearer(organisation)).status_code == 200
     assert audit_rows(ctx, "grant.revoked") == []
 

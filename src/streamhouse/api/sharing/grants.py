@@ -207,11 +207,6 @@ class GrantStore:
             self._audit.append(conn, entry)
         return grant
 
-    def get(self, grant_id: UUID, holder: str) -> Grant | None:
-        """Return the grant ``grant_id`` of ``holder`` whatever its state; ``None`` if they have
-        none with that id, whoever else may."""
-        return self._one(grants.c.id == grant_id, grants.c.holder == holder)
-
     def get_active(self, grant_id: UUID, grantee: str, now: datetime) -> Grant | None:
         """Return the grant ``grant_id`` made to ``grantee`` if it is in force at ``now``.
 

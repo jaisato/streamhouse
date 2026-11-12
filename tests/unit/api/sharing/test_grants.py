@@ -21,7 +21,7 @@ from streamhouse.api.sharing.grants import (
     GrantRequest,
     GrantStore,
 )
-from tests.unit.api.support import HOLDER, ORGANISATION, START, FakeClock
+from tests.unit.api.support import HOLDER, ORGANISATION, START, FakeClock, stored_grant
 
 #: A second holder, with a key of their own.
 OTHER_HOLDER = secrets.token_hex(32)
@@ -175,14 +175,14 @@ def test_a_grant_lasts_thirty_days_unless_asked_otherwise(store: GrantStore) -> 
         expires_at=START + timedelta(days=30),
         revoked_at=None,
     )
-    assert store.get(grant.id, HOLDER) == grant
+    assert stored_grant(store, grant.id, HOLDER) == grant
 
 
 def test_a_grant_may_last_exactly_ninety_days(store: GrantStore) -> None:
     grant = store.create(HOLDER, a_request(expires_at=START + timedelta(days=90)), ACTOR)
 
     assert MAX_GRANT_DAYS == 90
-    assert store.get(grant.id, HOLDER) == grant
+    assert stored_grant(store, grant.id, HOLDER) == grant
     assert grant.expires_at == START + timedelta(days=90)
 
 
@@ -213,7 +213,7 @@ def test_an_expiry_in_another_time_zone_is_the_same_instant_kept_in_utc(store: G
 
     grant = store.create(HOLDER, a_request(expires_at=expiry), ACTOR)
 
-    stored = store.get(grant.id, HOLDER)
+    stored = stored_grant(store, grant.id, HOLDER)
     assert stored is not None
     assert grant.expires_at == stored.expires_at == datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
     assert grant.expires_at.tzinfo is stored.expires_at.tzinfo is UTC
@@ -222,7 +222,7 @@ def test_an_expiry_in_another_time_zone_is_the_same_instant_kept_in_utc(store: G
 def test_a_grant_keeps_the_day_its_data_start_from(store: GrantStore) -> None:
     grant = store.create(HOLDER, a_request(data_since=date(2026, 11, 1)), ACTOR)
 
-    stored = store.get(grant.id, HOLDER)
+    stored = stored_grant(store, grant.id, HOLDER)
     assert stored is not None
     assert grant.data_since == stored.data_since == date(2026, 11, 1)
 
@@ -289,7 +289,7 @@ def test_the_holder_revokes_their_grant_at_once(store: GrantStore, clock: FakeCl
     revoked = store.revoke(grant.id, HOLDER, ACTOR)
 
     assert revoked == replace(grant, revoked_at=START + timedelta(minutes=5))
-    assert store.get(grant.id, HOLDER) == revoked
+    assert stored_grant(store, grant.id, HOLDER) == revoked
     assert not revoked.is_active(clock.now())
     assert revoked.status(clock.now()) == revoked.status(grant.expires_at) == "revoked"
 
@@ -316,7 +316,7 @@ def test_another_holder_cannot_revoke_a_grant_and_leaves_no_trail(
 
     assert store.revoke(grant.id, OTHER_HOLDER, OTHER_ACTOR) is None
 
-    assert store.get(grant.id, HOLDER) == grant
+    assert stored_grant(store, grant.id, HOLDER) == grant
     assert actions(engine) == ["grant.created"]
 
 
@@ -396,10 +396,10 @@ def test_a_holder_finds_their_grant_in_any_state_and_never_another_s(
     revoked = store.revoke(grant.id, HOLDER, ACTOR)
     clock.set(START + timedelta(days=2))
 
-    assert store.get(grant.id, HOLDER) == revoked
-    assert store.get(expiring.id, HOLDER) == expiring
-    assert store.get(grant.id, OTHER_HOLDER) is None
-    assert store.get(uuid4(), HOLDER) is None
+    assert stored_grant(store, grant.id, HOLDER) == revoked
+    assert stored_grant(store, expiring.id, HOLDER) == expiring
+    assert stored_grant(store, grant.id, OTHER_HOLDER) is None
+    assert stored_grant(store, uuid4(), HOLDER) is None
 
 
 def test_a_grantee_finds_a_grant_only_while_it_is_its_own_and_in_force(
@@ -432,7 +432,7 @@ def test_each_expired_grant_is_due_once_and_its_row_is_left_as_it_was(
     assert store.expire_due(START + timedelta(days=2)) == []
     assert store.expire_due(START + timedelta(days=10)) == [later.id]
     assert store.expire_due(START + timedelta(days=10)) == []
-    assert [store.get(grant.id, grant.holder) for grant in (soon, later, in_force)] == [
+    assert [stored_grant(store, grant.id, grant.holder) for grant in (soon, later, in_force)] == [
         soon,
         later,
         in_force,

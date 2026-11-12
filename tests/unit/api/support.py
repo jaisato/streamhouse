@@ -28,6 +28,7 @@ from streamhouse.api.migrate import upgrade
 from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.security import ApiKey
+from streamhouse.api.sharing.grants import Grant, GrantStore
 from streamhouse.config import ApiSettings, S3Settings
 from streamhouse.lakehouse import duck
 
@@ -222,6 +223,12 @@ class LocalExportObjects:
             for path in sorted(self.root.rglob("*"))
             if path.is_file()
         }
+
+
+def stored_grant(store: GrantStore, grant_id: UUID, holder: str) -> Grant | None:
+    """The grant ``grant_id`` of ``holder`` as the store keeps it, whatever its state, read as the
+    holder lists their own; ``None`` if they have none with that id, whoever else may."""
+    return next((grant for grant in store.for_holder(holder) if grant.id == grant_id), None)
 
 
 class KeptAnchors:
