@@ -227,6 +227,8 @@ def test_a_grant_expires_when_its_holder_asks_after_now_and_within_90_days(
         ({"grantee": "Acme Fleet"}, "grantee"),
         ({"purpose": "corto"}, "purpose"),
         ({"purpose": "Gestión de la flota\tde Cataluña"}, "purpose"),
+        ({"purpose": "Gestión de la flota\u2028de Cataluña"}, "purpose"),
+        ({"purpose": "Gestión de la flota \u202ede Cataluña"}, "purpose"),
         ({"purpose": "x" * 501}, "purpose"),
         ({"expires_at": "2026-12-01T00:00:00"}, "expires_at"),  # no zone: no instant
         ({"data_since": "yesterday"}, "data_since"),
@@ -239,6 +241,8 @@ def test_a_grant_expires_when_its_holder_asks_after_now_and_within_90_days(
         "grantee",
         "short-purpose",
         "tab-in-purpose",
+        "line-separator-in-purpose",
+        "override-of-direction-in-purpose",
         "long-purpose",
         "naive-expiry",
         "data-since",

@@ -116,6 +116,36 @@ def test_the_purpose_holds_no_control_characters(control: str) -> None:
         a_request(purpose=f"Gestión de{control} la flota")
 
 
+@pytest.mark.parametrize(
+    "control",
+    [
+        "\u2028",
+        "\u2029",
+        *(chr(code) for code in range(0x202A, 0x202F)),
+        *(chr(code) for code in range(0x2066, 0x206A)),
+    ],
+    ids=["LS", "PS", "LRE", "RLE", "PDF", "LRO", "RLO", "LRI", "RLI", "FSI", "PDI"],
+)
+def test_the_purpose_holds_no_line_separators_nor_controls_of_direction(control: str) -> None:
+    """The text stays in the chain for ever and is shown to the holder: a line separator breaks it
+    like a line break, and an embedding, override or isolate makes it read otherwise than it is
+    kept. The same refusal as a control character."""
+    with pytest.raises(ValidationError, match="control characters"):
+        a_request(purpose=f"Gestión de{control} la flota")
+
+
+@pytest.mark.parametrize(
+    "mark",
+    ["\u200e", "\u200f", "\u200c", "\u200d"],
+    ids=["LRM", "RLM", "ZWNJ", "ZWJ"],
+)
+def test_the_marks_of_direction_and_the_joiners_are_text_the_purpose_keeps(mark: str) -> None:
+    """Other formatting characters are part of how some scripts are written: they stay."""
+    purpose = f"Gestión de{mark} la flota"
+
+    assert a_request(purpose=purpose).purpose == purpose
+
+
 def test_an_expiry_without_a_time_zone_is_refused() -> None:
     with pytest.raises(ValidationError, match="expires_at"):
         a_request(expires_at=datetime(2026, 12, 1, 12, 0))

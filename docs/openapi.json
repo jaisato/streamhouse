@@ -590,7 +590,7 @@
             "type": "string"
           },
           "purpose": {
-            "description": "Para qué: la finalidad del acceso, de 10 a 500 caracteres y sin caracteres de control (tampoco saltos de línea ni tabuladores). Queda en la auditoría.",
+            "description": "Para qué: la finalidad del acceso, de 10 a 500 caracteres, sin caracteres de control (tampoco saltos de línea ni tabuladores), sin separadores de línea ni de párrafo (U+2028, U+2029) y sin los controles de incrustación, anulación y aislamiento de dirección (de U+202A a U+202E y de U+2066 a U+2069); las marcas de dirección y los caracteres de unión de ancho cero sí valen. Queda en la auditoría.",
             "maxLength": 500,
             "minLength": 10,
             "title": "Purpose",

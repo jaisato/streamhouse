@@ -124,8 +124,10 @@ _REQUEST_FIELDS = {
     "scope": "Lo que concedes, cada cosa una vez y al menos una: tipos de registro de `/me/data` y,"
     " con `sessions`, las sesiones.",
     "purpose": f"Para qué: la finalidad del acceso, de {MIN_PURPOSE_LENGTH} a {MAX_PURPOSE_LENGTH}"
-    " caracteres y sin caracteres de control (tampoco saltos de línea ni tabuladores). Queda en la"
-    " auditoría.",
+    " caracteres, sin caracteres de control (tampoco saltos de línea ni tabuladores), sin"
+    " separadores de línea ni de párrafo (U+2028, U+2029) y sin los controles de incrustación,"
+    " anulación y aislamiento de dirección (de U+202A a U+202E y de U+2066 a U+2069); las marcas"
+    " de dirección y los caracteres de unión de ancho cero sí valen. Queda en la auditoría.",
     "expires_at": f"Cuándo caduca, con su zona: después de ahora y como mucho {MAX_GRANT_DAYS} días"
     f" después. Sin él, a los {DEFAULT_GRANT_DAYS} días.",
     "data_since": "El primer día (en UTC) de los datos que concedes, desde sus 00:00 UTC. Sin él,"

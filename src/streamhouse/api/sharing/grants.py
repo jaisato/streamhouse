@@ -41,6 +41,14 @@ MAX_GRANT_DAYS = 90
 DEFAULT_GRANT_DAYS = 30
 MIN_PURPOSE_LENGTH = 10
 MAX_PURPOSE_LENGTH = 500
+#: What a purpose never holds besides the control characters (category ``Cc``): the line and
+#: paragraph separators (``Zl``, ``Zp``) and the embeddings, overrides and isolates of direction
+#: (U+202A to U+202E, U+2066 to U+2069). The marks of direction and the joiners, also of category
+#: ``Cf``, are text some scripts need, and stay.
+_REFUSED_IN_PURPOSE = frozenset(
+    {*map(chr, range(0x202A, 0x202F)), *map(chr, range(0x2066, 0x206A))}
+)
+_REFUSED_CATEGORIES = frozenset({"Cc", "Zl", "Zp"})
 
 GrantStatus = Literal["active", "revoked", "expired"]
 
@@ -88,8 +96,13 @@ class GrantRequest(BaseModel):
     @field_validator("purpose")
     @classmethod
     def _no_control_characters(cls, purpose: str) -> str:
-        # Postgres refuses a NUL in TEXT and JSONB, and the purpose is shown in the audit log.
-        if any(unicodedata.category(character) == "Cc" for character in purpose):
+        # Postgres refuses a NUL in TEXT and JSONB, and the purpose stays in the audit chain for
+        # ever and is shown to the holder: nothing in it may break its line or turn its direction.
+        if any(
+            unicodedata.category(character) in _REFUSED_CATEGORIES
+            or character in _REFUSED_IN_PURPOSE
+            for character in purpose
+        ):
             raise ValueError("the purpose holds no control characters, line breaks and tabs too")
         return purpose
 
