@@ -51,10 +51,10 @@ from streamhouse.api.audit import AuditAction, JsonValue
 from streamhouse.api.auth import (
     KEY_ERRORS,
     ROLE_ERRORS,
+    Holder,
     Principal,
     audit_or_refuse,
     authenticate,
-    require_role,
     subject_of,
 )
 from streamhouse.api.context import ApiContext, Ctx
@@ -103,7 +103,6 @@ SchemaTypeName = Literal[RecordTypeName, "sessions"]
 SCHEMA_TYPES: tuple[str, ...] = get_args(SchemaTypeName)
 router = APIRouter(prefix="/me", tags=["data"])
 
-Holder = Annotated[Principal, Depends(require_role("holder"))]
 
 _log = get_logger(__name__)
 

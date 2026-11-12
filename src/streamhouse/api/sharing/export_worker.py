@@ -42,7 +42,7 @@ from sqlalchemy.exc import InterfaceError, OperationalError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from streamhouse.api.error_text import log_fields
-from streamhouse.api.errors import database_error_fields
+from streamhouse.api.errors import database_error_fields, error_fields
 from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.query import records_query, sessions_query
 from streamhouse.api.portability.records import RECORD_SPECS, SESSIONS, RecordType
@@ -229,7 +229,7 @@ def run_pending(
         done = completion.done
         if completion.error is not None:
             refusal = completion.error
-            _log.error("export_not_completed", **_about(job), **_error_fields(refusal, *known))
+            _log.error("export_not_completed", **_about(job), **error_fields(refusal, *known))
             recorded = _record_failure(store, job, refusal)
             if recorded is True or not completion.in_doubt:
                 # Failed while still running this attempt, or raised on the first call: nothing
@@ -315,7 +315,7 @@ class ExportWorker:
                 summary = self._work()
                 going = summary.claimed > 0 and not summary.failed
             except Exception as error:
-                _log.error("export_worker_round_failed", **_error_fields(error))
+                _log.error("export_worker_round_failed", **error_fields(error))
                 going = False
             if not going:
                 self._stopping.wait(self.poll_seconds)
@@ -422,7 +422,7 @@ def _record_failure(store: ExportJobStore, job: ExportJob, error: Exception) -> 
     try:
         failed = store.fail(job, error)
     except Exception as refused:
-        _log.error("export_failure_not_recorded", **_about(job), **_error_fields(refused))
+        _log.error("export_failure_not_recorded", **_about(job), **error_fields(refused))
         return False
     return None if failed is None else True
 
@@ -437,10 +437,3 @@ def _discard(objects: ExportObjects, job: ExportJob, prefix: str) -> None:
 
 def _about(job: ExportJob) -> dict[str, Any]:
     return {"export_id": str(job.id), "attempt": job.attempts}
-
-
-def _error_fields(error: Exception, *known: str) -> dict[str, str]:
-    """A database error by its types and SQLSTATE alone; any other as :func:`log_fields`."""
-    if isinstance(error, SQLAlchemyError):
-        return database_error_fields(error)
-    return log_fields(error, *known)

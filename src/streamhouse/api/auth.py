@@ -128,6 +128,10 @@ def require_role(*roles: Role) -> Callable[..., Principal]:
     return role_check
 
 
+#: The principal of a ``holder`` key, the dependency of every route of a holder's own.
+Holder = Annotated[Principal, Depends(require_role("holder"))]
+
+
 def deny(
     request: Request,
     ctx: ApiContext,

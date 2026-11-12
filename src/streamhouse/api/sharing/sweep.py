@@ -28,17 +28,14 @@ does twice what it did once.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal
 
-from sqlalchemy.exc import SQLAlchemyError
-
 from streamhouse.api.audit import Anchor
-from streamhouse.api.error_text import log_fields
-from streamhouse.api.errors import database_error_fields
+from streamhouse.api.errors import error_fields
+from streamhouse.api.keys import PSEUDO_ID
 from streamhouse.api.sharing.export_objects import job_prefix
 from streamhouse.api.sharing.exports import ExportJobStore
 from streamhouse.api.sharing.grants import GrantStore
@@ -48,8 +45,6 @@ from streamhouse.logging import get_logger
 STALE_AFTER = timedelta(minutes=30)
 #: The attempts an export has: one abandoned at the last of them fails.
 MAX_ATTEMPTS = 3
-#: A holder as the store keeps it, a ``driver_pseudo_id``: 64 lowercase hex digits.
-_PSEUDONYM = re.compile(r"[0-9a-f]{64}")
 
 SweepStep = Literal[
     "grant_expiry", "stale_exports", "export_expiry", "file_cleanup", "audit_anchor"
@@ -122,7 +117,7 @@ def run_sweep(
             return action()
         except Exception as error:
             failed.append(name)
-            _log.error("sweep_step_failed", step=name, **_error_fields(error, *hidden))
+            _log.error("sweep_step_failed", step=name, **error_fields(error, *hidden))
             return nothing
 
     grants_expired = step("grant_expiry", lambda: len(grants.expire_due(now)), 0)
@@ -172,7 +167,7 @@ def _clean_up(
     for job in exports.awaiting_cleanup(now, grace):
         known: tuple[str, ...] = tuple(hidden)
         try:
-            if _PSEUDONYM.fullmatch(job.holder) is None:
+            if PSEUDO_ID.fullmatch(job.holder) is None:
                 raise ValueError(
                     "the holder of the export is no pseudonym: no directory is built from it"
                 )
@@ -186,16 +181,7 @@ def _clean_up(
             exports.mark_files_deleted(job.id)
         except Exception as error:
             refused += 1
-            _log.error(
-                "sweep_cleanup_failed", export_id=str(job.id), **_error_fields(error, *known)
-            )
+            _log.error("sweep_cleanup_failed", export_id=str(job.id), **error_fields(error, *known))
             continue
         cleaned += 1
     return _Cleanup(cleaned=cleaned, deleted=deleted, refused=refused)
-
-
-def _error_fields(error: Exception, *known: str) -> dict[str, str]:
-    """A database error by its types and SQLSTATE alone; any other as :func:`log_fields`."""
-    if isinstance(error, SQLAlchemyError):
-        return database_error_fields(error)
-    return log_fields(error, *known)

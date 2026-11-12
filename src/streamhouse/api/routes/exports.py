@@ -22,15 +22,14 @@ from datetime import timedelta
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Path, Request
+from fastapi import APIRouter, Path, Request
 
 from streamhouse.api.audit import AuditAction
 from streamhouse.api.auth import (
     ROLE_ERRORS,
-    Principal,
+    Holder,
     audit_or_refuse,
     refused_unless_audited,
-    require_role,
     subject_of,
 )
 from streamhouse.api.context import Ctx
@@ -43,8 +42,6 @@ from streamhouse.api.sharing.export_objects import object_prefix
 from streamhouse.api.sharing.exports import ExportJob, TooManyExports
 
 router = APIRouter(prefix="/me", tags=["exports"])
-
-Holder = Annotated[Principal, Depends(require_role("holder"))]
 
 
 @router.post(

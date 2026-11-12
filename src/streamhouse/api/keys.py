@@ -33,7 +33,9 @@ from streamhouse.clock import Clock
 
 Role = Literal["holder", "third_party", "operator"]
 
-_PSEUDO_ID = re.compile(r"[0-9a-f]{64}")
+#: A holder's ``driver_pseudo_id``, matched whole: 64 lowercase hex digits. The subject of a
+#: ``holder`` key, and so the holder of a grant, an export and a row of the audit log.
+PSEUDO_ID = re.compile(r"[0-9a-f]{64}")
 #: The slug of an organisation, matched whole: the subject of a ``third_party`` key, and the
 #: grantee of a grant (:mod:`streamhouse.api.sharing.grants`).
 ORGANISATION_SLUG = re.compile(r"[a-z0-9][a-z0-9-]{2,62}")
@@ -187,7 +189,7 @@ def _check_subject(role: str, subject: str | None) -> None:
         if subject is not None:
             raise ValueError("an operator key has no subject")
     elif role == "holder":
-        if subject is None or _PSEUDO_ID.fullmatch(subject) is None:
+        if subject is None or PSEUDO_ID.fullmatch(subject) is None:
             raise ValueError(
                 "the subject of a holder key is its driver_pseudo_id: 64 lowercase hex digits"
             )

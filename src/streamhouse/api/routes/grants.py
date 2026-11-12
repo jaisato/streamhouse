@@ -37,6 +37,7 @@ from starlette.responses import Response
 from streamhouse.api.audit import AuditAction
 from streamhouse.api.auth import (
     ROLE_ERRORS,
+    Holder,
     Principal,
     deny,
     refused_unless_audited,
@@ -72,7 +73,6 @@ _NO_SUCH_GRANT = "no grant to you in force has that id"
 
 router = APIRouter(tags=["grants"])
 
-Holder = Annotated[Principal, Depends(require_role("holder"))]
 ThirdParty = Annotated[Principal, Depends(require_role("third_party"))]
 
 

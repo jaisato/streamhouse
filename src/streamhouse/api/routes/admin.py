@@ -13,6 +13,7 @@ from streamhouse.api.audit import BreakReason, Outcome
 from streamhouse.api.auth import ROLE_ERRORS, Principal, require_role
 from streamhouse.api.context import Ctx
 from streamhouse.api.errors import ApiError, error_responses
+from streamhouse.api.keys import PSEUDO_ID
 from streamhouse.api.personal import personal_data
 
 #: How many rows ``GET /admin/audit`` returns at most, and by default.
@@ -201,7 +202,7 @@ def audit(
     holder: Annotated[
         str | None,
         Query(
-            pattern=r"^[0-9a-f]{64}$",
+            pattern=f"^{PSEUDO_ID.pattern}$",
             description="Solo las filas que tocan a este titular: su `driver_pseudo_id`, 64"
             " hexadecimales en minúscula.",
         ),

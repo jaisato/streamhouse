@@ -32,6 +32,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
 
+from streamhouse.api.error_text import log_fields
 from streamhouse.api.middleware import REQUEST_ID_HEADER, request_id_of
 from streamhouse.logging import get_logger
 
@@ -230,6 +231,14 @@ def database_error_fields(error: SQLAlchemyError) -> dict[str, str]:
         if sqlstate is not None:
             fields["sqlstate"] = str(sqlstate)
     return fields
+
+
+def error_fields(error: Exception, *known: str) -> dict[str, str]:
+    """A database error by its types and SQLSTATE alone (:func:`database_error_fields`); any
+    other as :func:`~streamhouse.api.error_text.log_fields`, without ``known`` nor any place."""
+    if isinstance(error, SQLAlchemyError):
+        return database_error_fields(error)
+    return log_fields(error, *known)
 
 
 def install_error_handlers(app: FastAPI) -> None:
