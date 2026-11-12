@@ -1177,12 +1177,13 @@ def test_the_api_writes_with_arrow_s_jemalloc_pool() -> None:
     assert _environment("api")["ARROW_DEFAULT_MEMORY_POOL"] == "jemalloc"
 
 
-def test_duckdb_s_allocator_gives_back_to_the_system_what_duckdb_lets_go() -> None:
+def test_duckdb_s_allocator_keeps_less_with_four_arenas() -> None:
     """Measured (docs/api.md): the jemalloc built into DuckDB kept the pages DuckDB had freed, a
-    big share of the peak of ``api`` and, after a large export, hundreds of MiB that DuckDB no
-    longer used. With four arenas and its background threads purging, it gives them back within
-    seconds. The variable is read by DuckDB's own jemalloc, not by Arrow's nor glibc's."""
-    assert _environment("api")["DUCKDB_JE_MALLOC_CONF"] == "narenas:4,background_thread:true"
+    big share of the peak of ``api``; with four arenas instead of four per CPU, it keeps less.
+    The variable is read by DuckDB's own jemalloc, not by Arrow's nor glibc's. Its
+    ``background_thread`` does not leave the purging thread on with DuckDB 1.5.6 (read from the
+    allocator): the API starts it with DuckDB's own setting in each of its instances."""
+    assert _environment("api")["DUCKDB_JE_MALLOC_CONF"] == "narenas:4"
 
 
 def test_the_api_reuses_its_closed_ports_to_the_store_and_has_room_for_many() -> None:

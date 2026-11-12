@@ -1,5 +1,6 @@
 """The app: its assembly, its errors as JSON, /health, /me, the operator's audit and the context."""
 
+import ctypes
 import json
 import secrets
 import shutil
@@ -10,6 +11,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, get_args
 
+import _duckdb
 import anyio.to_thread
 import duckdb
 import pyarrow
@@ -35,7 +37,12 @@ from streamhouse.api.app import create_app
 from streamhouse.api.audit import AuditAction, AuditLog, VerifyResult
 from streamhouse.api.audit_anchors import S3AuditAnchors, write_anchor
 from streamhouse.api.auth import Principal
-from streamhouse.api.context import ApiContext, build_context, duckdb_factory
+from streamhouse.api.context import (
+    ApiContext,
+    build_context,
+    duckdb_factory,
+    export_duckdb_factory,
+)
 from streamhouse.api.db import audit_log
 from streamhouse.api.errors import ApiError
 from streamhouse.api.health import PROBE_TIMEOUT_S, ProbeResult
@@ -1076,3 +1083,62 @@ def test_a_connection_of_the_pool_sees_a_new_commit_on_its_next_query(tmp_path: 
         plain.close()
     assert before == (0,)
     assert after == (expected,)
+
+
+def _allocator_purges_in_the_background() -> bool:
+    """Whether the jemalloc built into DuckDB has its background thread on, read from it.
+
+    The thread is the process's, not a connection's: ``background_thread`` through the
+    ``duckdb_je_mallctl`` that DuckDB's library exports.
+    """
+    mallctl = ctypes.CDLL(_duckdb.__file__).duckdb_je_mallctl
+    mallctl.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    mallctl.restype = ctypes.c_int
+    value, size = ctypes.c_bool(), ctypes.c_size_t(ctypes.sizeof(ctypes.c_bool))
+    assert mallctl(b"background_thread", ctypes.byref(value), ctypes.byref(size), None, 0) == 0
+    return value.value
+
+
+@pytest.mark.parametrize("first", ["queries", "exports"])
+def test_each_duckdb_of_the_service_leaves_the_allocator_purging_in_the_background(
+    first: str,
+) -> None:
+    """DuckDB's jemalloc gives back to the system what DuckDB lets go only while its background
+    thread runs, which ``allocator_background_threads`` starts. Each new instance of DuckDB
+    applies its own value of the setting to the whole process as it opens (``false`` unless set),
+    and the export worker's opens whenever the first export comes: both instances of the service
+    set it, so it holds whichever opens last."""
+    settings = ApiSettings(key_pepper=SecretStr(secrets.token_hex(24)), _env_file=None)
+    store = S3Settings(
+        endpoint="http://127.0.0.1:1",  # nothing listens, and nothing here asks the store
+        access_key=SecretStr(secrets.token_hex(8)),
+        secret_key=SecretStr(secrets.token_hex(16)),
+        _env_file=None,
+    )
+    pools = {
+        "queries": DuckPool(duckdb_factory(settings, store), max_concurrent=1),
+        "exports": DuckPool(export_duckdb_factory(settings, store), max_concurrent=1),
+    }
+    try:
+        for name in sorted(pools, key=lambda name: name != first):
+            with pools[name].cursor() as con:
+                con.execute("SELECT 1").fetchall()  # opens the instance
+        purging = _allocator_purges_in_the_background()
+        each: dict[str, Any] = {}
+        for name, pool in pools.items():
+            with pool.cursor() as con:
+                each[name] = con.execute(
+                    "SELECT current_setting('allocator_background_threads')"
+                ).fetchone()
+    finally:
+        for pool in pools.values():
+            pool.close()
+
+    assert each == {"queries": (True,), "exports": (True,)}
+    assert purging is True

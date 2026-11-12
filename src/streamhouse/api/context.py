@@ -275,6 +275,13 @@ def store_connections(
     state is cached, so a new commit is in the next query. An operation of httpfs that the store
     does not answer within :data:`HTTP_TIMEOUT_S` fails after :data:`HTTP_RETRIES` retry
     (DuckDB's defaults, 30 s and 3, held a slot for up to two minutes).
+
+    They also start the background thread of the jemalloc built into DuckDB
+    (``allocator_background_threads``), which gives back to the system the memory DuckDB lets go:
+    without it, what a large export or page had used stayed taken by the process. The thread is
+    the process's, and each new instance of DuckDB sets it to its own value as it opens (off
+    unless set), so every instance of the service turns it on: the queries' and the export
+    worker's, which opens with the first export.
     """
 
     def open_connection() -> duckdb.DuckDBPyConnection:
@@ -286,6 +293,7 @@ def store_connections(
         con.execute("SET GLOBAL httpfs_connection_caching = true")
         con.execute("SET GLOBAL http_timeout = ?", [HTTP_TIMEOUT_S])
         con.execute("SET GLOBAL http_retries = ?", [HTTP_RETRIES])
+        con.execute("SET GLOBAL allocator_background_threads = true")
         return con
 
     return open_connection
