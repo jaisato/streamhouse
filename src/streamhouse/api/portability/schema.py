@@ -71,8 +71,9 @@ _SESSION_OWN: dict[str, JsonSchemaValue] = {
     "start_date": {**_DATE, "description": "The UTC date of started_at."},
     "is_complete": {
         "type": "boolean",
-        "description": "Whether the start, the end and the receipt have all arrived: started_at, "
-        "ended_at and receipt_id are all set.",
+        "description": "Whether the start event, the end event and the receipt have all arrived: "
+        "started_at, meter_start_wh (only the start event brings it), ended_at and receipt_id "
+        "are all set.",
     },
 }
 #: The columns every event of a session sets (its key, the pseudonym, the envelope), the merge

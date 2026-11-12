@@ -675,6 +675,9 @@ SCHEDULER_ONLY = (
     "STREAMHOUSE_ORCHESTRATION_CONTROL_URL",
     *schedules.FORWARDED_ENV,
 )
+#: What the scheduler forwards of the application database besides its host and password: the
+#: model's own defaults give the port, name and user, as they do for the ``api`` service.
+DATABASE_DEFAULTED = ("STREAMHOUSE_DB_PORT", "STREAMHOUSE_DB_NAME", "STREAMHOUSE_DB_USER")
 UI_PASSWORDS = ("AIRFLOW_ADMIN_PASSWORD", "AIRFLOW_DEMO_PASSWORD")
 
 
@@ -826,11 +829,25 @@ def test_only_the_scheduler_gets_the_token_the_object_store_and_the_docker_setti
             assert not [key for key in _environment(name) if key.startswith("STREAMHOUSE_")], name
 
     environment = _environment("airflow-scheduler")
-    assert set(SCHEDULER_ONLY) <= set(environment)
+    assert set(SCHEDULER_ONLY) - set(DATABASE_DEFAULTED) <= set(environment)
     assert set(environment) - set(COMMON_AIRFLOW_ENV) == {
         *SCHEDULER_ONLY,
         "STREAMHOUSE_STREAMING_BUCKET",
-    }
+    } - set(DATABASE_DEFAULTED)
+
+
+def test_only_the_scheduler_gets_the_database_of_the_api() -> None:
+    environment = _environment("airflow-scheduler")
+
+    assert environment["STREAMHOUSE_DB_HOST"] == "postgres"
+    assert environment["STREAMHOUSE_DB_HOST"] == _environment("api")["STREAMHOUSE_DB_HOST"]
+    # The same interpolation as the api service: required, with the same message.
+    assert environment["STREAMHOUSE_DB_PASSWORD"] == _environment("api")["STREAMHOUSE_DB_PASSWORD"]
+    assert environment["STREAMHOUSE_DB_PASSWORD"].startswith("${STREAMHOUSE_DB_PASSWORD:?")
+    for name in AIRFLOW_SERVICES:
+        if name != "airflow-scheduler":
+            database = [key for key in _environment(name) if key.startswith("STREAMHOUSE_DB_")]
+            assert not database, name
 
 
 def test_the_scheduler_reaches_the_driver_the_proxy_and_the_app_image() -> None:
@@ -1095,7 +1112,7 @@ def test_the_forwarded_defaults_of_the_api_are_the_settings_defaults() -> None:
     s3 = S3Settings(access_key="a", secret_key="b", _env_file=None)
     defaults = {
         f"STREAMHOUSE_S3_{field.upper()}": str(getattr(s3, field))
-        for field in ("region", "lakehouse_bucket", "exports_bucket")
+        for field in ("region", "lakehouse_bucket", "exports_bucket", "quality_bucket")
     }
     defaults["STREAMHOUSE_STREAMING_BUCKET"] = str(
         StreamingLocationSettings.model_fields["bucket"].default
@@ -1125,6 +1142,51 @@ def test_the_export_links_point_by_default_at_the_store_as_the_host_sees_it() ->
     ]
 
 
+def test_the_api_gets_what_its_export_worker_needs_and_runs_it() -> None:
+    """The worker runs in the process of the API: it writes to the exports bucket and the links
+    it hands out are signed for the store's public address. Nothing turns it off, and its DuckDB
+    spills nowhere, so the read-only file system and the tmpfs need nothing more."""
+    environment = _environment("api")
+
+    assert {"STREAMHOUSE_S3_EXPORTS_BUCKET", "STREAMHOUSE_API_PUBLIC_S3_ENDPOINT"} <= set(
+        environment
+    )
+    assert "STREAMHOUSE_API_EXPORT_WORKER_ENABLED" not in environment
+    service = _services()["api"]
+    assert service["command"] == ["api", "serve"]
+    assert (service["read_only"], service["tmpfs"]) == (True, ["/tmp"])  # noqa: S108
+
+
+#: The bucket knobs each service of the application gets the store's settings for. A knob a
+#: service does not get falls back to its default inside the container, whatever .env says, and
+#: that service then reads another bucket than the one the rest write to.
+BUCKETS_READ = {
+    # serve: Silver and the aggregates, the exports its worker writes and signs, and the anchors
+    # POST /admin/audit/verify checks the chain against (the quality bucket, where the sweep
+    # writes them); the lakehouse bucket too, as every client of the store.
+    "api": (*BUCKET_SETTINGS, "STREAMHOUSE_STREAMING_BUCKET"),
+    # Copied to every task container (FORWARDED_ENV): reconcile, gold, quality and the sweep.
+    "airflow-scheduler": (*BUCKET_SETTINGS, "STREAMHOUSE_STREAMING_BUCKET"),
+    "streaming": ("STREAMHOUSE_STREAMING_BUCKET",),
+    # Its command names the lakehouse bucket with the same knob; it reads no bucket setting.
+    "producer": (),
+}
+
+
+@pytest.mark.parametrize(("name", "knobs"), BUCKETS_READ.items(), ids=list(BUCKETS_READ))
+def test_every_service_gets_the_buckets_its_code_reads(name: str, knobs: tuple[str, ...]) -> None:
+    environment = _environment(name)
+
+    assert [knob for knob in knobs if knob not in environment] == []
+
+
+def test_the_services_that_reach_the_store_are_the_ones_whose_buckets_are_listed() -> None:
+    """A new client of the store must say which buckets it reads, or this fails."""
+    reaching = {name for name in _services() if "STREAMHOUSE_S3_ENDPOINT" in _environment(name)}
+
+    assert reaching == set(BUCKETS_READ)
+
+
 def test_the_api_starts_once_its_database_is_migrated_and_the_buckets_exist() -> None:
     assert _services()["api"]["depends_on"] == {
         "api-migrate": {"condition": "service_completed_successfully"},
@@ -1132,17 +1194,30 @@ def test_the_api_starts_once_its_database_is_migrated_and_the_buckets_exist() ->
     }
 
 
-@pytest.mark.parametrize(("name", "limit"), [("api", "1024M"), ("api-migrate", "256M")])
+@pytest.mark.parametrize(("name", "limit"), [("api", "1536M"), ("api-migrate", "256M")])
 def test_the_serving_services_have_a_memory_limit(name: str, limit: str) -> None:
+    """``api`` runs two DuckDB, the queries' and the export worker's, each within its own
+    memory limit, besides the process, the buffers of the pages and the uploads, and what the
+    allocators have not given back yet: measured (docs/api.md), a container that has already
+    worked needed more than 1 024 MiB with both busy at once."""
     assert _services()[name]["deploy"]["resources"]["limits"]["memory"] == limit
 
 
 def test_the_api_writes_with_arrow_s_jemalloc_pool() -> None:
-    """Measured: with Arrow's default pool (mimalloc), each request thread kept what
-    writing its Parquet pages took, and 40 clients x 5 pages of 10 000 rows peaked at about
-    800 MiB; with jemalloc, at about 670 MiB. Only the variable reaches Arrow's own C++ default:
-    ``pyarrow.set_memory_pool`` changes the pool of the Python calls alone."""
+    """Measured (docs/api.md): with Arrow's default pool (mimalloc), each request thread kept
+    what writing its Parquet pages took; with jemalloc, less. Only the variable reaches Arrow's
+    own C++ default: ``pyarrow.set_memory_pool`` changes the pool of the Python calls alone."""
     assert _environment("api")["ARROW_DEFAULT_MEMORY_POOL"] == "jemalloc"
+
+
+def test_duckdb_s_allocator_keeps_less_with_four_arenas() -> None:
+    """Measured (docs/api.md): the jemalloc built into DuckDB kept the pages DuckDB had freed, a
+    big share of the peak of ``api``; with four arenas instead of one per CPU of the machine
+    (the container's limit does not lower that number), it keeps less.
+    The variable is read by DuckDB's own jemalloc, not by Arrow's nor glibc's. Its
+    ``background_thread`` does not leave the purging thread on with DuckDB 1.5.6 (read from the
+    allocator): the API starts it with DuckDB's own setting in each of its instances."""
+    assert _environment("api")["DUCKDB_JE_MALLOC_CONF"] == "narenas:4"
 
 
 def test_the_api_reuses_its_closed_ports_to_the_store_and_has_room_for_many() -> None:

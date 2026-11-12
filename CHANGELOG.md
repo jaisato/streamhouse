@@ -8,6 +8,51 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Cambiado
 
+- **Una página trae como mucho 4 000 filas** (el máximo de `limit` era 10 000), y `STREAMHOUSE_API_MAX_PAGE_SIZE` no
+  admite más de 4 999: por encima de 5 000 filas pedidas (la página y una más, para saber si hay otra), DuckDB ya no
+  se queda solo con las de la página (Top-N) y ordena todas las del titular, así que la memoria de una consulta crecía
+  con el titular y los de unas 250 000 lecturas o más recibían 503 `lakehouse_unavailable`.
+- **El límite de memoria de `api` pasa de 1 024 a 1 536 MiB** (`compose.yaml`): el proceso lleva ahora dos
+  instancias de DuckDB, la de las consultas y la del trabajador de exportaciones, cada una con su `memory_limit` de
+  256MB, y un contenedor que ya había trabajado no cabía en 1 024 MiB con las dos a la vez.
+- **El asignador de DuckDB devuelve lo que suelta.** `api` lleva `DUCKDB_JE_MALLOC_CONF=narenas:4` (cuatro arenas en vez
+  de una por CPU de la máquina, que retienen menos en el pico), y cada instancia de DuckDB del servicio activa el hilo
+  de purga de su jemalloc (`allocator_background_threads`), que la variable no arranca: tras una exportación de 300 000
+  filas, el proceso se quedaba con 129 MiB más de memoria anónima, que no bajaron en 3 minutos, y ahora con 52, medidos
+  los dos en el stack ([memoria](docs/api.md#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)).
+- **La API vuelve atrás sin bajar la base** ([runbook](docs/api.md#volver-a-una-imagen-anterior),
+  [ADR-0011](docs/adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md)). Los cambios de esquema solo añaden, y
+  las revisiones son cuatro cifras que se comparan como números. Con la base en una revisión posterior a la del
+  código, `streamhouse api migrate` avisa, no la toca y termina con 0, y `/ready` la da por buena (`revision X ahead
+  of code Y`). Una revisión que no tiene ningún código (no son cuatro cifras, o es `0000`) termina `api migrate` con
+  una línea y salida 1, sin traza, y `/ready` la da por no reconocida. Entre revisiones contiguas no cambia lo que la
+  cadena de auditoría hashea.
+- **`audit verify` cuenta todas las roturas** ([Verificar la cadena](docs/api.md#verificar-la-cadena)). Ya no se
+  detiene en la primera fila rota: sigue hasta el final, enlazando con el `row_hash` guardado de cada fila rota, y el
+  resultado gana `breaks`, las comprobaciones que fallan: dos por fila e independientes, el enlace con la anterior y
+  el hash propio (editar una fila suma 1; editar sus hashes, 2; borrar una fila o una racha seguida, 1).
+  `first_broken_id` y `reason` describen la primera comprobación que falla, y `rows` las filas intactas antes de ella.
+  La CLI (`… 2 breaks in all: …` y `--json`) y `POST /admin/audit/verify` muestran `breaks`; `docs/openapi.json`
+  cambia con el modelo de la respuesta.
+- **Mensajes de la CLI de la API**: si el bloqueo de la cadena de auditoría no llega en su plazo (`LockNotAvailable`),
+  `keys create|revoke|demo` dicen `the audit chain is busy, try again in a moment: …` en vez de `the API database did
+  not answer`; los comandos que no auditan dan `the API database failed: LockNotAvailable: …`. Durante
+  `api migrate`, una tabla que no existe ya no recibe el consejo de ejecutar `streamhouse api migrate`.
+- **`AuditLog.recent` pagina hacia atrás y filtra**: `before_id` da las filas anteriores a un `id` (la página siguiente,
+  con el `id` más antiguo de la anterior), y `actor_key_id`, `holder` y `action` filtran por igualdad, todos a la vez.
+  Sin ellos devuelve lo mismo que antes. `GET /admin/audit` los expone como parámetros, con los valores comprobados
+  (16 hexadecimales para la clave, 64 para el titular, una acción del registro), y cualquier otro valor es 422.
+- **El cursor de paginación queda atado a su vía** ([Paginación](docs/api.md#paginación)): las rutas del titular
+  (`/me/…`) y cada concesión son recorridos aparte, y un cursor presentado en otra vía es 400 `invalid_cursor`. El
+  formato pasa a la versión 2 (`"g"`: la concesión, o `null`), así que un cursor dado antes ya no vale y un recorrido
+  a medias vuelve a empezar.
+- **La auditoría de cada página dice qué entregó**: `data.read`, `sessions.read` y `grant.data.read` llevan, además de
+  `type`, `format`, `freshness`, `rows` y `as_of`, las cotas efectivas `since` y `until` (en UTC, o nulas) y la clave
+  de la primera y la última fila (`first_instant`, `first_id`, `last_instant` y `last_id`: `event_time` y `event_id`,
+  o `started_at` y `session_id`; nulas si la página va vacía, y el instante nulo en una sesión sin `started_at`).
+- **Lo que ejecuta cada revisión publicada, congelado** ([Migraciones](docs/api.md#migraciones)). El DDL solo de
+  Postgres de la `0001` pasa a su propia función (`postgres_ddl_0001`, las mismas sentencias), y un test compara lo
+  que cada revisión ejecuta en Postgres, tablas incluidas, con su instantánea en `tests/unit/api/revision_snapshots/`.
 - Los workflows ya no se ejecutan al fusionar en `main`: el CI (`ci.yml`) corre solo en cada PR y la integración
   (`integration.yml`), solo a mano, para gastar menos minutos de Actions. La protección de `main` pasa a exigir la
   rama al día (`strict: true`), para que lo que se fusiona sea siempre lo que probó el CI de la PR.
@@ -15,9 +60,103 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   `api_lakehouse_unavailable`: sin lo que va entre comillas, sin URL, sin `host:puerto` y sin direcciones IPv4. Puede
   quedar una ruta o un nombre de host sin esas formas, y la traza de un error interno (500) lleva el texto completo;
   la salida de la CLI conserva las ubicaciones.
+- **`is_complete` exige que haya llegado el evento de inicio**, en la API (`/me/sessions`) y en Gold
+  (`fact_charging_session`). Antes bastaba con `started_at`, `ended_at` y `receipt_id`, pero el evento de fin trae una
+  copia de la hora de inicio que rellena `started_at`: una sesión con el fin y el recibo y sin el inicio salía completa,
+  con `pepper_version`, `id_tag_type` y `meter_start_wh` aún nulos, y un cliente que sincroniza no la volvía a leer.
+  Ahora también exige `meter_start_wh`, que solo trae el inicio. Una sesión sin el inicio pasa a `is_complete` falso
+  hasta que llegue.
 
 ### Añadido
 
+- **La documentación de la PR 15**: el [ADR-0013](docs/adr/0013-concesiones-exportaciones-y-barrido.md) (concesiones,
+  exportaciones, barrido, ancla y memoria de la API, con las alternativas medidas); en [docs/api.md](docs/api.md), las
+  concesiones, las exportaciones, la tabla de errores y lo que se audita al día, la memoria con sus dos causas y lo
+  medido con el contenedor ya usado, lo verificado en un stack aislado y los runbooks de las anclas, las exportaciones
+  fallidas, la limpieza y los trabajos abandonados; y el mapa de
+  [docs/data-act-compliance.md](docs/data-act-compliance.md) completo (Data Act, Art. 5(1), 6(1) y 6(2); RGPD, Art.
+  7(3), 20(1) y 20(2)), cotejado con EUR-Lex, con sus límites. `tests/perf/baseline.json` pasa a la del CI de la PR 14,
+  que ya trae los dos benchmarks del millón de filas.
+- **DAG `portability_sweep`**, cada hora al minuto 15 (UTC): ejecuta `streamhouse api sweep --json` en un contenedor
+  de la imagen de la aplicación, que caduca concesiones y exportaciones, recupera las exportaciones abandonadas,
+  borra los ficheros de las caducadas y fallidas y escribe el ancla diaria de la auditoría. Dos reintentos y 10
+  minutos por intento; si la cadena incumple su ancla, el DAG queda en rojo hasta que un operador actúe, y no se
+  silencia. El scheduler de Airflow recibe ahora `STREAMHOUSE_DB_HOST` y `STREAMHOUSE_DB_PASSWORD` (esta, obligatoria
+  en `.env` y copiada solo en privado al contenedor de la tarea); ningún otro servicio de Airflow las recibe.
+- **Concesiones a terceros en la API**, sobre la revisión `0002`. El titular concede (`POST /me/grants`), lista sus
+  concesiones con su estado (`GET /me/grants`: `active`, `revoked` o `expired`) y revoca al momento (`DELETE
+  /me/grants/{grant_id}`). La organización lista las vigentes hechas a ella (`GET /grants`) y lee con cada una los
+  registros y las sesiones del titular (`GET /grants/{grant_id}/data?type=…` y `GET /grants/{grant_id}/sessions`),
+  con los parámetros, formatos y corte de `/me/*`, solo lo que cubre la concesión y desde su `data_since`. Cada
+  petición vuelve a leer la concesión: una revocada o caducada deja de servir en la siguiente, también a mitad de un
+  recorrido. Una concesión ajena, revocada, caducada o inexistente es 404, igual en los cuatro casos y sin auditar; un
+  tipo fuera de su alcance, 403 `out_of_scope`, auditado como `access.denied` con la concesión y su titular. Cada
+  página se audita como `grant.data.read`. Un test recorre la matriz de autorización de toda la API (rol × ruta ×
+  método, y sin clave).
+- **Exportaciones asíncronas del titular**. El titular pide una copia de sus datos en ficheros (`POST /me/exports`, 202;
+  Parquet con zstd o CSV, de algunos tipos o de todos; con 3 abiertas, o las de `STREAMHOUSE_API_MAX_OPEN_EXPORTS`, 409
+  `too_many_exports`), lista las suyas con su estado (`GET /me/exports`) y consulta una (`GET /me/exports/{export_id}`):
+  terminada y sin caducar, trae su manifiesto y un enlace firmado por fichero, que vale 15 minutos y nunca más allá de
+  la caducidad de la exportación; caducada, 410 `export_expired`; ajena o inexistente, 404. La entrega de enlaces se
+  audita (`export.url_issued`) antes de responder, y sin auditoría no hay enlaces; los enlaces no se guardan en ningún
+  sitio. Un hilo del proceso de la API escribe cada exportación con DuckDB (`COPY … TO` directo a
+  `s3://<exports>/holders/<titular>/<trabajo>/<intento>/`) con los mismos datos que las rutas del titular (en CSV, el
+  mismo texto) y un `manifest.json` con las filas y el SHA-256 de cada fichero releído del almacén; caduca a los 7 días
+  (`STREAMHOUSE_API_EXPORT_RETENTION_DAYS`). El hilo tiene su propio DuckDB de 256MB
+  (`STREAMHOUSE_API_EXPORT_DUCKDB_MEMORY_LIMIT`), que no derrama a disco y sube en partes de 5 MiB, cuatro a la vez; una
+  exportación que no cabe falla con un texto que dice qué pasa y qué hacer. Busca trabajo cada 5 s
+  (`STREAMHOUSE_API_EXPORT_POLL_SECONDS`), y antes de reclamar pregunta a la base si hay pendientes y al almacén si
+  responde: con el almacén caído, las exportaciones esperan en la cola en vez de fallar. Un final que la base rechaza
+  porque no está disponible (no responde, el cerrojo de la cadena tarda demasiado o el pool no da conexión) se reintenta
+  y, si no se anota, el trabajo queda en curso para la devolución de los atascados; cualquier otro error del final falla
+  el trabajo con su causa, salvo que la fila pruebe que una llamada anterior ya lo había confirmado. El trabajador borra
+  lo que escribió solo con la prueba de que su intento no confirmó nada: tras un rechazo así, la respuesta pudo perderse
+  con el final ya confirmado, y decide la fila (terminada con éxito y con su prefijo, es un éxito; si no, los ficheros
+  quedan para el barrido). La limpieza de un intento aborta también sus subidas multiparte a medias. Se apaga con
+  `STREAMHOUSE_API_EXPORT_WORKER_ENABLED=false`. `streamhouse api exports run` (`make export-run`) vacía la cola a mano.
+- **Barrido de lo que vence con el tiempo** ([El barrido](docs/api.md#el-barrido)). `streamhouse api sweep` (`make
+  api-sweep`), pensado para correr cada hora, audita `grant.expired` una vez por concesión caducada, devuelve a la cola
+  las exportaciones que llevan más de 30 minutos en curso (fallidas en su tercer intento), marca `expired` las que han
+  pasado su plazo, borra del bucket el directorio entero de cada exportación caducada, o fallida desde hace más de 30
+  minutos (todos sus intentos), y solo después anota el borrado, y escribe el ancla de la auditoría. Un paso que falla
+  no impide los siguientes, y un borrado que falla no se anota: el barrido siguiente lo repite. De las terminadas que
+  caducan, que guardan su prefijo, tampoco anota el borrado si sus ficheros están fuera del directorio que borra (tras
+  cambiar el bucket de exportaciones); las fallidas no guardan dónde escribieron. Lee la base y el almacén, nunca el
+  pepper; imprime un resumen en texto o en JSON (`--json`) y sale con 1 si falla un paso o la base no responde.
+- **Ancla diaria de la cadena de auditoría** ([El ancla diaria](docs/api.md#el-ancla-diaria)). El barrido guarda en el
+  bucket de calidad (`audit/anchors/<AAAA-MM-DD>.json`) las filas de la cadena y su última fila, con su `row_hash`.
+  `audit verify` y `POST /admin/audit/verify` comparan la cadena con el ancla más reciente: el resultado gana
+  `anchor_date` y `anchor_ok`, `ok` exige que el ancla cuadre, y una cadena entera a la que le falta el final da
+  `reason: anchor_mismatch` sin `first_broken_id`; un objeto de ancla que no es un ancla (otra forma, un objeto ajeno,
+  otra fecha dentro) da `anchor_ok: false` con `reason: anchor_unreadable`. Una clave con fecha posterior a hoy no
+  cuenta. Las anclas solo avanzan: el barrido no escribe una nueva si la cadena no cumple la anterior (o no puede
+  leerla), y entonces falla y sale con 1, así que un recorte ya anclado no se da por bueno a la hora siguiente. Sin
+  ancla, o con el almacén sin responder, se verifica la cadena sola, como antes, sin cambiar `ok` ni el código de
+  salida, y el resultado gana `anchor_consulted` para distinguirlos: verdadero si el almacén respondió, falso si no
+  respondió o no hay almacén que mirar (la comprobación del final de la cadena queda entonces apagada). La línea de
+  `audit verify` termina en `; anchor of <día> holds` (o `does not hold`), `; no anchor yet` o `; anchor not consulted`,
+  y `docs/openapi.json` cambia con el modelo de la respuesta. En compose, `api` recibe `STREAMHOUSE_S3_QUALITY_BUCKET`,
+  la misma variable con la que el barrido escribe el ancla. Entre dos anclas queda hasta una hora de cola sin anclar, y
+  más mientras el paso del ancla falla o el barrido espera su turno en Airflow.
+- **Concesiones y cola de exportaciones en la base de la API** (revisión `0002`; las rutas llegan después). La tabla
+  `grants` guarda a qué organización concede el titular qué tipos de registro, para qué (`purpose`, de 10 a 500
+  caracteres, sin caracteres de control, sin separadores de línea ni de párrafo y sin controles de incrustación,
+  anulación o aislamiento de dirección; las marcas de dirección y los de unión de ancho cero valen) y hasta cuándo: 30
+  días si no dice otra cosa y 90 como mucho. La base repite los dos límites con un `CHECK`; el de 90 días cuenta 2 160
+  horas, así que no depende de la zona horaria de la sesión ni de un cambio de hora. Revocar una concesión vigente la
+  termina en el acto; una concesión termina una sola vez, revocada o caducada, y su caducidad se audita una vez
+  (`grant.expired`), aunque coincidan dos barridos, sin tocar la fila. Una concesión siempre se busca con su dueño: el
+  titular encuentra las suyas en cualquier estado y la organización solo las vigentes hechas a ella. La tabla
+  `export_jobs` es la cola de exportaciones (Parquet o CSV, como mucho 3 pendientes o en curso por titular por defecto,
+  `STREAMHOUSE_API_MAX_OPEN_EXPORTS`, también con peticiones simultáneas), que se reclaman con `FOR UPDATE SKIP LOCKED`;
+  solo el intento vigente puede terminar o fallar su trabajo, y uno que lleva demasiado tiempo en curso vuelve a la cola
+  o, tras su último intento, falla. Una exportación fallida guarda el tipo y la primera línea del error, sin
+  ubicaciones. Los ficheros de las caducadas y las fallidas quedan pendientes de borrar hasta que se anota el borrado
+  (`files_deleted_at`), así que un borrado que falla se repite. Cada cambio de estado se audita en su misma transacción.
+  `audit_log` gana índices por `actor_key_id`, por `holder` y por `grant_id` con `action`; lo que hashea la cadena no
+  cambia.
+- El detalle de la sonda `postgres` de `/ready` se describe en el OpenAPI sin números de revisión (`revision <base>`,
+  `… ahead of code <código>`…), y `docs/api.md` deja de dar la `0001` como la revisión del código.
 - Fase 4, acceso del titular a sus datos (PR 14;
   [ADR-0012](docs/adr/0012-acceso-del-titular-fuentes-frescura-y-formatos.md),
   [docs/api.md](docs/api.md#los-datos-del-titular), [docs/data-act-compliance.md](docs/data-act-compliance.md)):

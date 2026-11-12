@@ -6,7 +6,12 @@ from datetime import timedelta
 
 import pytest
 
-from streamhouse.config import S3Settings, StreamingLocationSettings, StreamingSettings
+from streamhouse.config import (
+    DatabaseSettings,
+    S3Settings,
+    StreamingLocationSettings,
+    StreamingSettings,
+)
 from streamhouse.orchestration import schedules
 
 
@@ -21,6 +26,7 @@ def test_the_dag_schedules() -> None:
         "silver_to_gold_dbt": "asset:silver",
         "quality_gx": "0 4 * * *",
         "art10_bias_report": "30 4 * * *",
+        "portability_sweep": "15 * * * *",
     }
 
 
@@ -82,6 +88,14 @@ def test_forwarded_env_matches_the_settings_the_task_containers_read() -> None:
     assert set(StreamingLocationSettings.model_fields) == {"bucket", "reference_prefix"}
     expected.add(f"{reference_prefix}REFERENCE_PREFIX")
 
+    database_prefix = DatabaseSettings.model_config.get("env_prefix")
+    assert database_prefix == "STREAMHOUSE_DB_"
+    expected |= {f"{database_prefix}{name}".upper() for name in DatabaseSettings.model_fields}
+
     assert set(schedules.FORWARDED_ENV) == expected
     assert len(schedules.FORWARDED_ENV) == len(expected)
     assert isinstance(schedules.FORWARDED_ENV, tuple)
+
+
+def test_forwarded_env_carries_the_database_password() -> None:
+    assert "STREAMHOUSE_DB_PASSWORD" in schedules.FORWARDED_ENV

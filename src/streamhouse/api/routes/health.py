@@ -31,10 +31,14 @@ class Check(BaseModel):
 
     ok: bool = Field(description="Si la comprobación ha pasado dentro de su plazo.")
     detail: str = Field(
-        description="Lo que ha visto: la revisión de la base de datos (`revision 0001`) o la"
-        " versión de la tabla de sesiones (`version 3`); `timeout` si no acabó a tiempo, `busy` si"
-        " ya había en marcha tantas consultas de datos como admite la API, o el tipo del error si"
-        " falló."
+        description="Lo que ha visto. De la base de datos, su revisión, cuatro cifras: `revision"
+        " <base>` si es la del código; `revision <base> ahead of code <código>` si va por delante,"
+        " que también está lista; `revision none, expected <código>` sin migrar o `revision"
+        " <base>, expected <código>` por detrás, y `revision <base> not recognised` si no es"
+        " ninguna (no son cuatro cifras, o es `0000`). De la tabla de sesiones, su versión"
+        " (`version 3`) o `no Delta table`. Además,"
+        " `timeout` si no acabó a tiempo, `busy` si ya había en marcha tantas consultas de datos"
+        " como admite la API, o el tipo del error si falló."
     )
 
 

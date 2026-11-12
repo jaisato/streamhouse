@@ -84,9 +84,16 @@ RECORD_SPECS: Mapping[RecordType, RecordSpec] = MappingProxyType(
 SESSION_STORED_COLUMNS: tuple[str, ...] = _column_names(CHARGING_SESSIONS.schema_ddl)
 #: The columns of a session derived from the stored ones, with their SQL expression (DuckDB, over
 #: ``charging_sessions``): the one definition the queries and the exports select. ``is_complete``
-#: says whether the start, the end and the receipt have all arrived; never NULL.
+#: says whether the three events have all arrived; never NULL. ``started_at`` alone does not prove
+#: the start event did, since the end event carries a copy of it that fills the column in, so the
+#: start is told by ``meter_start_wh``, which only the start event brings.
 SESSION_DERIVED_COLUMNS: Mapping[str, str] = MappingProxyType(
-    {"is_complete": "started_at IS NOT NULL AND ended_at IS NOT NULL AND receipt_id IS NOT NULL"}
+    {
+        "is_complete": (
+            "started_at IS NOT NULL AND meter_start_wh IS NOT NULL "
+            "AND ended_at IS NOT NULL AND receipt_id IS NOT NULL"
+        )
+    }
 )
 #: The columns of a holder's session, one shape in both freshness modes (all read from
 #: ``charging_sessions``): the stored ones, then the derived ones.

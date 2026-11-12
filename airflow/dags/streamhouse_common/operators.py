@@ -18,9 +18,10 @@ The image, the Docker daemon and the network are read from the scheduler's envir
 - ``STREAMHOUSE_DOCKER_URL``: the Docker API, i.e. the socket proxy (``tcp://…:2375``);
 - ``STREAMHOUSE_DOCKER_NETWORK``: the compose network of the stack.
 
-The object store settings (``schedules.FORWARDED_ENV``) travel in ``private_environment``, filled
-in ``execute()`` too: unlike ``environment`` it is neither rendered, nor stored in the metadata
-database, nor shown in the UI.
+The settings the scheduler forwards (``schedules.FORWARDED_ENV``: the object store's, the log
+level, the streaming bucket, the prefix of the reference tables and the API database's) travel
+in ``private_environment``, filled in ``execute()`` too: unlike ``environment`` it is neither
+rendered, nor stored in the metadata database, nor shown in the UI.
 """
 
 from __future__ import annotations
@@ -89,7 +90,8 @@ class StreamhouseDockerOperator(DockerOperator):
         if secret:
             raise ValueError(
                 "environment se renderiza y se muestra en la UI; estas variables no pueden ir en "
-                f"él (los ajustes S3 viajan solos en private_environment): {', '.join(secret)}"
+                "él (los ajustes que reenvía el scheduler viajan solos en private_environment): "
+                f"{', '.join(secret)}"
             )
         kwargs.setdefault("do_xcom_push", False)
         super().__init__(
@@ -112,7 +114,7 @@ class StreamhouseDockerOperator(DockerOperator):
         )
 
     def execute(self, context: Any) -> Any:
-        """Resolve the image, daemon and network, forward the S3 settings and run the container."""
+        """Resolve the image, daemon and network, forward the settings and run the container."""
         missing = [
             name for name in (IMAGE_ENV, DOCKER_URL_ENV, NETWORK_ENV) if not os.environ.get(name)
         ]

@@ -1,4 +1,7 @@
-"""The DuckDB of the API: one connection per process and at most N queries on it at a time.
+"""A DuckDB connection and at most N queries on it at a time.
+
+The API process has two pools, each on an instance of DuckDB of its own: the queries' and the
+export worker's (:mod:`streamhouse.api.context`).
 
 DuckDB connections are not shared between threads: each query gets its own cursor of the one
 connection, which shares that connection's database, memory limit and threads (DuckDB's global

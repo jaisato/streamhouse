@@ -56,8 +56,10 @@ personales) y Gold.
   dos modos de frescura. **La API no lee Gold**: no tiene telemetría por conductor, se reconstruye cada hora y daría a
   las sesiones otra forma según el modo. Las URI salen del bucket de streaming (`STREAMHOUSE_STREAMING_BUCKET`), donde
   viven Silver y los agregados.
-- **Una sola forma de sesión.** Las columnas del agregado más `is_complete`, que es cierto cuando han llegado el
-  inicio, el final y el recibo (`started_at`, `ended_at` y `receipt_id` no nulos). La expresión está definida una vez
+- **Una sola forma de sesión.** Las columnas del agregado más `is_complete`, que es cierto cuando han llegado los
+  tres eventos (`started_at`, `meter_start_wh`, `ended_at` y `receipt_id` no nulos). `started_at` solo no prueba que
+  haya llegado el inicio, porque el evento de fin trae una copia que lo rellena; `meter_start_wh` solo lo trae el
+  inicio. Gold (`fact_charging_session`) usa la misma condición. La expresión está definida una vez
   (`SESSION_DERIVED_COLUMNS`, en `api/portability/records.py`) y la usan la consulta y el esquema.
 - **Sesiones sin inicio.** Una sesión con `started_at` nulo (el recibo llegó antes que el inicio) sigue siendo
   dato del titular: entra en el resultado con cualquier corte, al final (`ORDER BY started_at NULLS LAST,
@@ -82,11 +84,13 @@ personales) y Gold.
   - `partial` es `as_of > complete_until`. Las páginas siguientes de un recorrido toman `as_of` del cursor, y
     `complete_until` se deriva de él igual: un recorrido nunca mueve su corte.
 - **Paginación por conjunto de claves** `(event_time, event_id)`, y en sesiones `(started_at, session_id)`. El cursor es
-  opaco: base64url sin relleno de `{"v":1,"t":tipo,"f":frescura,"a":as_of,"k":[último_instante|null, último_id]}` más un
-  HMAC-SHA256 truncado a 16 bytes con `k_cursor = HMAC-SHA256(pepper, etiqueta del cursor)`, una subclave propia como la
-  de las claves. Mide unos 220 caracteres y se rechaza por encima de 512. Un cursor alterado, firmado con otra clave, de
-  otro tipo o de otra frescura es 400 `invalid_cursor`, sin citarlo. **El titular sale siempre de la clave**, nunca del
-  cursor ni de un parámetro: un cursor ajeno solo trae datos del titular de la clave.
+  opaco: base64url sin relleno de `{"v":2,"t":tipo,"f":frescura,"g":concesión|null,"a":as_of,"k":[último_instante|null,
+  último_id]}` más un HMAC-SHA256 truncado a 16 bytes con `k_cursor = HMAC-SHA256(pepper, etiqueta del cursor)`, una
+  subclave propia como la de las claves. `g` es la vía del recorrido: `null` en las rutas del titular y el id de la
+  concesión bajo una concesión (PR 15; la versión 1 no lo llevaba). Mide unos 230 caracteres (unos 280 bajo una
+  concesión) y se rechaza por encima de 512. Un cursor alterado, firmado con otra clave, de otro tipo, de otra frescura
+  o de otra vía es 400 `invalid_cursor`, sin citarlo. **El titular sale siempre de la clave** (o de la concesión), nunca
+  del cursor ni de un parámetro: un cursor ajeno solo trae datos del titular de la clave.
 - **Tamaño de página**: `limit` 1 000 por defecto y 10 000 como mucho (`STREAMHOUSE_API_DEFAULT_PAGE_SIZE` y
   `STREAMHOUSE_API_MAX_PAGE_SIZE`). La consulta pide una fila de más para saber si hay página siguiente, y acota
   `event_date` para que DuckDB pode los días que no hacen falta.
@@ -230,3 +234,24 @@ personales) y Gold.
 - **Las horas en Parquet** son `timestamp[us, tz=UTC]` y en los formatos de texto llevan siempre seis decimales; un
   cliente que compare texto con texto no ve dos formas del mismo instante.
 - **El benchmark mide Parquet, no Delta**, y su referencia del runner llega en la PR siguiente.
+
+## Actualización (12-nov-2026)
+
+- **El tamaño de página máximo es de 4 000 filas**, no de 10 000
+  ([ADR-0013](0013-concesiones-exportaciones-y-barrido.md)). Con más de 5 000 filas pedidas (la página y una más),
+  DuckDB 1.5.6 ordena todas las lecturas del titular en vez de quedarse solo con las de la página, así que la memoria de
+  una página crecía con el titular. El ajuste ya no admite más de 4 999.
+- **El límite de `api` es de 1 536 MiB** desde la PR 15, no los 1 024 MiB de arriba: el proceso lleva dos instancias de
+  DuckDB, la de las consultas y la del trabajador de exportaciones, y un contenedor que ya había trabajado no cabía en
+  1 024 ([ADR-0013](0013-concesiones-exportaciones-y-barrido.md)).
+- **Las medidas de memoria de arriba** (623–684 MiB con 40 clientes × 5 páginas de 10 000 filas) se tomaron con un
+  titular sintético de 25 000 lecturas y **solo con el contenedor recién creado**. Siguen siendo ciertas como medidas de
+  entonces, pero no son el peor caso: con uno de 100 000 lecturas, la misma carga pedía 1 044–1 051 MiB. Lo medido con
+  la configuración de la PR 15, y con un contenedor que ya ha trabajado, está en
+  [docs/api.md](../api.md#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15).
+- **«Sin inicio»**, en las sesiones de este ADR, quiere decir **con `started_at` nulo** (el recibo llegó antes que
+  ningún evento con hora de inicio). Desde que `is_complete` exige el evento de inicio, también hay sesiones sin ese
+  evento que tienen `started_at` relleno (lo trae una copia en el evento de fin): esas van en su sitio del orden y
+  salen con `is_complete` falso.
+
+Lo decidido arriba no cambia.

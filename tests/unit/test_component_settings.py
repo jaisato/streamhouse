@@ -9,6 +9,7 @@ from psycopg.conninfo import conninfo_to_dict
 from pydantic import ValidationError
 
 from streamhouse.config import (
+    PAGE_QUERY_MAX_ROWS,
     ApiSettings,
     DatabaseSettings,
     KafkaSettings,
@@ -653,7 +654,7 @@ def test_api_settings_defaults_and_a_pepper_kept_out_of_the_repr(
         "rate_limit_per_minute": 120,
         "rate_limit_burst": 30,
         "default_page_size": 1000,
-        "max_page_size": 10_000,
+        "max_page_size": 4_000,
         "settle_seconds": 7200,
         "max_concurrent_queries": 4,
         "duckdb_memory_limit": "256MB",
@@ -662,6 +663,9 @@ def test_api_settings_defaults_and_a_pepper_kept_out_of_the_repr(
         "export_url_ttl_seconds": 900,
         "export_retention_days": 7,
         "max_open_exports": 3,
+        "export_worker_enabled": True,
+        "export_poll_seconds": 5.0,
+        "export_duckdb_memory_limit": "256MB",
         "public_s3_endpoint": None,
     }
     assert pepper not in repr(settings)
@@ -822,6 +826,14 @@ def test_an_export_link_lives_at_most_the_seven_days_sigv4_allows(
         ("duckdb_memory_limit", "-1GB"),
         ("duckdb_memory_limit", "2TB"),
         ("duckdb_memory_limit", "256MB "),
+        ("export_poll_seconds", "0"),
+        ("export_poll_seconds", "-1"),
+        ("export_duckdb_memory_limit", "256"),
+        ("export_duckdb_memory_limit", "1.5GB"),
+        ("export_duckdb_memory_limit", "0MB"),
+        ("export_worker_enabled", "maybe"),
+        ("max_open_exports", "0"),
+        ("export_retention_days", "0"),
     ],
 )
 def test_the_query_settings_fail_at_start_not_in_every_request(
@@ -851,6 +863,34 @@ def test_the_largest_page_is_at_least_the_default_one(monkeypatch: pytest.Monkey
     assert "STREAMHOUSE_API_DEFAULT_PAGE_SIZE (500)" in line
 
 
+def test_the_largest_page_may_be_one_row_less_than_a_page_s_query_may_ask_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The query of a page asks for one row more than the page: up to PAGE_QUERY_MAX_ROWS, DuckDB
+    answers it with a Top-N (its plan is read in tests/unit/api/portability/test_query_plan.py)."""
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+    monkeypatch.setenv("STREAMHOUSE_API_MAX_PAGE_SIZE", str(PAGE_QUERY_MAX_ROWS - 1))
+
+    assert ApiSettings().max_page_size == PAGE_QUERY_MAX_ROWS - 1
+
+
+@pytest.mark.parametrize("value", [str(PAGE_QUERY_MAX_ROWS), "10000"])
+def test_a_larger_page_is_refused_naming_its_variable_and_why_without_its_value(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+    monkeypatch.setenv("STREAMHOUSE_API_MAX_PAGE_SIZE", value)
+
+    with pytest.raises(ValidationError) as excinfo:
+        ApiSettings()
+
+    [line] = describe_settings_error(excinfo.value, ApiSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_API_MAX_PAGE_SIZE: ")
+    assert "Top-N" in line
+    assert "every row of the holder" in line
+    assert value not in line
+
+
 def test_the_query_settings_accept_their_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
     for variable, value in {
@@ -878,3 +918,15 @@ def test_the_duckdb_memory_limit_takes_kb_mb_or_gb(
     monkeypatch.setenv("STREAMHOUSE_API_DUCKDB_MEMORY_LIMIT", value)
 
     assert ApiSettings().duckdb_memory_limit == value
+
+
+def test_the_export_worker_reads_its_prefixed_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+    monkeypatch.setenv("STREAMHOUSE_API_EXPORT_WORKER_ENABLED", "false")
+    monkeypatch.setenv("STREAMHOUSE_API_EXPORT_POLL_SECONDS", "0.5")
+    monkeypatch.setenv("STREAMHOUSE_API_EXPORT_DUCKDB_MEMORY_LIMIT", "512MB")
+
+    settings = ApiSettings()
+
+    assert settings.export_worker_enabled is False
+    assert (settings.export_poll_seconds, settings.export_duckdb_memory_limit) == (0.5, "512MB")

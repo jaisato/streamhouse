@@ -1,5 +1,6 @@
 """The S3 client factory: nothing here talks to the network (presigning is a local operation)."""
 
+import boto3.session
 import pytest
 
 from streamhouse.config import S3Settings
@@ -33,9 +34,37 @@ def test_client_uses_path_style_addressing_and_signature_v4(settings: S3Settings
     assert "clave-secreta" not in url
 
 
+def test_each_client_comes_from_a_session_of_its_own(
+    settings: S3Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """boto3's default session is not safe to make clients from in two threads at once, and the
+    API makes them lazily in a request's thread and in the export worker's."""
+    sessions: list[boto3.session.Session] = []
+    real_session = boto3.session.Session
+
+    def session() -> boto3.session.Session:
+        sessions.append(real_session())
+        return sessions[-1]
+
+    monkeypatch.setattr(boto3.session, "Session", session)
+
+    clients = [make_s3_client(settings), make_s3_client(settings)]
+
+    assert len(sessions) == 2
+    assert sessions[0] is not sessions[1]
+    assert [client.meta.endpoint_url for client in clients] == ["http://almacen.local:9000"] * 2
+
+
 def test_client_has_bounded_timeouts_and_standard_retries(settings: S3Settings) -> None:
     config = make_s3_client(settings).meta.config
 
     assert (config.connect_timeout, config.read_timeout) == (5, 30)
     # botocore reports "max_attempts=3" retries as four attempts in total.
     assert config.retries == {"mode": "standard", "total_max_attempts": 4}
+
+
+def test_a_client_may_wait_less_and_try_once(settings: S3Settings) -> None:
+    config = make_s3_client(settings, connect_timeout=2, read_timeout=5, retries=0).meta.config
+
+    assert (config.connect_timeout, config.read_timeout) == (2, 5)
+    assert config.retries == {"mode": "standard", "total_max_attempts": 1}

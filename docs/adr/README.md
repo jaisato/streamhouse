@@ -17,6 +17,7 @@ decisión cambia, se escribe uno nuevo que lo sustituye y el antiguo pasa a «su
 | [0010](0010-great-expectations-y-metodologia-del-art-10.md) | Great Expectations en contexto efímero y metodología del informe del Art. 10 | Aceptado |
 | [0011](0011-api-fastapi-postgres-y-auditoria-encadenada.md) | API con FastAPI y Postgres, claves con HMAC y auditoría encadenada | Aceptado |
 | [0012](0012-acceso-del-titular-fuentes-frescura-y-formatos.md) | Acceso del titular: fuentes, frescura y formatos | Aceptado |
+| [0013](0013-concesiones-exportaciones-y-barrido.md) | Concesiones, exportaciones, barrido y memoria de la API | Aceptado |
 
 Las decisiones de método de las pruebas de caos y de rendimiento (proyecto de compose aislado, carga sostenida,
 reconciliación estricta y referencia de los micro-benchmarks medida en el runner) no tienen un ADR propio: están en

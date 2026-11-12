@@ -11,10 +11,11 @@ from typing import Any
 import duckdb
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, text
 from structlog.testing import capture_logs
 
 from streamhouse.api import health
+from streamhouse.api import migrate as migrate_module
 from streamhouse.api.app import create_app
 from streamhouse.api.health import (
     PROBE_CACHE_S,
@@ -372,6 +373,43 @@ def test_postgres_is_not_ready_before_its_migration() -> None:
 
     assert postgres_probe(engine)() == ProbeResult(
         "postgres", False, f"revision none, expected {HEAD}"
+    )
+
+
+def at_revision(engine: Engine, revision: str) -> Engine:
+    """``engine``, its Alembic revision set to ``revision`` as other code would have left it."""
+    with engine.begin() as conn:
+        conn.execute(
+            text("UPDATE alembic_version SET version_num = :revision"), {"revision": revision}
+        )
+    return engine
+
+
+def test_postgres_ahead_of_the_code_is_ready_and_says_so(engine: Engine) -> None:
+    """A newer image migrated it: this one runs on it, as each change of the schema only adds."""
+    assert postgres_probe(at_revision(engine, "0099"))() == ProbeResult(
+        "postgres", True, f"revision 0099 ahead of code {HEAD}"
+    )
+
+
+def test_postgres_behind_the_code_is_not_ready(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With code one revision ahead (its head made 0002 here), a database at 0001 is behind."""
+    monkeypatch.setattr(migrate_module, "HEAD", "0002")
+    monkeypatch.setattr(health, "HEAD", "0002")
+
+    assert postgres_probe(at_revision(engine, "0001"))() == ProbeResult(
+        "postgres", False, "revision 0001, expected 0002"
+    )
+
+
+@pytest.mark.parametrize("revision", ["abcd", "1", "0000"])
+def test_postgres_at_a_revision_that_is_not_recognised_is_not_ready(
+    engine: Engine, revision: str
+) -> None:
+    assert postgres_probe(at_revision(engine, revision))() == ProbeResult(
+        "postgres", False, f"revision {revision} not recognised"
     )
 
 

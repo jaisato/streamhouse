@@ -398,7 +398,9 @@ services:
   # La API (FastAPI en un único proceso de uvicorn, puerto 8000; en local, 127.0.0.1:8000). Escucha en
   # todas las interfaces del contenedor; el host solo la ve en 127.0.0.1 (compose.override.yaml). Lee
   # con DuckDB Silver y los agregados del bucket de streaming (nunca Gold), y solo escribe en
-  # Postgres y en el bucket de exportaciones. Es el único servicio que recibe el pepper de las claves.
+  # Postgres y en el bucket de exportaciones: las exportaciones las escribe un hilo del mismo
+  # proceso, con su propio DuckDB, que no derrama a disco. Del bucket de calidad lee las anclas de
+  # la auditoría. Es el único servicio que recibe el pepper de las claves.
   # De solo lectura: DuckDB y boto3 buscan sus ficheros en $HOME, que apunta al tmpfs.
   # STREAMHOUSE_API_PUBLIC_S3_ENDPOINT es la dirección del almacén que firman los enlaces de descarga:
   # la que ve el cliente (en local, el puerto que publica el override), no la de la red de compose.
@@ -423,13 +425,21 @@ services:
       STREAMHOUSE_S3_REGION: ${STREAMHOUSE_S3_REGION:-us-east-1}
       STREAMHOUSE_S3_LAKEHOUSE_BUCKET: ${STREAMHOUSE_S3_LAKEHOUSE_BUCKET:-lakehouse}
       STREAMHOUSE_S3_EXPORTS_BUCKET: ${STREAMHOUSE_S3_EXPORTS_BUCKET:-exports}
+      # Donde el barrido escribe las anclas de la auditoría y POST /admin/audit/verify las busca.
+      STREAMHOUSE_S3_QUALITY_BUCKET: ${STREAMHOUSE_S3_QUALITY_BUCKET:-quality}
       STREAMHOUSE_STREAMING_BUCKET: ${STREAMHOUSE_STREAMING_BUCKET:-lakehouse}
       STREAMHOUSE_LOG_LEVEL: ${STREAMHOUSE_LOG_LEVEL:-INFO}
       HOME: /tmp
       # El pool por defecto de Arrow (mimalloc) retenía en cada hilo lo que costaba escribir sus
-      # páginas Parquet: 40 × 5 páginas de 10 000 filas llegaban a unos 800 MiB, y con jemalloc a
-      # unos 670 MiB. Solo la variable llega al pool por defecto del C++ de Arrow.
+      # páginas Parquet; con jemalloc retiene menos. Solo la variable llega al pool por defecto del
+      # C++ de Arrow. Medido en docs/api.md.
       ARROW_DEFAULT_MEMORY_POOL: jemalloc
+      # El jemalloc que DuckDB lleva dentro se quedaba con la memoria que DuckDB soltaba: con cuatro
+      # arenas en vez de una por CPU de la máquina (también con el contenedor limitado), retiene
+      # menos en el pico. Solo lo lee el jemalloc de DuckDB. Su hilo de purga, que devuelve al
+      # sistema lo soltado, no se arranca desde aquí: lo arranca la API con un ajuste de DuckDB en
+      # cada una de sus instancias. Medido en docs/api.md.
+      DUCKDB_JE_MALLOC_CONF: "narenas:4"
     depends_on:
       api-migrate:
         condition: service_completed_successfully
@@ -452,9 +462,18 @@ services:
     deploy:
       resources:
         limits:
-          # Las páginas se leen y se escriben dentro de los huecos del semáforo de DuckDB:
-          # 4 a la vez con memory_limit 256MB, más el proceso. Medido en docs/api.md.
-          memory: 1024M
+          # Dos DuckDB: el de las consultas (sus 4 huecos son cursores de una sola instancia, con
+          # un único memory_limit de 256MB, en el que las páginas se leen y se escriben: de 4 000
+          # filas como mucho, que DuckDB ordena guardando solo las de la página y no todas las del
+          # titular) y el del trabajador de exportaciones (otros 256MB, con los búferes de sus
+          # subidas al almacén dentro). Fuera de los dos, el proceso de Python, la memoria de Arrow
+          # con la que se escriben las páginas y lo que los asignadores aún no han devuelto al
+          # sistema (el de DuckDB, con las cuatro arenas de DUCKDB_JE_MALLOC_CONF, arriba, y el
+          # hilo de purga que arranca cada instancia). Un contenedor que ya ha trabajado guarda caliente la caché del DuckDB de las
+          # consultas, y una exportación suma lo suyo encima: con las dos instancias a la vez no
+          # cabía en 1 024 MiB, un límite de cuando el proceso tenía una sola. Las medidas, en
+          # docs/api.md.
+          memory: 1536M
     healthcheck:
       # /health no pregunta a la base ni al almacén: dice que el proceso responde (/ready dice el resto).
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
@@ -557,8 +576,9 @@ services:
       start_period: 60s
 
   # Scheduler con LocalExecutor: ejecuta las tareas, así que es el único que recibe el token del plano
-  # de control, los ajustes S3 (que copia en privado a cada contenedor de tarea, schedules.FORWARDED_ENV)
-  # y los del operador Docker, y el único que entra en la red docker-api para hablar con el proxy.
+  # de control, los ajustes S3 y el host y la contraseña de la base de la API (para el barrido), que
+  # copia en privado a cada contenedor de tarea (schedules.FORWARDED_ENV), y los del operador Docker,
+  # y el único que entra en la red docker-api para hablar con el proxy.
   # Los valores por defecto son los de S3Settings y StreamingSettings (lo comprueba
   # tests/unit/test_compose_files.py).
   airflow-scheduler:
@@ -581,6 +601,9 @@ services:
       STREAMHOUSE_STREAMING_BUCKET: ${STREAMHOUSE_STREAMING_BUCKET:-lakehouse}
       STREAMHOUSE_STREAMING_REFERENCE_PREFIX: ${STREAMHOUSE_STREAMING_REFERENCE_PREFIX:-reference}
       STREAMHOUSE_LOG_LEVEL: ${STREAMHOUSE_LOG_LEVEL:-INFO}
+      # Para `api sweep` (DAG portability_sweep); el puerto, el nombre y el usuario son los del modelo.
+      STREAMHOUSE_DB_HOST: postgres
+      STREAMHOUSE_DB_PASSWORD: ${STREAMHOUSE_DB_PASSWORD:?define STREAMHOUSE_DB_PASSWORD en .env (make env)}
     networks: [default, docker-api]
     depends_on:
       postgres:

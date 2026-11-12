@@ -6,7 +6,8 @@ page that could not be read, a readiness probe that failed) take :func:`log_fiel
 what is quoted, URLs, ``host:port`` and IPv4 addresses; a place in none of those forms (a path
 without quotes, a host without a port) stays. The traceback of an internal error (a 500), which
 the server logs, carries the whole text. The CLI, whose output the operator reads in their own
-terminal, keeps every place with :func:`describe`.
+terminal, keeps every place with :func:`describe`; one line without them,
+:func:`describe_without_locations`, is what a holder may read of an error.
 """
 
 from __future__ import annotations
@@ -54,6 +55,18 @@ def log_fields(error: BaseException, *known: str) -> dict[str, str]:
         return {"error": type(error).__name__, "cause": error.duckdb_error}
     message = without_locations(_first_line(error), *known)[:MAX_ERROR_TEXT]
     return {"error": type(error).__name__, "message": message}
+
+
+def describe_without_locations(error: BaseException, *known: str) -> str:
+    """``<type>: <first line>`` as :func:`describe`, without any place, bounded.
+
+    For whoever must not learn where it happened, such as the holder of a failed export, and the
+    logs that record the same failure: the fields of :func:`log_fields` in one line, so the places
+    are out before the cut. The type alone if there is no text left.
+    """
+    fields = log_fields(error, *known)
+    text = fields.get("message") or fields.get("cause")
+    return (f"{fields['error']}: {text}" if text else fields["error"])[:MAX_ERROR_TEXT]
 
 
 def _first_line(error: BaseException) -> str:

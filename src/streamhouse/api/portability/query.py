@@ -4,10 +4,15 @@ A page is at most ``limit`` rows of one holder, in key order (records ``event_ti
 sessions ``started_at NULLS LAST, session_id``), strictly before ``as_of`` and within ``[since,
 until)``, starting after the key ``after``. The query reads one row more than the page: that
 probe row says whether a next page exists, and the page's last key, signed into a
-:class:`~.cursor.Cursor` with the same ``as_of``, is where the next one starts. So a page never
-holds more than ``limit + 1`` rows in memory, whatever the holder has.
+:class:`~.cursor.Cursor` with the same ``as_of`` and the same way in (the grant read under, or
+none), is where the next one starts. So a page never holds more than ``limit + 1`` rows in memory,
+whatever the holder has, and nor does DuckDB while it reads them: up to
+:data:`~streamhouse.config.PAGE_QUERY_MAX_ROWS` rows asked for, it answers the ``LIMIT`` with a
+Top-N, which keeps only those, where a larger one makes it sort every row of the holder. The
+settings keep the largest page within that bound.
 
-The holder is the ``holder`` argument, which the route takes from the key: never a cursor. Every
+The holder is the ``holder`` argument, which the route takes from the key or from the grant it
+reads under: never a cursor. Every
 value (the holder, the times, the bounds, the source's URI, the limit) is a prepared parameter;
 the SQL text is made only of this module's column names, the caller's ``columns`` (from
 :mod:`.records`, quoted) and ``source_sql``, the ``FROM`` item of :func:`.sources.relation_sql`.
@@ -24,8 +29,10 @@ first) has a NULL ``started_at``: it is in every page's cut, sorts after the dat
 a cursor with a NULL time; a ``since`` or ``until`` bound, which is about the start, leaves it
 out. When its start arrives it moves to its place in the order, so a walk under way may miss it.
 
-:func:`busiest_holder` is the one query about no single holder: the driver with most sessions,
-the holder of the demo keys.
+:func:`records_query` and :func:`sessions_query` are those queries without the ``LIMIT``: the one
+definition of a holder's rows, which the exports read whole
+(:mod:`streamhouse.api.sharing.export_worker`). :func:`busiest_holder` is the one query about no
+single holder: the driver with most sessions, the holder of the demo keys.
 """
 
 from __future__ import annotations
@@ -33,6 +40,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from uuid import UUID
 
 import duckdb
 import pyarrow as pa
@@ -40,7 +48,9 @@ import pyarrow as pa
 from streamhouse.api.portability.cursor import Cursor, Freshness, encode
 from streamhouse.api.portability.records import SESSION_SELECT, SESSIONS
 
-_EVENT_KEY = ("event_time", "event_id")
+#: The order of a page of records and of a page of sessions: a time, then an id that breaks ties.
+RECORD_KEY = ("event_time", "event_id")
+SESSION_KEY = ("started_at", "session_id")
 
 
 @dataclass(frozen=True)
@@ -78,21 +88,79 @@ def fetch_page(
     freshness: Freshness,
     since: datetime | None = None,
     until: datetime | None = None,
+    grant_id: UUID | None = None,
 ) -> Page:
     """The page of ``holder``'s records of ``source_sql`` (with ``params``) after ``after``.
 
     ``con`` must be in UTC (a cursor of :class:`~.duckpool.DuckPool` is). ``columns`` are the
     record's (they must include ``event_time`` and ``event_id``, the key). ``after`` takes a
-    :attr:`.cursor.Cursor.last` as it comes; a record's key always has a time. :class:`ValueError`
-    for a ``limit`` below 1, a time without a zone or a key without a time.
+    :attr:`.cursor.Cursor.last` as it comes; a record's key always has a time. ``grant_id`` is the
+    grant the page is read under, which its cursor names (``None``: the holder's own routes).
+    :class:`ValueError` for a ``limit`` below 1, a time without a zone or a key without a time.
     """
     _check(limit, as_of, complete_until, since, until, None if after is None else after[0])
-    if not set(_EVENT_KEY) <= set(columns):
+    if not set(RECORD_KEY) <= set(columns):
         raise ValueError("the columns of a page must include event_time and event_id: its key")
     if after is not None and after[0] is None:
         raise ValueError("a page of records starts after a time: only a session's key may lack one")
+    sql, args = records_query(
+        source_sql, columns, holder=holder, as_of=as_of, after=after, since=since, until=until
+    )
+    rows, last = _run(con, f"{sql} LIMIT ? + 1", [*params, *args, limit], limit, *RECORD_KEY)
+    return _page(rows, last, record_type, freshness, as_of, complete_until, cursor_key, grant_id)
+
+
+def fetch_sessions_page(
+    con: duckdb.DuckDBPyConnection,
+    source_sql: str,
+    params: Sequence[object],
+    *,
+    holder: str,
+    as_of: datetime,
+    complete_until: datetime,
+    after: tuple[datetime | None, str] | None,
+    limit: int,
+    cursor_key: bytes,
+    freshness: Freshness,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    grant_id: UUID | None = None,
+) -> Page:
+    """The page of ``holder``'s sessions of ``source_sql`` (``charging_sessions``) after ``after``.
+
+    ``con`` must be in UTC (a cursor of :class:`~.duckpool.DuckPool` is). Its columns are
+    :data:`~.records.SESSION_COLUMNS`: the stored ones and ``is_complete``, derived by the one
+    definition of :mod:`.records`. Its cursors name :data:`~.records.SESSIONS` and ``grant_id``,
+    as :func:`fetch_page`'s do. :class:`ValueError` for a ``limit`` below 1 or a time without a
+    zone.
+    """
+    _check(limit, as_of, complete_until, since, until, None if after is None else after[0])
+    sql, args = sessions_query(
+        source_sql, holder=holder, as_of=as_of, after=after, since=since, until=until
+    )
+    rows, last = _run(con, f"{sql} LIMIT ? + 1", [*params, *args, limit], limit, *SESSION_KEY)
+    return _page(rows, last, SESSIONS, freshness, as_of, complete_until, cursor_key, grant_id)
+
+
+def records_query(
+    source_sql: str,
+    columns: Sequence[str],
+    *,
+    holder: str,
+    as_of: datetime,
+    after: tuple[datetime | None, str] | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+) -> tuple[str, list[object]]:
+    """The ``SELECT`` of ``holder``'s records of ``source_sql`` before ``as_of``, in key order.
+
+    With the values of its ``?`` markers, which come after those of ``source_sql``: the one
+    definition of the holder filter, the cut, the bounds, the keyset after ``after`` and the order
+    that a page (with a ``LIMIT``) and an export (the whole of it) both read. No value is checked
+    here: :func:`fetch_page` does that before it asks.
+    """
     where = ["driver_pseudo_id = ?", "event_time < ?"]
-    args: list[object] = [*params, holder, as_of]
+    args: list[object] = [holder, as_of]
     if after is not None:
         where.append("(event_time > ? OR (event_time = ? AND event_id > ?))")
         args += [after[0], after[0], after[1]]
@@ -114,37 +182,27 @@ def fetch_page(
     # Only the quoted ``columns`` and relation_sql's FROM item go into the text; values are ?.
     sql = (
         f"SELECT {select} FROM {source_sql} WHERE {' AND '.join(where)} "  # noqa: S608
-        "ORDER BY event_time, event_id LIMIT ? + 1"
+        "ORDER BY event_time, event_id"
     )
-    rows, last = _run(con, sql, [*args, limit], limit, *_EVENT_KEY)
-    return _page(rows, last, record_type, freshness, as_of, complete_until, cursor_key)
+    return sql, args
 
 
-def fetch_sessions_page(
-    con: duckdb.DuckDBPyConnection,
+def sessions_query(
     source_sql: str,
-    params: Sequence[object],
     *,
     holder: str,
     as_of: datetime,
-    complete_until: datetime,
-    after: tuple[datetime | None, str] | None,
-    limit: int,
-    cursor_key: bytes,
-    freshness: Freshness,
+    after: tuple[datetime | None, str] | None = None,
     since: datetime | None = None,
     until: datetime | None = None,
-) -> Page:
-    """The page of ``holder``'s sessions of ``source_sql`` (``charging_sessions``) after ``after``.
+) -> tuple[str, list[object]]:
+    """The ``SELECT`` of ``holder``'s sessions of ``source_sql`` started before ``as_of``, or
+    not known to have started, in key order; :func:`records_query` for sessions.
 
-    ``con`` must be in UTC (a cursor of :class:`~.duckpool.DuckPool` is). Its columns are
-    :data:`~.records.SESSION_COLUMNS`: the stored ones and ``is_complete``, derived by the one
-    definition of :mod:`.records`. Its cursors name :data:`~.records.SESSIONS`.
-    :class:`ValueError` for a ``limit`` below 1 or a time without a zone.
+    Its columns are :data:`~.records.SESSION_SELECT`, ``is_complete`` included.
     """
-    _check(limit, as_of, complete_until, since, until, None if after is None else after[0])
     where = ["driver_pseudo_id = ?", "(started_at < ? OR started_at IS NULL)"]
-    args: list[object] = [*params, holder, as_of]
+    args: list[object] = [holder, as_of]
     if after is not None and after[0] is None:
         where.append("started_at IS NULL AND session_id > ?")
         args.append(after[1])
@@ -166,10 +224,9 @@ def fetch_sessions_page(
     # Only records.SESSION_SELECT and relation_sql's FROM item go into the text; values are ?.
     sql = (
         f"SELECT {', '.join(SESSION_SELECT)} FROM {source_sql} WHERE {' AND '.join(where)} "  # noqa: S608
-        "ORDER BY started_at NULLS LAST, session_id LIMIT ? + 1"
+        "ORDER BY started_at NULLS LAST, session_id"
     )
-    rows, last = _run(con, sql, [*args, limit], limit, "started_at", "session_id")
-    return _page(rows, last, SESSIONS, freshness, as_of, complete_until, cursor_key)
+    return sql, args
 
 
 def busiest_holder(
@@ -229,8 +286,11 @@ def _page(
     as_of: datetime,
     complete_until: datetime,
     cursor_key: bytes,
+    grant_id: UUID | None,
 ) -> Page:
     next_cursor = (
-        None if last is None else encode(Cursor(record_type, freshness, as_of, last), cursor_key)
+        None
+        if last is None
+        else encode(Cursor(record_type, freshness, as_of, last, grant_id), cursor_key)
     )
     return Page(rows, next_cursor, as_of, complete_until)

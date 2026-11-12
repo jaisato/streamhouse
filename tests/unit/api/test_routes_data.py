@@ -3,8 +3,9 @@
 The fixtures hold two holders, A and B (``holders.json``), whose sessions of 2026-11-02 10:00 tie
 in ``event_time`` on every event, and a session of A that starts at 23:50 that day. A holder's key
 reads that holder's rows and nobody else's, whatever cursor it sends; any other role is refused.
-Every page is written, then audited with its exact number of rows, and only then sent: a page
-that cannot be audited is refused with no data, and one that cannot be written leaves no row.
+Every page is written, then audited with its exact number of rows, the bounds asked for and the
+first and last key delivered, and only then sent: a page that cannot be audited is refused with no
+data, and one that cannot be written leaves no row.
 More queries at once than DuckDB has slots are refused as busy rather than queued, and a lakehouse
 that does not answer (no table, data files gone, no connection) is unavailable, never an empty
 page.
@@ -12,6 +13,7 @@ page.
 
 from __future__ import annotations
 
+import csv
 import io
 import json
 import secrets
@@ -33,16 +35,19 @@ from sqlalchemy import Engine, event
 from structlog.testing import capture_logs
 
 from streamhouse.api.app import create_app
-from streamhouse.api.auth import Principal, audit_or_refuse
+from streamhouse.api.auth import Principal, audit_or_refuse, subject_of
 from streamhouse.api.context import ApiContext, duckdb_factory
 from streamhouse.api.errors import ApiError
 from streamhouse.api.health import lakehouse_probe
+from streamhouse.api.keys import Role
 from streamhouse.api.portability.cursor import Cursor, encode
 from streamhouse.api.portability.duckpool import DuckPool, PoolBusy
 from streamhouse.api.portability.formats import render
+from streamhouse.api.portability.query import RECORD_KEY, SESSION_KEY
 from streamhouse.api.portability.records import RECORD_SPECS, SESSIONS, RecordType
 from streamhouse.api.portability.schema import record_schema, sessions_schema
 from streamhouse.api.portability.sources import DataSources, check_reachable
+from streamhouse.api.portability.utc import utc_text
 from streamhouse.api.routes import data as data_module
 from streamhouse.api.routes.data import PageParams, serve_records
 from streamhouse.api.security import ApiKey
@@ -52,6 +57,7 @@ from streamhouse.lakehouse.specs import CHARGING_SESSIONS
 from tests.unit.api.support import (
     HOLDERS,
     LAKEHOUSE_FIXTURES,
+    LARGEST_PAGE,
     ORGANISATION,
     FakeClock,
     WithoutHttpfs,
@@ -72,7 +78,8 @@ RECORD_TYPES = [str(record_type) for record_type in RecordType]
 MIDNIGHT = datetime(2026, 11, 3, tzinfo=UTC)
 #: The cut of a settled page asked for at the clock's start: two hours (the settling time) before.
 SETTLED_AS_OF = "2026-11-10T10:00:00.000000Z"
-ALL = 10_000
+#: A page that holds every row of a holder of the fixtures.
+ALL = LARGEST_PAGE
 DATA_READS = ("data.read", "sessions.read", "grant.data.read")
 
 
@@ -189,7 +196,7 @@ def test_without_a_key_the_data_are_unauthorized(client: TestClient) -> None:
         {"type": "status_notifications"},
         {"type": "sessions"},
         {"type": "meter_values", "limit": "0"},
-        {"type": "meter_values", "limit": "10001"},
+        {"type": "meter_values", "limit": str(LARGEST_PAGE + 1)},
         {"type": "meter_values", "format": "xml"},
         {"type": "meter_values", "format": "JSON"},
         {"type": "meter_values", "freshness": "fresh"},
@@ -256,6 +263,35 @@ def test_the_largest_page_is_the_setting_and_a_page_without_a_limit_has_the_defa
                 }
             ],
         }
+
+
+@pytest.mark.parametrize(
+    ("path", "params"),
+    [("/me/data", {"type": "meter_values"}), ("/me/sessions", {})],
+    ids=["data", "sessions"],
+)
+def test_the_largest_page_of_the_service_is_served_and_one_row_more_is_an_invalid_request(
+    client: TestClient, ctx: ApiContext, path: str, params: dict[str, str]
+) -> None:
+    headers = bearer(key_of(ctx, HOLDER_A))
+
+    largest = client.get(path, params={**params, "limit": LARGEST_PAGE}, headers=headers)
+    beyond = client.get(path, params={**params, "limit": LARGEST_PAGE + 1}, headers=headers)
+
+    assert largest.status_code == 200, largest.text
+    assert beyond.status_code == 422
+    assert beyond.json() == {
+        "error": "invalid_request",
+        "detail": [
+            {
+                "type": "less_than_equal",
+                "loc": ["query", "limit"],
+                "msg": f"Input should be less than or equal to {LARGEST_PAGE}",
+                "ctx": {"le": LARGEST_PAGE},
+            }
+        ],
+    }
+    assert len(reads(ctx)) == 1
 
 
 def test_a_time_bound_keeps_the_records_and_sessions_that_start_within_it(
@@ -524,6 +560,35 @@ def _rows_in(response: Any, fmt: str) -> int:
     return len(lines) - 1 if fmt == "csv" else len(lines)
 
 
+def _records_in(response: Any, fmt: str) -> list[dict[str, Any]]:
+    """The records of a page in ``fmt``, each value spelt as the API spells it in JSON."""
+    if fmt == "json":
+        records: list[dict[str, Any]] = response.json()["data"]
+        return records
+    if fmt == "ndjson":
+        return [json.loads(line) for line in response.text.splitlines()]
+    if fmt == "csv":
+        return list(csv.DictReader(io.StringIO(response.text, newline="")))
+    table = pq.read_table(io.BytesIO(response.content))
+    return [
+        {name: utc_text(v) if isinstance(v, datetime) else v for name, v in row.items()}
+        for row in table.to_pylist()
+    ]
+
+
+def delivered(records: list[dict[str, Any]], time: str, ident: str) -> dict[str, Any]:
+    """The bounds of what a page delivered, as its audit row names them: its first and last key."""
+    if not records:
+        return dict.fromkeys(("first_instant", "first_id", "last_instant", "last_id"))
+    first, last = records[0], records[-1]
+    return {
+        "first_instant": first[time] or None,  # CSV writes a null as an empty field
+        "first_id": first[ident],
+        "last_instant": last[time] or None,
+        "last_id": last[ident],
+    }
+
+
 @pytest.mark.parametrize("fmt", ["json", "ndjson", "csv", "parquet"])
 def test_each_page_is_audited_with_its_exact_rows_and_never_stored_by_a_cache(
     client: TestClient, ctx: ApiContext, fmt: str
@@ -542,10 +607,10 @@ def test_each_page_is_audited_with_its_exact_rows_and_never_stored_by_a_cache(
     for response in (records, sessions):
         assert response.headers["cache-control"] == "no-store"
     expected = [
-        ("data.read", records, {"type": "payment_receipts", "rows": 2}),
-        ("sessions.read", sessions, {"type": "sessions", "rows": 3}),
+        ("data.read", records, {"type": "payment_receipts", "rows": 2}, RECORD_KEY),
+        ("sessions.read", sessions, {"type": "sessions", "rows": 3}, SESSION_KEY),
     ]
-    for row, (action, response, details) in zip(reads(ctx), expected, strict=True):
+    for row, (action, response, details, order) in zip(reads(ctx), expected, strict=True):
         assert row["action"] == action
         assert row["request_id"] == response.headers["x-request-id"]
         assert (row["actor_key_id"], row["actor_role"]) == (key.key_id, "holder")
@@ -555,8 +620,68 @@ def test_each_page_is_audited_with_its_exact_rows_and_never_stored_by_a_cache(
             "format": fmt,
             "freshness": "settled",
             "as_of": SETTLED_AS_OF,
+            "since": None,
+            "until": None,
+            **delivered(_records_in(response, fmt), *order),
         }
     assert ctx.audit.verify(ctx.engine).ok
+
+
+def test_the_audit_names_the_bounds_asked_for_and_the_first_and_last_key_delivered(
+    client: TestClient, ctx: ApiContext
+) -> None:
+    """The bounds in UTC whatever zone they came in, and the keys of the page's first and last row:
+    what a holder or an auditor needs to tell which rows a page gave. None of them for an empty
+    page."""
+    key = key_of(ctx, HOLDER_A)
+    bounds = {"since": "2026-11-02T01:00:00+01:00", "until": "2026-11-03T00:00:00Z"}
+
+    records = client.get(
+        "/me/data", params={"type": "meter_values", "limit": 5, **bounds}, headers=bearer(key)
+    )
+    sessions = client.get("/me/sessions", params=bounds, headers=bearer(key))
+    empty = client.get(
+        "/me/data",
+        params={"type": "meter_values", "until": "2026-10-01T00:00:00Z"},
+        headers=bearer(key),
+    )
+
+    asked = {"since": "2026-11-02T00:00:00.000000Z", "until": "2026-11-03T00:00:00.000000Z"}
+    record_page, session_page = records.json()["data"], sessions.json()["data"]
+    assert (len(record_page), len(session_page), empty.json()["data"]) == (5, 2, [])
+    rows = reads(ctx)
+    assert {k: rows[0]["details"][k] for k in (*asked, *delivered([], *RECORD_KEY))} == {
+        **asked,
+        "first_instant": record_page[0]["event_time"],
+        "first_id": record_page[0]["event_id"],
+        "last_instant": record_page[4]["event_time"],
+        "last_id": record_page[4]["event_id"],
+    }
+    assert rows[1]["details"] | asked == rows[1]["details"]
+    assert delivered(session_page, *SESSION_KEY).items() <= rows[1]["details"].items()
+    assert rows[1]["details"]["first_id"] == SESSIONS_OF[HOLDER_A][1]
+    assert (
+        rows[2]["details"] | {"since": None, "until": "2026-10-01T00:00:00.000000Z"}
+        == (rows[2]["details"])
+    )
+    assert delivered([], *RECORD_KEY).items() <= rows[2]["details"].items()
+
+
+def test_a_session_without_a_start_is_delivered_with_no_instant_in_the_audit(
+    client: TestClient, ctx: ApiContext
+) -> None:
+    driver, session_id = session_without_a_start(ctx)
+
+    page = client.get("/me/sessions", headers=bearer(key_of(ctx, driver)))
+
+    assert page.status_code == 200
+    (row,) = reads(ctx)
+    assert {k: row["details"][k] for k in delivered([], *SESSION_KEY)} == {
+        "first_instant": None,
+        "first_id": session_id,
+        "last_instant": None,
+        "last_id": session_id,
+    }
 
 
 @pytest.mark.parametrize(
@@ -755,12 +880,12 @@ def test_a_since_after_until_is_an_invalid_request_that_reads_nothing(
             },
         ),
         (
-            10_001,
+            LARGEST_PAGE + 1,
             {
                 "type": "less_than_equal",
                 "loc": ["query", "limit"],
-                "msg": "Input should be less than or equal to 10000",
-                "ctx": {"le": 10_000},
+                "msg": f"Input should be less than or equal to {LARGEST_PAGE}",
+                "ctx": {"le": LARGEST_PAGE},
             },
         ),
     ],
@@ -1091,7 +1216,8 @@ def test_serve_records_of_what_is_no_record_type_is_a_bug_of_its_caller(ctx: Api
     assert reads(ctx) == []
 
 
-def test_a_holder_key_without_a_subject_is_a_bug_never_a_page_of_nobody() -> None:
+@pytest.mark.parametrize("role", ["holder", "third_party"])
+def test_a_key_without_a_subject_is_a_bug_never_a_page_of_nobody(role: Role) -> None:
     """The CHECK of api_keys rules such a key out: should one appear, nothing is read."""
-    with pytest.raises(RuntimeError, match="subject"):
-        data_module._pseudonym_of(Principal(key_id="0123456789abcdef", role="holder", subject=None))
+    with pytest.raises(RuntimeError, match=f"a {role} key without a subject"):
+        subject_of(Principal(key_id="0123456789abcdef", role=role, subject=None))

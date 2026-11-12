@@ -1,8 +1,10 @@
-"""``/admin/audit``: the operator reads the newest rows of the audit log and verifies its chain."""
+"""``/admin/audit``: the operator reads the rows of the audit log, newest first and filtered by who
+acted, about whom and what was done, page by page back through the log, and verifies its chain."""
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from datetime import date
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, WithJsonSchema
@@ -11,6 +13,7 @@ from streamhouse.api.audit import BreakReason, Outcome
 from streamhouse.api.auth import ROLE_ERRORS, Principal, require_role
 from streamhouse.api.context import Ctx
 from streamhouse.api.errors import ApiError, error_responses
+from streamhouse.api.keys import PSEUDO_ID
 from streamhouse.api.personal import personal_data
 
 #: How many rows ``GET /admin/audit`` returns at most, and by default.
@@ -21,6 +24,25 @@ DEFAULT_AUDIT_ROWS = 100
 VERIFY_BATCH = 1_000
 #: Seconds a client is told to wait when a verification is running already.
 VERIFY_RETRY_AFTER_S = 5
+#: The values of :class:`~streamhouse.api.audit.AuditAction`, spelt for the filter ``action`` (a
+#: test keeps them equal): as a ``Literal`` the document lists them in the parameter, where an
+#: enumeration would add a schema of its own, described by its docstring.
+AuditActionName = Literal[
+    "key.created",
+    "key.revoked",
+    "data.read",
+    "sessions.read",
+    "grant.created",
+    "grant.revoked",
+    "grant.expired",
+    "grant.data.read",
+    "export.requested",
+    "export.succeeded",
+    "export.failed",
+    "export.url_issued",
+    "export.expired",
+    "access.denied",
+]
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -84,22 +106,60 @@ class AuditVerification(BaseModel):
         json_schema_extra={"description": "Lo que ha encontrado la verificación de la cadena."}
     )
 
-    ok: bool = Field(description="Si la cadena está entera.")
+    ok: bool = Field(
+        description="Si la cadena está entera y cuadra con su ancla: `breaks` es 0 y `anchor_ok`"
+        " no es `false`."
+    )
     rows: int = Field(
-        description="Las filas intactas desde el principio de la cadena: todas, si está entera."
+        description="Las filas intactas desde el principio de la cadena hasta la primera rotura:"
+        " todas, si está entera."
     )
     head_hash: str | None = Field(
         description="El `row_hash` de la última fila intacta, en hexadecimal; `null` si no hay"
         " ninguna. Guardado fuera de la base junto con `rows`, delata las filas quitadas del final,"
-        " que la cadena no puede mostrar."
+        " que la cadena no puede mostrar: es lo que guarda el ancla diaria."
     )
     first_broken_id: int | None = Field(
-        description="La primera fila que no sigue a la anterior; `null` si la cadena está entera."
+        description="La fila de la primera comprobación que falla; `null` si ninguna fila falla"
+        " (también cuando solo falla el ancla)."
     )
     reason: BreakReason | None = Field(
-        description="Por qué se rompe ahí: `prev_hash_mismatch` (se quitó o se editó una fila"
-        " anterior) o `row_hash_mismatch` (se editó esa misma fila); `null` si la cadena está"
-        " entera."
+        description="Qué comprobación falla ahí: `prev_hash_mismatch` (el enlace: se quitó una"
+        " fila anterior o se editaron los hashes guardados) o `row_hash_mismatch` (el hash"
+        " propio: se editó esa misma fila); si fallan las dos, el enlace. Si ninguna fila falla"
+        " pero falla el ancla: `anchor_mismatch` (la cadena no cuadra con ella: se recortó o se"
+        " reescribió el final) o `anchor_unreadable` (el objeto del ancla más reciente no es un"
+        " ancla). `null` si la cadena está entera y cuadra."
+    )
+    breaks: int = Field(
+        description="Cuántas comprobaciones fallan en toda la cadena. Cada fila tiene dos,"
+        " independientes: su enlace (su `prev_hash` es el `row_hash` que guarda la anterior) y"
+        " su hash propio (su `row_hash` es el hash de su `prev_hash` y su contenido). La"
+        " verificación sigue tras cada rotura, enlazando con el `row_hash` que guarda la fila"
+        " rota. Editar el contenido de una fila suma 1; editar su `prev_hash`, o su `row_hash` si"
+        " es de una fila del medio, 2 (el `row_hash` guardado de la última fila suma 1: no hay"
+        " fila siguiente que deje de enlazar); borrar una fila o una racha seguida, 1; recortar"
+        " el final de la cadena, 0 (lo dice el ancla). 0 si la cadena está entera."
+    )
+    anchor_date: date | None = Field(
+        description="El día (UTC) del ancla con la que se comparó la cadena: la más reciente, hasta"
+        " hoy, de las que el barrido guarda fuera de la base, en el bucket de calidad. `null` si"
+        " no hay ninguna o el almacén no respondió (lo distingue `anchor_consulted`)."
+    )
+    anchor_ok: bool | None = Field(
+        description="Si la cadena cuadra con esa ancla: la fila que el ancla guarda como cabeza"
+        " sigue ahí con su `row_hash`, y hasta ella hay tantas filas como dice. `false` delata"
+        " filas recortadas del final hasta esa cabeza, o un ancla que no se entiende; las filas"
+        " escritas después del ancla (hasta una hora, el intervalo del barrido) aún no las cubre"
+        " ninguna. `null` sin ancla o con el almacén sin responder: entonces no falla nada y la"
+        " verificación es la de la cadena sola."
+    )
+    anchor_consulted: bool = Field(
+        description="Si se pudo consultar el almacén de las anclas. `true` si respondió: con un"
+        " ancla, sin ninguna todavía (`anchor_date` nulo) o con una que no se entiende. `false`"
+        " si no respondió o no hay almacén de anclas: `anchor_date` y `anchor_ok` son nulos porque"
+        " no se pudo mirar, no porque no haya ancla, y la comprobación del final de la cadena está"
+        " apagada. No cambia `ok`; el motivo queda en el log (`audit_anchor_unavailable`)."
     )
 
 
@@ -108,7 +168,11 @@ class AuditVerification(BaseModel):
     operation_id="list_audit_entries",
     summary="Leer las filas más recientes de la auditoría",
     description="Las `limit` filas más recientes del registro de auditoría, de la más nueva a la"
-    " más antigua, con los hashes en hexadecimal. No filtra. Solo para el rol `operator`.",
+    " más antigua, con los hashes en hexadecimal. `actor_key_id`, `holder` y `action` dejan solo"
+    " las filas iguales a cada uno que se dé, todos a la vez: lo que hizo una clave, lo que toca a"
+    " un titular o un tipo de acción. Para seguir hacia atrás, repite la petición con `before_id`"
+    " igual al `id` de la última fila (la más antigua) de la página: la siguiente empieza justo"
+    " antes; una página vacía es el final. Solo para el rol `operator`.",
     response_description="Las filas, de la más nueva a la más antigua.",
     responses=error_responses(*ROLE_ERRORS, "invalid_request"),
     openapi_extra=personal_data("GDPR Art. 5(2)"),  # each row names the holder it concerns
@@ -119,9 +183,44 @@ def audit(
     limit: Annotated[
         int, Query(ge=1, le=MAX_AUDIT_ROWS, description="Cuántas filas devolver.")
     ] = DEFAULT_AUDIT_ROWS,
+    before_id: Annotated[
+        int | None,
+        Query(
+            ge=1,
+            description="Solo las filas anteriores a esta: el `id` de la última fila de la página"
+            " anterior. Sin él, desde la más nueva.",
+        ),
+    ] = None,
+    actor_key_id: Annotated[
+        str | None,
+        Query(
+            pattern=r"^[0-9a-f]{16}$",
+            description="Solo las filas de lo que hizo esta clave: su identificador público, 16"
+            " hexadecimales.",
+        ),
+    ] = None,
+    holder: Annotated[
+        str | None,
+        Query(
+            pattern=f"^{PSEUDO_ID.pattern}$",
+            description="Solo las filas que tocan a este titular: su `driver_pseudo_id`, 64"
+            " hexadecimales en minúscula.",
+        ),
+    ] = None,
+    action: Annotated[
+        AuditActionName | None, Query(description="Solo las filas de esta acción.")
+    ] = None,
 ) -> list[AuditRow]:
-    """The newest ``limit`` rows, newest first, with their hashes in hex."""
-    return [AuditRow.model_validate(row) for row in ctx.audit.recent(ctx.engine, limit)]
+    """The newest ``limit`` rows older than ``before_id`` that match every filter given."""
+    rows = ctx.audit.recent(
+        ctx.engine,
+        limit,
+        before_id=before_id,
+        actor_key_id=actor_key_id,
+        holder=holder,
+        action=action,
+    )
+    return [AuditRow.model_validate(row) for row in rows]
 
 
 @router.post(
@@ -129,13 +228,16 @@ def audit(
     operation_id="verify_audit_chain",
     summary="Verificar la cadena de auditoría",
     description="Recorre la cadena entera desde la primera fila y dice cuántas filas siguen"
-    " intactas desde el principio y, si se rompe, dónde y por qué. Va una verificación a la vez:"
-    " otra pedida mientras tanto recibe 503 `busy`. Solo para el rol `operator`.",
+    " intactas desde el principio y, si se rompe, dónde se rompe por primera vez, por qué y"
+    " cuántas roturas hay en total. Después la compara con su ancla más reciente, guardada fuera"
+    " de la base, que delata las filas recortadas del final. Va una verificación a la vez: otra"
+    " pedida mientras tanto recibe 503 `busy`. Solo para el rol `operator`.",
     response_description="Lo que ha encontrado la verificación, esté la cadena entera o rota.",
     responses=error_responses(*ROLE_ERRORS, "busy"),
 )
 def verify(ctx: Ctx, operator: Operator) -> AuditVerification:
-    """Walk the whole chain: the rows intact from its start, and where it breaks if it does.
+    """Walk the whole chain: the rows intact from its start, its first break and how many; then
+    check it against its newest anchor, if the context reads any.
 
     One verification runs at a time: one asked for while another runs is refused (503 `busy`).
     """
@@ -149,7 +251,7 @@ def verify(ctx: Ctx, operator: Operator) -> AuditVerification:
             headers={"Retry-After": str(VERIFY_RETRY_AFTER_S)},
         )
     try:
-        result = ctx.audit.verify(ctx.engine, batch=VERIFY_BATCH)
+        result = ctx.audit.verify(ctx.engine, batch=VERIFY_BATCH, anchors=ctx.anchors)
     finally:
         ctx.verifying.release()
     return AuditVerification.model_validate(result, from_attributes=True)

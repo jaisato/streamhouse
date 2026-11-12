@@ -37,7 +37,7 @@ from streamhouse.api.context import ApiContext
 from streamhouse.api.errors import install_error_handlers
 from streamhouse.api.middleware import REQUEST_ID_DOC, REQUEST_ID_HEADER, RequestContextMiddleware
 from streamhouse.api.personal import NoStoreMiddleware, document_no_store
-from streamhouse.api.routes import admin, data, health, me
+from streamhouse.api.routes import admin, data, exports, grants, health, me
 from streamhouse.logging import get_logger
 
 _log = get_logger(__name__)
@@ -100,17 +100,28 @@ def _with_request_id(document: dict[str, Any]) -> dict[str, Any]:
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Set the threads of the synchronous routes to ``request_threads`` for the life of the app.
+    """Set the threads of the synchronous routes to ``request_threads`` for the life of the app,
+    and run the export worker of the context, if it has one, as long as the app.
 
     Starlette runs a synchronous route or dependency in a thread of anyio's default limiter, which
-    belongs to the event loop: only a coroutine on that loop can size it, so it is done here.
+    belongs to the event loop: only a coroutine on that loop can size it, so it is done here. The
+    worker runs in a thread of its own, outside that limiter; stopping it waits a bounded time
+    for the export under way, in a thread, so the event loop goes on meanwhile.
     """
     ctx: ApiContext = app.state.ctx
     anyio.to_thread.current_default_thread_limiter().total_tokens = ctx.settings.request_threads
     # compose asks Arrow for jemalloc; without it, Arrow warns on stderr and falls back
     # to mimalloc, and the memory measured no longer holds: the log says which pool is in use.
     _log.info("api_arrow_memory_pool", backend=pyarrow.default_memory_pool().backend_name)
-    yield
+    worker = ctx.export_worker
+    if worker is None:
+        yield
+        return
+    worker.start()
+    try:
+        yield
+    finally:
+        await anyio.to_thread.run_sync(worker.stop)
 
 
 def create_app(ctx: ApiContext) -> FastAPI:
@@ -131,5 +142,7 @@ def create_app(ctx: ApiContext) -> FastAPI:
     app.include_router(health.router)
     app.include_router(me.router)
     app.include_router(data.router)
+    app.include_router(grants.router)
+    app.include_router(exports.router)
     app.include_router(admin.router)
     return app

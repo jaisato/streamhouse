@@ -1,15 +1,18 @@
 """The app: its assembly, its errors as JSON, /health, /me, the operator's audit and the context."""
 
+import ctypes
 import json
 import secrets
 import shutil
 import sqlite3
+import sys
 import threading
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
+import _duckdb
 import anyio.to_thread
 import duckdb
 import pyarrow
@@ -17,7 +20,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, select, update
 from sqlalchemy.exc import (
     IntegrityError,
     InterfaceError,
@@ -32,8 +35,16 @@ import streamhouse
 from streamhouse.api import context as context_module
 from streamhouse.api import health
 from streamhouse.api.app import create_app
-from streamhouse.api.audit import AuditLog, VerifyResult
-from streamhouse.api.context import ApiContext, build_context, duckdb_factory
+from streamhouse.api.audit import AuditAction, AuditLog, VerifyResult
+from streamhouse.api.audit_anchors import S3AuditAnchors, write_anchor
+from streamhouse.api.auth import Principal
+from streamhouse.api.context import (
+    ApiContext,
+    build_context,
+    duckdb_factory,
+    export_duckdb_factory,
+)
+from streamhouse.api.db import audit_log
 from streamhouse.api.errors import ApiError
 from streamhouse.api.health import PROBE_TIMEOUT_S, ProbeResult
 from streamhouse.api.keys import KeyStore
@@ -41,7 +52,10 @@ from streamhouse.api.migrate import HEAD
 from streamhouse.api.personal import answers_personal_data
 from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.sources import DataSources
+from streamhouse.api.routes import admin
 from streamhouse.api.security import LABEL_API_KEY, derive_subkey, generate_key
+from streamhouse.api.sharing.exports import ExportRequest, TooManyExports
+from streamhouse.api.sharing.grants import GrantRequest
 from streamhouse.clock import SystemClock
 from streamhouse.config import ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings
 from streamhouse.lakehouse import duck
@@ -51,6 +65,7 @@ from tests.unit.api.support import (
     ORGANISATION,
     FakeClock,
     FakeProbe,
+    KeptAnchors,
     LockNotAvailable,
     api_context,
     bearer,
@@ -98,6 +113,15 @@ def test_the_schema_declares_bearer_keys_on_the_routes_that_need_one(client: Tes
         ("/me/data", "get"),
         ("/me/data/schema", "get"),
         ("/me/sessions", "get"),
+        ("/me/grants", "get"),
+        ("/me/grants", "post"),
+        ("/me/grants/{grant_id}", "delete"),
+        ("/grants", "get"),
+        ("/grants/{grant_id}/data", "get"),
+        ("/grants/{grant_id}/sessions", "get"),
+        ("/me/exports", "get"),
+        ("/me/exports", "post"),
+        ("/me/exports/{export_id}", "get"),
         ("/admin/audit", "get"),
         ("/admin/audit/verify", "post"),
     }
@@ -111,30 +135,69 @@ def test_every_route_with_personal_data_answers_no_store_and_no_other_route_does
     error carries no data, and the other routes none either, the schema included, which states a
     legal basis but holds no personal data."""
     app = create_app(ctx)
-    marked = {route.path for route in app.routes if answers_personal_data(route)}
+    marked = {
+        (method, route.path)
+        for route in app.routes
+        if answers_personal_data(route)
+        for method in route.methods
+    }
     holder, operator = bearer(holder_key(ctx)), bearer(operator_key(ctx))
+    third_party = bearer(third_party_key(ctx))
+    grant = ctx.grants.create(
+        HOLDER,
+        GrantRequest(grantee=ORGANISATION, scope=["sessions"], purpose="Gestión de la flota"),
+        Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER),
+    )
+    revoked = ctx.grants.create(
+        HOLDER,
+        GrantRequest(grantee=ORGANISATION, scope=["sessions"], purpose="Gestión de la flota"),
+        Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER),
+    )
+    new_grant = {"grantee": ORGANISATION, "scope": ["sessions"], "purpose": "Gestión de la flota"}
+    export = ctx.exports.request(
+        HOLDER,
+        ExportRequest(types=["sessions"]),
+        Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER),
+    )
+    bodies = {("POST", "/me/grants"): new_grant, ("POST", "/me/exports"): {}}
     personal = {
-        "/me": holder,
-        "/me/data?type=meter_values": holder,
-        "/me/sessions": holder,
-        "/admin/audit": operator,
+        ("GET", "/me"): ("/me", holder),
+        ("GET", "/me/data"): ("/me/data?type=meter_values", holder),
+        ("GET", "/me/sessions"): ("/me/sessions", holder),
+        ("GET", "/me/grants"): ("/me/grants", holder),
+        ("POST", "/me/grants"): ("/me/grants", holder),
+        ("GET", "/grants"): ("/grants", third_party),
+        ("GET", "/grants/{grant_id}/sessions"): (f"/grants/{grant.id}/sessions", third_party),
+        ("GET", "/me/exports"): ("/me/exports", holder),
+        ("POST", "/me/exports"): ("/me/exports", holder),
+        ("GET", "/me/exports/{export_id}"): (f"/me/exports/{export.id}", holder),
+        ("GET", "/admin/audit"): ("/admin/audit", operator),
     }
 
     with TestClient(app) as client:
-        answers = {path: client.get(path, headers=headers) for path, headers in personal.items()}
+        answers = {
+            key: client.request(key[0], url, headers=headers, json=bodies.get(key))
+            for key, (url, headers) in personal.items()
+        }
+        granted_records = client.get(
+            f"/grants/{grant.id}/data?type=meter_values", headers=third_party
+        )  # an error of a marked route: out of the grant's scope
         others = [
             client.get("/health"),
             client.get("/ready"),
             client.post("/admin/audit/verify", headers=operator),
             client.get("/me/data/schema", headers=holder),
+            client.delete(f"/me/grants/{revoked.id}", headers=holder),
             client.get("/me"),  # an error of a marked route
+            granted_records,
         ]
 
-    assert {path.partition("?")[0] for path in personal} == marked
-    for path, answer in answers.items():
-        assert (answer.status_code, answer.headers.get("cache-control")) == (200, "no-store"), path
-    assert [answer.status_code for answer in others] == [200, 200, 200, 200, 401]
-    assert [answer.headers.get("cache-control") for answer in others] == [None] * 5
+    assert {*personal, ("GET", "/grants/{grant_id}/data")} == marked
+    for key, answer in answers.items():
+        assert answer.status_code in {200, 201, 202}, key
+        assert answer.headers.get("cache-control") == "no-store", key
+    assert [answer.status_code for answer in others] == [200, 200, 200, 200, 204, 401, 403]
+    assert [answer.headers.get("cache-control") for answer in others] == [None] * 7
 
 
 # --- /health ----------------------------------------------------------------------------------
@@ -201,6 +264,43 @@ def test_the_app_logs_at_start_the_memory_pool_arrow_writes_with(clock: FakeCloc
 def test_the_installed_arrow_has_the_jemalloc_pool_compose_asks_for() -> None:
     """ARROW_DEFAULT_MEMORY_POOL=jemalloc (compose.yaml) needs a pyarrow built with jemalloc."""
     assert pyarrow.jemalloc_memory_pool().backend_name == "jemalloc"
+
+
+def test_the_export_worker_starts_and_stops_with_the_app(clock: FakeClock) -> None:
+    connections: list[duckdb.DuckDBPyConnection] = []
+
+    def connect() -> duckdb.DuckDBPyConnection:
+        connections.append(duck.connect())
+        return connections[-1]
+
+    pool = DuckPool(connect, 1)
+    with pool.cursor():  # its connection made, to see it closed
+        pass
+
+    with api_context(clock, export_pool=pool) as ctx:
+        worker = ctx.export_worker
+        assert worker is not None
+        assert not worker.alive
+
+        with TestClient(create_app(ctx)) as client:
+            assert worker.alive
+            assert client.get("/health").status_code == 200
+            assert worker.alive
+
+        assert not worker.alive
+        [con] = connections
+        with pytest.raises(duckdb.ConnectionException):
+            con.execute("SELECT 1")
+
+
+def test_an_app_without_an_export_worker_starts_none(ctx: ApiContext) -> None:
+    before = {thread.name for thread in threading.enumerate()}
+
+    with TestClient(create_app(ctx)):
+        running = {thread.name for thread in threading.enumerate()}
+
+    assert ctx.export_worker is None
+    assert "export-worker" not in running - before
 
 
 def test_health_answers_while_the_pool_of_threads_is_busy(clock: FakeClock) -> None:
@@ -283,6 +383,67 @@ def test_the_operator_reads_the_newest_audit_rows(client: TestClient, ctx: ApiCo
     assert [row["id"] for row in every_row.json()] == [3, 2, 1]
 
 
+def test_the_operator_filters_the_audit_rows_and_pages_back_through_them(
+    client: TestClient, ctx: ApiContext
+) -> None:
+    """Each filter keeps the rows equal to it, all of them at once, and ``before_id`` (the oldest id
+    of a page) gives the page after it."""
+    holder = holder_key(ctx)  # 1: key.created, about the holder
+    third_party = third_party_key(ctx)  # 2: key.created
+    key = operator_key(ctx)  # 3: key.created
+    assert client.get("/me/sessions", headers=bearer(holder)).status_code == 200  # 4
+    assert client.get("/me/sessions", headers=bearer(third_party)).status_code == 403  # 5
+
+    def ids(**params: Any) -> list[int]:
+        response = client.get("/admin/audit", params=params, headers=bearer(key))
+        assert response.status_code == 200, response.text
+        return [row["id"] for row in response.json()]
+
+    assert ids() == [5, 4, 3, 2, 1]
+    assert ids(action="key.created") == [3, 2, 1]
+    assert ids(action="access.denied") == [5]
+    assert ids(holder=HOLDER) == [4, 1]
+    assert ids(actor_key_id=holder.key_id) == [4]
+    assert ids(actor_key_id=third_party.key_id, action="access.denied") == [5]
+    assert ids(actor_key_id=third_party.key_id, action="sessions.read") == []
+    assert ids(action="key.created", before_id=3) == [2, 1]
+    assert ids(before_id=1) == []
+    # A walk back through the log, two rows a page, each from the oldest id of the one before.
+    pages, before = [], None
+    while page := ids(limit=2, **({} if before is None else {"before_id": before})):
+        pages.append(page)
+        before = page[-1]
+    assert pages == [[5, 4], [3, 2], [1]]
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("action", "key.deleted"),
+        ("action", "KEY.CREATED"),
+        ("actor_key_id", "0123456789ABCDEF"),
+        ("actor_key_id", "0123"),
+        ("holder", "a" * 63),
+        ("holder", "acme-fleet"),
+        ("before_id", "0"),
+        ("before_id", "the-last"),
+    ],
+)
+def test_an_audit_filter_out_of_its_values_is_an_invalid_request_that_does_not_echo_it(
+    client: TestClient, ctx: ApiContext, name: str, value: str
+) -> None:
+    response = client.get("/admin/audit", params={name: value}, headers=bearer(operator_key(ctx)))
+
+    assert (response.status_code, response.json()["error"]) == (422, "invalid_request")
+    [problem] = response.json()["detail"]
+    assert problem["loc"] == ["query", name]
+    assert "input" not in problem
+
+
+def test_the_actions_of_the_audit_filter_are_every_action_of_the_log() -> None:
+    assert get_args(admin.AuditActionName) == tuple(AuditAction)
+
+
 @pytest.mark.parametrize("limit", ["0", "501", "-7777", "999999", "lots-of-rows"])
 def test_an_audit_limit_out_of_range_is_an_invalid_request_that_does_not_echo_it(
     client: TestClient, ctx: ApiContext, limit: str
@@ -309,7 +470,124 @@ def test_the_operator_verifies_the_chain(client: TestClient, ctx: ApiContext) ->
 
     assert response.status_code == 200
     assert response.json() == asdict(ctx.audit.verify(ctx.engine))
-    assert (response.json()["ok"], response.json()["rows"]) == (True, 2)
+    assert (response.json()["ok"], response.json()["rows"], response.json()["breaks"]) == (
+        True,
+        2,
+        0,
+    )
+
+
+def test_the_operator_sees_every_break_of_the_chain(client: TestClient, ctx: ApiContext) -> None:
+    holder_key(ctx)
+    third_party_key(ctx)
+    key = operator_key(ctx)
+    with ctx.engine.begin() as conn:
+        first, _, third = conn.execute(select(audit_log.c.id).order_by(audit_log.c.id)).scalars()
+        conn.execute(
+            update(audit_log).where(audit_log.c.id.in_([first, third])).values(outcome="error")
+        )
+
+    response = client.post("/admin/audit/verify", headers=bearer(key))
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "ok": False,
+        "rows": 0,
+        "head_hash": None,
+        "first_broken_id": first,
+        "reason": "row_hash_mismatch",
+        "breaks": 2,
+        "anchor_date": None,
+        "anchor_ok": None,
+        "anchor_consulted": False,  # a context without anchors to read
+    }
+
+
+def test_the_operator_verifies_the_chain_against_its_newest_anchor(clock: FakeClock) -> None:
+    kept = KeptAnchors()
+    with api_context(clock, anchors=kept) as ctx, TestClient(create_app(ctx)) as client:
+        key = operator_key(ctx)
+        holder_key(ctx)
+        write_anchor(ctx.audit, ctx.engine, kept, clock.now())
+        third_party_key(ctx)  # after the anchor: the tail it does not cover
+
+        response = client.post("/admin/audit/verify", headers=bearer(key))
+
+    assert response.status_code == 200
+    answer = response.json()
+    assert (answer["ok"], answer["rows"], answer["reason"]) == (True, 3, None)
+    assert (answer["anchor_date"], answer["anchor_ok"]) == ("2026-11-10", True)
+    assert answer["anchor_consulted"] is True
+
+
+@pytest.mark.parametrize(
+    ("unavailable", "consulted"), [(False, True), (True, False)], ids=["none-yet", "store-down"]
+)
+def test_the_operator_sees_whether_the_anchors_could_be_consulted(
+    clock: FakeClock, unavailable: bool, consulted: bool
+) -> None:
+    """No anchor yet and a store that did not answer both leave the chain checked alone, and ok;
+    the answer tells them apart."""
+    kept = KeptAnchors()
+    kept.unavailable = unavailable
+    with api_context(clock, anchors=kept) as ctx, TestClient(create_app(ctx)) as client:
+        key = operator_key(ctx)
+
+        response = client.post("/admin/audit/verify", headers=bearer(key))
+
+    assert response.status_code == 200
+    answer = response.json()
+    assert (answer["ok"], answer["anchor_date"], answer["anchor_ok"]) == (True, None, None)
+    assert answer["anchor_consulted"] is consulted
+
+
+def test_the_operator_sees_an_anchor_that_holds_no_anchor_as_a_failed_verification(
+    clock: FakeClock,
+) -> None:
+    kept = KeptAnchors()
+    kept.unreadable = clock.now().date()
+    with api_context(clock, anchors=kept) as ctx, TestClient(create_app(ctx)) as client:
+        key = operator_key(ctx)
+
+        response = client.post("/admin/audit/verify", headers=bearer(key))
+
+    assert response.status_code == 200
+    answer = response.json()
+    assert (answer["ok"], answer["reason"], answer["first_broken_id"], answer["breaks"]) == (
+        False,
+        "anchor_unreadable",
+        None,
+        0,
+    )
+    assert (answer["anchor_date"], answer["anchor_ok"]) == ("2026-11-10", False)
+
+
+def test_the_operator_sees_a_chain_cut_from_its_end_past_its_anchor(clock: FakeClock) -> None:
+    kept = KeptAnchors()
+    with api_context(clock, anchors=kept) as ctx, TestClient(create_app(ctx)) as client:
+        key = operator_key(ctx)
+        holder_key(ctx)
+        anchor = write_anchor(ctx.audit, ctx.engine, kept, clock.now())
+        assert anchor is not None
+        with ctx.engine.begin() as conn:
+            conn.execute(audit_log.delete().where(audit_log.c.id >= anchor.head_id))
+        head = ctx.audit.verify(ctx.engine).head_hash  # whole, one row shorter
+
+        response = client.post("/admin/audit/verify", headers=bearer(key))
+
+    assert response.status_code == 200
+    assert head is not None
+    assert response.json() == {
+        "ok": False,
+        "rows": 1,
+        "head_hash": head,
+        "first_broken_id": None,
+        "reason": "anchor_mismatch",
+        "breaks": 0,
+        "anchor_date": "2026-11-10",
+        "anchor_ok": False,
+        "anchor_consulted": True,
+    }
 
 
 @pytest.mark.parametrize("tampered", ["[1, 2]", '"edited"', "7", "null"])
@@ -348,9 +626,9 @@ def _spy_on_verify(ctx: ApiContext, monkeypatch: pytest.MonkeyPatch) -> list[int
     batches: list[int] = []
     verify = ctx.audit.verify
 
-    def spy(engine: Engine, *, batch: int = 10_000) -> VerifyResult:
+    def spy(engine: Engine, *, batch: int = 10_000, **options: Any) -> VerifyResult:
         batches.append(batch)
-        return verify(engine, batch=batch)
+        return verify(engine, batch=batch, **options)
 
     monkeypatch.setattr(ctx.audit, "verify", spy)
     return batches
@@ -376,10 +654,10 @@ def test_a_verification_while_another_runs_is_refused_as_busy(
     entered, release = threading.Event(), threading.Event()
     verify = ctx.audit.verify
 
-    def slow_verify(engine: Engine, *, batch: int = 10_000) -> VerifyResult:
+    def slow_verify(engine: Engine, *, batch: int = 10_000, **options: Any) -> VerifyResult:
         entered.set()
         release.wait(5)
-        return verify(engine, batch=batch)
+        return verify(engine, batch=batch, **options)
 
     monkeypatch.setattr(ctx.audit, "verify", slow_verify)
     first: list[int] = []
@@ -409,11 +687,11 @@ def test_a_verification_that_fails_lets_go_of_its_turn(
     verify = ctx.audit.verify
     calls: list[None] = []
 
-    def failing_once(engine: Engine, *, batch: int = 10_000) -> VerifyResult:
+    def failing_once(engine: Engine, *, batch: int = 10_000, **options: Any) -> VerifyResult:
         calls.append(None)
         if len(calls) == 1:
             raise PoolTimeoutError("QueuePool limit of size 5 overflow 10 reached")
-        return verify(engine, batch=batch)
+        return verify(engine, batch=batch, **options)
 
     monkeypatch.setattr(ctx.audit, "verify", failing_once)
 
@@ -639,6 +917,9 @@ def settings() -> tuple[ApiSettings, DatabaseSettings, S3Settings, StreamingLoca
             rate_limit_burst=2,
             duckdb_memory_limit="128MB",
             duckdb_threads=1,
+            export_duckdb_memory_limit="64MB",
+            export_poll_seconds=2.5,
+            max_open_exports=2,
         ),
         DatabaseSettings(host="db.internal", password=SecretStr(secrets.token_hex(12))),
         S3Settings(
@@ -688,23 +969,36 @@ def test_the_context_is_built_from_the_settings(
 
     monkeypatch.setattr(context_module, "connect", connect)
     monkeypatch.setattr(health, "read_log", read_log)
-    pools: list[int] = []
+    pools: list[DuckPool] = []
+    slots: list[int] = []
 
     def pool(factory: Callable[[], duckdb.DuckDBPyConnection], max_concurrent: int) -> DuckPool:
-        pools.append(max_concurrent)
-        return DuckPool(factory, max_concurrent)
+        slots.append(max_concurrent)
+        pools.append(DuckPool(factory, max_concurrent))
+        return pools[-1]
 
     monkeypatch.setattr(context_module, "DuckPool", pool)
 
     ctx = build_context(api, db, s3, location)
 
     assert ctx.settings is api
-    assert pools == [api.max_concurrent_queries]
+    # The pool of the queries, and the export worker's own of one slot.
+    assert slots == [api.max_concurrent_queries, 1]
     assert ctx.sources == DataSources.from_settings(location)
     assert ctx.engine is engine
     assert isinstance(ctx.clock, SystemClock)
     assert isinstance(ctx.audit, AuditLog)
     assert ctx.audit.clock is ctx.clock
+    # The chain is verified against its anchors in the quality bucket (none read yet).
+    assert isinstance(ctx.anchors, S3AuditAnchors)
+    assert ctx.anchors.bucket == s3.quality_bucket
+    # The grants are kept in the same database and audited in the same log.
+    made = ctx.grants.create(
+        HOLDER,
+        GrantRequest(grantee=ORGANISATION, scope=["sessions"], purpose="Gestión de la flota"),
+        Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER),
+    )
+    assert ctx.audit.recent(engine, 1)[0]["grant_id"] == str(made.id)
     assert ctx.probe_timeout_s == PROBE_TIMEOUT_S
     assert (ctx.readiness.probes, ctx.readiness.timeout_s) == (tuple(ctx.probes), PROBE_TIMEOUT_S)
     # The keys are hashed with the subkey of the pepper, as the CLI's keys are.
@@ -728,8 +1022,52 @@ def test_the_context_is_built_from_the_settings(
     # that does not answer after 3 s and one retry.
     limits = ["UTC", "122.0 MiB", 1, True, 3, 1]
     assert read == [("s3://streaming-bucket/aggregates/charging_sessions", limits)] * 2
+    # The exports are queued in the same database and audited in the same log.
+    actor = Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER)
+    queued = ctx.exports.request(HOLDER, ExportRequest(types=["sessions"]), actor)
+    assert ctx.audit.recent(engine, 1)[0]["details"]["export_id"] == str(queued.id)
+    ctx.exports.request(HOLDER, ExportRequest(), actor)
+    with pytest.raises(TooManyExports, match="2 exports"):  # max_open_exports of the settings
+        ctx.exports.request(HOLDER, ExportRequest(), actor)
+    # The worker: not started yet, polling as the settings say, on a DuckDB of its own made by
+    # the same factory (in UTC, the same network settings) within its own memory limit (64MB is
+    # 61.0 MiB to DuckDB), with nowhere to spill and uploads in parts of about 5 MiB, four at most
+    # in flight.
+    worker = ctx.export_worker
+    assert worker is not None
+    assert (worker.alive, worker.poll_seconds) == (False, 2.5)
+    with pools[1].cursor() as con:
+        read_log(con, "worker")
+        own = con.execute(
+            "SELECT current_setting('temp_directory'), current_setting('s3_uploader_max_filesize'),"
+            " current_setting('s3_uploader_thread_limit')"
+        ).fetchone()
+    assert read[-1] == ("worker", ["UTC", "61.0 MiB", 1, True, 3, 1])
+    assert own == ("", "50GB", 4)
+    assert connected == [s3, s3]
+    worker.stop()
     ctx.duck.close()
     engine.dispose()
+
+
+def test_a_context_without_the_export_worker_has_no_pool_for_it(
+    settings: tuple[ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api, db, s3, location = settings
+    slots: list[int] = []
+
+    def pool(factory: Callable[[], duckdb.DuckDBPyConnection], max_concurrent: int) -> DuckPool:
+        slots.append(max_concurrent)
+        return DuckPool(factory, max_concurrent)
+
+    monkeypatch.setattr(context_module, "DuckPool", pool)
+
+    ctx = build_context(api.model_copy(update={"export_worker_enabled": False}), db, s3, location)
+
+    assert ctx.export_worker is None
+    assert slots == [api.max_concurrent_queries]
+    ctx.engine.dispose()
 
 
 def test_a_connection_of_the_pool_sees_a_new_commit_on_its_next_query(tmp_path: Path) -> None:
@@ -770,3 +1108,66 @@ def test_a_connection_of_the_pool_sees_a_new_commit_on_its_next_query(tmp_path: 
         plain.close()
     assert before == (0,)
     assert after == (expected,)
+
+
+def _allocator_purges_in_the_background() -> bool:
+    """Whether the jemalloc built into DuckDB has its background thread on, read from it.
+
+    The thread is the process's, not a connection's: ``background_thread`` through the
+    ``duckdb_je_mallctl`` that DuckDB's library exports.
+    """
+    mallctl = ctypes.CDLL(_duckdb.__file__).duckdb_je_mallctl
+    mallctl.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    mallctl.restype = ctypes.c_int
+    value, size = ctypes.c_bool(), ctypes.c_size_t(ctypes.sizeof(ctypes.c_bool))
+    assert mallctl(b"background_thread", ctypes.byref(value), ctypes.byref(size), None, 0) == 0
+    return value.value
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="duckdb_je_mallctl is only there where DuckDB is built with its jemalloc: Linux",
+)
+@pytest.mark.parametrize("first", ["queries", "exports"])
+def test_each_duckdb_of_the_service_leaves_the_allocator_purging_in_the_background(
+    first: str,
+) -> None:
+    """DuckDB's jemalloc gives back to the system what DuckDB lets go only while its background
+    thread runs, which ``allocator_background_threads`` starts. Each new instance of DuckDB
+    applies its own value of the setting to the whole process as it opens (``false`` unless set),
+    and the export worker's opens whenever the first export comes: both instances of the service
+    set it, so it holds whichever opens last."""
+    settings = ApiSettings(key_pepper=SecretStr(secrets.token_hex(24)), _env_file=None)
+    store = S3Settings(
+        endpoint="http://127.0.0.1:1",  # nothing listens, and nothing here asks the store
+        access_key=SecretStr(secrets.token_hex(8)),
+        secret_key=SecretStr(secrets.token_hex(16)),
+        _env_file=None,
+    )
+    pools = {
+        "queries": DuckPool(duckdb_factory(settings, store), max_concurrent=1),
+        "exports": DuckPool(export_duckdb_factory(settings, store), max_concurrent=1),
+    }
+    try:
+        for name in sorted(pools, key=lambda name: name != first):
+            with pools[name].cursor() as con:
+                con.execute("SELECT 1").fetchall()  # opens the instance
+        purging = _allocator_purges_in_the_background()
+        each: dict[str, Any] = {}
+        for name, pool in pools.items():
+            with pool.cursor() as con:
+                each[name] = con.execute(
+                    "SELECT current_setting('allocator_background_threads')"
+                ).fetchone()
+    finally:
+        for pool in pools.values():
+            pool.close()
+
+    assert each == {"queries": (True,), "exports": (True,)}
+    assert purging is True

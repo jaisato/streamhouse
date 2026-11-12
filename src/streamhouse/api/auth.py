@@ -5,15 +5,20 @@ that of a route only some roles may use. A request without a valid key is refuse
 the same answer whatever was wrong with it (no header, another scheme, a malformed, unknown,
 revoked or expired key); a 401 is logged by the request's line, never audited. Only a key that
 authenticated spends from the rate limit, so a stranger cannot make a bucket. A role refused is
-audited (``access.denied``) before the 403 goes out, and :func:`audit_or_refuse` is how every
-audited access fails closed: if the row cannot be written, the request is refused with 503.
+audited (``access.denied``) before the 403 goes out, as is any other refusal of a key that
+authenticated (:func:`deny`), and :func:`audit_or_refuse` is how every audited access fails
+closed: if the row cannot be written, the request is refused with 503. A change audited in its own
+transaction (a grant made or revoked, an export requested) fails closed the same way
+(:func:`refused_unless_audited`).
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Annotated
+from typing import Annotated, NoReturn
+from uuid import UUID
 
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -53,6 +58,20 @@ class Principal:
     key_id: str
     role: Role
     subject: str | None
+
+
+def subject_of(principal: Principal) -> str:
+    """The subject of a holder's or a third party's key: the holder's ``driver_pseudo_id`` or the
+    organisation's slug, which ``api_keys`` always sets for those roles.
+
+    :class:`RuntimeError` for a key without one (an operator's, or a row the ``CHECK`` of the
+    table should have refused): a bug of the caller, never a page or a grant of nobody.
+    """
+    if principal.subject is None:
+        raise RuntimeError(
+            f"a {principal.role} key without a subject: the CHECK of api_keys forbids it"
+        )
+    return principal.subject
 
 
 def authenticate(
@@ -98,22 +117,50 @@ def require_role(*roles: Role) -> Callable[..., Principal]:
     ) -> Principal:
         if principal.role in allowed:
             return principal
-        entry = ctx.audit.entry(
-            AuditAction.ACCESS_DENIED,
-            "denied",
-            request_id=request_id_of(request),
-            actor_key_id=principal.key_id,
-            actor_role=principal.role,
-            details={
-                "method": request.method,
-                "path": route_template(request.scope),
-                "required_roles": required,
-            },
+        deny(
+            request,
+            ctx,
+            principal,
+            f"this route is for the role {' or '.join(names)}",
+            details={"required_roles": required},
         )
-        audit_or_refuse(ctx, entry)
-        raise ApiError(403, "forbidden", f"this route is for the role {' or '.join(names)}")
 
     return role_check
+
+
+#: The principal of a ``holder`` key, the dependency of every route of a holder's own.
+Holder = Annotated[Principal, Depends(require_role("holder"))]
+
+
+def deny(
+    request: Request,
+    ctx: ApiContext,
+    principal: Principal,
+    reason: str,
+    *,
+    code: str = "forbidden",
+    holder: str | None = None,
+    grant_id: UUID | None = None,
+    details: Mapping[str, JsonValue],
+) -> NoReturn:
+    """Refuse ``principal``'s request with 403 ``code`` and ``reason``, once audited.
+
+    The ``access.denied`` row names the method and the route, then ``details``, and ``holder``
+    and ``grant_id`` when the refusal concerns a holder's data under a grant; if it cannot be
+    written, 503 instead (:func:`audit_or_refuse`).
+    """
+    entry = ctx.audit.entry(
+        AuditAction.ACCESS_DENIED,
+        "denied",
+        request_id=request_id_of(request),
+        actor_key_id=principal.key_id,
+        actor_role=principal.role,
+        holder=holder,
+        grant_id=grant_id,
+        details={"method": request.method, "path": route_template(request.scope), **details},
+    )
+    audit_or_refuse(ctx, entry)
+    raise ApiError(403, code, reason)
 
 
 def audit_or_refuse(ctx: ApiContext, entry: AuditEntry) -> None:
@@ -122,13 +169,35 @@ def audit_or_refuse(ctx: ApiContext, entry: AuditEntry) -> None:
     An error of the database (it is down, the chain's lock was not granted in time, or the chain
     refused a row after a stale head) means the access cannot be audited, and an access that
     cannot be audited is not made: 503 ``audit_unavailable`` with ``Retry-After``, the error's
-    types and SQLSTATE in the log (:func:`~streamhouse.api.errors.database_error_fields`).
+    types and SQLSTATE in the log (``audit_append_failed``,
+    :func:`~streamhouse.api.errors.database_error_fields`).
     """
+    with _refused_on_error("audit_append_failed", entry.action), ctx.engine.begin() as conn:
+        ctx.audit.append(conn, entry)
+
+
+@contextmanager
+def refused_unless_audited(action: str) -> Iterator[None]:
+    """Refuse the request with 503 ``audit_unavailable`` if the block's database work fails.
+
+    For a change that a store writes with its audit row in one transaction (``action``: what that
+    row records): whatever failed, the change or its row, they rolled back together, so nothing
+    was done and the client is told to try again, never that the database alone failed. The log
+    says just that, a change that could not be made (``audited_change_failed``), with the error's
+    types and SQLSTATE (:func:`~streamhouse.api.errors.database_error_fields`), not that the chain
+    refused a row, which it may not have been.
+    """
+    with _refused_on_error("audited_change_failed", action):
+        yield
+
+
+@contextmanager
+def _refused_on_error(event: str, action: str) -> Iterator[None]:
+    """503 ``audit_unavailable`` for a database error in the block, logged as ``event``."""
     try:
-        with ctx.engine.begin() as conn:
-            ctx.audit.append(conn, entry)
+        yield
     except SQLAlchemyError as error:
-        _log.error("audit_append_failed", action=entry.action, **database_error_fields(error))
+        _log.error(event, action=action, **database_error_fields(error))
         raise ApiError(
             503,
             "audit_unavailable",

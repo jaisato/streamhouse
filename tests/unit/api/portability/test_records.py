@@ -127,23 +127,64 @@ def test_the_select_list_has_one_item_per_column_and_derives_is_complete() -> No
     assert SESSION_SELECT[-1] == f"({SESSION_DERIVED_COLUMNS['is_complete']}) AS is_complete"
 
 
-def test_a_session_is_complete_only_with_its_start_its_end_and_its_receipt() -> None:
-    # Every combination of the three columns present or NULL, through DuckDB as the API runs it.
-    cases = list(itertools.product([True, False], repeat=3))
+def test_a_session_is_complete_only_when_its_three_events_have_arrived() -> None:
+    # A complete session, one without its end, one without its receipt and one whose end and
+    # receipt arrived but not its start: ``started_at`` is filled in from the end event's copy, so
+    # only ``meter_start_wh``, which just the start event brings, says the start arrived.
+    con = duckdb.connect()
+    try:
+        con.execute(
+            "CREATE TABLE charging_sessions ("
+            "session_id VARCHAR, started_at TIMESTAMPTZ, ended_at TIMESTAMPTZ, "
+            "receipt_id VARCHAR, meter_start_wh BIGINT)"
+        )
+        con.execute(
+            "INSERT INTO charging_sessions VALUES "
+            "('complete', TIMESTAMPTZ '2026-11-02 10:00:00+00', "
+            "TIMESTAMPTZ '2026-11-02 10:19:30+00', 'r', 1000), "
+            "('no_end', TIMESTAMPTZ '2026-11-02 10:00:00+00', NULL, NULL, 1000), "
+            "('no_receipt', TIMESTAMPTZ '2026-11-02 10:00:00+00', "
+            "TIMESTAMPTZ '2026-11-02 10:19:30+00', NULL, 1000), "
+            "('no_start_event', TIMESTAMPTZ '2026-11-02 10:00:00+00', "
+            "TIMESTAMPTZ '2026-11-02 10:19:30+00', 'r', NULL)"
+        )
+        values = dict(
+            con.execute(
+                f"SELECT session_id, {SESSION_DERIVED_COLUMNS['is_complete']} "  # noqa: S608
+                "FROM charging_sessions"
+            ).fetchall()
+        )
+    finally:
+        con.close()
+
+    assert values == {
+        "complete": True,
+        "no_end": False,
+        "no_receipt": False,
+        "no_start_event": False,
+    }
+
+
+def test_is_complete_is_never_null_whatever_columns_are_missing() -> None:
+    # Every combination of the four columns present or NULL, through DuckDB as the API runs it.
+    cases = list(itertools.product([True, False], repeat=4))
     rows = ", ".join(
-        "({}, {}, {}, {})".format(
+        "({}, {}, {}, {}, {})".format(
             number,
             "TIMESTAMPTZ '2026-11-02 10:00:00+00'" if started else "NULL",
             "TIMESTAMPTZ '2026-11-02 10:19:30+00'" if ended else "NULL",
             "'r'" if receipt else "NULL",
+            "1000" if meter else "NULL",
         )
-        for number, (started, ended, receipt) in enumerate(cases)
+        for number, (started, ended, receipt, meter) in enumerate(cases)
     )
     con = duckdb.connect()
     try:
         values = con.execute(
             f"SELECT {SESSION_DERIVED_COLUMNS['is_complete']} "  # noqa: S608 - fixed literals
-            f"FROM (VALUES {rows}) AS s(number, started_at, ended_at, receipt_id) ORDER BY number"
+            "FROM (VALUES "
+            f"{rows}) AS s(number, started_at, ended_at, receipt_id, meter_start_wh) "
+            "ORDER BY number"
         ).fetchall()
     finally:
         con.close()

@@ -66,10 +66,12 @@ class Session:
     started_at: datetime | None
     ended_at: datetime | None
     receipt_id: str | None
+    #: Only the start event brings it: ``started_at`` alone can come from the end event's copy.
+    meter_start_wh: int | None
 
     @property
     def is_complete(self) -> bool:
-        return None not in (self.started_at, self.ended_at, self.receipt_id)
+        return None not in (self.started_at, self.meter_start_wh, self.ended_at, self.receipt_id)
 
 
 @st.composite
@@ -90,6 +92,7 @@ def sessions(draw: st.DrawFn) -> list[Session]:
             draw(st.none() | TIMES),
             draw(st.none() | TIMES),
             draw(st.none() | st.just(f"receipt-{ident}")),
+            draw(st.none() | st.just(1000)),
         )
         for ident in ids
     ]
@@ -136,6 +139,7 @@ def _load_sessions(con: duckdb.DuckDBPyConnection, rows: list[Session]) -> None:
             "started_at": pa.array([s.started_at for s in rows], _TIMESTAMP),
             "ended_at": pa.array([s.ended_at for s in rows], _TIMESTAMP),
             "receipt_id": pa.array([s.receipt_id for s in rows], pa.string()),
+            "meter_start_wh": pa.array([s.meter_start_wh for s in rows], pa.int64()),
             "start_date": pa.array(
                 [None if s.started_at is None else s.started_at.date() for s in rows], pa.date32()
             ),

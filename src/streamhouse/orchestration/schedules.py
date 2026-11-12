@@ -9,7 +9,8 @@ The DAGs and their integrity tests read these; nothing here imports Airflow. Eve
 - ``"asset:<name>"``: the DAG runs when that asset is updated (``silver_to_gold_dbt``).
 
 ``FORWARDED_ENV`` is a literal on purpose: the Airflow image has no pydantic, so it cannot be
-derived from :class:`streamhouse.config.S3Settings` and ``StreamingSettings.bucket`` at run time.
+derived from :class:`streamhouse.config.S3Settings`, ``StreamingSettings.bucket`` and
+:class:`streamhouse.config.DatabaseSettings` at run time.
 ``tests/unit/orchestration/test_schedules.py`` derives it from the settings and fails when the two
 drift.
 """
@@ -35,6 +36,9 @@ DAG_SCHEDULES: Mapping[str, str | None] = MappingProxyType(
         # share the one slot of the pool docker_tasks, so a long validation delays the report).
         "quality_gx": "0 4 * * *",
         "art10_bias_report": "30 4 * * *",
+        # Expires grants and exports, mends abandoned exports, deletes their files and anchors the
+        # audit chain once a day: each step is taken again by the next sweep if it fails.
+        "portability_sweep": "15 * * * *",
     }
 )
 
@@ -79,7 +83,8 @@ OPERATION_HTTP_TIMEOUTS: Mapping[str, float] = MappingProxyType(
 #: the streaming tables (``StreamingSettings.bucket``), from which ``lakehouse reconcile`` builds
 #: its table URIs and ``gold build`` reads the aggregates, and the prefix of the reference tables
 #: (``StreamingLocationSettings.reference_prefix``), from which ``gold build`` reads charge points,
-#: sites and tariffs. ``gold build`` derives the rest
+#: sites and tariffs, and the connection of the application database (``STREAMHOUSE_DB_*``, one per
+#: field of ``DatabaseSettings``), which ``api sweep`` reads. ``gold build`` derives the rest
 #: of dbt's environment (``STREAMHOUSE_DBT_*``, ``DBT_ENV_SECRET_*``) from these in its own process.
 FORWARDED_ENV: tuple[str, ...] = (
     "STREAMHOUSE_S3_ENDPOINT",
@@ -92,4 +97,9 @@ FORWARDED_ENV: tuple[str, ...] = (
     "STREAMHOUSE_LOG_LEVEL",
     "STREAMHOUSE_STREAMING_BUCKET",
     "STREAMHOUSE_STREAMING_REFERENCE_PREFIX",
+    "STREAMHOUSE_DB_HOST",
+    "STREAMHOUSE_DB_PORT",
+    "STREAMHOUSE_DB_NAME",
+    "STREAMHOUSE_DB_USER",
+    "STREAMHOUSE_DB_PASSWORD",
 )

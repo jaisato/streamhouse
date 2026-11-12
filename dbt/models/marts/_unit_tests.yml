@@ -26,8 +26,8 @@ unit_tests:
     given:
       - input: ref('stg_charging_sessions')
         rows:
-          - {session_id: open, started_at: "2026-11-01 08:00:00+00", ended_at: null, receipt_id: null}
-          - {session_id: done, started_at: "2026-11-01 08:00:00+00", ended_at: "2026-11-01 08:30:00+00", receipt_id: r-1}
+          - {session_id: open, started_at: "2026-11-01 08:00:00+00", meter_start_wh: 1000, ended_at: null, receipt_id: null}
+          - {session_id: done, started_at: "2026-11-01 08:00:00+00", meter_start_wh: 1000, ended_at: "2026-11-01 08:30:00+00", receipt_id: r-1}
       - *no_charge_points
       - *no_sites
       - *no_drivers
@@ -36,6 +36,23 @@ unit_tests:
       rows:
         - {session_id: open, start_date_key: 20261101, end_date_key: -1, duration_min: null, is_complete: false}
         - {session_id: done, start_date_key: 20261101, end_date_key: 20261101, duration_min: 30.0, is_complete: true}
+
+  - name: an_end_and_a_receipt_without_the_start_event_are_not_a_complete_session
+    description: >
+      El fin trae una copia de started_at, así que started_at, ended_at y receipt_id pueden estar
+      todos aunque el inicio no haya llegado; sin meter_start_wh la sesión no está completa.
+    model: fact_charging_session
+    given:
+      - input: ref('stg_charging_sessions')
+        rows:
+          - {session_id: no_start_event, started_at: "2026-11-01 08:00:00+00", meter_start_wh: null, ended_at: "2026-11-01 08:30:00+00", receipt_id: r-1}
+      - *no_charge_points
+      - *no_sites
+      - *no_drivers
+      - *no_tariffs
+    expect:
+      rows:
+        - {session_id: no_start_event, is_complete: false}
 
   - name: a_session_crossing_midnight_ends_on_the_next_day
     description: Una sesión de 23:58 a 00:01 (UTC) empieza un día y acaba el siguiente.

@@ -21,7 +21,7 @@ from streamhouse.api.context import assemble_context
 from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.sources import DataSources
 from streamhouse.clock import SystemClock
-from streamhouse.config import ApiSettings
+from streamhouse.config import ApiSettings, S3Settings
 
 
 def render(app: FastAPI) -> str:
@@ -42,10 +42,14 @@ def offline_app() -> FastAPI:
 
     The settings are the defaults whatever the environment says, the pepper is made now and
     dropped with the app, the database is an in-memory SQLite engine and DuckDB a pool of an
-    in-memory database, neither of which ever connects, and there are no data to read: the
-    document depends on the routes, not on a setting, a secret or a service that answers.
+    in-memory database, neither of which ever connects, the store's credentials are made now too,
+    there are no data to read and no export worker: the document depends on the routes, not on a
+    setting, a secret or a service that answers.
     """
     settings = ApiSettings.model_construct(key_pepper=SecretStr(secrets.token_hex(24)))
+    store = S3Settings.model_construct(
+        access_key=SecretStr(secrets.token_hex(8)), secret_key=SecretStr(secrets.token_hex(16))
+    )
     return create_app(
         assemble_context(
             settings,
@@ -54,5 +58,6 @@ def offline_app() -> FastAPI:
             probes=(),
             duck=DuckPool(duckdb.connect, settings.max_concurrent_queries),
             sources=DataSources(silver={}, sessions=""),
+            s3=store,
         )
     )

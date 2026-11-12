@@ -7,6 +7,7 @@ the containers.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
@@ -27,32 +28,55 @@ import pyarrow.parquet as pq
 import pytest
 import typer.main
 import uvicorn
+from alembic.util import CommandError
+from botocore.exceptions import EndpointConnectionError
 from fastapi import FastAPI
 from pydantic import SecretStr
 from sqlalchemy import Engine, create_engine, event, select, update
 from sqlalchemy.exc import OperationalError
 from typer.testing import CliRunner
 
+from streamhouse.api import audit_anchors
 from streamhouse.api import cli as api_cli
 from streamhouse.api import context as context_module
 from streamhouse.api import db as db_module
 from streamhouse.api import keys as keys_module
-from streamhouse.api.audit import AuditLog
-from streamhouse.api.db import audit_log
+from streamhouse.api import migrate as migrate_module
+from streamhouse.api.audit import Anchor, AuditLog
+from streamhouse.api.audit_anchors import write_anchor
+from streamhouse.api.auth import Principal
+from streamhouse.api.db import audit_log, export_jobs
 from streamhouse.api.keys import KeyStore
 from streamhouse.api.migrate import HEAD, current_revision, upgrade
 from streamhouse.api.openapi import offline_app, render
+from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.security import LABEL_API_KEY, derive_subkey, parse_key
+from streamhouse.api.sharing import export_worker
+from streamhouse.api.sharing import sweep as sweep_module
+from streamhouse.api.sharing.export_objects import S3ExportObjects
+from streamhouse.api.sharing.export_worker import RunSummary
+from streamhouse.api.sharing.export_worker import run_pending as real_run_pending
+from streamhouse.api.sharing.exports import ExportJobStore, ExportRequest
+from streamhouse.api.sharing.grants import GrantStore
+from streamhouse.api.sharing.sweep import SweepSummary
 from streamhouse.cli import app
 from streamhouse.clock import SystemClock
-from streamhouse.config import DatabaseSettings, S3Settings
+from streamhouse.config import (
+    ApiSettings,
+    DatabaseSettings,
+    S3Settings,
+    StreamingLocationSettings,
+)
 from streamhouse.lakehouse import duck
 from tests.unit.api.support import (
     HOLDER,
     HOLDERS,
     LAKEHOUSE_FIXTURES,
     ORGANISATION,
+    FakeClock,
+    KeptAnchors,
+    LockNotAvailable,
     WithoutHttpfs,
 )
 
@@ -119,11 +143,19 @@ def _store(database: Database, pepper: SecretStr | None = None) -> KeyStore:
     return KeyStore(database.engine, derive_subkey(key_pepper, LABEL_API_KEY), SystemClock())
 
 
-def test_the_api_group_holds_serve_migrate_openapi_keys_and_audit() -> None:
+def test_the_api_group_holds_serve_migrate_openapi_keys_audit_exports_and_sweep() -> None:
     # Read from the command objects: the rendered help is colour-dependent.
     group = typer.main.get_command(app).commands["api"]  # type: ignore[attr-defined]
 
-    assert set(group.commands) == {"serve", "migrate", "openapi", "keys", "audit"}
+    assert set(group.commands) == {
+        "serve",
+        "migrate",
+        "openapi",
+        "keys",
+        "audit",
+        "exports",
+        "sweep",
+    }
     assert set(group.commands["keys"].commands) == {"create", "revoke", "list", "demo"}
     assert set(group.commands["audit"].commands) == {"verify"}
 
@@ -550,10 +582,232 @@ def test_audit_verify_names_the_first_broken_row_and_exits_1(migrated: Database)
         "head_hash": head.hex(),
         "first_broken_id": second,
         "reason": "row_hash_mismatch",
+        "breaks": 1,
+        "anchor_date": None,
+        "anchor_ok": None,
+        "anchor_consulted": False,  # no store's settings
     }
     assert as_text.exit_code == 1
-    assert f"broken at row {second}" in as_text.stdout
-    assert "row_hash_mismatch" in as_text.stdout
+    assert as_text.stdout.strip() == (
+        f"audit chain broken at row {second} (row_hash_mismatch), 1 break in all:"
+        f" 1 rows whole before it, head {head.hex()}; anchor not consulted"
+    )
+
+
+def test_audit_verify_counts_every_break_of_the_chain(migrated: Database) -> None:
+    store = _store(migrated)
+    for label in ("first", "second", "third"):
+        store.create("operator", None, label)
+    with migrated.engine.begin() as conn:
+        ids = conn.execute(select(audit_log.c.id).order_by(audit_log.c.id)).scalars().all()
+        edited = update(audit_log).where(audit_log.c.id.in_([ids[0], ids[2]]))
+        conn.execute(edited.values(outcome="denied"))
+
+    as_json = runner.invoke(app, ["api", "audit", "verify", "--json"])
+    as_text = runner.invoke(app, ["api", "audit", "verify"])
+
+    assert as_json.exit_code == as_text.exit_code == 1
+    walk = json.loads(as_json.stdout)
+    assert (walk["breaks"], walk["first_broken_id"], walk["rows"]) == (2, ids[0], 0)
+    assert as_text.stdout.strip() == (
+        f"audit chain broken at row {ids[0]} (row_hash_mismatch), 2 breaks in all:"
+        " 0 rows whole before it, head -; anchor not consulted"
+    )
+
+
+@dataclass
+class Anchors:
+    """The anchors the commands read and write, kept in memory, and the settings of the store
+    each :class:`~streamhouse.api.audit_anchors.S3AuditAnchors` was made with."""
+
+    kept: KeptAnchors
+    made_with: list[S3Settings]
+
+
+@pytest.fixture
+def anchors(monkeypatch: pytest.MonkeyPatch) -> Anchors:
+    """The object store's settings in the environment, and its anchors in memory."""
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", secrets.token_hex(16))
+    monkeypatch.setenv("STREAMHOUSE_S3_QUALITY_BUCKET", "calidad")
+    anchors = Anchors(KeptAnchors(), [])
+
+    def make(s3: S3Settings) -> KeptAnchors:
+        anchors.made_with.append(s3)
+        return anchors.kept
+
+    monkeypatch.setattr(audit_anchors, "S3AuditAnchors", make)
+    return anchors
+
+
+def _anchor(database: Database, anchors: Anchors) -> Anchor:
+    """Write the anchor of the chain as it stands now."""
+    anchor = write_anchor(
+        AuditLog(SystemClock()), database.engine, anchors.kept, SystemClock().now()
+    )
+    assert anchor is not None
+    return anchor
+
+
+def test_audit_verify_checks_the_chain_against_its_anchor_in_the_quality_bucket(
+    migrated: Database, anchors: Anchors
+) -> None:
+    store = _store(migrated)
+    store.create("operator", None, "on call")
+    anchor = _anchor(migrated, anchors)
+    store.create("holder", HOLDER, "phone")  # after the anchor: the tail it does not cover
+    walk = AuditLog(SystemClock()).verify(migrated.engine)
+
+    as_text = runner.invoke(app, ["api", "audit", "verify"])
+    as_json = runner.invoke(app, ["api", "audit", "verify", "--json"])
+
+    assert as_text.exit_code == 0, as_text.output
+    assert as_text.stdout.strip() == (
+        f"audit chain whole: 2 rows, head {walk.head_hash}; anchor of {anchor.date} holds"
+    )
+    assert as_json.exit_code == 0, as_json.output
+    assert json.loads(as_json.stdout) == {
+        **asdict(walk),
+        "anchor_date": anchor.date.isoformat(),
+        "anchor_ok": True,
+        "anchor_consulted": True,
+    }
+    assert [s3.quality_bucket for s3 in anchors.made_with] == ["calidad", "calidad"]
+
+
+def test_audit_verify_with_no_anchor_kept_yet_says_it_looked(
+    migrated: Database, anchors: Anchors
+) -> None:
+    """The store answered and the sweep has written none yet: the chain is checked alone, and
+    the line says so apart from a store that could not be consulted."""
+    _store(migrated).create("operator", None, "on call")
+
+    as_text = runner.invoke(app, ["api", "audit", "verify"])
+    as_json = runner.invoke(app, ["api", "audit", "verify", "--json"])
+
+    assert as_text.exit_code == as_json.exit_code == 0
+    assert as_text.stdout.strip().endswith("; no anchor yet")
+    result = json.loads(as_json.stdout)
+    assert (result["ok"], result["anchor_date"], result["anchor_ok"]) == (True, None, None)
+    assert result["anchor_consulted"] is True
+
+
+def test_audit_verify_of_a_chain_cut_from_its_end_past_its_anchor_exits_1(
+    migrated: Database, anchors: Anchors
+) -> None:
+    store = _store(migrated)
+    for label in ("first", "second"):
+        store.create("operator", None, label)
+    anchor = _anchor(migrated, anchors)
+    with migrated.engine.begin() as conn:
+        conn.execute(audit_log.delete().where(audit_log.c.id == anchor.head_id))
+    walk = AuditLog(SystemClock()).verify(migrated.engine)  # whole, one row shorter
+
+    as_text = runner.invoke(app, ["api", "audit", "verify"])
+    as_json = runner.invoke(app, ["api", "audit", "verify", "--json"])
+
+    assert as_text.exit_code == as_json.exit_code == 1
+    assert as_text.stdout.strip() == (
+        f"audit chain whole but not as its anchor of {anchor.date} says (anchor_mismatch):"
+        f" 1 rows, head {walk.head_hash}"
+    )
+    result = json.loads(as_json.stdout)
+    assert (result["ok"], result["reason"], result["first_broken_id"], result["breaks"]) == (
+        False,
+        "anchor_mismatch",
+        None,
+        0,
+    )
+    assert (result["anchor_date"], result["anchor_ok"]) == (anchor.date.isoformat(), False)
+
+
+def test_audit_verify_with_an_anchor_that_holds_no_anchor_exits_1(
+    migrated: Database, anchors: Anchors
+) -> None:
+    _store(migrated).create("operator", None, "on call")
+    day = SystemClock().now().date()
+    anchors.kept.unreadable = day
+    walk = AuditLog(SystemClock()).verify(migrated.engine)
+
+    as_text = runner.invoke(app, ["api", "audit", "verify"])
+    as_json = runner.invoke(app, ["api", "audit", "verify", "--json"])
+
+    assert as_text.exit_code == as_json.exit_code == 1
+    assert as_text.stdout.strip() == (
+        f"audit chain whole but its anchor of {day} cannot be read (anchor_unreadable):"
+        f" 1 rows, head {walk.head_hash}"
+    )
+    result = json.loads(as_json.stdout)
+    assert (result["ok"], result["reason"], result["anchor_date"], result["anchor_ok"]) == (
+        False,
+        "anchor_unreadable",
+        day.isoformat(),
+        False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("column", "holds"),
+    [("outcome", "holds"), ("row_hash", "does not hold")],
+    ids=["content-edited", "hash-edited"],
+)
+def test_audit_verify_of_a_broken_chain_says_whether_it_holds_its_anchor_too(
+    migrated: Database, anchors: Anchors, column: str, holds: str
+) -> None:
+    _store(migrated).create("operator", None, "on call")
+    anchor = _anchor(migrated, anchors)
+    value = "denied" if column == "outcome" else b"\x01" * 32
+    with migrated.engine.begin() as conn:
+        conn.execute(update(audit_log).values({column: value}))
+
+    result = runner.invoke(app, ["api", "audit", "verify"])
+
+    assert result.exit_code == 1
+    assert result.stdout.strip() == (
+        f"audit chain broken at row {anchor.head_id} (row_hash_mismatch), 1 break in all:"
+        f" 0 rows whole before it, head -; anchor of {anchor.date} {holds}"
+    )
+
+
+def test_audit_verify_without_the_store_s_settings_checks_the_chain_alone_and_says_so(
+    migrated: Database,
+) -> None:
+    _store(migrated).create("operator", None, "on call")
+
+    result = runner.invoke(app, ["api", "audit", "verify"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout.strip().endswith("; anchor not consulted")
+    assert result.stderr.strip().splitlines() == [
+        "the chain is checked without its anchor:"
+        " Falta la variable STREAMHOUSE_S3_ACCESS_KEY;"
+        " Falta la variable STREAMHOUSE_S3_SECRET_KEY"
+    ]
+
+
+def test_audit_verify_with_the_store_unreachable_checks_the_chain_alone_without_a_traceback(
+    migrated: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", secrets.token_hex(16))
+
+    class Unreachable:
+        def get_paginator(self, operation: str) -> None:
+            raise EndpointConnectionError(endpoint_url="http://objectstore:8333/quality")
+
+    monkeypatch.setattr(audit_anchors, "make_s3_client", lambda given, **options: Unreachable())
+    _store(migrated).create("operator", None, "on call")
+
+    result = runner.invoke(app, ["api", "audit", "verify", "--json"])
+    as_text = runner.invoke(app, ["api", "audit", "verify"])
+
+    assert result.exit_code == as_text.exit_code == 0, result.output
+    *logged, said = result.stdout.splitlines()  # the logs go to stdout, as in the containers
+    assert [json.loads(line)["event"] for line in logged] == ["audit_anchor_unavailable"]
+    walk = json.loads(said)
+    assert (walk["ok"], walk["anchor_ok"], walk["anchor_consulted"]) == (True, None, False)
+    assert as_text.stdout.strip().endswith("; anchor not consulted")
+    assert "objectstore" not in result.output + as_text.output
 
 
 # --- migrate ------------------------------------------------------------------------------------
@@ -572,6 +826,75 @@ def test_migrate_brings_the_database_of_the_settings_to_the_newest_revision(
     assert current_revision(database.engine) == HEAD
     assert again.exit_code == 0, again.output  # nothing left to do
     assert [settings.host for settings in database.opened_with] == ["postgres", "postgres"]
+
+
+def _stamp(database: Database, revision: str) -> None:
+    """Set the revision Alembic reads, as a migration of other code would have left it."""
+    with database.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE alembic_version SET version_num = ?", (revision,))
+
+
+def _said(output: str) -> list[str]:
+    """The lines of ``output`` that are no log record: Alembic logs as it starts, in JSON."""
+    lines = output.strip().splitlines()
+    return [line for line in lines if not (line.startswith("{") and '"logger"' in line)]
+
+
+def test_migrate_leaves_a_database_ahead_of_the_code_as_it_is_and_says_so(
+    migrated: Database,
+) -> None:
+    """An older image started on a database that a newer one migrated: nothing to do, exit 0."""
+    _store(migrated).create("operator", None, "on call")
+    _stamp(migrated, "0099")
+
+    result = runner.invoke(app, ["api", "migrate"])
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == ""
+    assert result.stderr.strip().splitlines() == [
+        f"the API database is at revision 0099, later than this code's {HEAD}: left as it is"
+    ]
+    assert current_revision(migrated.engine) == "0099"
+    assert AuditLog(SystemClock()).verify(migrated.engine).rows == 1
+
+
+@pytest.mark.parametrize(
+    ("revision", "error"),
+    [
+        ("abcd", "UnknownRevision: revision 'abcd' is not four digits"),
+        ("0000", "UnknownRevision: revision '0000' is none: they are numbered from 0001"),
+    ],
+    ids=["not-four-digits", "zero"],
+)
+def test_migrate_on_a_revision_it_cannot_place_exits_1_with_one_line_and_changes_nothing(
+    migrated: Database, revision: str, error: str
+) -> None:
+    _stamp(migrated, revision)
+
+    result = runner.invoke(app, ["api", "migrate"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)  # an exit of its own, not a traceback
+    assert _said(result.output) == [f"the API database could not be migrated: {error}"]
+    assert current_revision(migrated.engine) == revision
+
+
+def test_migrate_ends_any_error_of_alembic_s_own_with_one_line(
+    migrated: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(engine: Engine, revision: str = "head") -> None:
+        raise CommandError("Multiple heads are present; please specify the head revision")
+
+    monkeypatch.setattr(migrate_module, "upgrade", refuse)
+
+    result = runner.invoke(app, ["api", "migrate"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert _said(result.output) == [
+        "the API database could not be migrated: CommandError: Multiple heads are present;"
+        " please specify the head revision"
+    ]
 
 
 @pytest.mark.parametrize("command", [["migrate"], ["audit", "verify"]])
@@ -695,6 +1018,90 @@ def test_a_postgres_never_migrated_ends_the_command_asking_to_migrate_it(
     assert "LINE 1" not in result.output
 
 
+@pytest.mark.parametrize(
+    ("error", "line"),
+    [
+        pytest.param(
+            UndefinedTable('relation "alembic_version" does not exist\nLINE 1: SELECT'),
+            'the API database failed: UndefinedTable: relation "alembic_version" does not exist',
+            id="undefined-table",
+        ),
+        pytest.param(
+            LockNotAvailable("canceling statement due to lock timeout"),
+            "the API database failed: LockNotAvailable: canceling statement due to lock timeout",
+            id="lock-not-available",
+        ),
+    ],
+)
+def test_migrate_never_asks_to_run_itself_nor_blames_the_audit_chain(
+    migrated: Database, monkeypatch: pytest.MonkeyPatch, error: Exception, line: str
+) -> None:
+    """A missing table while migrating is no database never migrated, and migrating takes no lock
+    of the chain: each is the plain line of the error."""
+    _failing_engine(monkeypatch, migrated, error)
+
+    result = runner.invoke(app, ["api", "migrate"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert _said(result.output) == [line]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(
+            ["keys", "create", "--role", "holder", "--subject", HOLDER, "--label", "phone"],
+            id="keys-create",
+        ),
+        pytest.param(["keys", "revoke", "0123456789abcdef"], id="keys-revoke"),
+        pytest.param(["keys", "demo", "--holder", HOLDER], id="keys-demo"),
+    ],
+)
+def test_a_chain_lock_not_granted_in_time_says_the_audit_chain_is_busy(
+    migrated: Database, pepper: SecretStr, monkeypatch: pytest.MonkeyPatch, command: list[str]
+) -> None:
+    """Another transaction held the lock of the audit chain past its deadline: the database did
+    answer, and trying again in a moment is what to do."""
+    _failing_engine(
+        monkeypatch, migrated, LockNotAvailable("canceling statement due to lock timeout")
+    )
+
+    result = runner.invoke(app, ["api", *command])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert result.output.strip().splitlines() == [
+        "the audit chain is busy, try again in a moment:"
+        " LockNotAvailable: canceling statement due to lock timeout"
+    ]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(["keys", "list"], id="keys-list"),
+        pytest.param(["audit", "verify"], id="verify"),
+    ],
+)
+def test_a_lock_not_granted_in_a_command_that_audits_nothing_is_no_busy_audit_chain(
+    migrated: Database, pepper: SecretStr, monkeypatch: pytest.MonkeyPatch, command: list[str]
+) -> None:
+    """They never take the lock of the chain: the plain line of the error, never "did not
+    answer" either, since the database answered."""
+    _failing_engine(
+        monkeypatch, migrated, LockNotAvailable("canceling statement due to lock timeout")
+    )
+
+    result = runner.invoke(app, ["api", *command])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert result.output.strip().splitlines() == [
+        "the API database failed: LockNotAvailable: canceling statement due to lock timeout"
+    ]
+
+
 def test_any_other_error_of_the_database_ends_the_command_with_its_first_line_only(
     migrated: Database, pepper: SecretStr, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -732,6 +1139,8 @@ def test_serve_runs_the_app_of_the_settings_in_a_single_uvicorn_process(
         "STREAMHOUSE_S3_SECRET_KEY": secrets.token_hex(16),
         "STREAMHOUSE_API_BIND_HOST": "192.0.2.10",
         "STREAMHOUSE_API_PORT": "8001",
+        "STREAMHOUSE_API_EXPORT_POLL_SECONDS": "2.5",
+        "STREAMHOUSE_API_EXPORT_DUCKDB_MEMORY_LIMIT": "512MB",
     }
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
@@ -759,6 +1168,498 @@ def test_serve_runs_the_app_of_the_settings_in_a_single_uvicorn_process(
     assert ctx.settings.key_pepper == pepper
     assert ctx.engine.url.drivername == "postgresql+psycopg"
     assert ctx.engine.url.host == "postgres"
+    # The export worker and its settings: the app starts it (uvicorn did not run it here).
+    assert ctx.settings.export_duckdb_memory_limit == "512MB"
+    assert ctx.export_worker is not None
+    assert (ctx.export_worker.alive, ctx.export_worker.poll_seconds) == (False, 2.5)
+
+
+def test_serve_runs_no_export_worker_when_told_not_to(
+    pepper: SecretStr, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, value in {
+        "STREAMHOUSE_DB_PASSWORD": secrets.token_hex(12),
+        "STREAMHOUSE_S3_ACCESS_KEY": secrets.token_hex(8),
+        "STREAMHOUSE_S3_SECRET_KEY": secrets.token_hex(16),
+        "STREAMHOUSE_API_EXPORT_WORKER_ENABLED": "false",
+    }.items():
+        monkeypatch.setenv(name, value)
+    served: list[Any] = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **options: served.append(app))
+
+    result = runner.invoke(app, ["api", "serve"])
+
+    assert result.exit_code == 0, result.output
+    [ctx] = [each.state.ctx for each in served]
+    assert ctx.settings.export_worker_enabled is False
+    assert ctx.export_worker is None
+
+
+# --- exports run --------------------------------------------------------------------------------
+
+
+@dataclass
+class Run:
+    """What a fake :func:`~streamhouse.api.sharing.export_worker.run_pending` was given, and the
+    settings of DuckDB on the pool it was given."""
+
+    store: ExportJobStore
+    sources: DataSources
+    objects: S3ExportObjects
+    options: dict[str, Any]
+    duckdb: list[Any]
+
+
+def local_store_connection(s3: S3Settings) -> duckdb.DuckDBPyConnection:
+    """A local DuckDB with httpfs loaded, as the real one is with a store: never connected."""
+    con = duckdb.connect()
+    con.execute("INSTALL httpfs")
+    con.execute("LOAD httpfs")
+    return con
+
+
+@pytest.fixture
+def runs(monkeypatch: pytest.MonkeyPatch) -> list[Run]:
+    """Every run of the queue the command makes, each answering 3 claimed, 2 done and 1 failed;
+    DuckDB is local (the store is never reached)."""
+    monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", secrets.token_hex(8))
+    monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", secrets.token_hex(16))
+    monkeypatch.setattr(context_module, "connect", local_store_connection)
+    made: list[Run] = []
+
+    def run_pending(
+        store: ExportJobStore,
+        pool: DuckPool,
+        sources: DataSources,
+        objects: S3ExportObjects,
+        **options: Any,
+    ) -> RunSummary:
+        settings = (
+            "SELECT current_setting('TimeZone'), current_setting('memory_limit'),"
+            " current_setting('threads'), current_setting('temp_directory'),"
+            " current_setting('s3_uploader_max_filesize'),"
+            " current_setting('s3_uploader_thread_limit'), current_setting('http_timeout')"
+        )
+        with pool.cursor() as con:
+            limits = list(con.execute(settings).fetchone() or ())
+        made.append(Run(store, sources, objects, options, limits))
+        return RunSummary(claimed=3, succeeded=2, failed=1)
+
+    monkeypatch.setattr(export_worker, "run_pending", run_pending)
+    return made
+
+
+def test_exports_run_runs_the_queue_of_the_database_without_the_pepper(
+    migrated: Database, runs: list[Run], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_S3_EXPORTS_BUCKET", "descargas")
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_BUCKET", "flujo")
+    assert PEPPER not in os.environ
+
+    result = runner.invoke(app, ["api", "exports", "run"])
+
+    assert result.exit_code == 0, result.output
+    assert result.output == "exports: 3 claimed, 2 succeeded, 1 failed\n"
+    [run] = runs
+    assert run.sources == DataSources.from_settings(StreamingLocationSettings(bucket="flujo"))
+    assert run.objects.bucket == "descargas"
+    assert isinstance(run.options.pop("clock"), SystemClock)
+    # The defaults of the worker of serve, from its settings.
+    fields = ApiSettings.model_fields
+    assert run.options == {
+        "settle_seconds": fields["settle_seconds"].default,
+        "retention_days": fields["export_retention_days"].default,
+        "max_jobs": 10,
+    }
+    # The worker's DuckDB of the API, with the defaults of its settings: in UTC, 256MB (244.1
+    # MiB to DuckDB), two threads, nowhere to spill, small parts, the short waits of the store.
+    assert run.duckdb == ["UTC", "244.1 MiB", 2, "", "50GB", 4, 3]
+    # The queue is the database's, audited there.
+    actor = Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER)
+    queued = run.store.request(HOLDER, ExportRequest(types=["sessions"]), actor)
+    with migrated.engine.connect() as conn:
+        assert conn.execute(select(export_jobs.c.id)).scalars().all() == [queued.id]
+
+
+def test_exports_run_with_the_store_not_answering_exits_1_leaving_the_jobs_queued(
+    migrated: Database, runs: list[Run], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def down(*args: Any, **options: Any) -> RunSummary:
+        return RunSummary(claimed=1, succeeded=1, failed=0, store_answered=False)
+
+    monkeypatch.setattr(export_worker, "run_pending", down)
+
+    result = runner.invoke(app, ["api", "exports", "run"])
+
+    assert result.exit_code == 1
+    assert _said(result.output) == [
+        "exports: 1 claimed, 1 succeeded, 0 failed",
+        "the object store did not answer: the other exports wait in the queue",
+    ]
+
+
+def test_exports_run_takes_how_many_jobs_and_how_settled_and_long_lived(
+    migrated: Database, runs: list[Run]
+) -> None:
+    result = runner.invoke(
+        app,
+        [
+            "api",
+            "exports",
+            "run",
+            "--max-jobs",
+            "2",
+            "--settle-seconds",
+            "0",
+            "--retention-days",
+            "1",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    [run] = runs
+    run.options.pop("clock")
+    assert run.options == {"settle_seconds": 0, "retention_days": 1, "max_jobs": 2}
+
+
+def test_exports_run_takes_the_memory_limit_of_its_duckdb(
+    migrated: Database, runs: list[Run]
+) -> None:
+    result = runner.invoke(app, ["api", "exports", "run", "--duckdb-memory-limit", "128MB"])
+
+    assert result.exit_code == 0, result.output
+    [run] = runs
+    assert run.duckdb[1] == "122.0 MiB"  # 128MB to DuckDB
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        ["--max-jobs", "0"],
+        ["--settle-seconds", "-1"],
+        ["--retention-days", "0"],
+        ["--duckdb-memory-limit", "256"],
+        ["--duckdb-memory-limit", "1.5GB"],
+        ["--duckdb-memory-limit", "0MB"],
+    ],
+    ids=["no-jobs", "negative-settling", "no-retention", "no-unit", "fraction", "zero"],
+)
+def test_exports_run_refuses_options_out_of_their_values_before_opening_anything(
+    migrated: Database, runs: list[Run], option: list[str]
+) -> None:
+    result = runner.invoke(app, ["api", "exports", "run", *option])
+
+    assert result.exit_code == 2
+    assert (runs, migrated.opened_with) == ([], [])
+
+
+def test_exports_run_without_the_store_s_settings_exits_1_naming_them(
+    migrated: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = runner.invoke(app, ["api", "exports", "run"])
+
+    assert result.exit_code == 1
+    assert "Falta la variable STREAMHOUSE_S3_ACCESS_KEY" in result.output
+    assert migrated.opened_with == []
+
+
+def test_exports_run_that_cannot_reach_the_database_exits_1_with_one_line(
+    runs: list[Run], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", secrets.token_hex(12))
+    unreachable = f"sqlite:///{tmp_path / 'no-such-directory' / 'api.db'}"
+    monkeypatch.setattr(db_module, "make_engine", lambda settings: create_engine(unreachable))
+    monkeypatch.setattr(export_worker, "run_pending", real_run_pending)
+
+    result = runner.invoke(app, ["api", "exports", "run"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert _said(result.output) == [
+        "the API database did not answer: OperationalError: unable to open database file"
+    ]
+
+
+def test_exports_run_on_a_database_never_migrated_asks_to_migrate_it(
+    database: Database, runs: list[Run], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(export_worker, "run_pending", real_run_pending)
+
+    result = runner.invoke(app, ["api", "exports", "run"])
+
+    assert result.exit_code == 1
+    assert "run `streamhouse api migrate`" in _message(result.output)
+
+
+# --- sweep --------------------------------------------------------------------------------------
+
+
+@dataclass
+class Sweep:
+    """What a fake :func:`~streamhouse.api.sharing.sweep.run_sweep` was given."""
+
+    grants: GrantStore
+    exports: ExportJobStore
+    delete_prefix: Any
+    now: datetime
+    options: dict[str, Any]
+
+
+#: What the fake sweep answers unless a test says otherwise.
+SWEPT = SweepSummary(
+    grants_expired=2,
+    stale_exports=1,
+    exports_expired=3,
+    exports_cleaned=4,
+    objects_deleted=9,
+    cleanups_failed=0,
+    anchor=Anchor(
+        date=datetime(2026, 11, 18, tzinfo=UTC).date(),
+        written_at=datetime(2026, 11, 18, 10, 15, tzinfo=UTC),
+        rows=56,
+        head_id=58,
+        head_hash="ab" * 32,
+    ),
+    failed=(),
+)
+
+
+@dataclass
+class Sweeps:
+    """Every sweep the command ran, and what each answers."""
+
+    made: list[Sweep] = field(default_factory=list)
+    answer: SweepSummary = SWEPT
+
+
+@pytest.fixture
+def sweeps(anchors: Anchors, monkeypatch: pytest.MonkeyPatch) -> Sweeps:
+    """The sweeps the command runs, faked: each answers what ``answer`` holds."""
+    monkeypatch.setenv("STREAMHOUSE_S3_EXPORTS_BUCKET", "descargas")
+    sweeps = Sweeps()
+
+    def run_sweep(
+        grants: GrantStore,
+        exports: ExportJobStore,
+        delete_prefix: Any,
+        now: datetime,
+        **options: Any,
+    ) -> SweepSummary:
+        sweeps.made.append(Sweep(grants, exports, delete_prefix, now, options))
+        return sweeps.answer
+
+    monkeypatch.setattr(sweep_module, "run_sweep", run_sweep)
+    return sweeps
+
+
+def test_sweep_runs_once_on_the_database_and_the_store_without_the_pepper(
+    migrated: Database, sweeps: Sweeps, anchors: Anchors
+) -> None:
+    assert PEPPER not in os.environ
+    before = datetime.now(UTC)
+
+    result = runner.invoke(app, ["api", "sweep"])
+
+    assert result.exit_code == 0, result.output
+    assert result.output == (
+        "sweep: grants expired 2, exports taken back 1, exports expired 3, exports cleaned 4"
+        " (9 objects), cleanups failed 0; anchor 2026-11-18 (56 rows)\n"
+    )
+    [sweep] = sweeps.made
+    assert before <= sweep.now <= datetime.now(UTC)
+    # The stores of the database, the exports bucket of the settings and the anchors of the
+    # quality bucket, written with the chain of that database.
+    assert sweep.options.pop("exports_bucket") == "descargas"
+    assert sweep.options.pop("places") == ("calidad",)  # never named in a log either
+    write = sweep.options.pop("write_anchor")
+    assert sweep.options == {}
+    assert sweep.delete_prefix.__self__.bucket == "descargas"
+    assert sweep.delete_prefix.__func__ is S3ExportObjects.delete_under
+    actor = Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER)
+    queued = sweep.exports.request(HOLDER, ExportRequest(types=["sessions"]), actor)
+    assert sweep.grants.for_holder(HOLDER) == []
+    anchor = write(sweep.now)
+    assert anchor is not None
+    assert anchors.kept.written == [anchor]
+    assert (anchor.rows, [s3.quality_bucket for s3 in anchors.made_with]) == (1, ["calidad"])
+    with migrated.engine.connect() as conn:
+        assert conn.execute(select(export_jobs.c.id)).scalars().all() == [queued.id]
+
+
+def test_sweep_help_says_that_its_count_of_abandoned_exports_takes_in_the_failed_ones() -> None:
+    """The JSON keeps ``requeued``, the name the DAG and the docs read, though it counts the
+    exports failed at their last attempt too: the help says so."""
+    group = typer.main.get_command(app).commands["api"]  # type: ignore[attr-defined]
+    said = " ".join((group.commands["sweep"].help or "").split())
+
+    assert "back to the queue or failed once they have had their attempts" in said
+    assert '"exports taken back" ("requeued" in the JSON)' in said
+
+
+def test_sweep_json_is_the_summary_in_one_object(migrated: Database, sweeps: Sweeps) -> None:
+    result = runner.invoke(app, ["api", "sweep", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "ok": True,
+        "failed": [],
+        "grants_expired": 2,
+        "requeued": 1,
+        "exports_expired": 3,
+        "exports_cleaned": 4,
+        "objects_deleted": 9,
+        "cleanups_failed": 0,
+        "anchor": {
+            "date": "2026-11-18",
+            "written_at": "2026-11-18T10:15:00.000000Z",
+            "rows": 56,
+            "head_id": 58,
+            "head_hash": "ab" * 32,
+        },
+    }
+
+
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+def test_sweep_with_a_step_failed_says_which_and_exits_1(
+    migrated: Database, sweeps: Sweeps, as_json: bool
+) -> None:
+    sweeps.answer = dataclasses.replace(
+        SWEPT, cleanups_failed=1, anchor=None, failed=("file_cleanup", "audit_anchor")
+    )
+
+    result = runner.invoke(app, ["api", "sweep", *(["--json"] if as_json else [])])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)  # an exit of its own, not a traceback
+    said = result.stdout.strip()
+    if as_json:
+        assert (json.loads(said)["ok"], json.loads(said)["failed"]) == (
+            False,
+            ["file_cleanup", "audit_anchor"],
+        )
+    else:
+        assert said.endswith("cleanups failed 1; no anchor")
+    assert result.stderr.strip().splitlines() == [
+        "the sweep did not finish file_cleanup, audit_anchor: the next one tries file_cleanup"
+        f" again, but {ANCHOR_NOT_FIXED}"
+    ]
+
+
+#: What the sweep says of its anchor when that step is among those that failed: the next sweep
+#: does not mend it if the chain no longer holds the anchor before it, or that one cannot be read.
+ANCHOR_NOT_FIXED = (
+    "the anchor was not written, and if the chain no longer holds the anchor before it, or that"
+    " anchor cannot be read, no later sweep will fix it: see the runbook in docs/api.md"
+)
+
+
+def test_sweep_with_a_step_failed_that_the_next_sweep_mends_says_so(
+    migrated: Database, sweeps: Sweeps
+) -> None:
+    sweeps.answer = dataclasses.replace(SWEPT, cleanups_failed=1, failed=("file_cleanup",))
+
+    result = runner.invoke(app, ["api", "sweep"])
+
+    assert result.exit_code == 1
+    assert result.stderr.strip().splitlines() == [
+        "the sweep did not finish file_cleanup: the next one tries them again"
+    ]
+
+
+def test_sweep_cleans_the_files_of_an_ended_export_and_anchors_the_chain(
+    migrated: Database, anchors: Anchors, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real sweep on the command's parts: the files in the exports bucket of the settings."""
+    monkeypatch.setenv("STREAMHOUSE_S3_EXPORTS_BUCKET", "descargas")
+    asked: list[str] = []
+    monkeypatch.setattr(
+        S3ExportObjects, "delete_under", lambda objects, prefix: asked.append(prefix) or 3
+    )
+    an_hour_ago = FakeClock(datetime.now(UTC) - timedelta(hours=1))  # past its grace now
+    store = ExportJobStore(migrated.engine, AuditLog(an_hour_ago), an_hour_ago)
+    actor = Principal(key_id="0123456789abcdef", role="holder", subject=HOLDER)
+    store.request(HOLDER, ExportRequest(types=["sessions"]), actor)
+    claimed = store.claim_next()
+    assert claimed is not None
+    store.fail(claimed, RuntimeError("the store went away"))
+
+    result = runner.invoke(app, ["api", "sweep", "--json"])
+
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.stdout)
+    assert (summary["exports_cleaned"], summary["objects_deleted"], summary["ok"]) == (1, 3, True)
+    assert asked == [f"s3://descargas/holders/{HOLDER}/{claimed.id}/"]
+    done = store.get(claimed.id, HOLDER)
+    assert done is not None
+    assert done.files_deleted_at is not None
+    [anchor] = anchors.kept.written
+    assert summary["anchor"]["head_id"] == anchor.head_id
+    verified = AuditLog(SystemClock()).verify(migrated.engine, anchors=anchors.kept)
+    assert verified.anchor_ok is True
+
+
+def test_sweep_after_a_cut_of_the_tail_writes_no_anchor_exits_1_and_verify_still_sees_it(
+    migrated: Database, anchors: Anchors
+) -> None:
+    store = _store(migrated)
+    for label in ("first", "second"):
+        store.create("operator", None, label)
+    before = _anchor(migrated, anchors)
+    with migrated.engine.begin() as conn:
+        conn.execute(audit_log.delete().where(audit_log.c.id == before.head_id))
+
+    swept = runner.invoke(app, ["api", "sweep", "--json"])
+    verified = runner.invoke(app, ["api", "audit", "verify", "--json"])
+
+    assert swept.exit_code == 1
+    assert isinstance(swept.exception, SystemExit)  # an exit of its own, not a traceback
+    *logged, said = swept.stdout.splitlines()
+    assert [json.loads(line)["error"] for line in logged] == ["AnchorNotHeld"]
+    assert (json.loads(said)["failed"], json.loads(said)["anchor"]) == (["audit_anchor"], None)
+    assert swept.stderr.strip().splitlines() == [
+        f"the sweep did not finish audit_anchor: {ANCHOR_NOT_FIXED}"
+    ]
+    assert anchors.kept.written == [before]
+    assert verified.exit_code == 1
+    assert json.loads(verified.stdout)["reason"] == "anchor_mismatch"
+
+
+def test_sweep_without_the_store_s_settings_exits_1_naming_them_before_the_database(
+    migrated: Database,
+) -> None:
+    result = runner.invoke(app, ["api", "sweep"])
+
+    assert result.exit_code == 1
+    assert "Falta la variable STREAMHOUSE_S3_ACCESS_KEY" in result.output
+    assert migrated.opened_with == []
+
+
+def test_sweep_that_cannot_reach_the_database_exits_1_with_one_line(
+    anchors: Anchors, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", secrets.token_hex(12))
+    unreachable = f"sqlite:///{tmp_path / 'no-such-directory' / 'api.db'}"
+    monkeypatch.setattr(db_module, "make_engine", lambda settings: create_engine(unreachable))
+
+    result = runner.invoke(app, ["api", "sweep"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert _said(result.output) == [
+        "the API database did not answer: OperationalError: unable to open database file"
+    ]
+    assert anchors.kept.written == []
+
+
+def test_sweep_on_a_database_never_migrated_asks_to_migrate_it(
+    database: Database, anchors: Anchors
+) -> None:
+    result = runner.invoke(app, ["api", "sweep"])
+
+    assert result.exit_code == 1
+    assert _said(result.output) == [
+        "the API database has no tables yet: run `streamhouse api migrate` first"
+    ]
 
 
 # --- openapi ------------------------------------------------------------------------------------

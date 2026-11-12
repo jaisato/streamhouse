@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
 import sqlite3
@@ -10,22 +11,25 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import duckdb
 from pydantic import SecretStr
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.pool import StaticPool
 
+from streamhouse.api.audit import Anchor, AnchorSource, AnchorsUnavailable, UnreadableAnchor
 from streamhouse.api.context import ApiContext, assemble_context
 from streamhouse.api.health import PROBE_TIMEOUT_S, Probe, ProbeResult
 from streamhouse.api.migrate import upgrade
 from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.security import ApiKey
-from streamhouse.config import ApiSettings
+from streamhouse.api.sharing.grants import Grant, GrantStore
+from streamhouse.config import ApiSettings, S3Settings
 from streamhouse.lakehouse import duck
 
 #: Where a :class:`FakeClock` stands unless told otherwise: after every row of the fixtures of the
@@ -41,6 +45,16 @@ HOLDERS: dict[str, Any] = json.loads(
 HOLDER = secrets.token_hex(32)
 #: The slug of the organisation of the third-party keys.
 ORGANISATION = "acme-fleet"
+#: The largest page the service serves unless configured otherwise: more rows than any holder of
+#: the fixtures has.
+LARGEST_PAGE = 4_000
+#: The object store of a test context, with credentials made now: the export links are signed
+#: for it, and nothing here reaches it.
+STORE = S3Settings(
+    access_key=SecretStr(secrets.token_hex(8)),
+    secret_key=SecretStr(secrets.token_hex(16)),
+    _env_file=None,
+)
 
 
 class FakeClock:
@@ -93,28 +107,41 @@ def api_context(
     probe_timeout_s: float = PROBE_TIMEOUT_S,
     per_minute: int = 120,
     burst: int = 30,
-    default_page_size: int = 1_000,
-    max_page_size: int = 10_000,
+    default_page_size: int | None = None,
+    max_page_size: int | None = None,
     request_threads: int = 16,
     pool: DuckPool | None = None,
     sources: DataSources | None = None,
     monotonic: Callable[[], float] = time.monotonic,
+    export_pool: DuckPool | None = None,
+    anchors: AnchorSource | None = None,
 ) -> Iterator[ApiContext]:
     """A context assembled as the service's is, on test doubles; its engine and pool closed after.
 
     The database is a new :func:`thread_safe_engine` unless ``engine`` is given; the pepper is
-    made now, for this context only. The data are ``sources``, or else the fixtures of the
-    lakehouse, read through ``pool`` or else a pool of the settings' size over local DuckDB
-    connections, which opens its connection on its first query only. ``monotonic`` is the clock
-    of the probes' deadlines and of their results kept.
+    made now, for this context only. The page sizes are the service's unless given. The data are
+    ``sources``, or else the fixtures of the lakehouse, read through ``pool`` or else a pool of
+    the settings' size over local DuckDB connections, which opens its connection on its first
+    query only. ``monotonic`` is the clock of the probes' deadlines and of their results kept. The
+    store is :data:`STORE` (presigning reaches no network). There is no export worker unless
+    ``export_pool`` is given: the worker's own pool, closed after with the rest. The chain is
+    verified against the anchors of ``anchors`` (such as :class:`KeptAnchors`), and without an
+    anchor if none is given.
     """
+    sizes: dict[str, Any] = {
+        name: size
+        for name, size in (
+            ("default_page_size", default_page_size),
+            ("max_page_size", max_page_size),
+        )
+        if size is not None
+    }
     settings = ApiSettings(
         key_pepper=SecretStr(secrets.token_hex(24)),
         rate_limit_per_minute=per_minute,
         rate_limit_burst=burst,
-        default_page_size=default_page_size,
-        max_page_size=max_page_size,
         request_threads=request_threads,
+        **sizes,
     )
     database = engine if engine is not None else thread_safe_engine()
     queries = pool if pool is not None else DuckPool(duck.connect, settings.max_concurrent_queries)
@@ -126,11 +153,16 @@ def api_context(
             probes,
             duck=queries,
             sources=sources if sources is not None else DataSources.from_root(LAKEHOUSE_FIXTURES),
+            s3=STORE,
+            export_pool=export_pool,
+            anchors=anchors,
             probe_timeout_s=probe_timeout_s,
             monotonic=monotonic,
         )
     finally:
         queries.close()
+        if export_pool is not None:
+            export_pool.close()
         database.dispose()
 
 
@@ -152,6 +184,86 @@ def operator_key(ctx: ApiContext) -> ApiKey:
 def bearer(key: ApiKey | str) -> dict[str, str]:
     """The headers of a request that presents ``key``."""
     return {"Authorization": f"Bearer {key}"}
+
+
+class LocalExportObjects:
+    """The objects of the exports in a local directory laid out like the bucket.
+
+    What the worker's tests write to instead of the store: an attempt's directory is made when its
+    prefix is asked for, as DuckDB needs it to write a file there, while a bucket has none.
+    ``deleted`` lists each prefix deleted, in order.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.deleted: list[str] = []
+
+    def prefix(self, holder: str, job_id: UUID, attempt: int) -> str:
+        directory = self.root / "holders" / holder / str(job_id) / str(attempt)
+        directory.mkdir(parents=True, exist_ok=True)
+        return f"{directory}/"
+
+    def put(self, uri: str, body: bytes) -> None:
+        Path(uri).write_bytes(body)
+
+    def sha256(self, uri: str) -> str:
+        return hashlib.sha256(Path(uri).read_bytes()).hexdigest()
+
+    def delete_under(self, prefix: str) -> int:
+        files = [path for path in Path(prefix).rglob("*") if path.is_file()]
+        for path in files:
+            path.unlink()
+        self.deleted.append(prefix)
+        return len(files)
+
+    def files(self) -> dict[str, bytes]:
+        """Every file under the root, by its path relative to the root."""
+        return {
+            str(path.relative_to(self.root)): path.read_bytes()
+            for path in sorted(self.root.rglob("*"))
+            if path.is_file()
+        }
+
+
+def stored_grant(store: GrantStore, grant_id: UUID, holder: str) -> Grant | None:
+    """The grant ``grant_id`` of ``holder`` as the store keeps it, whatever its state, read as the
+    holder lists their own; ``None`` if they have none with that id, whoever else may."""
+    return next((grant for grant in store.for_holder(holder) if grant.id == grant_id), None)
+
+
+class KeptAnchors:
+    """The anchors of the audit chain kept in memory, as the quality bucket keeps them.
+
+    ``written`` holds each anchor written, in order, and the newest up to a day is the last of
+    them of that day or before. With ``unreadable`` set, the newest is an object of that day that
+    holds no anchor; with ``unavailable``, the store does not answer.
+    """
+
+    def __init__(self, *written: Anchor) -> None:
+        self.written = list(written)
+        self.unreadable: date | None = None
+        self.unavailable = False
+
+    def write(self, anchor: Anchor) -> None:
+        self.written.append(anchor)
+
+    def newest(self, today: date) -> Anchor | None:
+        if self.unavailable:
+            raise ConnectionError("the store did not answer")
+        if self.unreadable is not None:
+            raise UnreadableAnchor(self.unreadable)
+        kept = [anchor for anchor in self.written if anchor.date <= today]
+        return kept[-1] if kept else None
+
+    def latest(self, today: date) -> Anchor | None:
+        """:meth:`newest`, but an error of the store is :class:`AnchorsUnavailable`, as the real
+        one's is; an object that holds no anchor is still raised as it is."""
+        try:
+            return self.newest(today)
+        except UnreadableAnchor:
+            raise
+        except Exception:
+            raise AnchorsUnavailable from None
 
 
 class LockNotAvailable(sqlite3.OperationalError):

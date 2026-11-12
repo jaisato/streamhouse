@@ -32,6 +32,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
 
+from streamhouse.api.error_text import log_fields
 from streamhouse.api.middleware import REQUEST_ID_HEADER, request_id_of
 from streamhouse.logging import get_logger
 
@@ -102,7 +103,8 @@ _ERRORS: dict[str, _ErrorDoc] = {
     "invalid_cursor": _ErrorDoc(
         400,
         "el cursor no es uno que la API haya dado para esta misma consulta: es de otro tipo de"
-        " registro o de otra frescura, está alterado o mal formado. Vuelve a empezar sin cursor.",
+        " registro, de otra frescura o de otra vía (de las rutas del titular, `/me/…`, o de otra"
+        " concesión), está alterado o mal formado. Vuelve a empezar sin cursor.",
     ),
     "unauthorized": _ErrorDoc(
         401,
@@ -113,10 +115,30 @@ _ERRORS: dict[str, _ErrorDoc] = {
     "forbidden": _ErrorDoc(
         403, "el rol de la clave no puede usar esta ruta; la negativa queda en la auditoría."
     ),
+    "out_of_scope": _ErrorDoc(
+        403,
+        "la concesión no cubre lo pedido: el tipo de registro, o las sesiones, no están en su"
+        " alcance; la negativa queda en la auditoría.",
+    ),
+    "not_found": _ErrorDoc(
+        404,
+        "no hay ninguna concesión ni exportación tuya con ese identificador; para el tercero,"
+        " ninguna concesión vigente hecha a él. La respuesta es la misma si es de otro, si no"
+        " existe o, si es una concesión, si se revocó o caducó: no dice cuál.",
+    ),
     "not_acceptable": _ErrorDoc(
         406,
         "ninguno de los cuatro formatos cabe en la cabecera `Accept`; `detail.available` da cada"
         " formato con su tipo de medio. El parámetro `format` elige uno sin negociar.",
+    ),
+    "too_many_exports": _ErrorDoc(
+        409,
+        "ya tienes el máximo de exportaciones pendientes o en curso; pide otra cuando termine"
+        " alguna.",
+    ),
+    "export_expired": _ErrorDoc(
+        410,
+        "la exportación caducó y sus ficheros se borran: ya no se puede descargar. Pide otra.",
     ),
     "invalid_request": _ErrorDoc(
         422, "un parámetro no vale; `detail` es la lista de problemas, sin los valores recibidos."
@@ -209,6 +231,14 @@ def database_error_fields(error: SQLAlchemyError) -> dict[str, str]:
         if sqlstate is not None:
             fields["sqlstate"] = str(sqlstate)
     return fields
+
+
+def error_fields(error: Exception, *known: str) -> dict[str, str]:
+    """A database error by its types and SQLSTATE alone (:func:`database_error_fields`); any
+    other as :func:`~streamhouse.api.error_text.log_fields`, without ``known`` nor any place."""
+    if isinstance(error, SQLAlchemyError):
+        return database_error_fields(error)
+    return log_fields(error, *known)
 
 
 def install_error_handlers(app: FastAPI) -> None:
