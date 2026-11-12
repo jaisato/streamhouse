@@ -74,7 +74,8 @@ _JSON = JSON().with_variant(JSONB(), "postgresql")
 #: order of the ids is the order in which the rows joined the chain. ``prev_hash`` is unique: in a
 #: chain each row, and :data:`~streamhouse.api.audit.GENESIS`, is followed by one row at most, so
 #: an append that read a stale head fails instead of forking the chain. It is searched by who
-#: acted, whose data it was and which grant it was under.
+#: acted, whose data it was and which grant it was under, with the action (the sweep's
+#: ``grant.expired`` of each grant).
 audit_log = Table(
     "audit_log",
     metadata,
@@ -100,7 +101,7 @@ audit_log = Table(
     CheckConstraint("outcome IN ('allowed', 'denied', 'error')", name="audit_log_outcome_check"),
     Index("audit_log_actor_key_id_idx", "actor_key_id"),
     Index("audit_log_holder_idx", "holder"),
-    Index("audit_log_grant_id_idx", "grant_id"),
+    Index("audit_log_grant_id_action_idx", "grant_id", "action"),
 )
 
 #: The grants of holders to organisations (:mod:`streamhouse.api.sharing.grants`). ``scope`` is

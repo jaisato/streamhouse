@@ -148,8 +148,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   trabajo, y uno que lleva demasiado tiempo en curso vuelve a la cola o, tras su último intento, falla. Una exportación
   fallida guarda el tipo y la primera línea del error, sin ubicaciones. Los ficheros de las caducadas y las fallidas
   quedan pendientes de borrar hasta que se anota el borrado (`files_deleted_at`), así que un borrado que falla se
-  repite. Cada cambio de estado se audita en su misma transacción. `audit_log` gana índices por `actor_key_id`, `holder`
-  y `grant_id`; lo que hashea la cadena no cambia.
+  repite. Cada cambio de estado se audita en su misma transacción. `audit_log` gana índices por `actor_key_id`, por
+  `holder` y por `grant_id` con `action`; lo que hashea la cadena no cambia.
 - El detalle de la sonda `postgres` de `/ready` se describe en el OpenAPI sin números de revisión (`revision <base>`,
   `… ahead of code <código>`…), y `docs/api.md` deja de dar la `0001` como la revisión del código.
 - Fase 4, acceso del titular a sus datos (PR 14;

@@ -32,7 +32,9 @@ _PENDING = sa.text("status = 'pending'")
 def upgrade() -> None:
     op.create_index("audit_log_actor_key_id_idx", "audit_log", ["actor_key_id"])
     op.create_index("audit_log_holder_idx", "audit_log", ["holder"])
-    op.create_index("audit_log_grant_id_idx", "audit_log", ["grant_id"])
+    # By grant and action: the sweep looks for the grant.expired row of every grant ever expired,
+    # each time, and a grant leaves a row of the log for each of its reads.
+    op.create_index("audit_log_grant_id_action_idx", "audit_log", ["grant_id", "action"])
     op.create_table(
         "grants",
         sa.Column("id", sa.Uuid(), primary_key=True),

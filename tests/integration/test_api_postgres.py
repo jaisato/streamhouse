@@ -27,7 +27,7 @@ from alembic.runtime.migration import MigrationContext
 from fastapi.testclient import TestClient
 from psycopg import sql
 from pydantic import SecretStr
-from sqlalchemy import Engine, func, insert, select, text
+from sqlalchemy import Engine, event, func, insert, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from typer.testing import CliRunner
@@ -574,6 +574,65 @@ def test_two_sweeps_at_once_audit_the_expiry_of_each_grant_once(pg_engine: Engin
     expiries = [row["grant_id"] for row in log.recent(pg_engine, 100, action="grant.expired")]
     assert sorted(expiries) == sorted(str(grant_id) for grant_id in made)
     assert log.verify(pg_engine).ok
+
+
+def test_the_sweep_finds_the_expiry_of_a_grant_in_the_index_by_grant_and_action(
+    pg_engine: Engine,
+) -> None:
+    """Each sweep looks again at every grant ever expired for its ``grant.expired`` row: with the
+    action in the index that is one lookup, not a walk through every read the grant left."""
+    with pg_engine.connect() as conn:
+        indexdef = conn.execute(
+            text(
+                "SELECT indexdef FROM pg_indexes WHERE indexname = 'audit_log_grant_id_action_idx'"
+            )
+        ).scalar_one()
+    assert indexdef.endswith("ON public.audit_log USING btree (grant_id, action)")
+
+    store = GrantStore(pg_engine, AuditLog(CLOCK), CLOCK)
+    holder, actor = a_holder()
+    request = GrantRequest(
+        grantee="acme-fleet",
+        scope=["sessions"],
+        purpose="Gestión de la flota",
+        expires_at=CLOCK.now() + timedelta(days=1),
+    )
+    expired = [store.create(holder, request, actor) for _ in range(20)]
+    with pg_engine.begin() as conn:
+        # The reads each grant left, straight into the table: the hashes only need to be unique.
+        conn.execute(
+            text(
+                "INSERT INTO audit_log (occurred_at, action, holder, grant_id, outcome, details,"
+                " prev_hash, row_hash)"
+                " SELECT now(), 'grant.data.read', :holder, grant_id, 'allowed', '{}',"
+                " sha256(('prev ' || grant_id || n)::bytea),"
+                " sha256(('row ' || grant_id || n)::bytea)"
+                " FROM unnest(CAST(:grants AS uuid[])) AS grant_id, generate_series(1, 500) AS n"
+            ),
+            {"holder": holder, "grants": [str(grant.id) for grant in expired]},
+        )
+        conn.exec_driver_sql("ANALYZE audit_log")
+        conn.exec_driver_sql("ANALYZE grants")
+    statements: list[tuple[str, Any]] = []
+
+    def keep(conn: Any, cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
+        statements.append((statement, parameters))
+
+    event.listen(pg_engine, "before_cursor_execute", keep)
+    try:
+        assert len(store._due(CLOCK.now() + timedelta(days=2))) == len(expired)
+    finally:
+        event.remove(pg_engine, "before_cursor_execute", keep)
+    [(due, parameters)] = [each for each in statements if "FROM grants" in each[0]]
+    with pg_engine.connect() as conn:
+        plan = "\n".join(conn.exec_driver_sql(f"EXPLAIN {due}", parameters).scalars())
+
+    lookups = [line for line in plan.splitlines() if "audit_log_grant_id_action_idx" in line]
+    assert len(lookups) == 1, plan
+    condition = plan.split(lookups[0], 1)[1].splitlines()[1]
+    assert "Index Cond" in condition, plan
+    assert "grant_id = grants.id" in condition, plan
+    assert "action = 'grant.expired'" in condition, plan
 
 
 def test_a_sweep_skips_a_grant_whose_row_another_transaction_holds_and_a_later_one_audits_it(

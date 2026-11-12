@@ -73,8 +73,10 @@ def test_upgrading_a_database_at_0001_keeps_its_rows_and_adds_the_tables_of_0002
 def test_the_audit_log_grants_and_exports_are_indexed_by_what_they_are_looked_up_by(
     engine: Engine,
 ) -> None:
-    """Who acted, whose data, which grant; whose grants, granted to whom; whose exports, and the
-    queue of those waiting (an index of the pending ones only)."""
+    """Who acted, whose data, which grant and what was done with it (the sweep looks for the
+    ``grant.expired`` row of each grant past its expiry, not through every read of the grant);
+    whose grants, granted to whom; whose exports, and the queue of those waiting (an index of the
+    pending ones only)."""
     indexes = {
         table: {
             index["name"]: index["column_names"] for index in inspect(engine).get_indexes(table)
@@ -86,7 +88,7 @@ def test_the_audit_log_grants_and_exports_are_indexed_by_what_they_are_looked_up
         "audit_log": {
             "audit_log_actor_key_id_idx": ["actor_key_id"],
             "audit_log_holder_idx": ["holder"],
-            "audit_log_grant_id_idx": ["grant_id"],
+            "audit_log_grant_id_action_idx": ["grant_id", "action"],
         },
         "grants": {"grants_holder_idx": ["holder"], "grants_grantee_idx": ["grantee"]},
         "export_jobs": {

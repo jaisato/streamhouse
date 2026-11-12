@@ -2,7 +2,7 @@ CREATE INDEX audit_log_actor_key_id_idx ON audit_log (actor_key_id);
 
 CREATE INDEX audit_log_holder_idx ON audit_log (holder);
 
-CREATE INDEX audit_log_grant_id_idx ON audit_log (grant_id);
+CREATE INDEX audit_log_grant_id_action_idx ON audit_log (grant_id, action);
 
 CREATE TABLE grants (
     id UUID NOT NULL,

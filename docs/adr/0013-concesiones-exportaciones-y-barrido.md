@@ -156,8 +156,9 @@ La revisión `0002` sigue la política de vuelta atrás de la nota del ADR-0011:
 
 - solo añade: tablas, índices y un `CHECK` en una función propia;
 - tiene su instantánea congelada;
-- **no cambia lo que la cadena de auditoría hashea**. Los índices nuevos de `audit_log` (`actor_key_id`, `holder`,
-  `grant_id`) no entran en `canonical_json`.
+- **no cambia lo que la cadena de auditoría hashea**. Los índices nuevos de `audit_log` (`actor_key_id`, `holder` y
+  `grant_id` con `action`) no entran en `canonical_json`. El último lleva la acción porque el barrido busca, en cada
+  pasada, el `grant.expired` de cada concesión caducada, y una concesión deja una fila por cada lectura.
 
 ### Qué audita y qué no
 
