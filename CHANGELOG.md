@@ -8,6 +8,24 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Cambiado
 
+- **Un token mal formado del plano de control para el arranque.** `STREAMHOUSE_STREAMING_CONTROL_TOKEN` y el nuevo
+  `STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN` tienen que ser ASCII imprimible, sin espacios ni saltos de línea
+  alrededor, y se validan al cargar los ajustes: un token así (por ejemplo, con el salto de línea final de un fichero)
+  ya no deja arrancar el driver ni usar `streamhouse streaming control` ni `streamhouse lakehouse show`, y el error
+  nombra la variable sin enseñar el valor. Antes, el servidor nunca lo casaba (recorta la cabecera) y el cliente se
+  caía con una traza que lo enseñaba. Los hexadecimales que genera `make env` valen
+  ([el token de solo lectura](docs/streaming.md#el-token-de-solo-lectura)).
+- **Una URL de servicio con un puerto que no es numérico o está fuera de rango para el arranque**: en
+  `STREAMHOUSE_S3_ENDPOINT` (y en las dos URL nuevas del cuadro de mando) da el error de formato de su variable; antes
+  pasaba la validación.
+- **`make env` genera también el token de solo lectura** del plano de control. Un `.env` anterior no lo lleva: compose
+  lo pasa como opcional, y la página Salud del cuadro de mando dice «Plano de control sin configurar.» hasta que se
+  añade (`openssl rand -hex 24`, [local-dev.md](docs/local-dev.md#cuadro-de-mando-perfil-serving)).
+- **La imagen de la aplicación lleva el extra `dashboard`** (Streamlit) y ocupa 1,85 GB (1,70 sin él).
+- **Las conexiones de DuckDB al almacén pasan de la API a `streamhouse.lakehouse.duck`** (`store_connections`,
+  `HTTP_TIMEOUT_S`, `HTTP_RETRIES` y el patrón `NOT_FOUND` del «no existe» del almacén): el cuadro de mando monta su
+  conexión con la misma función que la API sin cargar FastAPI, SQLAlchemy, Alembic ni boto3. Sin cambio de
+  comportamiento en la API.
 - **Una página trae como mucho 4 000 filas** (el máximo de `limit` era 10 000), y `STREAMHOUSE_API_MAX_PAGE_SIZE` no
   admite más de 4 999: por encima de 5 000 filas pedidas (la página y una más, para saber si hay otra), DuckDB ya no
   se queda solo con las de la página (Top-N) y ordena todas las del titular, así que la memoria de una consulta crecía
@@ -69,6 +87,36 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
+- **El cuadro de mando** ([docs/dashboard.md](docs/dashboard.md),
+  [ADR-0014](docs/adr/0014-cuadro-de-mando-streamlit-sobre-gold.md)): Streamlit 1.67 con seis páginas y rutas en
+  castellano (Red en `/`, `/punto-de-carga`, `/sesiones`, `/calidad`, `/salud` y `/portabilidad`). Lee Gold y los
+  resultados de calidad con DuckDB, nunca Silver ni Postgres ni una columna del conductor; pregunta al plano de control
+  con el token de solo lectura, y enseña lo que la API devuelve a la clave de un titular de demostración
+  (`STREAMHOUSE_DASHBOARD_DEMO_API_KEY`), con el `curl` de cada llamada y la clave enmascarada. Caché por fuente (Gold,
+  5 minutos; la salud, 10 s; la calidad, una hora) y un texto fijo, sin traza ni ubicaciones, cuando una fuente falla.
+  Las lecturas de Gold y de la calidad pasan por una puerta: como mucho `STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES`
+  (4) consultas a la vez sobre su única conexión de DuckDB, sean cuantas sean las sesiones; las demás esperan su turno
+  hasta 2 s y, si no les llega, la página enseña su texto fijo y el log dice `dashboard_query_wait_timeout`. Sin ella,
+  con un mes de Gold, seis sesiones a la vez agotaban el `memory_limit` compartido (`OutOfMemoryException`). Compose
+  reenvía ese ajuste y `STREAMHOUSE_DASHBOARD_DUCKDB_MEMORY_LIMIT` (256MB), que van atados, desde `.env`.
+  `streamhouse dashboard serve` valida los ajustes (`STREAMHOUSE_DASHBOARD_*` y los del almacén) y la conexión antes de
+  ceder el proceso a Streamlit; en compose, el servicio `dashboard` del perfil `serving` (`127.0.0.1:8501`, de solo
+  lectura), y `make dashboard` desde el host. Sin estadísticas de uso ni peticiones a terceros. **768 MiB de límite**:
+  con un mes de Gold, lo que DuckDB ocupa fuera de su `memory_limit` pesa tanto como su buffer, y con 512 MiB el
+  contenedor ya usado llegaba al 87 %; con 768, el peor caso medido queda en el 61 % (465 MiB) con seis sesiones, en el
+  69 % con doce y en el 76 % la carga de DuckDB sola ([memoria](docs/dashboard.md#memoria)). Salud vuelve a preguntar
+  al plano de control cada 10 s: refleja la parada del driver en 11,2 s como mucho.
+- **Token de solo lectura del plano de control** (`STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN`, opcional y distinto del
+  completo): el driver lo acepta en `GET /health` y `GET /queries`, y con él cualquier ruta de operación responde 403
+  sin ejecutar nada. El cuadro de mando solo recibe este; Airflow conserva el completo
+  ([streaming.md](docs/streaming.md#el-token-de-solo-lectura)).
+- **Extra `dashboard`**: `streamlit==1.67.0`, `duckdb`, `pandas` y `numpy`; el lock añade `pillow`, `pydeck` y
+  `watchdog` sin mover ninguna otra versión.
+- **La documentación de la PR 16**: [docs/dashboard.md](docs/dashboard.md) (páginas, caché y frescura, ajustes, qué
+  enseña cada página cuando su fuente falla, memoria medida, límites, lo verificado en un stack aislado y runbook), el
+  ADR-0014, el token de solo lectura en [streaming.md](docs/streaming.md#el-token-de-solo-lectura), la demostración en
+  [api.md](docs/api.md#la-demostración-del-cuadro-de-mando), [Gold y el reloj](docs/data-model.md#gold-y-el-reloj) y
+  la puesta en marcha en [local-dev.md](docs/local-dev.md#cuadro-de-mando-perfil-serving).
 - **La documentación de la PR 15**: el [ADR-0013](docs/adr/0013-concesiones-exportaciones-y-barrido.md) (concesiones,
   exportaciones, barrido, ancla y memoria de la API, con las alternativas medidas); en [docs/api.md](docs/api.md), las
   concesiones, las exportaciones, la tabla de errores y lo que se audita al día, la memoria con sus dos causas y lo
@@ -704,3 +752,19 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   para uv y github-actions (ADR-0002).
 - Documentación base: spec de diseño, ADR-0001 sobre el stack y el alcance, plantilla de PR, `SECURITY.md` y
   `CONTRIBUTING.md`.
+
+### Corregido
+
+- **`streamhouse gold build` ya no falla de forma intermitente cuando el reloj del sistema retrocede** mientras dbt
+  analiza el proyecto. dbt enlaza los nodos comparando marcas del reloj de pared; si el reloj iba hacia atrás, algunos
+  nodos se quedaban sin sus dependencias y sus tests se ejecutaban antes que su modelo («dbt was unable to infer all
+  dependencies»). Durante la invocación de dbt el reloj ya no retrocede, y si lo hizo se registra un aviso
+  `gold_build_clock_stepped_back` con el mayor retroceso absorbido, en segundos
+  ([Gold y el reloj](docs/data-model.md#gold-y-el-reloj)).
+- **El cliente del plano de control no enseña su token en una traza**: un token con caracteres que no caben en una
+  cabecera (un salto de línea final) se rechaza al construir el cliente con un texto fijo; antes, `http.client` lo
+  rechazaba al enviar con un error que citaba la cabecera entera.
+- **`repr` del cliente del plano de control sin las credenciales de la URL** (`user:password@`), con la misma función que el
+  cliente de la demostración.
+- **Un cuerpo JSON anidado de más no rompe el cliente del plano de control**: el `RecursionError` de su lectura sale
+  como cualquier otro cuerpo que no es JSON, en vez de atravesar el cliente.

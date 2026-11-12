@@ -796,9 +796,9 @@ compose es `streaming:8090`. `STREAMHOUSE_STREAMING_CONTROL_PORT=0` la apaga. Qu
 los objetivos de `make` de abajo.
 
 Toda petición lleva `Authorization: Bearer <STREAMHOUSE_STREAMING_CONTROL_TOKEN>`, que se compara en tiempo constante
-(el esquema `Bearer` no distingue mayúsculas). Sin él, o con otro, la respuesta es 401. Toda respuesta es JSON, también
-los errores, y el driver registra una línea `control_request` por petición (método, ruta, estado y duración), nunca
-una cabecera.
+(el esquema `Bearer` no distingue mayúsculas). Sin él, o con otro, la respuesta es 401. Las lecturas admiten también
+el [token de solo lectura](#el-token-de-solo-lectura). Toda respuesta es JSON, también los errores, y el driver
+registra una línea `control_request` por petición (método, ruta, estado y duración), nunca una cabecera.
 
 | Petición | Qué hace | Respuestas |
 |---|---|---|
@@ -836,6 +836,47 @@ Desde el host, con el `.env` (la CLI toma el token de `STREAMHOUSE_STREAMING_CON
 La CLI imprime el JSON y sale con 0 si la respuesta es 2xx, y con 1 si no: otra operación en curso, una query que no
 está sana, un token incorrecto o un driver al que no llega. No sigue redirecciones, así que nunca reenvía el token a
 otra dirección.
+
+### El token de solo lectura
+
+`STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN` es un segundo token, opcional, para quien solo mira: el
+[cuadro de mando](dashboard.md) lo usa en su página Salud y nunca recibe el completo, que puede lanzar el
+mantenimiento. Airflow (el scheduler) conserva el completo; el driver recibe los dos.
+
+| Petición | Con el token de solo lectura |
+|---|---|
+| `GET /health`, `GET /queries` | Como con el completo: 200 (o 503 en `/health` si alguna query no está sana) |
+| Cualquier método en `/maintenance/optimize`, `/maintenance/vacuum`, `/maintenance/retention` o `/backfill` | 403 `{"error": "forbidden", "detail": "read-only token"}`, sin ejecutar nada |
+| Otro método en `/health` o `/queries` | 405, como con el completo |
+| Una ruta desconocida | 404 |
+
+- **Sin token, o con uno que no es ninguno de los dos**, 401 como siempre. El servidor compara el recibido con los dos,
+  siempre con ambos y en tiempo constante, sin que el resultado del primero acorte el segundo.
+- **Sin él configurado**, el plano de control se comporta exactamente como antes.
+- **Tiene que ser distinto del completo**: si es igual, el driver no arranca y el error nombra la variable, sin enseñar
+  ningún valor.
+- **La forma de los dos tokens se valida al cargar los ajustes**: ASCII imprimible, sin espacios ni saltos de línea
+  alrededor (los hexadecimales de `make env` valen). Uno mal formado (por ejemplo, con el salto de línea final de un
+  fichero, que nunca casaría porque el servidor recorta la cabecera) no deja arrancar el driver ni usar
+  `streamhouse streaming control` ni `streamhouse lakehouse show`, que cargan los mismos ajustes: dan el error de
+  configuración (`Valor no válido en STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN: …`), sin el valor. Afecta también al
+  de lectura aunque solo lo use el cuadro de mando.
+- **Un `.env` nuevo lo trae**: `make env` lo genera. A uno anterior hay que añadirlo y recrear `streaming` y
+  `dashboard` para que lo tomen:
+
+  ```bash
+  printf '\nSTREAMHOUSE_STREAMING_CONTROL_READ_TOKEN=%s\n' "$(openssl rand -hex 24)" >> .env
+  docker compose up -d streaming dashboard
+  ```
+
+  Compose lo pasa como opcional (`:-`): sin él, los dos servicios arrancan y la página Salud dice «Plano de control sin
+  configurar.».
+- **El cliente** es `ControlClient.read_only_from_env`, hermano de `from_env`: lee el token de lectura y la misma
+  variable de la URL (`STREAMHOUSE_ORCHESTRATION_CONTROL_URL`).
+
+Comprobado contra el driver real en el stack de verificación del cuadro de mando: con el de lectura, `GET /health` y
+`GET /queries` dieron 200; `POST` a las cuatro rutas de operación y un `GET /maintenance/optimize`, 403 con 0 ms en
+el log del driver (nada se ejecutó); `POST /health`, 405; sin token o con uno inventado, 401.
 
 ### `/health` y el latido
 
@@ -1040,6 +1081,7 @@ valores por defecto que sirven en local):
 | Variable | Valor en compose | Para qué |
 |---|---|---|
 | `STREAMHOUSE_STREAMING_CONTROL_TOKEN` | de `.env`, **obligatoria** | Token del [plano de control](#plano-de-control); sin ella el driver no arranca |
+| `STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN` | `${…:-}`, opcional | El [token de solo lectura](#el-token-de-solo-lectura), el del cuadro de mando |
 | `STREAMHOUSE_STREAMING_MASTER` | `spark://spark-master:7077` | Master de Spark |
 | `STREAMHOUSE_STREAMING_DRIVER_HOST` | `streaming` | Nombre con el que los ejecutores llegan al driver |
 | `STREAMHOUSE_STREAMING_UI` | `${STREAMHOUSE_STREAMING_UI:-false}` | UI del driver en `127.0.0.1:4040` |

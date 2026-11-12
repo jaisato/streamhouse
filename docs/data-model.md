@@ -214,6 +214,20 @@ backfill emitiría el asset solo cuando `inserted_by_type` no está vacío (deci
 [ADR-0009](adr/0009-dbt-duckdb-y-marts-parquet.md)). Detalle del DAG:
 [orchestration.md](orchestration.md#los-dag).
 
+### Gold y el reloj
+
+dbt enlaza cada nodo con sus padres comparando marcas del reloj de pared del proceso: si el reloj del sistema
+retrocedía mientras dbt analizaba el proyecto (una sincronización que lo corrige hacia atrás, como la de WSL con
+Windows), algunos nodos se quedaban sin sus dependencias y sus tests se ejecutaban antes que su modelo, y la
+compilación fallaba de forma intermitente con «dbt was unable to infer all dependencies for the model». Ya no: mientras
+dbt corre dentro de `streamhouse gold build`, el reloj que lee el proceso nunca vuelve atrás (se queda en lo último que
+devolvió hasta que el real lo alcanza), y al terminar vuelve a ser el del sistema, también si dbt falla.
+
+Si hubo retroceso, la compilación lo dice una vez al terminar: un aviso `gold_build_clock_stepped_back` con `target`
+(`ci` o `prod`) y `seconds`, el mayor retroceso absorbido, en segundos. Es un aviso, no un error: la compilación sigue y su resultado no cambia. Las duraciones que dbt mide durante el
+retroceso pueden salir algo más cortas. Si aparece en cada ejecución, el reloj de la máquina salta demasiado: revisa
+su sincronización.
+
 ## Consultar Gold desde el host
 
 Con el stack en marcha y `compose.override.yaml` (el almacén en `127.0.0.1:8333`), DuckDB lee los Parquet

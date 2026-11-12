@@ -34,6 +34,7 @@ make down-volumes                          # para todo y lo borra: Kafka, el alm
 | `GET /health` | `make streaming-health` | 200 si las cinco queries han arrancado y progresan, y 503 con la que falla si no; también el mantenimiento en curso y el último. La CLI sale con 1 si no es 200 |
 | Log del driver | `make streaming-logs` | Una línea `query_progress` por micro-lote con datos (filas, duración y, en `bronze`, `max_offsets_behind_latest`); `heartbeat_withheld` es una query que no progresa y `query_terminated`, una que ha fallado |
 | Las tablas | `make lakehouse-show` | Las once tablas con sus filas, su versión y su protocolo |
+| El cuadro de mando | <http://localhost:8501/salud> (perfil `serving`) | Lo mismo que `GET /health`, de hace 10 s como mucho y con el token de solo lectura, y la antigüedad de Gold ([dashboard.md](dashboard.md)) |
 
 Un `heartbeat_withheld` suelto durante el primer lote tras arrancar, una ráfaga del productor o un `OPTIMIZE` es
 normal y no tumba el healthcheck ([Salud: el latido](streaming.md#salud-el-latido)). Cómo saber si Silver va al día,
