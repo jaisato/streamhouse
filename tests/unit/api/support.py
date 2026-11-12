@@ -119,13 +119,13 @@ def api_context(
 
     The database is a new :func:`thread_safe_engine` unless ``engine`` is given; the pepper is
     made now, for this context only. The page sizes are the service's unless given. The data are
-    ``sources``, or else the fixtures of the
-    lakehouse, read through ``pool`` or else a pool of the settings' size over local DuckDB
-    connections, which opens its connection on its first query only. ``monotonic`` is the clock
-    of the probes' deadlines and of their results kept. The store is :data:`STORE` (presigning
-    reaches no network). There is no export worker unless ``export_pool`` is given: the worker's
-    own pool, closed after with the rest. The chain is verified against the anchors of
-    ``anchors`` (such as :class:`KeptAnchors`), and without an anchor if none is given.
+    ``sources``, or else the fixtures of the lakehouse, read through ``pool`` or else a pool of
+    the settings' size over local DuckDB connections, which opens its connection on its first
+    query only. ``monotonic`` is the clock of the probes' deadlines and of their results kept. The
+    store is :data:`STORE` (presigning reaches no network). There is no export worker unless
+    ``export_pool`` is given: the worker's own pool, closed after with the rest. The chain is
+    verified against the anchors of ``anchors`` (such as :class:`KeptAnchors`), and without an
+    anchor if none is given.
     """
     sizes: dict[str, Any] = {
         name: size

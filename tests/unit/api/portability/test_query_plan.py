@@ -1,18 +1,22 @@
 """The plan DuckDB makes of a page's query: a Top-N, whose memory is the page's, not the holder's.
 
 A page asks for its rows in key order with ``LIMIT ? + 1``. DuckDB answers that with a Top-N, which
-keeps only the rows asked for while it reads, as long as they are at most
-:data:`~streamhouse.config.PAGE_QUERY_MAX_ROWS`; above, unless the limit is a small share of the
-rows it expects, it sorts every row that passes the filter (all of the holder's), and the memory of
-that sort grows with the holder. The settings keep the largest page within the bound. These tests
-read the plan (``EXPLAIN``) of the very statement :func:`fetch_page` and :func:`fetch_sessions_page`
-run, on a connection made as the service makes those of its queries, over the fixtures of the
-lakehouse: a version of DuckDB that moves the bound fails here.
+keeps only the rows asked for while it reads, whenever they are at most
+:data:`~streamhouse.config.PAGE_QUERY_MAX_ROWS` (5 000), whatever it expects of the table; above,
+it sorts every row that passes the filter (all of the holder's) unless the limit is a small share
+of the rows it expects, and the memory of that sort grows with the holder. So the largest page the
+settings accept is 4 999 rows, 5 000 asked for: the most that never depends on DuckDB's estimate.
+These tests read the plan (``EXPLAIN``) of the very statement :func:`fetch_page` and
+:func:`fetch_sessions_page` run for that page, on a connection made as the service makes those of
+its queries, over the fixtures of the lakehouse: a version of DuckDB that lowers the bound fails
+here. What a page one row larger gets is not pinned: it depends on the estimate (a sort with the
+few rows of the fixtures, a Top-N on a table of millions).
 """
 
 from __future__ import annotations
 
 import json
+import os
 import secrets
 from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
@@ -40,17 +44,25 @@ KEY = secrets.token_bytes(32)
 LATER = datetime(2026, 12, 1, tzinfo=UTC)
 #: Where a third party's pages start: 00:00 UTC of its grant's ``data_since``.
 DATA_SINCE = datetime(2026, 11, 2, tzinfo=UTC)
+#: A ``since`` and an ``until`` asked for: the first after ``DATA_SINCE``, so it bounds a third
+#: party's page too, and both around ``TIE``, where a page after a key starts.
+SINCE = datetime(2026, 11, 2, 6, tzinfo=UTC)
+UNTIL = datetime(2026, 11, 20, tzinfo=UTC)
+#: The largest page the settings accept.
+LARGEST_PAGE = PAGE_QUERY_MAX_ROWS - 1
 KINDS = [*(str(record_type) for record_type in RecordType), SESSIONS]
-#: The largest page the service serves unless configured otherwise, and the largest its settings
-#: accept.
-LARGEST_PAGES = [
-    pytest.param(ApiSettings.model_fields["max_page_size"].default, id="default"),
-    pytest.param(PAGE_QUERY_MAX_ROWS - 1, id="largest-accepted"),
-]
-#: The holder's own way in, and a third party's under a grant (from its ``data_since`` on).
+#: The holder's own way in, and a third party's under a grant, whose page starts at the later of
+#: ``since`` and its ``data_since`` (as ``serve_records`` bounds it).
 WAYS: dict[str, tuple[datetime | None, UUID | None]] = {
     "holder": (None, None),
     "third-party": (DATA_SINCE, uuid4()),
+}
+#: The bounds a request may ask for: none, ``since``, ``until`` or both.
+BOUNDS: dict[str, tuple[datetime | None, datetime | None]] = {
+    "unbounded": (None, None),
+    "since": (SINCE, None),
+    "until": (None, UNTIL),
+    "since-and-until": (SINCE, UNTIL),
 }
 #: Where a page starts: the first one, after a key, and (sessions only) after a session whose
 #: start is not known yet.
@@ -59,25 +71,46 @@ CURSORS: dict[str, tuple[datetime | None, str] | None] = {
     "after-a-key": (TIE, "~"),
     "after-a-key-without-a-time": (None, "~"),
 }
+
+
+def _case(kind: str, way: str, bounds: str, cursor: str) -> Any:
+    floor, grant_id = WAYS[way]
+    since, until = BOUNDS[bounds]
+    if floor is not None:
+        since = floor if since is None else max(since, floor)
+    return pytest.param(
+        kind, since, until, grant_id, CURSORS[cursor], id=f"{kind}-{way}-{bounds}-{cursor}"
+    )
+
+
 CASES = [
-    pytest.param(kind, *WAYS[way], after, id=f"{kind}-{way}-{cursor}")
+    _case(kind, way, bounds, cursor)
     for kind in KINDS
     for way in WAYS
-    for cursor, after in CURSORS.items()
-    if kind == SESSIONS or after is None or after[0] is not None
+    for bounds in BOUNDS
+    for cursor in CURSORS
+    if kind == SESSIONS or cursor != "after-a-key-without-a-time"
 ]
 
 
 @pytest.fixture(scope="module")
 def pool() -> Iterator[DuckPool]:
     """A pool on the service's own connections (:func:`duckdb_factory`): its memory limit and
-    threads. The tables are local, so the store it is set up for is never asked."""
-    settings = ApiSettings(key_pepper=SecretStr(secrets.token_hex(24)))
-    store = S3Settings(
-        endpoint="http://127.0.0.1:1",  # nothing listens: the tables are local
-        access_key=SecretStr(secrets.token_hex(8)),
-        secret_key=SecretStr(secrets.token_hex(16)),
-    )
+    threads. The tables are local, so the store it is set up for is never asked.
+
+    Made once for the module, before ``tests/conftest.py`` hides the developer's environment from
+    each test: its settings hide it themselves, neither a ``.env`` nor a ``STREAMHOUSE_*``
+    variable."""
+    with pytest.MonkeyPatch.context() as environment:
+        for name in [name for name in os.environ if name.startswith("STREAMHOUSE_")]:
+            environment.delenv(name)
+        settings = ApiSettings(key_pepper=SecretStr(secrets.token_hex(24)), _env_file=None)
+        store = S3Settings(
+            endpoint="http://127.0.0.1:1",  # nothing listens: the tables are local
+            access_key=SecretStr(secrets.token_hex(8)),
+            secret_key=SecretStr(secrets.token_hex(16)),
+            _env_file=None,
+        )
     made = DuckPool(duckdb_factory(settings, store), max_concurrent=1)
     yield made
     made.close()
@@ -122,6 +155,7 @@ def plan_of_a_page(
     limit: int,
     *,
     since: datetime | None = None,
+    until: datetime | None = None,
     grant_id: UUID | None = None,
     after: tuple[datetime | None, str] | None = None,
 ) -> list[str]:
@@ -142,6 +176,7 @@ def plan_of_a_page(
             cursor_key=KEY,
             freshness="settled",
             since=since,
+            until=until,
             grant_id=grant_id,
         )
     else:
@@ -161,6 +196,7 @@ def plan_of_a_page(
             record_type=kind,
             freshness="settled",
             since=since,
+            until=until,
             grant_id=grant_id,
         )
     explain = f"EXPLAIN (FORMAT JSON) {statement.sql}"
@@ -168,33 +204,19 @@ def plan_of_a_page(
     return [name for node in json.loads(plan) for name in _names(node)]
 
 
-@pytest.mark.parametrize("limit", LARGEST_PAGES)
-@pytest.mark.parametrize(("kind", "since", "grant_id", "after"), CASES)
-def test_the_largest_page_is_read_with_a_top_n_whatever_the_type_the_way_in_and_the_cursor(
+@pytest.mark.parametrize(("kind", "since", "until", "grant_id", "after"), CASES)
+def test_the_largest_page_is_read_with_a_top_n_whatever_the_type_the_way_in_and_the_bounds(
     con: duckdb.DuckDBPyConnection,
     kind: str,
     since: datetime | None,
+    until: datetime | None,
     grant_id: UUID | None,
     after: tuple[datetime | None, str] | None,
-    limit: int,
 ) -> None:
-    plan = plan_of_a_page(con, kind, limit, since=since, grant_id=grant_id, after=after)
+    """The settings check their default too (``validate_default``): no page is ever larger."""
+    plan = plan_of_a_page(
+        con, kind, LARGEST_PAGE, since=since, until=until, grant_id=grant_id, after=after
+    )
 
     assert "TOP_N" in plan, plan
     assert "ORDER_BY" not in plan, plan
-
-
-@pytest.mark.parametrize("kind", KINDS)
-def test_one_row_more_than_the_bound_gives_up_the_top_n_for_a_sort_of_every_row(
-    con: duckdb.DuckDBPyConnection, kind: str
-) -> None:
-    """A canary of the bound: a page of PAGE_QUERY_MAX_ROWS asks for one row more than it.
-
-    Above the bound DuckDB keeps the Top-N only when the limit is within 0.7 % of the rows it
-    expects to sort; it expects tens of rows from the fixtures, so for them the plan is always the
-    sort. If a version of DuckDB raises the bound, this fails, and the largest page may grow too.
-    """
-    plan = plan_of_a_page(con, kind, PAGE_QUERY_MAX_ROWS)
-
-    assert "ORDER_BY" in plan, plan
-    assert "TOP_N" not in plan, plan
