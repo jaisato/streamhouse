@@ -25,6 +25,7 @@ from typing import Any
 
 import duckdb
 import pandas as pd
+import pyarrow as pa
 import pytest
 import streamlit as st
 from streamlit.commands.page_config import _get_favicon_string
@@ -152,6 +153,17 @@ def metrics(app: AppTest) -> dict[str, str]:
 
 def charts(app: AppTest) -> list[Any]:
     return list(app.get("vega_lite_chart"))
+
+
+def drawn(app: AppTest) -> dict[str, tuple[dict[str, Any], pd.DataFrame]]:
+    """Each chart of the page by the field of its x axis: that axis as Vega-Lite is told to draw
+    it, and the rows the chart draws (the one dataset it is sent)."""
+    found = {}
+    for chart in charts(app):
+        (dataset,) = chart.proto.datasets
+        axis = json.loads(chart.proto.spec)["encoding"]["x"]
+        found[axis["field"]] = (axis, pa.ipc.open_stream(dataset.data.data).read_pandas())
+    return found
 
 
 def _query(*, healthy: bool, message: str = "Waiting for next trigger") -> dict[str, Any]:
@@ -438,6 +450,41 @@ def test_the_sessions_page_draws_no_distribution_of_a_value_no_row_of_its_table_
         "Energía (kWh): ninguna sesión de la tabla lo tiene.",
         views.DISTRIBUTION_NOTE,
     ]
+
+
+@pytest.mark.usefixtures("dashboard")
+def test_the_sessions_page_draws_each_interval_of_a_narrow_range_as_a_category_of_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Energies of 0.001 to 0.009 kWh: named with one decimal, the ten intervals were all 0.0-0.0,
+    # one category of the chart, and it drew them as a single bar.
+    sessions = GoldReader.sessions
+
+    def narrow_energy(self: GoldReader, *args: Any, **kwargs: Any) -> pd.DataFrame:
+        frame = sessions(self, *args, **kwargs)
+        return frame.assign(energy_kwh=[(row % 9 + 1) / 1000 for row in range(len(frame))])
+
+    monkeypatch.setattr(GoldReader, "sessions", narrow_energy)
+    app = opened(started(), SESSIONS)
+
+    table = app.dataframe[0].value
+    assert len(table) >= 9  # each energy from 0.001 to 0.009 is in the table
+    axis, rows = drawn(app)["Energía (kWh)"]
+    assert axis["sort"] is None  # the order of the rows, which is the intervals'
+    assert rows["Energía (kWh)"].tolist() == [
+        "0.0010-0.0018",
+        "0.0018-0.0026",
+        "0.0026-0.0034",
+        "0.0034-0.0042",
+        "0.0042-0.0050",
+        "0.0050-0.0058",
+        "0.0058-0.0066",
+        "0.0066-0.0074",
+        "0.0074-0.0082",
+        "0.0082-0.0090",
+    ]
+    assert rows["Energía (kWh)"].nunique() == 10  # ten categories, one bar each
+    assert rows["Sesiones"].sum() == len(table)
 
 
 # --- quality, health and portability -----------------------------------------------------------

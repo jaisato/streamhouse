@@ -303,8 +303,8 @@ def test_no_quality_results_are_not_kept_and_the_first_ones_are(tmp_path: Path) 
         # 0.2 + (0.9 - 0.2) falls short of 0.9 in floating point: the largest value still counts.
         ([0.2, 0.9], {"Duración (min)": ["0.2-0.6", "0.6-0.9"], "Sesiones": [1, 1]}),
         ([2.5, 2.5], {"Duración (min)": ["2.5"], "Sesiones": [2]}),
-        # A few units in the last place apart: edges that would repeat are one interval.
-        ([0.3, 0.30000000000000004], {"Duración (min)": ["0.3-0.3"], "Sesiones": [2]}),
+        # A few units in the last place apart: one interval, named by the value both read.
+        ([0.3, 0.30000000000000004], {"Duración (min)": ["0.3"], "Sesiones": [2]}),
         ([None, None], {"Duración (min)": [], "Sesiones": []}),
     ],
     ids=["intervals", "largest-value", "all-equal", "nearly-equal", "only-nulls"],
@@ -317,16 +317,97 @@ def test_a_histogram_counts_the_values_in_equal_intervals_in_order(
     assert frame.to_dict("list") == expected
 
 
-@pytest.mark.parametrize("values", [[123.456, 123.45600000000015], [1000000.1, 1000000.1000000013]])
-def test_a_histogram_counts_values_whose_intervals_round_to_the_same_name(
-    values: list[float],
+def test_a_histogram_of_a_narrow_range_names_each_interval_apart_by_its_own_edges() -> None:
+    # With one decimal, the ten intervals of 0.001 to 0.009 would all be named 0.0-0.0, and the
+    # chart would draw them as one bar. Their width, 0.0008, takes four decimals.
+    values = [step / 1000 for step in range(1, 10)]
+    frame = views.histogram(pd.Series([*values, None, float("nan")]), "Energía (kWh)")
+
+    assert frame["Energía (kWh)"].tolist() == [
+        "0.0010-0.0018",
+        "0.0018-0.0026",
+        "0.0026-0.0034",
+        "0.0034-0.0042",
+        "0.0042-0.0050",
+        "0.0050-0.0058",
+        "0.0058-0.0066",
+        "0.0066-0.0074",
+        "0.0074-0.0082",
+        "0.0082-0.0090",
+    ]
+    assert frame["Energía (kWh)"].nunique() == 10
+    assert frame["Sesiones"].tolist() == [1, 1, 1, 1, 1, 0, 1, 1, 1, 1]
+    assert frame["Sesiones"].sum() == len(values)
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "names"),
+    [
+        (0.0, 40.0, ["0.0-20.0", "20.0-40.0"]),
+        # A width of two units of the first decimal is still one decimal.
+        (0.0, 0.4, ["0.0-0.2", "0.2-0.4"]),
+        # One unit is not enough: 0.05 and 0.15 both read 0.1.
+        (0.05, 0.25, ["0.05-0.15", "0.15-0.25"]),
+        # Rounded to three decimals the width reads 0.001, but 0.0018 is not 0.002.
+        (0.001, 0.0026, ["0.0010-0.0018", "0.0018-0.0026"]),
+        (0.001, 100000.0, ["0.0-50000.0", "50000.0-100000.0"]),
+        (-1.0, 1.0, ["-1.0-0.0", "0.0-1.0"]),
+    ],
+    ids=["tens", "two-units", "one-unit", "rounded-width", "huge", "negative"],
+)
+def test_the_names_of_a_histogram_have_the_decimals_the_width_of_its_intervals_needs(
+    low: float, high: float, names: list[str]
 ) -> None:
-    # Edges a few units in the last place apart are distinct, but pandas would name the ten
-    # intervals alike and merge them: each value is still counted once, in its own interval.
+    frame = views.histogram(pd.Series([low, high]), "Energía (kWh)", bins=2)
+
+    assert frame.to_dict("list") == {"Energía (kWh)": names, "Sesiones": [1, 1]}
+
+
+def test_a_histogram_of_a_huge_range_reads_its_intervals_with_one_decimal() -> None:
+    frame = views.histogram(pd.Series([0.001, 100000.0]), "Energía (kWh)")
+
+    assert frame.to_dict("list") == {
+        "Energía (kWh)": [f"{10000 * step:.1f}-{10000 * (step + 1):.1f}" for step in range(10)],
+        "Sesiones": [1, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+    }
+
+
+@pytest.mark.parametrize(
+    ("values", "name"),
+    [
+        ([0.004], "0.004"),  # not 0.0, which would read as nothing
+        ([100 / 3], "33.3"),  # 33 min 20 s
+        ([0.0, 0.0, None], "0.0"),
+        ([-3.0], "-3.0"),
+    ],
+    ids=["small", "tens", "zeros", "negative"],
+)
+def test_a_histogram_of_one_value_names_its_one_interval_by_it(
+    values: list[float | None], name: str
+) -> None:
     frame = views.histogram(pd.Series(values, dtype="float64"), "Energía (kWh)")
 
-    assert len(frame) == 10
-    assert frame["Sesiones"].tolist() == [1, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    present = [value for value in values if value is not None]
+    assert frame.to_dict("list") == {"Energía (kWh)": [name], "Sesiones": [len(present)]}
+
+
+@pytest.mark.parametrize(
+    ("values", "name"),
+    [
+        # Edges a few units in the last place apart, which no five decimals tell apart.
+        ([123.456, 123.45600000000015], "123.5"),
+        ([1000000.1, 1000000.1000000013], "1000000.1"),
+        # Ten intervals 0.000002 wide would take six decimals: five read both edges.
+        ([0.0, 0.00002], "0.00000-0.00002"),
+    ],
+    ids=["123", "a-million", "past-five-decimals"],
+)
+def test_values_too_close_for_intervals_whose_names_read_apart_are_one_interval(
+    values: list[float], name: str
+) -> None:
+    frame = views.histogram(pd.Series(values, dtype="float64"), "Energía (kWh)")
+
+    assert frame.to_dict("list") == {"Energía (kWh)": [name], "Sesiones": [2]}
 
 
 @pytest.mark.parametrize(

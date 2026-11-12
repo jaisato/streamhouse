@@ -37,6 +37,10 @@ DATA_DOCS_NOT_LINKED = (
 ALL_REGIONS = "Todas"
 #: Under the distributions of the sessions page: they count the rows of its table.
 DISTRIBUTION_NOTE = "Sobre las sesiones de la tabla."
+#: The most decimals the names of a histogram's intervals show. Gold keeps energy to the Wh, so
+#: two energies that differ are 0.001 kWh apart at least: ten intervals of that are 0.0001 wide,
+#: which five decimals name apart. The fifth decimal of a minute is already 0.6 ms.
+HISTOGRAM_DECIMALS = 5
 #: The verdicts of the Art. 10 report.
 ART10_STATUS = {
     "pass": "Cumple",
@@ -103,27 +107,48 @@ def histogram(values: pd.Series, label: str, bins: int = 10) -> pd.DataFrame:
     """How many of ``values`` (nulls left out) fall in each of ``bins`` equal intervals.
 
     One row per interval, in order: ``label`` names it (``"<from>-<to>"``) and ``Sesiones``
-    counts its values. Values all equal, or too close for ``bins`` distinct intervals, are one
-    interval; no values, no rows.
+    counts its values. The edges have the decimals the intervals' width needs for each name to
+    read apart from the next (:func:`_decimals`): one while the intervals are 0.2 wide or more,
+    as with ranges of tens. Values all equal, or too close for ``bins`` intervals named apart
+    with :data:`HISTOGRAM_DECIMALS`, are one interval named by their value (by its edges if they
+    read apart); no values, no rows.
     """
     present = values.dropna().astype(float)
     if present.empty:
         return pd.DataFrame({label: pd.Series(dtype=str), "Sesiones": pd.Series(dtype=int)})
     low, high = float(present.min()), float(present.max())
-    if low == high:
-        return pd.DataFrame({label: [f"{low:.1f}"], "Sesiones": [len(present)]})
     # The last edge is the largest value itself: the sum of the steps could fall short of it.
     edges = [*(low + (high - low) * step / bins for step in range(bins)), high]
-    if len(set(edges)) < len(edges):  # values a few units in the last place apart
-        return pd.DataFrame({label: [f"{low:.1f}-{high:.1f}"], "Sesiones": [len(present)]})
-    # By the number of each interval, not by its name: pandas names intervals whose edges are a
-    # few units in the last place apart alike, and would count them as one.
+    decimals = _decimals((high - low) / bins)
+    shown = [f"{edge:.{decimals}f}" for edge in edges]
+    # Each edge must read above the one before: then no two names are alike and none reads as an
+    # interval from a number to itself. Values all equal, or too close, fail it: one interval.
+    if any(float(left) >= float(right) for left, right in pairwise(shown)):
+        decimals = _decimals(max(abs(low), abs(high)) or 1)  # values all 0 read 0.0
+        first, last = f"{low:.{decimals}f}", f"{high:.{decimals}f}"
+        name = first if first == last else f"{first}-{last}"
+        return pd.DataFrame({label: [name], "Sesiones": [len(present)]})
     numbers = pd.cut(present, edges, labels=False, include_lowest=True).astype(int)
     return pd.DataFrame(
         {
-            label: [f"{left:.1f}-{right:.1f}" for left, right in pairwise(edges)],
+            label: [f"{left}-{right}" for left, right in pairwise(shown)],
             "Sesiones": np.bincount(numbers, minlength=bins),
         }
+    )
+
+
+def _decimals(scale: float) -> int:
+    """The fewest decimals, one at least, in which ``scale`` spans two units of the last one;
+    :data:`HISTOGRAM_DECIMALS` if it spans fewer.
+
+    Rounding moves a number half a unit of its last decimal at most, so two numbers ``scale``
+    apart still read a unit apart at least, wherever they fall: with only one unit between them
+    they could read alike (0.05 and 0.15 both read 0.1). A value read with the decimals of its own
+    size reads apart from 0.
+    """
+    return next(
+        (places for places in range(1, HISTOGRAM_DECIMALS + 1) if scale >= 2 / 10**places),
+        HISTOGRAM_DECIMALS,
     )
 
 
