@@ -413,7 +413,7 @@ def _sweep_document(summary: SweepSummary) -> dict[str, object]:
         "ok": summary.ok,
         "failed": list(summary.failed),
         "grants_expired": summary.grants_expired,
-        "requeued": summary.stale_exports,  # the name the DAG and the docs read
+        "requeued": summary.stale_exports,  # the name the docs and the DAG task's log keep
         "exports_expired": summary.exports_expired,
         "exports_cleaned": summary.exports_cleaned,
         "objects_deleted": summary.objects_deleted,

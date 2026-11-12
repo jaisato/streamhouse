@@ -471,10 +471,10 @@ services:
           # subidas al almacén dentro). Fuera de los dos, el proceso de Python, la memoria de Arrow
           # con la que se escriben las páginas y lo que los asignadores aún no han devuelto al
           # sistema (el de DuckDB, con las cuatro arenas de DUCKDB_JE_MALLOC_CONF, arriba, y el
-          # hilo de purga que arranca cada instancia). Un contenedor que ya ha trabajado guarda caliente la caché del DuckDB de las
-          # consultas, y una exportación suma lo suyo encima: con las dos instancias a la vez no
-          # cabía en 1 024 MiB, un límite de cuando el proceso tenía una sola. Las medidas, en
-          # docs/api.md.
+          # hilo de purga que arranca cada instancia). Un contenedor que ya ha trabajado guarda
+          # caliente la caché del DuckDB de las consultas, y una exportación suma lo suyo encima:
+          # con las dos instancias a la vez no cabía en 1 024 MiB, un límite de cuando el proceso
+          # tenía una sola. Las medidas, en docs/api.md.
           memory: 1536M
     healthcheck:
       # /health no pregunta a la base ni al almacén: dice que el proceso responde (/ready dice el resto).
