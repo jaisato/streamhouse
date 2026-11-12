@@ -88,7 +88,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   hasta que llegue.
 - **`duration_min` de Gold lleva el test `non_negative`**, como las energías y los importes de `fact_charging_session`:
   una sesión que acabe antes de empezar ya no llega sin aviso a Gold, sino que hace fallar `dbt build` (en Airflow, la
-  tarea horaria `silver_to_gold_dbt`); el hecho se escribe igual. El simulador no produce ninguna.
+  tarea `dbt_build` del DAG `silver_to_gold_dbt`, que dispara cada hora el asset `silver`); el hecho se escribe igual.
+  El simulador no produce ninguna.
 
 ### Añadido
 
@@ -339,8 +340,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     fechas `yyyymmdd` y horas `hhmm` en UTC, y las diferencias de dialecto en macros `duckdb__`/`databricks__`.
   - `fact_charging_session.region` (la de la sesión) llega a Gold y los puntos sin referencia la toman de sus sesiones.
   - `gold build` lee los agregados del bucket de streaming y staging es una instantánea de la ejecución (tablas).
-  - 85 tests de datos (con el genérico propio `non_negative` y los enumerados del contrato), tres singulares y cuatro
-    unitarios, que corren sobre los modelos `external`.
+  - 86 tests de datos (83 genéricos, con el propio `non_negative` y los enumerados del contrato, y tres singulares) y
+    cinco unitarios, que corren sobre los modelos `external`.
   - `streamhouse gold build --target prod|ci [--select …]`: dbt en el mismo proceso, con el entorno derivado de los
     ajustes (las credenciales en `DBT_ENV_SECRET_*`, que dbt borra de sus registros) solo mientras corre. `ci` lee
     las tablas pequeñas de `tests/fixtures/lakehouse` (`make lakehouse-fixtures`, con el Spark del proyecto) sin S3;

@@ -130,11 +130,11 @@ def histogram(values: pd.Series, label: str, bins: int = 10) -> pd.DataFrame:
         first, last = f"{low:.{decimals}f}", f"{high:.{decimals}f}"
         name = first if first == last else f"{first}-{last}"
         return pd.DataFrame({label: [name], "Sesiones": [len(present)]})
-    numbers = pd.cut(present, edges, labels=False, include_lowest=True).astype(int)
+    intervals = pd.cut(present, edges, labels=False, include_lowest=True).astype(int)
     return pd.DataFrame(
         {
             label: [f"{left}-{right}" for left, right in pairwise(shown)],
-            "Sesiones": np.bincount(numbers, minlength=bins),
+            "Sesiones": np.bincount(intervals, minlength=bins),
         }
     )
 
@@ -147,7 +147,7 @@ def _decimals(scale: float) -> int:
     apart still read a unit apart at least, wherever they fall: with only one unit between them
     they could read alike (0.05 and 0.15 both read 0.1). A value read with the decimals of its own
     size reads apart from 0 down to the cap of :data:`HISTOGRAM_DECIMALS`: one under half a unit
-    of the last of them reads 0 (4e-7 reads 0.00000).
+    of the last of them reads 0, with its sign (4e-7 reads 0.00000, and -4e-7, -0.00000).
     """
     return next(
         (places for places in range(1, HISTOGRAM_DECIMALS + 1) if scale >= 2 / 10**places),

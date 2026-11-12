@@ -197,6 +197,12 @@ construyen y su Parquet anterior se queda.
   está seleccionado o es antepasado de un nodo seleccionado. `--select staging` no ejecuta
   `assert_every_session_in_fact`, que también lee el hecho.
 
+Una sesión con el fin anterior al inicio, si llegara, haría fallar el `non_negative` de `duration_min` en cada
+ejecución y dejaría en rojo cada hora el DAG `silver_to_gold_dbt`, aunque Gold se siga escribiendo (ningún modelo
+depende del hecho). No tiene remedio soportado: el `MERGE` de `charging_sessions` solo rellena lo que está a NULL, la
+tabla no tiene retención y el plano de control no tiene ninguna ruta para corregir una fila. El simulador no la produce:
+sus sesiones duran 5 minutos como mínimo.
+
 El resultado de cada nodo queda en `run_results.json` del directorio de destino de dbt (`dbt/target/` en un clon,
 `/tmp/dbt/target/` en el contenedor de tarea): `status` (`success`, `pass`, `fail`, `error`, `skipped`) y, para un
 test, `failures` (filas que lo incumplen).
