@@ -213,6 +213,7 @@ def test_the_marts_have_generic_tests_on_every_key_and_relationship(built: Build
             assert has(fact, column, "not_null"), (fact, column)
             assert has(fact, column, "relationships"), (fact, column)
     for column in (
+        "duration_min",
         "energy_kwh",
         "meter_energy_kwh",
         "price_energy",

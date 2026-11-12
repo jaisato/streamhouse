@@ -86,6 +86,9 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   con `pepper_version`, `id_tag_type` y `meter_start_wh` aún nulos, y un cliente que sincroniza no la volvía a leer.
   Ahora también exige `meter_start_wh`, que solo trae el inicio. Una sesión sin el inicio pasa a `is_complete` falso
   hasta que llegue.
+- **`duration_min` de Gold lleva el test `non_negative`**, como las energías y los importes de `fact_charging_session`:
+  una sesión que acabe antes de empezar ya no llega sin aviso a Gold, sino que hace fallar `dbt build` (en Airflow, la
+  tarea horaria `silver_to_gold_dbt`); el hecho se escribe igual. El simulador no produce ninguna.
 
 ### Añadido
 

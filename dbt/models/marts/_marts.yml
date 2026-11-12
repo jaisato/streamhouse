@@ -198,6 +198,7 @@ models:
         data_tests: [not_null, *to_date]
       - name: duration_min
         description: Minutos del inicio al fin; NULL si falta uno de los dos.
+        data_tests: [non_negative]
       - name: energy_kwh
         description: Energía que factura el recibo, en kWh.
         data_tests: [non_negative]
