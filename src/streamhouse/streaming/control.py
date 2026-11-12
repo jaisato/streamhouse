@@ -17,11 +17,13 @@ the health with it and never holds the token that runs the maintenance.
 ``status`` is :attr:`StreamingQuery.status` read at request time: ``is_trigger_active``,
 ``is_data_available`` and ``message``; ``null`` for a query not started yet or whose status cannot
 be read. Unlike the progress, which only changes when a batch ends, it shows a batch in flight.
-- ``POST /maintenance/optimize``, ``POST /maintenance/vacuum[?retain_hours=168]``,
-  ``POST /maintenance/retention``, ``POST /backfill[?hours=24]``: run the operation in the
-  request's thread and answer 200 with ``op``, ``result`` and ``duration_ms``; 409
-  ``{"error": "busy", "running": <op>}`` while another one runs, 400 on a bad parameter, 500 with
-  the error class and first line if it fails.
+- ``POST /maintenance/optimize``, ``POST /maintenance/compact``,
+  ``POST /maintenance/vacuum[?retain_hours=168]``, ``POST /maintenance/retention``,
+  ``POST /backfill[?hours=24]``: run the operation in the request's thread and answer 200 with
+  ``op``, ``result`` and ``duration_ms``; 409 ``{"error": "busy", "running": <op>}`` while another
+  one runs, 400 on a bad parameter, 500 with the error class and first line if it fails.
+  ``compact`` gathers the small files of the recent partitions without Z-order (see
+  :mod:`streamhouse.streaming.maintenance`).
 
 It never blocks the queries: health only reads the listener's state, and an operation holds only
 the operations' own lock. One line per request is logged (method, path, status, duration); never a
@@ -88,6 +90,9 @@ class Operations(Protocol):
 
     def optimize(self) -> Mapping[str, Any]:
         """Compact the tables."""
+
+    def compact(self) -> Mapping[str, Any]:
+        """Compact the small files of the recent partitions of the tables."""
 
     def vacuum(self, *, retain_hours: int) -> Mapping[str, Any]:
         """Vacuum the tables."""
@@ -174,6 +179,7 @@ class ControlServer:
             "/health": _Route("GET", self._health, {}),
             "/queries": _Route("GET", self._queries, {}),
             "/maintenance/optimize": _Route("POST", self._optimize, {}),
+            "/maintenance/compact": _Route("POST", self._compact, {}),
             "/maintenance/vacuum": _Route("POST", self._vacuum, {"retain_hours": retain}),
             "/maintenance/retention": _Route("POST", self._retention, {}),
             "/backfill": _Route("POST", self._backfill, {"hours": hours}),
@@ -280,6 +286,9 @@ class ControlServer:
 
     def _optimize(self, _params: dict[str, int]) -> Answer:
         return _operation("optimize", self.ops.optimize)
+
+    def _compact(self, _params: dict[str, int]) -> Answer:
+        return _operation("compact", self.ops.compact)
 
     def _vacuum(self, params: dict[str, int]) -> Answer:
         return _operation("vacuum", lambda: self.ops.vacuum(retain_hours=params["retain_hours"]))

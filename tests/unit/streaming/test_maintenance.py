@@ -1,7 +1,8 @@
 """Maintenance and backfill of the lakehouse, on local Delta tables in ``tmp_path``.
 
-``retention``, ``backfill``, ``optimize`` and ``vacuum`` run on the shared Spark session against
-real tables; the conflict retries and the lock use a fake ``DeltaTable`` or a blocking operation.
+``retention``, ``backfill``, ``optimize``, ``compact`` and ``vacuum`` run on the shared Spark
+session against real tables; the conflict retries and the locks use a fake ``DeltaTable`` or a
+blocking operation.
 """
 
 from __future__ import annotations
@@ -9,12 +10,16 @@ from __future__ import annotations
 import json
 import threading
 import uuid
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, cast
 from unittest.mock import MagicMock
+from urllib.parse import urlparse
 
 import pyarrow as pa
 import pytest
@@ -43,11 +48,13 @@ from streamhouse.lakehouse.specs import (
 )
 from streamhouse.lakehouse.tables import assert_compatible, ensure_table
 from streamhouse.streaming import maintenance
-from streamhouse.streaming.aggregations.sessions import CONFLICTS
+from streamhouse.streaming.aggregations.sessions import CONFLICTS, SESSIONS_MERGE_LOCK
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.maintenance import (
     BACKFILL_APP_ID,
     MAINTENANCE_POOL,
+    MAX_FILE_SIZE_CONF,
+    MIN_FILE_SIZE_CONF,
     BackfillPositionError,
     BackfillResult,
     HadoopFiles,
@@ -867,7 +874,7 @@ class Metrics:
     """The DataFrame OPTIMIZE returns, reduced to ``first()``."""
 
     def first(self) -> dict[str, Any]:
-        return {"metrics": {"numFilesAdded": 1, "numFilesRemoved": 2}}
+        return {"metrics": {"numFilesAdded": 1, "numFilesRemoved": 2, "totalConsideredFiles": 3}}
 
 
 class ConflictingOptimize:
@@ -1034,3 +1041,186 @@ def test_a_finished_backfill_is_recorded_as_json(spark: SparkSession, ctx: FakeC
 def test_silver_by_type_covers_every_event_type() -> None:
     # The backfill writes each decoded type to its table: a new type needs a table first.
     assert set(SILVER_BY_TYPE) == set(EventType)
+
+
+# --- compact ---------------------------------------------------------------------------------
+
+
+def dated_rows(spark: SparkSession, spec: TableSpec, day: date) -> DataFrame:
+    """One row of ``spec``, all NULL but its partition columns (dates, all of them): ``day``."""
+    schema = cast(StructType, StructType.fromDDL(spec.schema_ddl))
+    values = dict.fromkeys(spec.partition_by, day)
+    return spark.createDataFrame([tuple(values.get(n) for n in schema.fieldNames())], schema)
+
+
+def live_files(spark: SparkSession, uri: str) -> dict[str, int]:
+    """The data files of the table's current version: their path under ``uri`` and their bytes."""
+    paths = [Path(urlparse(f).path) for f in spark.read.format("delta").load(uri).inputFiles()]
+    return {str(path.relative_to(uri)): path.stat().st_size for path in paths}
+
+
+def test_compact_rewrites_the_small_files_of_yesterday_and_today_and_nothing_older(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    days = [TODAY - timedelta(days=n) for n in range(3)]  # TODAY: the date of the ops' clock
+    for day, appends in zip(days, (3, 2, 2), strict=True):
+        rows = partial(dated_rows, spark, SILVER_HEARTBEATS, day)
+        small_appends(spark, ctx, SILVER_HEARTBEATS, rows, appends)
+    uri = ctx.uri(SILVER_HEARTBEATS)
+    ops = ops_for(spark, ctx)
+
+    result = ops.compact((SILVER_HEARTBEATS, SILVER_QUARANTINE))
+
+    assert result == {
+        "silver_heartbeats": {"files_added": 2, "files_removed": 5, "files_considered": 5},
+        "silver_quarantine": {"skipped": "missing"},
+    }
+    partitions = Counter(Path(path).parent.name for path in live_files(spark, uri))
+    # the day before yesterday is left to the nightly OPTIMIZE
+    assert partitions == {f"event_date={day}": n for day, n in zip(days, (1, 1, 2), strict=True)}
+    compacted = last_commit(spark, uri)
+    assert compacted["operation"] == "OPTIMIZE"
+    assert compacted["operationParameters"]["zOrderBy"] == "[]"
+    assert str(TODAY - timedelta(days=1)) in compacted["operationParameters"]["predicate"]
+    assert ops.last is not None
+    assert ops.last["op"] == "compact"
+    assert_compatible(spark, uri)
+
+
+def test_compact_leaves_alone_files_at_or_above_the_minimum_size(
+    spark: SparkSession, ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = partial(dated_rows, spark, SILVER_HEARTBEATS, TODAY)
+    uri = ctx.uri(SILVER_HEARTBEATS)
+    ops = ops_for(spark, ctx)
+    small_appends(spark, ctx, SILVER_HEARTBEATS, rows, 4)
+    ops.compact((SILVER_HEARTBEATS,))
+    ((compacted, s1),) = live_files(spark, uri).items()
+    # Delta rewrites the files strictly smaller than the minimum: one of exactly s1 bytes stays.
+    sizes = {**maintenance.COMPACT_CONFS, MIN_FILE_SIZE_CONF: str(s1)}
+    monkeypatch.setattr(maintenance, "COMPACT_CONFS", MappingProxyType(sizes))
+    small_appends(spark, ctx, SILVER_HEARTBEATS, rows, 2)
+    new = {path: size for path, size in live_files(spark, uri).items() if path != compacted}
+    assert len(new) == 2
+    assert all(size < s1 for size in new.values())  # one row each, against the four of s1
+
+    result = ops.compact((SILVER_HEARTBEATS,))
+
+    assert result == {
+        "silver_heartbeats": {"files_added": 1, "files_removed": 2, "files_considered": 3}
+    }
+    after = live_files(spark, uri)
+    assert len(after) == 2
+    assert compacted in after
+    assert not set(new) & set(after)
+
+
+class FileSizesSeen(ConflictingOptimize):
+    """An OPTIMIZE that records Delta's file-size confs as the session has them while it runs."""
+
+    def __init__(self, spark: SparkSession, error: Exception | None = None) -> None:
+        super().__init__([] if error is None else [error], spark)
+        self.seen: list[tuple[str | None, str | None]] = []
+
+    def executeCompaction(self) -> Metrics:
+        assert self.spark is not None
+        self.seen.append(file_size_confs(self.spark))
+        return super().executeCompaction()
+
+
+def file_size_confs(spark: SparkSession) -> tuple[str | None, str | None]:
+    return spark.conf.get(MIN_FILE_SIZE_CONF, None), spark.conf.get(MAX_FILE_SIZE_CONF, None)
+
+
+def test_compact_sets_its_file_sizes_only_while_it_runs(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    succeeds = FileSizesSeen(spark)
+    fails = FileSizesSeen(spark, RuntimeError("the object store is gone"))
+    spark.conf.set(MAX_FILE_SIZE_CONF, "999")  # set before, unlike the minimum
+    spark.conf.unset(MIN_FILE_SIZE_CONF)
+    try:
+        ops_for(spark, ctx, delta_table=FakeDeltaTable(succeeds)).compact((SILVER_HEARTBEATS,))
+        after_success = file_size_confs(spark)
+        with pytest.raises(RuntimeError, match="object store"):
+            ops_for(spark, ctx, delta_table=FakeDeltaTable(fails)).compact((SILVER_HEARTBEATS,))
+        after_failure = file_size_confs(spark)
+    finally:
+        spark.conf.unset(MAX_FILE_SIZE_CONF)
+
+    assert succeeds.seen == fails.seen == [("33554432", "134217728")]  # 32 MiB and 128 MiB
+    assert after_success == after_failure == (None, "999")
+
+
+def test_compact_targets_each_table_by_its_partition_and_locks_only_the_sessions(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    class Recording(ConflictingOptimize):
+        """Records each condition and whether the sessions lock was held while it ran."""
+
+        def __init__(self) -> None:
+            super().__init__([])
+            self.condition: str | None = None
+            self.calls: list[tuple[str | None, bool]] = []
+
+        def where(self, condition: str) -> Recording:
+            self.condition = condition
+            return self
+
+        def executeCompaction(self) -> Metrics:
+            self.calls.append((self.condition, SESSIONS_MERGE_LOCK.locked()))
+            self.condition = None
+            return Metrics()
+
+        def executeZOrderBy(self, *_columns: str) -> Metrics:
+            raise AssertionError("compact never Z-orders")
+
+    table = Recording()
+    ops = ops_for(spark, ctx, delta_table=FakeDeltaTable(table))  # the default sessions lock
+
+    ops.compact((BRONZE_EVENTS, SILVER_HEARTBEATS, CHARGING_SESSIONS))
+
+    y = TODAY - timedelta(days=1)
+    assert table.calls == [
+        (f"ingest_date >= DATE'{y}'", False),
+        (f"event_date >= DATE'{y}'", False),
+        (f"(start_date >= DATE'{y}' OR start_date IS NULL)", True),
+    ]
+    assert not SESSIONS_MERGE_LOCK.locked()
+
+
+def test_compact_defaults_to_every_known_table(spark: SparkSession, ctx: FakeContext) -> None:
+    fake = FakeDeltaTable(ConflictingOptimize([]))
+
+    result = ops_for(spark, ctx, delta_table=fake).compact()
+
+    assert list(result) == [spec.name for spec in KNOWN_TABLES]
+    assert fake.paths == [ctx.uri(spec) for spec in KNOWN_TABLES]
+    counts = {"files_added": 1, "files_removed": 2, "files_considered": 3}
+    assert all(table == counts for table in result.values())
+
+
+def test_compact_is_busy_while_another_operation_runs(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+
+    class Blocking(ConflictingOptimize):
+        def executeCompaction(self) -> Metrics:
+            entered.set()
+            release.wait(10)
+            return Metrics()
+
+    ops = ops_for(spark, ctx, delta_table=FakeDeltaTable(Blocking([])))
+    worker = threading.Thread(target=ops.optimize, args=((SILVER_HEARTBEATS,),), daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(10)
+        with pytest.raises(MaintenanceBusyError) as excinfo:
+            ops.compact()
+    finally:
+        release.set()
+        worker.join(10)
+
+    assert excinfo.value.running == "optimize"
+    assert not worker.is_alive()
