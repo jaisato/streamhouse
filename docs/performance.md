@@ -264,8 +264,9 @@ con algo de ruido); el módulo entero tarda unos 40 s.
   una PR ([CONTRIBUTING.md](../CONTRIBUTING.md#ci-y-protección-de-main)).
 - **Esa referencia trae ya los siete**, también los dos del millón de filas de la PR 14, que hasta entonces
   `bench_compare.py` marcaba `new`. En la PR 15 ningún benchmark cambia: los de la página piden 1 000 filas, no el
-  máximo de una página (que pasa de 10 000 a 4 000, [api.md](api.md#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)),
-  así que la referencia sigue siendo comparable.
+  máximo de una página (que pasa de 10 000 a 4 000,
+  [api.md](api.md#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)), así que la referencia sigue siendo
+  comparable.
 
 En el CI, el job Calidad ejecuta todos los micro-benchmarks después de los tests unitarios y `scripts/bench_compare.py`
 falla si una media pasa de 3 veces la media de `tests/perf/baseline.json`, una

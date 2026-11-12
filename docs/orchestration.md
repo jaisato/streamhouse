@@ -106,15 +106,25 @@ un fallo pasajero del almacén. Qué protege cada test: [data-model.md](data-mod
 
 ### `portability_sweep` y un DAG en rojo que no se arregla solo
 
-La tarea ejecuta `streamhouse api sweep --json` en la imagen de la aplicación. Lee la base de la API (`STREAMHOUSE_DB_*`,
-con la contraseña en privado, como las claves S3) y los ajustes del almacén: el bucket de exportaciones, de donde
-borra los ficheros, y el de calidad, donde escribe el ancla. Sale con 1 si algún paso falla (un borrado de ficheros, por
-ejemplo): la tarea falla y reintenta dos veces, y lo que no se hizo lo repite el barrido de la hora siguiente.
+La tarea ejecuta `streamhouse api sweep --json` en la imagen de la aplicación. Lee la base de la API
+(`STREAMHOUSE_DB_*`, con la contraseña en privado, como las claves S3) y los ajustes del almacén: el bucket de
+exportaciones, de donde borra los ficheros, y el de calidad, donde escribe el ancla. Sale con 1 si algún paso falla (un
+borrado de ficheros, por ejemplo): la tarea falla y reintenta dos veces, y lo que no se hizo lo repite el barrido de la
+hora siguiente.
 
-**Puede llegar tarde.** El pool `docker_tasks` tiene un solo hueco, así que el barrido de las `:15` puede esperar detrás de
-`silver_to_gold_dbt` (hasta 45 minutos), de `quality_gx` o del informe del Art. 10. No es un fallo: la espera no gasta su
-plazo de ejecución y el DAG no se solapa consigo mismo. Pero el borrado de los ficheros caducados y el ancla de la
-auditoría llegan con ese retraso, y la cola sin anclar ([El ancla diaria](api.md#el-ancla-diaria)) puede pasar de una
+**Sin este DAG no se barre.** El trabajador de exportaciones corre en `api` (perfil `serving`), pero recuperar los
+trabajos abandonados, caducar, borrar ficheros, auditar `grant.expired` y escribir el ancla solo lo hace este DAG, y
+los DAG nacen en pausa (`AIRFLOW_DAGS_PAUSED`). Con `serving` sin `orchestration`, o con el DAG en pausa, los ficheros
+de una exportación caducada no se borran, un trabajo que un reinicio dejó en curso no vuelve a la cola y cuenta para
+el tope de 3 abiertas de su titular, y no hay `grant.expired` ni ancla. Para suplirlo, `make api-sweep` a mano o desde
+un cron cada hora ([api.md](api.md#el-barrido)). Y al revés: el DAG necesita la base de la API migrada. Con
+`orchestration` y sin haber migrado nunca esa base (`api-migrate`, del perfil `serving`, o `make api-migrate`), la
+tarea falla cada hora con ``the API database has no tables yet: run `streamhouse api migrate` first``.
+
+**Puede llegar tarde.** El pool `docker_tasks` tiene un solo hueco, así que el barrido de las `:15` puede esperar detrás
+de `silver_to_gold_dbt` (hasta 45 minutos), de `quality_gx` o del informe del Art. 10. No es un fallo: la espera no
+gasta su plazo de ejecución y el DAG no se solapa consigo mismo. Pero el borrado de los ficheros caducados y el ancla de
+la auditoría llegan con ese retraso, y la cola sin anclar ([El ancla diaria](api.md#el-ancla-diaria)) puede pasar de una
 hora.
 
 Hay un fallo que no es pasajero: si la cadena de auditoría incumple su ancla anterior (un recorte, o una base restaurada

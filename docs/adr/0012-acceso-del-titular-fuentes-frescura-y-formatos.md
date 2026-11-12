@@ -237,10 +237,13 @@ personales) y Gold.
 
 ## Actualización (12-nov-2026)
 
-- **El tamaño de página máximo es de 4 000 filas**, no de 10 000 ([ADR-0013](0013-concesiones-exportaciones-y-barrido.md)).
-  Con más de 5 000 filas pedidas (la página y una más), DuckDB 1.5.6 ordena todas las lecturas del titular en vez de
-  quedarse solo con las de la página, así que la memoria de una página crecía con el titular. El ajuste ya no admite más
-  de 4 999.
+- **El tamaño de página máximo es de 4 000 filas**, no de 10 000
+  ([ADR-0013](0013-concesiones-exportaciones-y-barrido.md)). Con más de 5 000 filas pedidas (la página y una más),
+  DuckDB 1.5.6 ordena todas las lecturas del titular en vez de quedarse solo con las de la página, así que la memoria de
+  una página crecía con el titular. El ajuste ya no admite más de 4 999.
+- **El límite de `api` es de 1 536 MiB** desde la PR 15, no los 1 024 MiB de arriba: el proceso lleva dos instancias de
+  DuckDB, la de las consultas y la del trabajador de exportaciones, y un contenedor que ya había trabajado no cabía en
+  1 024 ([ADR-0013](0013-concesiones-exportaciones-y-barrido.md)).
 - **Las medidas de memoria de arriba** (623–684 MiB con 40 clientes × 5 páginas de 10 000 filas) se tomaron con un
   titular sintético de 25 000 lecturas y **solo con el contenedor recién creado**. Siguen siendo ciertas como medidas de
   entonces, pero no son el peor caso: con uno de 100 000 lecturas, la misma carga pedía 1 044–1 051 MiB. Lo medido con

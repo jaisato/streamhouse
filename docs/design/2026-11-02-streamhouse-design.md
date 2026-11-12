@@ -75,6 +75,10 @@ Streamlit ──► DuckDB sobre Gold          Caddy (TLS) delante del cuadro de
 SeaweedFS (S3): lakehouse/ · exports/ · quality/
 ```
 
+> **Nota (12-11-2026).** Las exportaciones no corren en Airflow, como dice el esquema: las escribe un hilo del proceso
+> de la API, y Airflow lanza cada hora el barrido de lo que vence (`portability_sweep`). El porqué, en el
+> [ADR-0013](../adr/0013-concesiones-exportaciones-y-barrido.md).
+
 **Garantías.** Los offsets de Kafka viven en el checkpoint de cada query. Bronze usa el sink Delta idempotente
 (`txnAppId` y `txnVersion` por batch); Silver escribe en `foreachBatch` con las mismas opciones, así que un batch
 repetido tras una caída se descarta. Los eventos duplicados se eliminan con `dropDuplicatesWithinWatermark` sobre

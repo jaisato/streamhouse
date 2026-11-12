@@ -33,8 +33,8 @@ Todos los datos son de un simulador: una red de puntos de carga de vehículos el
 ## Fechas
 
 El Reglamento (UE) 2023/2854 (Data Act) se publicó en el DOUE el 22-12-2023 y entró en vigor a los veinte días, el
-11-01-2024. Según su Art. 50, consultado en EUR-Lex (CELEX 32023R2854) el 11-11-2026 (los Art. 5 y 6 se cotejaron allí el
-12-11-2026, y los Art. 7(3) y 20 del RGPD, CELEX 32016R0679, el mismo día):
+11-01-2024. Según su Art. 50, consultado en EUR-Lex (CELEX 32023R2854) el 11-11-2026 (los Art. 5 y 6 se cotejaron allí
+el 12-11-2026, y los Art. 7(3) y 20 del RGPD, CELEX 32016R0679, el mismo día):
 
 - **Se aplica desde el 12-09-2025.** Desde esa fecha valen, entre otros, el acceso del usuario (Art. 4) y el derecho a
   compartir con terceros (Art. 5).
@@ -107,7 +107,7 @@ además, `region` y `event_date` del lakehouse, y `schema_version`.
 |---|---|---|---|
 | Data Act, Art. 5(1) | A petición del usuario, que el titular de datos ponga a disposición de un tercero los datos fácilmente disponibles y sus metadatos, sin demora indebida, con la misma calidad, con facilidad y seguridad, gratis para el usuario, en un formato completo, estructurado, de uso común y legible por máquina y, cuando proceda, de forma continua y en tiempo real | `POST /me/grants` (la petición del usuario); `GET /grants/{grant_id}/data` y `/sessions` (el acceso del tercero) | El tercero lee con las mismas rutas, formatos, esquemas y frescuras que el titular, mientras dura la concesión y desde su `data_since`. En el stack, el tercero leyó en la misma petición (páginas de 10 lecturas en 50–80 ms) y solo filas del titular de su concesión ([api.md](api.md#lo-verificado-en-las-concesiones-y-las-exportaciones-pr-15)). Las condiciones entre el titular de datos y el tercero (Art. 8 y 9: compensación, condiciones justas) no las cubre la API. |
 | Data Act, Art. 6(1) | Que el tercero trate los datos solo para la finalidad y en las condiciones acordadas con el usuario, y los suprima cuando ya no sean necesarios para esa finalidad | La finalidad (`purpose`) y el alcance de cada concesión; `grant.created` y `grant.data.read` en la auditoría | La finalidad queda escrita en la concesión y en su fila `grant.created`, y cada página que lee el tercero queda en la cadena (`grant.data.read`) con la concesión, el tipo, las filas y las cotas de lo entregado: se puede reconstruir qué recibió y bajo qué finalidad. Lo que haga el tercero después, y que suprima los datos, no lo puede ver ni impedir el sistema: es su obligación y del contrato con el usuario. |
-| Data Act, Art. 6(2) | Lo que el tercero no puede hacer: dificultar las decisiones del usuario, elaborar perfiles salvo que lo pida el servicio, pasar los datos a otro tercero (salvo por contrato con el usuario) o a un guardián de acceso, desarrollar con ellos un producto competidor, perjudicar la seguridad del producto, saltarse las medidas sobre secretos comerciales o impedir que un consumidor los comparta | Ninguna operación: es contractual | La API acota lo que llega al tercero (alcance, `data_since`, caducidad, revocación inmediata) y deja constancia de lo entregado, pero no puede impedir ninguna de esas conductas una vez entregados los datos. |
+| Data Act, Art. 6(2) | Lo que el tercero no puede hacer: dificultar las decisiones del usuario, elaborar perfiles, a menos que sea necesario para prestar el servicio solicitado por el usuario, pasar los datos a otro tercero (salvo por contrato con el usuario) o a un guardián de acceso, desarrollar con ellos un producto competidor, perjudicar la seguridad del producto, saltarse las medidas sobre secretos comerciales o impedir que un consumidor los comparta | Ninguna operación: es contractual | La API acota lo que llega al tercero (alcance, `data_since`, caducidad, revocación inmediata) y deja constancia de lo entregado, pero no puede impedir ninguna de esas conductas una vez entregados los datos. |
 | RGPD, Art. 7(3) | Retirar el consentimiento en cualquier momento, sin afectar a la licitud de lo anterior, y que sea tan fácil retirarlo como darlo | `DELETE /me/grants/{grant_id}` | Revocar es una petición, como conceder. Vale desde que se confirma: medido, la lectura siguiente del tercero dio 404 a los 4 ms de la revocación ([api.md](api.md#las-concesiones)). Lo leído antes sigue en la auditoría. Que la base del tratamiento del tercero sea el consentimiento es una lectura del proyecto: puede ser otra. |
 | RGPD, Art. 20(2) | Que los datos se transmitan directamente de un responsable a otro, cuando sea técnicamente posible | El acceso del tercero con su concesión | El tercero lee directamente de la API, sin pasar por el titular. Las exportaciones con enlace firmado son solo para el titular: no son una transmisión entre responsables. |
 
@@ -115,7 +115,7 @@ además, `region` y `event_date` del lakehouse, y `schema_version`.
 
 | Artículo | Qué pide (resumen propio) | Dónde | Evidencia |
 |---|---|---|---|
-| RGPD, Art. 5(2) | Responsabilidad proactiva: poder demostrar el cumplimiento | La auditoría encadenada, `GET /admin/audit`, `audit verify` y el ancla diaria | Cada página (del titular o del tercero), cada concesión y su revocación, cada exportación pedida y cada entrega de enlaces quedan en la cadena antes de responder, y si no se pueden auditar no se hacen (503); la caducidad de una concesión y el final de cada exportación, cuando ocurren. La cadena delata una fila editada o borrada, y el ancla diaria, fuera de la base, un recorte del final ([Lo que demuestra el registro](#lo-que-demuestra-el-registro-de-auditoría)). |
+| RGPD, Art. 5(2) | Responsabilidad proactiva: poder demostrar el cumplimiento | La auditoría encadenada, `GET /admin/audit`, `audit verify` y el ancla diaria | Cada página (del titular o del tercero), cada concesión y su revocación, cada exportación pedida y cada entrega de enlaces quedan en la cadena antes de responder, y si no se pueden auditar no se hacen (503); la caducidad de una concesión o de una exportación, cuando el barrido la recoge (la de la concesión trae su `expires_at`), y el final de cada exportación, cuando el trabajador lo anota. La cadena delata una fila editada o borrada, y el ancla diaria, fuera de la base, un recorte del final ([Lo que demuestra el registro](#lo-que-demuestra-el-registro-de-auditoría)). |
 
 ### La base legal en el OpenAPI
 
@@ -148,7 +148,9 @@ ninguna de las tres cosas.
   revocaciones y caducidades, las exportaciones y cada entrega de enlaces firmados tienen su fila
   ([api.md](api.md#auditoría-encadenada)).
 - **Qué no guarda**: los datos entregados, las URL firmadas, las listas de concesiones y exportaciones, los 404 de una
-  concesión que no vale, ni la lectura de la auditoría por un operador.
+  concesión que no vale, el 409 de una exportación de más ni el 410 de una caducada, el borrado de los ficheros de una
+  exportación (lo anota la columna `files_deleted_at` de su fila, fuera de la cadena), ni la lectura de la auditoría
+  por un operador.
 - **El ancla diaria**: el barrido guarda cada día, en el bucket de calidad, cuántas filas tiene la cadena y el hash de
   la última, y no escribe una nueva sobre una cadena que incumple la anterior. `audit verify` compara la cadena con la
   más reciente.
@@ -176,9 +178,12 @@ ninguna de las tres cosas.
   - de vez en cuando, bajo carga, la auditoría no consigue a tiempo su bloqueo (503 `audit_unavailable`);
   - un cliente que no lee las respuestas retiene su memoria: el tope de conexiones y de peticiones en vuelo por clave
     es trabajo de la PR 18 (infraestructura de producción).
-- **Una exportación tiene un tamaño máximo**: unas 300 000 filas de un tipo en Parquet y 350 000 en CSV. Más falla con un
-  texto que lo dice ([api.md](api.md#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)); levantarlo es
+- **Una exportación tiene un tamaño máximo**: unas 300 000 filas de un tipo en Parquet y 350 000 en CSV. Más falla con
+  un texto que lo dice ([api.md](api.md#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)); levantarlo es
   trabajo de la PR 18.
+- **La prueba del borrado de una exportación no está en la cadena.** La cadena guarda su caducidad (`export.expired`) o
+  su fallo, pero que sus ficheros se borraron solo lo dice la columna `files_deleted_at` de su fila, que se puede editar
+  fuera de la cadena: el sistema no puede demostrar con la cadena que borró a su plazo ([api.md](api.md#el-barrido)).
 - **Un enlace firmado lo puede usar quien lo tenga mientras vale** (15 minutos como mucho, y nunca más que la
   exportación): reenviarlo es reenviar los datos. La API audita cada entrega de enlaces, no cada descarga.
 - **La cola de la cadena entre dos anclas no la cubre ninguna**: hasta una hora con el barrido de cada hora, y más si el

@@ -36,8 +36,9 @@ exportaciones. La causa y el arreglo son la última decisión de este ADR.
 - **Una concesión** (tabla `grants`, revisión `0002`) la crea el titular para una organización (`grantee`, el sujeto de
   sus claves `third_party`), con:
   - **alcance**: tipos de registro y, con `sessions`, las sesiones;
-  - **finalidad**: de 10 a 500 caracteres, sin caracteres de control, que queda en la auditoría al crear la concesión
-    (y cada lectura lleva el id de la concesión);
+  - **finalidad**: de 10 a 500 caracteres, sin caracteres de control, separadores de línea ni controles de dirección,
+    porque queda para siempre en la auditoría al crear la concesión y se enseña al titular (y cada lectura lleva el id
+    de la concesión);
   - **`data_since`** opcional;
   - **caducidad** de 90 días como mucho (30 por defecto).
 - **La caducidad se cuenta en horas absolutas**: Python lo valida y Postgres lo repite con un `CHECK` de 2 160 horas,
@@ -67,8 +68,8 @@ exportaciones. La causa y el arreglo son la última decisión de este ADR.
     las páginas (en CSV, el mismo texto, byte a byte).
   - El precio: comparte la memoria del contenedor de la API (abajo), y un trabajo en curso cuando el proceso se para
     queda `running` hasta que el barrido lo devuelve a la cola.
-- **Su propia instancia de DuckDB**, de 256 MB, salida de la misma fábrica que la de las consultas: los plazos cortos
-  de httpfs, sin derrame a disco y con subidas en partes de unos 5 MiB, cuatro a la vez. No derrama porque el único sitio
+- **Su propia instancia de DuckDB**, de 256 MB, salida de la misma fábrica que la de las consultas: los plazos cortos de
+  httpfs, sin derrame a disco y con subidas en partes de unos 5 MiB, cuatro a la vez. No derrama porque el único sitio
   escribible del contenedor, el tmpfs de `/tmp`, es memoria del mismo contenedor. Lo que no cabe falla limpio
   (`ExportTooLarge`).
 - **Un directorio por intento** (`holders/<titular>/<trabajo>/<intento>/`), para que dos intentos nunca escriban los
@@ -78,7 +79,7 @@ exportaciones. La causa y el arreglo son la última decisión de este ADR.
   - se auditan antes de firmarse (`export.url_issued`): sin auditoría no hay enlaces;
   - no se guardan en ningún sitio.
 - **El tope de exportaciones abiertas** (3 por titular) es atómico: un cerrojo consultivo por titular dentro de la
-  transacción.
+  transacción. Limita la concurrencia, no el volumen: no hay cuota en el tiempo (abajo, en lo que hereda la PR 18).
 - **Con el almacén caído** el trabajador no reclama (antes de reclamar pregunta a la base si hay pendientes y al
   almacén si responde), y las exportaciones esperan en la cola sin gastar intentos.
 - **Un final que no se puede anotar** (la base o el cerrojo de la cadena no responden) se reintenta tres veces y, si
@@ -96,7 +97,8 @@ falla no impide los siguientes:
 2. devuelve a la cola las exportaciones de más de 30 minutos en curso (fallidas en su tercer intento);
 3. marca caducadas las que pasaron su plazo de 7 días;
 4. borra el directorio entero de cada caducada y de cada fallida pasados 30 minutos, y **solo después** anota el
-   borrado (si el borrado falla, el trabajo vuelve a salir en el barrido siguiente);
+   borrado en la fila del trabajo (`files_deleted_at`, sin auditar; si el borrado falla, el trabajo vuelve a salir en
+   el barrido siguiente);
 5. escribe el ancla.
 
 El ancla diaria (`audit/anchors/<AAAA-MM-DD>.json` en el bucket de calidad) guarda las filas de la cadena y el
@@ -128,8 +130,8 @@ La verificación de esta PR encontró que `api` no cabía con el trabajador, por
   lecturas, cuatro páginas a la vez llenaban los 256 MB de su DuckDB, que intentaba derramar a un disco de solo lectura:
   503. Con 100 000 lecturas, la carga de referencia ya pedía 1 044–1 051 MiB.
 - **Los asignadores no devolvían lo que DuckDB soltaba**: unos 455 MiB del jemalloc de DuckDB, 147 de las arenas de
-  glibc y 61 del jemalloc de Arrow en un pico de 1 024. Y 296 MiB retenidos para siempre tras una exportación de 300 000
-  filas.
+  glibc y 61 del jemalloc de Arrow en un pico de 1 024. Y, tras una exportación de 300 000 filas, 129 MiB más de
+  memoria anónima que no bajaron en 180 s (296 en un proceso aparte, con solo la conexión del trabajador, a los 60 s).
 
 Lo decidido:
 
@@ -137,9 +139,9 @@ Lo decidido:
   más y hasta 5 000 pedidas DuckDB usa siempre Top-N, estime lo que estime. Un test saca el plan de una página del
   tamaño máximo y exige `TOP_N`. Cambia el contrato: `limit` hasta 4 000.
 - **El asignador de DuckDB, en dos piezas que no son lo mismo**:
-  - `DUCKDB_JE_MALLOC_CONF=narenas:4` en el entorno de `api`: cuatro arenas en vez de una por CPU de la máquina,
-    menos memoria retenida en el pico. Esa variable no arranca el hilo de purga: en DuckDB 1.5.6, `background_thread:true`
-    en ella lo deja apagado.
+  - `DUCKDB_JE_MALLOC_CONF=narenas:4` en el entorno de `api`: cuatro arenas en vez de una por CPU de la máquina, menos
+    memoria retenida en el pico. Esa variable no arranca el hilo de purga: en DuckDB 1.5.6, `background_thread:true` en
+    ella lo deja apagado.
   - El ajuste de DuckDB `allocator_background_threads`, fijado al montar cada instancia de DuckDB del servicio, que sí
     arranca el hilo de purga. El hilo es del proceso y lo decide la última instancia que se abre o se cierra, así que
     cerrar una de las dos mientras la otra sigue abierta lo apaga (hoy ningún camino vivo lo hace). Un test lee su
@@ -147,8 +149,8 @@ Lo decidido:
 - **El límite de `api` pasa de 1 024 a 1 536 MiB.** 1 024 se dimensionó en la PR 14 para una sola instancia de DuckDB;
   con dos, un contenedor que ya ha trabajado se queda en 490–650 MiB entre tandas y, con una tanda de páginas y una
   exportación a la vez, pidió 1 211–1 218 MiB. Medido con 1 536: 1 174–1 203 MiB de pico (76–78 %), sin eventos `max` ni
-  swap. Esa medida, la del contenedor ya usado, es la de referencia: la de un contenedor recién creado (789 MiB) se queda
-  corta.
+  swap. Esa medida, la del contenedor ya usado, es la de referencia: la de un contenedor recién creado (789 MiB) se
+  queda corta.
 
 ### Migraciones y lo que entra en el hash
 
@@ -162,16 +164,20 @@ La revisión `0002` sigue la política de vuelta atrás de la nota del ADR-0011:
 
 ### Qué audita y qué no
 
-- **Se audita en la misma transacción que el cambio**, con el `request_id` de la petición: crear y revocar una
-  concesión, pedir una exportación, terminarla, fallarla o caducarla.
+- **Se audita en la misma transacción que el cambio**: crear y revocar una concesión y pedir una exportación, con el
+  `request_id` de la petición; terminarla, fallarla o caducarla, sin él, porque esas filas las escriben el trabajador y
+  el barrido, sin petición.
 - **Cada página del tercero** (`grant.data.read`) y del titular lleva las cotas de lo entregado: `since` y `until`
   efectivos y la clave de la primera y la última fila. Así se puede reconstruir qué recibió cada uno sin guardar los
   datos.
 - **La negativa por alcance** se audita como `access.denied` con el tipo, el titular y la concesión.
 - **No se auditan**:
   - las listas (`GET /me/grants`, `GET /grants`, `GET /me/exports`), como `/me`;
-  - los 404 de una concesión o una exportación que no vale;
+  - los 404 de una concesión o una exportación que no vale, el 409 `too_many_exports` (la petición no escribe nada) y
+    el 410 `export_expired`;
   - el reclamo de un trabajo y su vuelta a la cola;
+  - la anotación del borrado de los ficheros (`files_deleted_at`, en la fila del trabajo): la caducidad o el fallo se
+    auditan, el borrado no, así que la única constancia de que se borraron datos personales está fuera de la cadena;
   - la lectura de la auditoría por un operador.
 - **`audit_log` no se borra en esta fase** y guarda seudónimos sin plazo. Fijar un plazo y un recorte verificable es una
   decisión pendiente del operador.
@@ -195,7 +201,8 @@ La revisión `0002` sigue la política de vuelta atrás de la nota del ADR-0011:
   DuckDB. El derrame pide un volumen propio (PR 18).
 - **El ancla en la propia base.** Quien recorta la cadena puede recortar también el ancla. Fuera, en el almacén, la
   separación depende de las identidades, que son de producción.
-- **Para la memoria**, medidas en el mismo stack (cifras en [docs/api.md](../api.md#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)):
+- **Para la memoria**, medidas en el mismo stack (cifras en
+  [docs/api.md](../api.md#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)):
 
   | Alternativa | Medido | Por qué no |
   |---|---|---|
@@ -217,8 +224,8 @@ La revisión `0002` sigue la política de vuelta atrás de la nota del ADR-0011:
 - **Un titular con más de unas 300 000 lecturas de un tipo** no puede exportarlo en Parquet (350 000 en CSV) hasta que
   haya derrame a disco; un conductor que carga a diario genera del orden de 40 000 al año.
 - **Un enlace firmado lo usa quien lo tenga mientras vale** (15 minutos como mucho): reenviarlo es reenviar los datos.
-- **El barrido de cada hora es un detector de recortes**: tras un recorte, una base restaurada o una base recreada con el
-  bucket intacto, el DAG queda en rojo hora tras hora hasta que un operador aparta las anclas a sabiendas
+- **El barrido de cada hora es un detector de recortes**: tras un recorte, una base restaurada o una base recreada con
+  el bucket intacto, el DAG queda en rojo hora tras hora hasta que un operador aparta las anclas a sabiendas
   ([runbook](../api.md#apartar-anclas)). No hay verificación programada de la cadena entera.
 - **El barrido puede llegar tarde**: el pool `docker_tasks` tiene un hueco, y el borrado de lo caducado y el ancla
   esperan detrás de las tareas largas.
@@ -228,5 +235,9 @@ La revisión `0002` sigue la política de vuelta atrás de la nota del ADR-0011:
   memoria (los tests del plan y del hilo de purga avisan de los cambios más gruesos, no de todos).
 - **`api` usa 1 536 MiB de los 16 GB de producción**, y el contenedor puede usar swap si no se le prohíbe: la política
   de swap de los servicios es de la infraestructura de producción (PR 18).
-- **La PR 18 hereda**: las identidades del almacén que harían útil el ancla, el derrame de las exportaciones en un volumen
-  propio, el tope de conexiones por clave y la política de swap.
+- **La PR 18 hereda**: las identidades del almacén que harían útil el ancla, el derrame de las exportaciones en un
+  volumen propio, el tope de conexiones por clave, la política de swap, el DAG `portability_sweep` despausado sobre una
+  base ya migrada (sin él no se barre: [docs/api.md](../api.md#el-barrido)) y una cuota de exportaciones por titular en
+  el tiempo. Esta última es condición para exponer la API: el tope de 3 abiertas limita la concurrencia, no el volumen,
+  y cada exportación es una copia completa de los datos del titular que se guarda 7 días en un almacén que comparte
+  disco con el lakehouse.

@@ -63,7 +63,7 @@ OK     postgres       6 ms  postgres localhost:5432/streamhouse: PostgreSQL 17.1
 | `make api-migrate` | Lleva la base de la API a la última revisión de sus migraciones (`streamhouse api migrate`, con el `.env`). Es lo que hace el trabajo `api-migrate` del perfil `serving`. Necesita `make up`. |
 | `make api-serve` | Sirve la API desde el host en `127.0.0.1:8000`, un solo proceso (`streamhouse api serve`, con el `.env`), así que con el perfil `serving` parado. Ver [API](#api-perfil-serving). |
 | `make api-audit-verify` | Recorre la cadena de auditoría de la API, la compara con su ancla más reciente del bucket de calidad y sale con 1 si se rompe o no cuadra con el ancla (`streamhouse api audit verify`). Necesita `make up`. |
-| `make api-sweep` | Barre una vez (`streamhouse api sweep`, con el `.env`): audita las concesiones caducadas, devuelve a la cola las exportaciones abandonadas, caduca las que han pasado su plazo, borra del bucket los ficheros de las caducadas y fallidas y escribe el ancla diaria de la auditoría ([El barrido](api.md#el-barrido)). Sale con 1 si falla algún paso. Necesita `make up`. |
+| `make api-sweep` | Barre una vez (`streamhouse api sweep`, con el `.env`): audita las concesiones caducadas, recupera las exportaciones abandonadas (a la cola, o fallidas si agotaron sus intentos), caduca las que han pasado su plazo, borra del bucket los ficheros de las caducadas y fallidas y escribe el ancla diaria de la auditoría ([El barrido](api.md#el-barrido)). Sale con 1 si falla algún paso. Necesita `make up` y la base de la API migrada. Si no corre el DAG `portability_sweep` (perfil `orchestration`, despausado), nadie más barre: lánzalo a mano o desde un cron cada hora. |
 | `make export-run` | Escribe a mano hasta 10 exportaciones pendientes (`streamhouse api exports run`, con el `.env`), sin esperar al trabajador de la API: lo mismo que hace su hilo. Imprime `exports: N claimed, M succeeded, K failed` y sale con 1 si la base o el almacén no responden ([Las exportaciones](api.md#las-exportaciones)). Necesita `make up`. |
 | `make api-keys` | Crea una clave de cada rol para probar (`streamhouse api keys demo`, con el `.env`): `holder` para el conductor con más sesiones del lakehouse, `third_party` y `operator`. Las escribe una sola vez en stdout, una línea `<rol> <clave>` por clave. Necesita `make up` y datos en el lakehouse. No es idempotente: cada ejecución crea tres claves más, y las anteriores siguen valiendo hasta que se revocan. |
 | `make openapi` | Regenera `docs/openapi.json` desde las rutas de la API, sin base ni ajustes. Un test falla si el fichero versionado no coincide. |
@@ -411,12 +411,18 @@ curl -s -H "Authorization: Bearer $HOLDER" "http://127.0.0.1:8000/me/data?type=m
   anterior a esta PR tiene que añadirla, o no arranca ningún perfil**, porque compose interpola todo `compose.yaml`:
   `printf '\nSTREAMHOUSE_API_KEY_PEPPER=%s\n' "$(openssl rand -hex 24)" >> .env`. Cambiarla después invalida todas
   las claves.
-- **Memoria.** Límites de 256 MiB (`api-migrate`) y 1 536 MiB (`api`, desde la PR 15; antes, 1 024). `api` ocupa unos
-  89 MiB recién arrancada y unos 180 MiB en reposo tras la primera página. En el peor caso medido, un contenedor ya usado
+- **Memoria.** Límites de 256 MiB (`api-migrate`) y 1 536 MiB (`api`, desde la PR 15; antes, 1 024). `api` ocupa unos 89
+  MiB recién arrancada y unos 180 MiB en reposo tras la primera página. En el peor caso medido, un contenedor ya usado
   con 40 clientes pidiendo páginas de 4 000 filas y exportaciones a la vez, llega a 1 174–1 203 MiB
-  ([medido](api.md#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)). Las cifras de la PR 14 (623–684
-  MiB con páginas de 10 000) eran de un contenedor recién creado. Un `docker compose exec api streamhouse …` cuenta en
-  ese límite mientras corre.
+  ([medido](api.md#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)). Las cifras de la PR 14 (623–684 MiB
+  con páginas de 10 000) eran de un contenedor recién creado. Un `docker compose exec api streamhouse …` cuenta en ese
+  límite mientras corre.
+- **El barrido va en Airflow.** Con `COMPOSE_PROFILES=core,serving`, sin `orchestration` (o con el DAG
+  `portability_sweep` en pausa, como nacen los DAG), nadie barre: los ficheros de las exportaciones caducadas se quedan
+  en el bucket, un trabajo que un reinicio dejó en curso cuenta para el tope de 3 abiertas de su titular, y no hay
+  `grant.expired` ni ancla. Suple el DAG con `make api-sweep` a mano o desde un cron cada hora
+  ([El barrido](api.md#el-barrido)). Al revés, el DAG necesita la base de la API migrada (`api-migrate`, del perfil
+  `serving`, o `make api-migrate`).
 - **Las páginas tardan más a lo largo del día.** Una consulta lee los ficheros sin compactar de la partición del día:
   unos 0,7 ms por fichero, y Silver escribe unos 12 por minuto hasta el `OPTIMIZE` de las 02:30 (o un `make optimize`).
 
