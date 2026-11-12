@@ -32,6 +32,7 @@ from streamhouse.api.context import ApiContext
 from streamhouse.api.keys import Role
 from streamhouse.api.openapi import offline_app, render
 from streamhouse.api.portability.formats import MEDIA_TYPES
+from streamhouse.config import ApiSettings
 
 ROOT = Path(__file__).resolve().parents[3]
 DOCUMENT = ROOT / "docs" / "openapi.json"
@@ -381,6 +382,22 @@ def test_the_time_bounds_of_the_sessions_say_they_leave_out_a_session_without_a_
     for name in ("since", "until"):
         assert "sesiones sin inicio" in parameters[name]["description"], name
         assert parameters[name]["schema"]["anyOf"][0] == {"type": "string", "format": "date-time"}
+
+
+def test_the_limit_of_a_page_states_the_page_sizes_the_service_takes_by_default(
+    document: dict[str, Any],
+) -> None:
+    """Written as the rest of the text writes thousands (``4 000``): a new default of either size
+    is a new description, and a new document to regenerate."""
+    sizes = {
+        name: f"{ApiSettings.model_fields[name].default:,}".replace(",", " ")
+        for name in ("default_page_size", "max_page_size")
+    }
+
+    for key in PAGES:
+        (limit,) = [p for p in _operations(document)[key]["parameters"] if p["name"] == "limit"]
+        assert f"del servicio ({sizes['max_page_size']} salvo" in limit["description"], key
+        assert f"por defecto ({sizes['default_page_size']} salvo" in limit["description"], key
 
 
 def test_health_is_documented_by_its_get_alone(document: dict[str, Any]) -> None:

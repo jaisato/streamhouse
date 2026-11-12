@@ -13,6 +13,14 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from streamhouse.api.portability.formats import MEDIA_TYPES
+from streamhouse.config import ApiSettings
+
+
+def _default_of(setting: str) -> str:
+    """The default of an :class:`~streamhouse.config.ApiSettings` count, as the text writes
+    thousands (``4 000``)."""
+    return f"{ApiSettings.model_fields[setting].default:,}".replace(",", " ")
+
 
 #: The legal basis (``x-legal-basis``) of the access to a holder's data, and of the metadata a
 #: client needs to read them.
@@ -88,8 +96,8 @@ CURSOR = (
 )
 LIMIT = (
     "Cuántos registros trae la página como mucho: al menos 1 y no más que la página más grande del"
-    " servicio (4 000 salvo otra configuración). Sin él, el tamaño por defecto (1 000 salvo otra"
-    " configuración)."
+    f" servicio ({_default_of('max_page_size')} salvo otra configuración). Sin él, el tamaño por"
+    f" defecto ({_default_of('default_page_size')} salvo otra configuración)."
 )
 _NOT_AFTER_UNTIL = " No puede ser posterior a `until`."
 _WITHOUT_A_START = (
