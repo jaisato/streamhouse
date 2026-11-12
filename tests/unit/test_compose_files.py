@@ -1232,9 +1232,9 @@ def test_the_serving_services_have_a_memory_limit(name: str, limit: str) -> None
     """``api`` runs two DuckDB, the queries' and the export worker's, each within its own
     memory limit, besides the process, the buffers of the pages and the uploads, and what the
     allocators have not given back yet: measured (docs/api.md), a container that has already
-    worked needed more than 1 024 MiB with both busy at once. ``dashboard`` runs one DuckDB, and
-    with a month of Gold what it takes outside its memory limit (the files it caches, its
-    answers on their way to pandas, what its allocator keeps) adds up to more than that limit:
+    worked needed more than 1 024 MiB with both busy at once. ``dashboard`` runs one DuckDB, whose
+    buffer keeps within its memory limit the queries in course and the cache of the files it
+    reads; outside that limit go its answers on their way to pandas and what its allocator keeps:
     measured (docs/dashboard.md), its reads alone, without Streamlit, did not fit in the limit it
     had before."""
     assert _services()[name]["deploy"]["resources"]["limits"]["memory"] == limit
@@ -1442,7 +1442,7 @@ def test_the_forwarded_defaults_of_the_dashboard_are_the_settings_defaults() -> 
 
     for name, default in defaults.items():
         assert environment[name] == f"${{{name}:-{default}}}", name
-    # The same knobs as the API reads Gold with.
+    # Forwarded as to the API, whose DuckDB reaches the same store, and the same lakehouse bucket.
     for name in ("STREAMHOUSE_S3_REGION", "STREAMHOUSE_S3_LAKEHOUSE_BUCKET"):
         assert environment[name] == _environment("api")[name]
 

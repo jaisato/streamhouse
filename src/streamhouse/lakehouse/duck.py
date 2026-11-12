@@ -152,10 +152,13 @@ def store_connections(
     (``allocator_background_threads``), which gives back to the system the memory DuckDB lets go:
     without it, what a large export or page had used stayed taken by the process. The thread is
     the process's, and each new instance of DuckDB sets it to its own value as it opens (off
-    unless set), so every instance of the service ``api`` turns it on: the queries' and the export
-    worker's, which opens with the first export. Closing either instance turns it off for the
-    whole process, the other still open (measured): no pool is closed while the other serves
-    (ADR-0013).
+    unless set), so every process that opens its instances here turns it on with each of them:
+    in the service ``api``, the queries' and the export worker's, which opens with the first
+    export; in the dashboard, its one connection, which opens with the first page that reads the
+    store. Closing an instance turns it off for the whole process, another still open
+    (measured): ``api`` closes no pool while the other serves (ADR-0013), and the dashboard keeps
+    its one open while it serves (its menu does not offer to empty Streamlit's cache, after which
+    the next query would open another instance and the old one could close after it).
     """
 
     def open_connection() -> duckdb.DuckDBPyConnection:

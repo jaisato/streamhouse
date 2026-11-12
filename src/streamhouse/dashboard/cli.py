@@ -1,7 +1,8 @@
 """``streamhouse dashboard``: serve the Streamlit dashboard.
 
 Streamlit and pandas (the dashboard extra) load in the process ``serve`` hands over to, never
-here; DuckDB and the API's modules, by which the app sets up its connection, load inside
+here; DuckDB and the modules by which the app sets up its connection
+(:mod:`streamhouse.dashboard.duck`, over :mod:`streamhouse.lakehouse.duck`) load inside
 ``serve``: ``streamhouse --help`` and ``dashboard --help`` load none of them.
 
 ``serve`` reads the dashboard's settings and the object store's first, and exits 1 naming each
