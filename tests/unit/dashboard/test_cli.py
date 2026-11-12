@@ -33,7 +33,6 @@ from streamlit.testing.v1 import AppTest
 from streamlit.web.cli import main_run
 from typer.testing import CliRunner
 
-from streamhouse.api import context as api_context
 from streamhouse.cli import app
 from streamhouse.config import DashboardSettings, LogLevel, S3Settings
 from streamhouse.dashboard import cache
@@ -271,7 +270,7 @@ def test_serve_when_duckdb_cannot_set_up_the_store_says_so_and_starts_nothing(
     def refused(s3: object) -> None:
         raise DuckDBSetupError("objectstore:8333", "IOException")
 
-    monkeypatch.setattr(api_context, "connect", refused)
+    monkeypatch.setattr(lakehouse_duck, "connect", refused)
 
     result = runner.invoke(app, ["dashboard", "serve"])
 

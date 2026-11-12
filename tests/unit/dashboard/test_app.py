@@ -26,9 +26,9 @@ from streamlit.runtime.caching.cache_type import CacheType
 from streamlit.runtime.caching.cache_utils import CachedFunc
 from streamlit.runtime.pages_manager import PagesManager
 
-from streamhouse.api.context import HTTP_RETRIES, HTTP_TIMEOUT_S
 from streamhouse.config import DashboardSettings, S3Settings
 from streamhouse.dashboard import cache, duck, views
+from streamhouse.lakehouse.duck import HTTP_RETRIES, HTTP_TIMEOUT_S
 
 DASHBOARD = Path(cache.__file__).parent
 #: What ``streamlit run`` is given, the pages it navigates and what they share.
@@ -134,6 +134,24 @@ def test_the_connection_keeps_to_the_memory_limit_and_to_short_network_timeouts(
             ]
     finally:
         con.close()
+
+
+def test_the_cache_opens_its_connection_without_loading_the_api_s_packages() -> None:
+    """It opens DuckDB with the lakehouse's connections to the store, not through the API's
+    package: the dashboard's process loads neither FastAPI, SQLAlchemy, Alembic nor boto3. Asked
+    of an interpreter that has loaded nothing yet, as this one has them for the API's tests."""
+    packages = ("fastapi", "sqlalchemy", "alembic", "boto3")
+    probe = (
+        "import json, sys\n"
+        "import streamhouse.dashboard.cache\n"
+        f"loaded = {{module.split('.')[0] for module in sys.modules}} & set({packages!r})\n"
+        "print(json.dumps(sorted(loaded)))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, check=True, timeout=120
+    )
+
+    assert json.loads(result.stdout) == []
 
 
 @pytest.mark.parametrize(

@@ -967,7 +967,7 @@ def test_the_context_is_built_from_the_settings(
         )
         read.append((uri, list(con.execute(limits).fetchone() or ())))
 
-    monkeypatch.setattr(context_module, "connect", connect)
+    monkeypatch.setattr(duck, "connect", connect)
     monkeypatch.setattr(health, "read_log", read_log)
     pools: list[DuckPool] = []
     slots: list[int] = []

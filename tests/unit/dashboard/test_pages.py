@@ -30,12 +30,12 @@ from streamlit.commands.page_config import _get_favicon_string
 from streamlit.testing.v1 import AppTest
 from structlog.testing import capture_logs
 
-from streamhouse.api import context as api_context
 from streamhouse.dashboard import cache, views
 from streamhouse.dashboard.api_client import MASKED_KEY, ApiUnreachable, masked_curl
 from streamhouse.dashboard.data import GoldReader, GoldUnreadable
 from streamhouse.dashboard.health import NOT_CONFIGURED, UNREACHABLE
 from streamhouse.dashboard.quality import QualityUnreadable, latest_run
+from streamhouse.lakehouse import duck as lakehouse_duck
 from streamhouse.lakehouse.duck import DuckDBSetupError
 from streamhouse.orchestration.control_client import CONTROL_READ_TOKEN_ENV, CONTROL_URL_ENV
 from tests.unit.conftest import Gold
@@ -646,7 +646,7 @@ def test_a_connection_that_cannot_be_set_up_is_the_fixed_error_of_each_page_that
         raise DuckDBSetupError("127.0.0.1:1", "IOException")
 
     if cause == "extension-or-secret":
-        monkeypatch.setattr(api_context, "connect", refuse)
+        monkeypatch.setattr(lakehouse_duck, "connect", refuse)
     else:  # it fits the settings' pattern, and the connection's SET is DuckDB's own error
         monkeypatch.setenv("STREAMHOUSE_DASHBOARD_DUCKDB_MEMORY_LIMIT", "99999999999GB")
 

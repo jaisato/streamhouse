@@ -44,7 +44,7 @@ from streamhouse.api.sharing.grants import GrantStore
 from streamhouse.api.sharing.presign import Presigner
 from streamhouse.clock import Clock, SystemClock
 from streamhouse.config import ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings
-from streamhouse.lakehouse.duck import connect
+from streamhouse.lakehouse.duck import store_connections
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,17 +196,11 @@ def build_context(
     )
 
 
-#: Seconds an operation of httpfs waits for the store (to connect, send or receive) before it
-#: fails, and the retries it gets. Resolving the store's name is not within them: with the
-#: resolver of compose (one try of 1 s), a page found its store gone in 2 to 4 s, measured.
-HTTP_TIMEOUT_S = 3
-HTTP_RETRIES = 1
-
-
 def duckdb_factory(
     settings: ApiSettings, s3: S3Settings
 ) -> Callable[[], duckdb.DuckDBPyConnection]:
-    """The DuckDB connections of the routes' queries: :func:`store_connections` within the API's
+    """The DuckDB connections of the routes' queries:
+    :func:`~streamhouse.lakehouse.duck.store_connections` within the API's
     ``duckdb_memory_limit`` and ``duckdb_threads``."""
     return store_connections(
         s3, memory_limit=settings.duckdb_memory_limit, threads=settings.duckdb_threads
@@ -235,8 +229,8 @@ EXPORT_UPLOAD_THREADS = 4
 def export_connections(
     s3: S3Settings, *, memory_limit: str, threads: int
 ) -> Callable[[], duckdb.DuckDBPyConnection]:
-    """The connections of :func:`store_connections` as an export needs them: they never spill to
-    disk and they upload in small parts, a few at a time.
+    """The connections of :func:`~streamhouse.lakehouse.duck.store_connections` as an export
+    needs them: they never spill to disk and they upload in small parts, a few at a time.
 
     With nowhere to spill (``temp_directory`` empty), what does not fit in ``memory_limit`` fails
     with ``OutOfMemoryException``. DuckDB's default directory, ``.tmp`` under the working
@@ -256,47 +250,6 @@ def export_connections(
         con.execute("SET temp_directory = ''")  # the database's own: every cursor sees it
         con.execute("SET GLOBAL s3_uploader_max_filesize = ?", [EXPORT_UPLOAD_MAX_FILE])
         con.execute("SET GLOBAL s3_uploader_thread_limit = ?", [EXPORT_UPLOAD_THREADS])
-        return con
-
-    return open_connection
-
-
-def store_connections(
-    s3: S3Settings, *, memory_limit: str, threads: int
-) -> Callable[[], duckdb.DuckDBPyConnection]:
-    """DuckDB connections to the store of ``s3``, in UTC and within ``memory_limit`` and
-    ``threads``.
-
-    They keep their connections to the store open from one file to the next
-    (``httpfs_connection_caching``): a query reads every file of its table that it
-    cannot prune, a few hundred in a day of Silver before its compaction, and without it opened a
-    connection for each one (690 per query on 688 files, 841 on 836, measured), which ran the
-    container out of ports within a minute of steady reads; with it, 3 to 7 (7 on 836 and on
-    1 020 files). It only reuses connections: no table's
-    state is cached, so a new commit is in the next query. An operation of httpfs that the store
-    does not answer within :data:`HTTP_TIMEOUT_S` fails after :data:`HTTP_RETRIES` retry
-    (DuckDB's defaults, 30 s and 3, held a slot for up to two minutes).
-
-    They also start the background thread of the jemalloc built into DuckDB
-    (``allocator_background_threads``), which gives back to the system the memory DuckDB lets go:
-    without it, what a large export or page had used stayed taken by the process. The thread is
-    the process's, and each new instance of DuckDB sets it to its own value as it opens (off
-    unless set), so every instance of the service turns it on: the queries' and the export
-    worker's, which opens with the first export. Closing either instance turns it off for the
-    whole process, the other still open (measured): no pool is closed while the other serves
-    (ADR-0013).
-    """
-
-    def open_connection() -> duckdb.DuckDBPyConnection:
-        con = connect(s3)
-        con.execute("SET TimeZone = 'UTC'")
-        con.execute("SET memory_limit = ?", [memory_limit])
-        con.execute("SET threads = ?", [threads])
-        # GLOBAL: a plain SET is the connection's own, and the pool's cursors would not see it.
-        con.execute("SET GLOBAL httpfs_connection_caching = true")
-        con.execute("SET GLOBAL http_timeout = ?", [HTTP_TIMEOUT_S])
-        con.execute("SET GLOBAL http_retries = ?", [HTTP_RETRIES])
-        con.execute("SET GLOBAL allocator_background_threads = true")
         return con
 
     return open_connection

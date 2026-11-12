@@ -1,7 +1,7 @@
 """The dashboard's DuckDB connection to the store, without Streamlit: the app and ``serve`` open it.
 
 :func:`open_connection` sets it up as the API's connections for its queries are
-(:func:`streamhouse.api.context.store_connections`): the S3 secret, the time zone in UTC,
+(:func:`streamhouse.lakehouse.duck.store_connections`): the S3 secret, the time zone in UTC,
 :data:`DUCKDB_THREADS` threads, ``duckdb_memory_limit`` of :class:`DashboardSettings` and the
 API's short network timeouts, so a store that does not answer holds a page a few seconds, not
 minutes. Setting it up asks the store nothing. The app keeps one per process
@@ -14,8 +14,8 @@ from __future__ import annotations
 
 import duckdb
 
-from streamhouse.api.context import store_connections
 from streamhouse.config import DashboardSettings, S3Settings
+from streamhouse.lakehouse.duck import store_connections
 
 #: DuckDB's threads, the API's default: the dashboard's queries are small and its memory short.
 DUCKDB_THREADS = 2

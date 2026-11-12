@@ -38,7 +38,6 @@ from typer.testing import CliRunner
 
 from streamhouse.api import audit_anchors
 from streamhouse.api import cli as api_cli
-from streamhouse.api import context as context_module
 from streamhouse.api import db as db_module
 from streamhouse.api import keys as keys_module
 from streamhouse.api import migrate as migrate_module
@@ -337,12 +336,13 @@ def lakehouse(monkeypatch: pytest.MonkeyPatch) -> list[S3Settings | None]:
     monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", secrets.token_hex(8))
     monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", secrets.token_hex(16))
     connected: list[S3Settings | None] = []
+    local = duck.connect
 
     def connect(s3: S3Settings | None = None) -> duckdb.DuckDBPyConnection:
         connected.append(s3)
-        return duck.connect()
+        return local()
 
-    monkeypatch.setattr(context_module, "connect", connect)
+    monkeypatch.setattr(duck, "connect", connect)
     monkeypatch.setattr(
         DataSources,
         "from_settings",
@@ -402,7 +402,7 @@ def test_keys_demo_for_a_given_holder_reads_no_lakehouse(
     def connect(s3: S3Settings | None = None) -> duckdb.DuckDBPyConnection:
         raise AssertionError("the lakehouse was read")
 
-    monkeypatch.setattr(context_module, "connect", connect)
+    monkeypatch.setattr(duck, "connect", connect)
 
     result = runner.invoke(app, ["api", "keys", "demo", "--holder", HOLDER])
 
@@ -1224,7 +1224,7 @@ def runs(monkeypatch: pytest.MonkeyPatch) -> list[Run]:
     DuckDB is local (the store is never reached)."""
     monkeypatch.setenv("STREAMHOUSE_S3_ACCESS_KEY", secrets.token_hex(8))
     monkeypatch.setenv("STREAMHOUSE_S3_SECRET_KEY", secrets.token_hex(16))
-    monkeypatch.setattr(context_module, "connect", local_store_connection)
+    monkeypatch.setattr(duck, "connect", local_store_connection)
     made: list[Run] = []
 
     def run_pending(
