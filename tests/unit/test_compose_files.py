@@ -1112,7 +1112,7 @@ def test_the_forwarded_defaults_of_the_api_are_the_settings_defaults() -> None:
     s3 = S3Settings(access_key="a", secret_key="b", _env_file=None)
     defaults = {
         f"STREAMHOUSE_S3_{field.upper()}": str(getattr(s3, field))
-        for field in ("region", "lakehouse_bucket", "exports_bucket")
+        for field in ("region", "lakehouse_bucket", "exports_bucket", "quality_bucket")
     }
     defaults["STREAMHOUSE_STREAMING_BUCKET"] = str(
         StreamingLocationSettings.model_fields["bucket"].default
@@ -1155,6 +1155,36 @@ def test_the_api_gets_what_its_export_worker_needs_and_runs_it() -> None:
     service = _services()["api"]
     assert service["command"] == ["api", "serve"]
     assert (service["read_only"], service["tmpfs"]) == (True, ["/tmp"])  # noqa: S108
+
+
+#: The bucket knobs each service of the application gets the store's settings for. A knob a
+#: service does not get falls back to its default inside the container, whatever .env says, and
+#: that service then reads another bucket than the one the rest write to.
+BUCKETS_READ = {
+    # serve: Silver and the aggregates, the exports its worker writes and signs, and the anchors
+    # POST /admin/audit/verify checks the chain against (the quality bucket, where the sweep
+    # writes them); the lakehouse bucket too, as every client of the store.
+    "api": (*BUCKET_SETTINGS, "STREAMHOUSE_STREAMING_BUCKET"),
+    # Copied to every task container (FORWARDED_ENV): reconcile, gold, quality and the sweep.
+    "airflow-scheduler": (*BUCKET_SETTINGS, "STREAMHOUSE_STREAMING_BUCKET"),
+    "streaming": ("STREAMHOUSE_STREAMING_BUCKET",),
+    # Its command names the lakehouse bucket with the same knob; it reads no bucket setting.
+    "producer": (),
+}
+
+
+@pytest.mark.parametrize(("name", "knobs"), BUCKETS_READ.items(), ids=list(BUCKETS_READ))
+def test_every_service_gets_the_buckets_its_code_reads(name: str, knobs: tuple[str, ...]) -> None:
+    environment = _environment(name)
+
+    assert [knob for knob in knobs if knob not in environment] == []
+
+
+def test_the_services_that_reach_the_store_are_the_ones_whose_buckets_are_listed() -> None:
+    """A new client of the store must say which buckets it reads, or this fails."""
+    reaching = {name for name in _services() if "STREAMHOUSE_S3_ENDPOINT" in _environment(name)}
+
+    assert reaching == set(BUCKETS_READ)
 
 
 def test_the_api_starts_once_its_database_is_migrated_and_the_buckets_exist() -> None:
