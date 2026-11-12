@@ -1164,8 +1164,12 @@ def test_the_api_starts_once_its_database_is_migrated_and_the_buckets_exist() ->
     }
 
 
-@pytest.mark.parametrize(("name", "limit"), [("api", "1024M"), ("api-migrate", "256M")])
+@pytest.mark.parametrize(("name", "limit"), [("api", "1536M"), ("api-migrate", "256M")])
 def test_the_serving_services_have_a_memory_limit(name: str, limit: str) -> None:
+    """``api`` runs two DuckDB, the queries' and the export worker's, each within its own
+    memory limit, besides the process, the buffers of the pages and the uploads, and what the
+    allocators have not given back yet: measured (docs/api.md), a container that has already
+    worked needed more than 1 024 MiB with both busy at once."""
     assert _services()[name]["deploy"]["resources"]["limits"]["memory"] == limit
 
 

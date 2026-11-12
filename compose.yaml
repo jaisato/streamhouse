@@ -463,10 +463,14 @@ services:
           # un único memory_limit de 256MB, en el que las páginas se leen y se escriben: de 4 000
           # filas como mucho, que DuckDB ordena guardando solo las de la página y no todas las del
           # titular) y el del trabajador de exportaciones (otros 256MB, con los búferes de sus
-          # subidas al almacén dentro). Fuera de los dos, la memoria de Arrow, el proceso de Python
-          # y lo que los asignadores aún no han devuelto al sistema (el de DuckDB, con cuatro
-          # arenas y su hilo de purga: DUCKDB_JE_MALLOC_CONF, arriba). Las medidas, en docs/api.md.
-          memory: 1024M
+          # subidas al almacén dentro). Fuera de los dos, el proceso de Python, la memoria de Arrow
+          # con la que se escriben las páginas y lo que los asignadores aún no han devuelto al
+          # sistema (el de DuckDB, con cuatro arenas y su hilo de purga: DUCKDB_JE_MALLOC_CONF,
+          # arriba). Un contenedor que ya ha trabajado guarda caliente la caché del DuckDB de las
+          # consultas, y una exportación suma lo suyo encima: con las dos instancias a la vez no
+          # cabía en 1 024 MiB, un límite de cuando el proceso tenía una sola. Las medidas, en
+          # docs/api.md.
+          memory: 1536M
     healthcheck:
       # /health no pregunta a la base ni al almacén: dice que el proceso responde (/ready dice el resto).
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]

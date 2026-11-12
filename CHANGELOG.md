@@ -12,6 +12,9 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   admite más de 4 999: por encima de 5 000 filas pedidas (la página y una más, para saber si hay otra), DuckDB ya no
   se queda solo con las de la página (Top-N) y ordena todas las del titular, así que la memoria de una consulta crecía
   con el titular y los de unas 250 000 lecturas o más recibían 503 `lakehouse_unavailable`.
+- **El límite de memoria de `api` pasa de 1 024 a 1 536 MiB** (`compose.yaml`): el proceso lleva ahora dos
+  instancias de DuckDB, la de las consultas y la del trabajador de exportaciones, cada una con su `memory_limit` de
+  256MB, y un contenedor que ya había trabajado no cabía en 1 024 MiB con las dos a la vez.
 - **La API vuelve atrás sin bajar la base** ([runbook](docs/api.md#volver-a-una-imagen-anterior),
   [ADR-0011](docs/adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md)). Los cambios de esquema solo añaden, y
   las revisiones son cuatro cifras que se comparan como números. Con la base en una revisión posterior a la del
