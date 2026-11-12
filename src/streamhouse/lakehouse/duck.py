@@ -25,9 +25,11 @@ _PROTOCOL_JSON = (
 )
 _PROTOCOL_CHECKPOINT = "SELECT protocol FROM read_parquet(?) WHERE protocol IS NOT NULL LIMIT 1"
 
-#: The phrases of a missing file: httpfs (S3) answers with a 404, the local file system with "No
-#: files found". A bare "404" is not enough: a request id or a byte count may contain one.
-_NOT_FOUND = re.compile(r"HTTP 404|\(404\)|404 Not Found|No files found|NoSuchKey", re.IGNORECASE)
+#: The phrases of a missing file in DuckDB's error, which a read takes for "does not exist": httpfs
+#: (S3) answers with a 404, the local file system with "No files found". A bare "404" is not
+#: enough: a request id or a byte count may contain one. The reads of the Delta logs here and
+#: those of the quality results of the dashboard (:mod:`streamhouse.dashboard.quality`) use it.
+NOT_FOUND = re.compile(r"HTTP 404|\(404\)|404 Not Found|No files found|NoSuchKey", re.IGNORECASE)
 #: Most commits read after a checkpoint (a checkpoint is written every 10, so this is never near).
 MAX_PROBES = 1_000
 #: Most commit files the listing fallback reads, the newest ones: without a usable checkpoint a
@@ -227,7 +229,7 @@ def _read_text(con: duckdb.DuckDBPyConnection, path: str) -> str | None:
     try:
         rows = con.execute("SELECT content FROM read_text(?)", [path]).fetchall()
     except duckdb.IOException as error:
-        if _NOT_FOUND.search(str(error)):
+        if NOT_FOUND.search(str(error)):
             return None
         raise
     return str(rows[0][0]) if rows else None
@@ -272,7 +274,7 @@ def _from_checkpoint(con: duckdb.DuckDBPyConnection, log_dir: str) -> DeltaLog |
     try:
         con.execute("SELECT 1 FROM read_parquet(?) LIMIT 1", [checkpoint]).fetchall()
     except duckdb.IOException as error:
-        if _NOT_FOUND.search(str(error)):
+        if NOT_FOUND.search(str(error)):
             return None
         raise
     protocol = None

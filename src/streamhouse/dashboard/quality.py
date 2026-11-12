@@ -31,8 +31,7 @@ from typing import Any
 
 import duckdb
 
-# The phrases of a missing file, those the reads of the Delta logs take for "does not exist".
-from streamhouse.lakehouse.duck import _NOT_FOUND
+from streamhouse.lakehouse.duck import NOT_FOUND
 from streamhouse.logging import get_logger
 
 _log = get_logger(__name__)
@@ -213,8 +212,9 @@ def _content(con: duckdb.DuckDBPyConnection, day: date, file: str) -> str | None
     """The text of ``file``; ``None`` if it is not there, or (with a warning) not UTF-8.
 
     Not there is no row on a local file system and the store's 404 on an object store, the same
-    answers :mod:`streamhouse.lakehouse.duck` takes for "does not exist"; any other refusal of
-    the store is a :class:`QualityUnreadable`.
+    answers the reads of the Delta logs take for "does not exist"
+    (:data:`~streamhouse.lakehouse.duck.NOT_FOUND`); any other refusal of the store is a
+    :class:`QualityUnreadable`.
     """
     try:
         rows = _query(con, _READ, file)
@@ -222,7 +222,7 @@ def _content(con: duckdb.DuckDBPyConnection, day: date, file: str) -> str | None
         _skipped(day, file, "not_utf8")
         return None
     except duckdb.IOException as error:
-        if _NOT_FOUND.search(str(error)):
+        if NOT_FOUND.search(str(error)):
             return None
         raise _unreadable(error) from None
     except duckdb.Error as error:
