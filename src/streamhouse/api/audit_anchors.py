@@ -26,7 +26,13 @@ from typing import TYPE_CHECKING, Protocol
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import Engine
 
-from streamhouse.api.audit import Anchor, AnchorSource, AuditLog, UnreadableAnchor
+from streamhouse.api.audit import (
+    Anchor,
+    AnchorSource,
+    AnchorsUnavailable,
+    AuditLog,
+    UnreadableAnchor,
+)
 from streamhouse.api.db import as_utc
 from streamhouse.api.error_text import log_fields
 from streamhouse.api.portability.utc import utc_text
@@ -164,11 +170,13 @@ class S3AuditAnchors:
         return anchor
 
     def latest(self, today: dt.date) -> Anchor | None:
-        """:meth:`newest`, but an error of the store leaves ``None``.
+        """:meth:`newest`, but an error of the store is
+        :class:`~streamhouse.api.audit.AnchorsUnavailable`.
 
         The error is said in the log by its type and its first line, without the bucket or any
-        other place: a chain checked without its anchor is checked as it was before there were
-        anchors. An object that holds no anchor is still
+        other place, and the one raised names none either: the verification checks the chain
+        alone, as it was checked before there were anchors, and says that it could not consult
+        them. An object that holds no anchor is still
         :class:`~streamhouse.api.audit.UnreadableAnchor`: it fails the check, never turns it off.
         """
         try:
@@ -177,7 +185,7 @@ class S3AuditAnchors:
             raise
         except Exception as error:
             _log.warning("audit_anchor_unavailable", **log_fields(error, self.bucket))
-            return None
+            raise AnchorsUnavailable from None
 
     def _s3(self) -> S3Client:
         with self._lock:

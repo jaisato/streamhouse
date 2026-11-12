@@ -723,7 +723,9 @@ def audit_verify(
     anchor, kept by the sweep in the quality bucket, reveals what the chain cannot, rows cut from
     its end. A broken chain names its first break and how many there are in all. Without an
     anchor, or without the object store's settings, the chain is checked alone (the latter said on
-    stderr); a store that cannot be read is said in the log.
+    stderr); a store that cannot be read is said in the log. The line ends with "no anchor yet"
+    when the store answered with none, and "anchor not consulted" when there was no store to ask
+    or it could not be read (``anchor_consulted`` in the JSON).
     """
     database = _database_settings()
     store_errors: list[str] = []
@@ -749,8 +751,10 @@ def audit_verify(
 def _verification_line(result: VerifyResult) -> str:
     """The line that ``audit verify`` prints of ``result``."""
     head = result.head_hash or "-"
-    if result.anchor_ok is None:
-        anchor = "no anchor"
+    if not result.anchor_consulted:
+        anchor = "anchor not consulted"
+    elif result.anchor_ok is None:
+        anchor = "no anchor yet"
     else:
         anchor = (
             f"anchor of {result.anchor_date} {'holds' if result.anchor_ok else 'does not hold'}"

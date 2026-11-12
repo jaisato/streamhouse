@@ -21,7 +21,7 @@ from pydantic import SecretStr
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.pool import StaticPool
 
-from streamhouse.api.audit import Anchor, AnchorSource, UnreadableAnchor
+from streamhouse.api.audit import Anchor, AnchorSource, AnchorsUnavailable, UnreadableAnchor
 from streamhouse.api.context import ApiContext, assemble_context
 from streamhouse.api.health import PROBE_TIMEOUT_S, Probe, ProbeResult
 from streamhouse.api.migrate import upgrade
@@ -229,31 +229,34 @@ class KeptAnchors:
 
     ``written`` holds each anchor written, in order, and the newest up to a day is the last of
     them of that day or before. With ``unreadable`` set, the newest is an object of that day that
-    holds no anchor.
+    holds no anchor; with ``unavailable``, the store does not answer.
     """
 
     def __init__(self, *written: Anchor) -> None:
         self.written = list(written)
         self.unreadable: date | None = None
+        self.unavailable = False
 
     def write(self, anchor: Anchor) -> None:
         self.written.append(anchor)
 
     def newest(self, today: date) -> Anchor | None:
+        if self.unavailable:
+            raise ConnectionError("the store did not answer")
         if self.unreadable is not None:
             raise UnreadableAnchor(self.unreadable)
         kept = [anchor for anchor in self.written if anchor.date <= today]
         return kept[-1] if kept else None
 
     def latest(self, today: date) -> Anchor | None:
-        """:meth:`newest`, but an error of the store leaves ``None``, as the real one's does; an
-        object that holds no anchor is still raised."""
+        """:meth:`newest`, but an error of the store is :class:`AnchorsUnavailable`, as the real
+        one's is; an object that holds no anchor is still raised as it is."""
         try:
             return self.newest(today)
         except UnreadableAnchor:
             raise
         except Exception:
-            return None
+            raise AnchorsUnavailable from None
 
 
 class LockNotAvailable(sqlite3.OperationalError):

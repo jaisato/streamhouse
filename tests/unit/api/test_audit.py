@@ -16,6 +16,7 @@ from streamhouse.api import audit as audit_module
 from streamhouse.api.audit import (
     GENESIS,
     Anchor,
+    AnchorsUnavailable,
     AuditAction,
     AuditEntry,
     AuditLog,
@@ -589,14 +590,18 @@ def test_verify_reads_at_least_one_row_per_batch(
 @dataclasses.dataclass
 class Anchors:
     """Where a test keeps its anchors: ``latest`` gives ``anchor`` (or raises that the anchor of
-    ``unreadable`` holds none), and ``asked`` holds the day it was asked for each time."""
+    ``unreadable`` holds none, or, ``unavailable``, that the store did not answer), and ``asked``
+    holds the day it was asked for each time."""
 
     anchor: Anchor | None = None
     unreadable: date | None = None
+    unavailable: bool = False
     asked: list[date] = dataclasses.field(default_factory=list)
 
     def latest(self, today: date) -> Anchor | None:
         self.asked.append(today)
+        if self.unavailable:
+            raise AnchorsUnavailable
         if self.unreadable is not None:
             raise UnreadableAnchor(self.unreadable)
         return self.anchor
@@ -661,6 +666,7 @@ def test_verify_with_the_anchor_that_holds_says_so_and_its_day(
         breaks=0,
         anchor_date=START.date(),
         anchor_ok=True,
+        anchor_consulted=True,
     )
     assert anchors.asked == [START.date()]  # once, up to the day of the log's clock in UTC
 
@@ -765,16 +771,45 @@ def test_an_anchor_that_says_otherwise_of_the_chain_does_not_hold(
     assert (result.ok, result.reason, result.anchor_ok) == (False, "anchor_mismatch", False)
 
 
-@pytest.mark.parametrize("anchors", [None, Anchors(None)], ids=["nowhere-to-look", "none-kept"])
-def test_without_an_anchor_verify_says_what_it_said_without_one(
-    engine: Engine, clock: FakeClock, anchors: Anchors | None
+@pytest.mark.parametrize(
+    ("anchors", "consulted"),
+    [(None, False), (Anchors(unavailable=True), False), (Anchors(None), True)],
+    ids=["nowhere-to-look", "store-did-not-answer", "none-kept"],
+)
+def test_without_an_anchor_verify_checks_the_chain_alone_and_says_whether_it_could_look(
+    engine: Engine, clock: FakeClock, anchors: Anchors | None, consulted: bool
 ) -> None:
+    """Neither turns the check into a failure; only the store that answered was consulted, so a
+    store down, or another bucket than the sweep's, does not pass for a chain not anchored yet."""
     fill(engine, clock, 3)
 
     result = AuditLog(clock).verify(engine, anchors=anchors)
 
-    assert result == AuditLog(clock).verify(engine)
+    assert result == dataclasses.replace(AuditLog(clock).verify(engine), anchor_consulted=consulted)
     assert (result.ok, result.anchor_date, result.anchor_ok) == (True, None, None)
+    assert result.anchor_consulted is consulted
+
+
+def test_an_anchor_compared_or_one_that_holds_no_anchor_was_consulted(
+    engine: Engine, clock: FakeClock
+) -> None:
+    held = anchored(engine, clock, 3)
+
+    assert AuditLog(clock).verify(engine, anchors=held).anchor_consulted is True
+    unreadable = Anchors(unreadable=START.date())
+    assert AuditLog(clock).verify(engine, anchors=unreadable).anchor_consulted is True
+
+
+def test_a_store_that_does_not_answer_leaves_a_broken_chain_broken(
+    engine: Engine, clock: FakeClock
+) -> None:
+    fill(engine, clock, 3)
+    tamper(engine, "UPDATE audit_log SET outcome = 'denied' WHERE id = 2")
+
+    result = AuditLog(clock).verify(engine, anchors=Anchors(unavailable=True))
+
+    assert (result.ok, result.reason, result.anchor_ok) == (False, "row_hash_mismatch", None)
+    assert result.anchor_consulted is False
 
 
 def test_an_anchor_that_holds_no_anchor_fails_the_verification_of_a_whole_chain(

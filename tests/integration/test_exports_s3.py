@@ -404,6 +404,7 @@ def test_the_sweep_deletes_an_expired_export_from_the_store_and_anchors_what_ver
         day,
         True,
     )
+    assert result["anchor_consulted"] is True
 
     tamper_behind_the_triggers(pg_engine, "DELETE FROM audit_log WHERE id = :id", id=newest["id"])
     cut = CliRunner().invoke(app, ["api", "audit", "verify", "--json"])

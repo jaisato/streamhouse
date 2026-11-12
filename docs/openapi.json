@@ -142,6 +142,11 @@
       "AuditVerification": {
         "description": "Lo que ha encontrado la verificación de la cadena.",
         "properties": {
+          "anchor_consulted": {
+            "description": "Si se pudo consultar el almacén de las anclas. `true` si respondió: con un ancla, sin ninguna todavía (`anchor_date` nulo) o con una que no se entiende. `false` si no respondió o no hay almacén de anclas: `anchor_date` y `anchor_ok` son nulos porque no se pudo mirar, no porque no haya ancla, y la comprobación del final de la cadena está apagada. No cambia `ok`; el motivo queda en el log (`audit_anchor_unavailable`).",
+            "title": "Anchor Consulted",
+            "type": "boolean"
+          },
           "anchor_date": {
             "anyOf": [
               {
@@ -152,7 +157,7 @@
                 "type": "null"
               }
             ],
-            "description": "El día (UTC) del ancla con la que se comparó la cadena: la más reciente, hasta hoy, de las que el barrido guarda fuera de la base, en el bucket de calidad. `null` si no hay ninguna o el almacén no respondió.",
+            "description": "El día (UTC) del ancla con la que se comparó la cadena: la más reciente, hasta hoy, de las que el barrido guarda fuera de la base, en el bucket de calidad. `null` si no hay ninguna o el almacén no respondió (lo distingue `anchor_consulted`).",
             "title": "Anchor Date"
           },
           "anchor_ok": {
@@ -233,7 +238,8 @@
           "reason",
           "breaks",
           "anchor_date",
-          "anchor_ok"
+          "anchor_ok",
+          "anchor_consulted"
         ],
         "title": "AuditVerification",
         "type": "object"

@@ -21,7 +21,7 @@ from sqlalchemy import Engine, text
 from structlog.testing import capture_logs
 
 from streamhouse.api import audit_anchors
-from streamhouse.api.audit import Anchor, AuditLog, UnreadableAnchor
+from streamhouse.api.audit import Anchor, AnchorsUnavailable, AuditLog, UnreadableAnchor
 from streamhouse.api.audit_anchors import (
     ANCHOR_PREFIX,
     AnchorNotHeld,
@@ -300,9 +300,11 @@ def test_the_newest_key_holding_no_anchor_is_an_anchor_unreadable_never_none(
         ("get_object", "NoSuchKey"),
     ],
 )
-def test_an_anchor_the_store_does_not_give_is_none_said_in_the_log_without_places(
+def test_an_anchor_the_store_does_not_give_is_unavailable_said_in_the_log_without_places(
     settings: S3Settings, stub: Stubber, failing: str, error: str
 ) -> None:
+    """Not ``None``: that is no anchor kept, and the verification must not take one for the
+    other."""
     if failing == "get_object":
         listing(stub, ["audit/anchors/2026-11-10.json"])
     stub.add_client_error(
@@ -311,10 +313,11 @@ def test_an_anchor_the_store_does_not_give_is_none_said_in_the_log_without_place
         service_message=f"no 'calidad' at {settings.endpoint} nor s3://calidad/audit/anchors/",
     )
 
-    with capture_logs() as logs:
-        latest = S3AuditAnchors(settings).latest(TODAY)
+    with capture_logs() as logs, pytest.raises(AnchorsUnavailable) as raised:
+        S3AuditAnchors(settings).latest(TODAY)
 
-    assert latest is None
+    assert raised.value.__cause__ is None
+    assert "calidad" not in str(raised.value)
     [logged] = logs
     assert (logged["event"], logged["log_level"]) == ("audit_anchor_unavailable", "warning")
     assert logged["error"] == error  # botocore's class of the store's code
@@ -335,7 +338,7 @@ def test_the_newest_anchor_read_strictly_raises_what_the_store_does(
     assert logs == []
 
 
-def test_a_store_that_does_not_answer_is_none_said_in_the_log_without_places(
+def test_a_store_that_does_not_answer_is_unavailable_said_in_the_log_without_places(
     settings: S3Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """botocore names the URL it could not reach: the log keeps the error, not the place."""
@@ -346,10 +349,9 @@ def test_a_store_that_does_not_answer_is_none_said_in_the_log_without_places(
 
     monkeypatch.setattr(audit_anchors, "make_s3_client", lambda given, **options: Unreachable())
 
-    with capture_logs() as logs:
-        latest = S3AuditAnchors(settings).latest(TODAY)
+    with capture_logs() as logs, pytest.raises(AnchorsUnavailable):
+        S3AuditAnchors(settings).latest(TODAY)
 
-    assert latest is None
     [logged] = logs
     assert (logged["event"], logged["error"]) == (
         "audit_anchor_unavailable",
@@ -382,8 +384,8 @@ def test_a_store_that_takes_the_connection_and_never_answers_is_asked_once_and_b
     silent = settings.model_copy(update={"endpoint": f"http://127.0.0.1:{server.getsockname()[1]}"})
     started = time.monotonic()
     try:
-        with capture_logs() as logs:
-            latest = S3AuditAnchors(silent).latest(TODAY)
+        with capture_logs() as logs, pytest.raises(AnchorsUnavailable):
+            S3AuditAnchors(silent).latest(TODAY)
         elapsed = time.monotonic() - started
     finally:
         server.close()
@@ -391,7 +393,6 @@ def test_a_store_that_takes_the_connection_and_never_answers_is_asked_once_and_b
             connection.close()
         taking.join(5)
 
-    assert latest is None
     assert len(accepted) == 1  # one attempt, no retries
     assert elapsed < 3
     assert [each["event"] for each in logs] == ["audit_anchor_unavailable"]

@@ -498,6 +498,7 @@ def test_the_operator_sees_every_break_of_the_chain(client: TestClient, ctx: Api
         "breaks": 2,
         "anchor_date": None,
         "anchor_ok": None,
+        "anchor_consulted": False,  # a context without anchors to read
     }
 
 
@@ -515,6 +516,28 @@ def test_the_operator_verifies_the_chain_against_its_newest_anchor(clock: FakeCl
     answer = response.json()
     assert (answer["ok"], answer["rows"], answer["reason"]) == (True, 3, None)
     assert (answer["anchor_date"], answer["anchor_ok"]) == ("2026-11-10", True)
+    assert answer["anchor_consulted"] is True
+
+
+@pytest.mark.parametrize(
+    ("unavailable", "consulted"), [(False, True), (True, False)], ids=["none-yet", "store-down"]
+)
+def test_the_operator_sees_whether_the_anchors_could_be_consulted(
+    clock: FakeClock, unavailable: bool, consulted: bool
+) -> None:
+    """No anchor yet and a store that did not answer both leave the chain checked alone, and ok;
+    the answer tells them apart."""
+    kept = KeptAnchors()
+    kept.unavailable = unavailable
+    with api_context(clock, anchors=kept) as ctx, TestClient(create_app(ctx)) as client:
+        key = operator_key(ctx)
+
+        response = client.post("/admin/audit/verify", headers=bearer(key))
+
+    assert response.status_code == 200
+    answer = response.json()
+    assert (answer["ok"], answer["anchor_date"], answer["anchor_ok"]) == (True, None, None)
+    assert answer["anchor_consulted"] is consulted
 
 
 def test_the_operator_sees_an_anchor_that_holds_no_anchor_as_a_failed_verification(
@@ -562,6 +585,7 @@ def test_the_operator_sees_a_chain_cut_from_its_end_past_its_anchor(clock: FakeC
         "breaks": 0,
         "anchor_date": "2026-11-10",
         "anchor_ok": False,
+        "anchor_consulted": True,
     }
 
 

@@ -111,6 +111,9 @@ class VerifyResult:
     ``reason`` that check, the link if both failed there. ``anchor_date`` is the day of the anchor
     the chain was checked against and ``anchor_ok`` whether the chain holds it, both ``None``
     without one (:meth:`AuditLog.verify`); an anchor kept that holds no anchor is not held.
+    ``anchor_consulted`` says whether the store of the anchors answered: true with an anchor, with
+    none kept yet or with one that holds no anchor; false when there was no store to ask or it
+    could not be read, and then the two above are ``None`` for want of an answer, not of an anchor.
     ``ok`` is ``breaks`` being 0 and ``anchor_ok`` not false. A chain whole that does not hold its
     anchor has no ``first_broken_id`` and, as its ``reason``, ``anchor_mismatch`` (rows were cut
     from its end, or rewritten) or ``anchor_unreadable`` (the anchor kept holds no anchor).
@@ -124,6 +127,7 @@ class VerifyResult:
     breaks: int
     anchor_date: date | None = None
     anchor_ok: bool | None = None
+    anchor_consulted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,14 +163,22 @@ class UnreadableAnchor(Exception):
         self.day = day
 
 
+class AnchorsUnavailable(Exception):
+    """The store of the anchors could not be read: it did not answer, or refused the read."""
+
+    def __init__(self) -> None:
+        super().__init__("the store of the anchors could not be read")
+
+
 class AnchorSource(Protocol):
     """Where the anchors of the chain are kept, for :meth:`AuditLog.verify` to read."""
 
     def latest(self, today: date) -> Anchor | None:
         """The anchor of the latest day up to ``today``.
 
-        ``None`` if none is kept, or if the store cannot be read (said in the log): the chain is
-        then checked alone. :class:`UnreadableAnchor` if the newest one kept holds no anchor.
+        ``None`` if none is kept. :class:`AnchorsUnavailable` if the store cannot be read (said
+        in the log): the chain is then checked alone. :class:`UnreadableAnchor` if the newest one
+        kept holds no anchor.
         """
         ...
 
@@ -317,7 +329,9 @@ class AuditLog:
         cut from the end past the anchor's head, which the walk cannot see, do not hold it
         (:class:`Anchor` says what it cannot see), and neither does an anchor kept that holds no
         anchor (:class:`UnreadableAnchor`). No ``anchors``, none kept there, or a store that
-        cannot be read is no failure: the result says nothing of an anchor.
+        cannot be read is no failure: the result says nothing of an anchor, and its
+        ``anchor_consulted`` tells the store that answered with none from the one never asked or
+        that could not be read.
         """
         if batch < 1:
             raise ValueError(f"batch must be at least 1, not {batch}")
@@ -346,12 +360,17 @@ class AuditLog:
                 last_id = page[-1].id
         anchor_date: date | None = None
         anchor_failure: AnchorCheck | None = None
+        consulted = False
         if anchors is not None:
             try:
                 anchor = anchors.latest(as_utc(self.clock.now()).date())
+            except AnchorsUnavailable:
+                pass
             except UnreadableAnchor as unreadable:
+                consulted = True
                 anchor_date, anchor_failure = unreadable.day, "anchor_unreadable"
             else:
+                consulted = True
                 if anchor is not None:
                     anchor_date = anchor.date
                     if not self.holds(engine, anchor):
@@ -366,6 +385,7 @@ class AuditLog:
             breaks=breaks,
             anchor_date=anchor_date,
             anchor_ok=anchor_ok,
+            anchor_consulted=consulted,
         )
 
     def holds(self, engine: Engine, anchor: Anchor) -> bool:

@@ -580,11 +580,12 @@ def test_audit_verify_names_the_first_broken_row_and_exits_1(migrated: Database)
         "breaks": 1,
         "anchor_date": None,
         "anchor_ok": None,
+        "anchor_consulted": False,  # no store's settings
     }
     assert as_text.exit_code == 1
     assert as_text.stdout.strip() == (
         f"audit chain broken at row {second} (row_hash_mismatch), 1 break in all:"
-        f" 1 rows whole before it, head {head.hex()}; no anchor"
+        f" 1 rows whole before it, head {head.hex()}; anchor not consulted"
     )
 
 
@@ -605,7 +606,7 @@ def test_audit_verify_counts_every_break_of_the_chain(migrated: Database) -> Non
     assert (walk["breaks"], walk["first_broken_id"], walk["rows"]) == (2, ids[0], 0)
     assert as_text.stdout.strip() == (
         f"audit chain broken at row {ids[0]} (row_hash_mismatch), 2 breaks in all:"
-        " 0 rows whole before it, head -; no anchor"
+        " 0 rows whole before it, head -; anchor not consulted"
     )
 
 
@@ -664,8 +665,26 @@ def test_audit_verify_checks_the_chain_against_its_anchor_in_the_quality_bucket(
         **asdict(walk),
         "anchor_date": anchor.date.isoformat(),
         "anchor_ok": True,
+        "anchor_consulted": True,
     }
     assert [s3.quality_bucket for s3 in anchors.made_with] == ["calidad", "calidad"]
+
+
+def test_audit_verify_with_no_anchor_kept_yet_says_it_looked(
+    migrated: Database, anchors: Anchors
+) -> None:
+    """The store answered and the sweep has written none yet: the chain is checked alone, and
+    the line says so apart from a store that could not be consulted."""
+    _store(migrated).create("operator", None, "on call")
+
+    as_text = runner.invoke(app, ["api", "audit", "verify"])
+    as_json = runner.invoke(app, ["api", "audit", "verify", "--json"])
+
+    assert as_text.exit_code == as_json.exit_code == 0
+    assert as_text.stdout.strip().endswith("; no anchor yet")
+    result = json.loads(as_json.stdout)
+    assert (result["ok"], result["anchor_date"], result["anchor_ok"]) == (True, None, None)
+    assert result["anchor_consulted"] is True
 
 
 def test_audit_verify_of_a_chain_cut_from_its_end_past_its_anchor_exits_1(
@@ -753,7 +772,7 @@ def test_audit_verify_without_the_store_s_settings_checks_the_chain_alone_and_sa
     result = runner.invoke(app, ["api", "audit", "verify"])
 
     assert result.exit_code == 0, result.output
-    assert result.stdout.strip().endswith("; no anchor")
+    assert result.stdout.strip().endswith("; anchor not consulted")
     assert result.stderr.strip().splitlines() == [
         "the chain is checked without its anchor:"
         " Falta la variable STREAMHOUSE_S3_ACCESS_KEY;"
@@ -775,12 +794,15 @@ def test_audit_verify_with_the_store_unreachable_checks_the_chain_alone_without_
     _store(migrated).create("operator", None, "on call")
 
     result = runner.invoke(app, ["api", "audit", "verify", "--json"])
+    as_text = runner.invoke(app, ["api", "audit", "verify"])
 
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == as_text.exit_code == 0, result.output
     *logged, said = result.stdout.splitlines()  # the logs go to stdout, as in the containers
     assert [json.loads(line)["event"] for line in logged] == ["audit_anchor_unavailable"]
-    assert (json.loads(said)["ok"], json.loads(said)["anchor_ok"]) == (True, None)
-    assert "objectstore" not in result.output
+    walk = json.loads(said)
+    assert (walk["ok"], walk["anchor_ok"], walk["anchor_consulted"]) == (True, None, False)
+    assert as_text.stdout.strip().endswith("; anchor not consulted")
+    assert "objectstore" not in result.output + as_text.output
 
 
 # --- migrate ------------------------------------------------------------------------------------

@@ -143,7 +143,7 @@ class AuditVerification(BaseModel):
     anchor_date: date | None = Field(
         description="El día (UTC) del ancla con la que se comparó la cadena: la más reciente, hasta"
         " hoy, de las que el barrido guarda fuera de la base, en el bucket de calidad. `null` si"
-        " no hay ninguna o el almacén no respondió."
+        " no hay ninguna o el almacén no respondió (lo distingue `anchor_consulted`)."
     )
     anchor_ok: bool | None = Field(
         description="Si la cadena cuadra con esa ancla: la fila que el ancla guarda como cabeza"
@@ -152,6 +152,13 @@ class AuditVerification(BaseModel):
         " escritas después del ancla (hasta una hora, el intervalo del barrido) aún no las cubre"
         " ninguna. `null` sin ancla o con el almacén sin responder: entonces no falla nada y la"
         " verificación es la de la cadena sola."
+    )
+    anchor_consulted: bool = Field(
+        description="Si se pudo consultar el almacén de las anclas. `true` si respondió: con un"
+        " ancla, sin ninguna todavía (`anchor_date` nulo) o con una que no se entiende. `false`"
+        " si no respondió o no hay almacén de anclas: `anchor_date` y `anchor_ok` son nulos porque"
+        " no se pudo mirar, no porque no haya ancla, y la comprobación del final de la cadena está"
+        " apagada. No cambia `ok`; el motivo queda en el log (`audit_anchor_unavailable`)."
     )
 
 
