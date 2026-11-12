@@ -1346,6 +1346,7 @@ DASHBOARD_ENVIRONMENT = {
     "STREAMHOUSE_DASHBOARD_BIND_HOST",
     "STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES",
     "STREAMHOUSE_DASHBOARD_DUCKDB_MEMORY_LIMIT",
+    "STREAMHOUSE_DASHBOARD_DATA_DOCS_URL",
     DEMO_KEY,
     "STREAMHOUSE_ORCHESTRATION_CONTROL_URL",
     READ_TOKEN,
@@ -1390,6 +1391,16 @@ def test_the_demo_key_and_the_read_only_token_are_optional_for_the_dashboard() -
 
     for variable in (DEMO_KEY, READ_TOKEN):
         assert environment[variable] == f"${{{variable}:-}}", variable
+
+
+def test_the_dashboard_links_the_data_docs_where_env_says_and_nowhere_by_default() -> None:
+    # The quality page asks for the variable to link them: set in .env, it reaches the service;
+    # unset, compose passes it empty, the setting's default, and the page links nothing.
+    variable = "STREAMHOUSE_DASHBOARD_DATA_DOCS_URL"
+
+    assert _environment("dashboard")[variable] == f"${{{variable}:-}}"
+    assert DashboardSettings.model_fields["data_docs_url"].default == ""
+    assert re.search(rf"^# {variable}=$", (ROOT / ".env.example").read_text(), re.M)
 
 
 def test_the_dashboard_serves_on_every_interface_and_reaches_the_store_the_api_and_the_driver() -> (

@@ -16,6 +16,8 @@ read (no row locally, the store's 404) is left out quietly. The paths are always
 ``*`` and ``?`` for a pattern, so a root that holds one is refused before any query (a
 :class:`ValueError`): left alone, a root such as ``q*``, ``q?`` or ``q[1]`` would list the
 root itself and its siblings (``q1``, ``qa``...), so it could read the results of another root.
+The dashboard's settings already refuse such a root when it starts; the check here holds for any
+other caller.
 The JSON is parsed here, once the query that read it has given its cursor (and, in the app, its
 slot of the connection's gate) back. A file that is not UTF-8, not JSON or not of the expected
 shape is left out with a warning that names it (its name alone, never the root): it never takes

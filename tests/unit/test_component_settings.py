@@ -1072,6 +1072,40 @@ def test_the_dashboard_runs_at_least_one_query_at_a_time(
     assert line.startswith("Valor no válido en STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES: ")
 
 
+@pytest.mark.parametrize(
+    ("value", "valid"),
+    [("1", True), ("65535", True), ("0", False), ("65536", False), ("70000", False), ("-1", False)],
+)
+def test_the_dashboard_listens_on_a_port_from_1_to_65535(
+    monkeypatch: pytest.MonkeyPatch, value: str, valid: bool
+) -> None:
+    # Out of range, Streamlit died with a traceback (70000) or listened on a random port (0).
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_PORT", value)
+
+    if valid:
+        assert DashboardSettings().port == int(value)
+        return
+    with pytest.raises(ValidationError) as excinfo:
+        DashboardSettings()
+    [line] = describe_settings_error(excinfo.value, DashboardSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_DASHBOARD_PORT: ")
+
+
+@pytest.mark.parametrize("variable", ["GOLD_URI", "QUALITY_URI"])
+@pytest.mark.parametrize("value", ["s3://lakehouse/gold*", "/srv/calidad?", "s3://q[1]", "/srv/**"])
+def test_a_gold_or_quality_root_with_a_wildcard_fails_at_start_naming_its_variable(
+    monkeypatch: pytest.MonkeyPatch, variable: str, value: str
+) -> None:
+    # DuckDB would take it for a pattern: a root such as gold* also read gold-old/ beside it.
+    monkeypatch.setenv(f"STREAMHOUSE_DASHBOARD_{variable}", value)
+
+    with pytest.raises(ValidationError) as excinfo:
+        DashboardSettings()
+
+    [line] = describe_settings_error(excinfo.value, DashboardSettings)
+    assert line.startswith(f"Valor no válido en STREAMHOUSE_DASHBOARD_{variable}: ")
+
+
 @pytest.mark.parametrize("value", ["256", "256 MB", "256mb", "1.5GB", "0MB", "2TB"])
 def test_a_dashboard_duckdb_memory_limit_duckdb_would_refuse_fails_at_start(
     monkeypatch: pytest.MonkeyPatch, value: str

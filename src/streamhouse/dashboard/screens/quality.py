@@ -29,7 +29,7 @@ try:
     snapshot = cache.quality_snapshot(cache.now().date())
 except QualityUnreadable:  # the store, or a connection that could not be set up
     views.stop_with_error(QualityUnreadable.MESSAGE)
-except ValueError:  # a setting of the store, or a quality root that names a pattern
+except ValueError:  # the store's settings: a ValidationError is a ValueError
     views.stop_with_error(views.SETTINGS_INVALID)
 if snapshot is None:
     st.info(views.NO_QUALITY_RESULTS)

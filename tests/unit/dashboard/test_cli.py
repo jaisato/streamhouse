@@ -207,6 +207,9 @@ def test_serve_without_the_store_names_its_variables_and_starts_nothing(
         ("STREAMHOUSE_DASHBOARD_API_URL", "http://demo:{secret}@api:8000"),
         ("STREAMHOUSE_DASHBOARD_DUCKDB_MEMORY_LIMIT", "{secret}"),
         ("STREAMHOUSE_DASHBOARD_PORT", "{secret}"),
+        ("STREAMHOUSE_DASHBOARD_PORT", "70000"),
+        ("STREAMHOUSE_DASHBOARD_GOLD_URI", "s3://lakehouse/gold*"),
+        ("STREAMHOUSE_DASHBOARD_QUALITY_URI", "s3://quality[1]"),
         ("STREAMHOUSE_S3_ENDPOINT", "http://admin:{secret}@objectstore:8333"),
     ],
 )

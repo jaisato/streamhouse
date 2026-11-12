@@ -485,10 +485,12 @@ class DashboardSettings(BaseSettings):
     ``gold_uri`` is the root of the Gold marts (``<gold_uri>/<mart>.parquet``) and
     ``quality_uri`` that of the quality checks' artefacts; empty or blank, they are
     ``s3://<lakehouse bucket>/gold`` and ``s3://<quality bucket>`` of :class:`S3Settings`
-    (:meth:`resolved_gold_uri` and :meth:`resolved_quality_uri`). ``data_docs_url`` is the link
+    (:meth:`resolved_gold_uri` and :meth:`resolved_quality_uri`). Neither may hold ``*``, ``?``
+    or ``[``: DuckDB reads a path with one as a pattern, so a root such as ``…/gold*`` would read
+    the root beside it too. ``data_docs_url`` is the link
     to the Great Expectations Data Docs; empty or blank (the default), the quality page shows no
     link, as nothing serves them unless told where (they are published in the quality bucket,
-    under ``data_docs/``). The server listens on ``bind_host`` and ``port``, and its
+    under ``data_docs/``). The server listens on ``bind_host`` and ``port`` (1 to 65535), and its
     DuckDB keeps within ``duckdb_memory_limit``, a positive whole number of ``KB``, ``MB`` or
     ``GB`` checked at start, as the API's. At most ``max_concurrent_queries`` queries (at least 1)
     run on that DuckDB at a time, whatever the number of browser sessions: the others wait their
@@ -505,9 +507,22 @@ class DashboardSettings(BaseSettings):
     quality_uri: str = ""
     data_docs_url: str = ""
     bind_host: str = "127.0.0.1"
-    port: int = 8501
+    port: int = Field(default=8501, ge=1, le=65535)
     duckdb_memory_limit: str = Field(default="256MB", pattern=MEMORY_LIMIT_PATTERN)
     max_concurrent_queries: int = Field(default=4, ge=1)
+
+    @field_validator("gold_uri", "quality_uri")
+    @classmethod
+    def _root_is_not_a_pattern(cls, value: str) -> str:
+        """No ``*``, ``?`` nor ``[``, which DuckDB's ``read_parquet`` and ``glob`` take for a
+        pattern: the root itself and its siblings (``gold-old``, ``q1``...) would be read."""
+        if any(char in value for char in "*?["):
+            raise PydanticCustomError(
+                "root_pattern",
+                "no debe llevar *, ? ni [: DuckDB la leería como un patrón y leería también "
+                "otras raíces",
+            )
+        return value
 
     @field_validator("api_url")
     @classmethod
