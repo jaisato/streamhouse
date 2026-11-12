@@ -12,16 +12,17 @@ from streamhouse.api.sharing import presign
 from streamhouse.api.sharing.presign import Presigner
 from streamhouse.config import S3Settings
 from streamhouse.storage.s3 import make_s3_client
+from tests.conftest import isolated_settings
 from tests.unit.api.support import HOLDER
 
 JOB = UUID("01a196c4-2780-7000-8000-5e5500000018")
 PREFIX = f"s3://exports/holders/{HOLDER}/{JOB}/1/"
 SECRET = secrets.token_hex(16)
-STORE = S3Settings(
+STORE = isolated_settings(
+    S3Settings,
     endpoint="http://objectstore:8333",
     access_key=secrets.token_hex(8),
     secret_key=SECRET,
-    _env_file=None,
 )
 
 

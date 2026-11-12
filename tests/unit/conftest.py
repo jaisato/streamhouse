@@ -20,6 +20,7 @@ from streamhouse.cli import app
 from streamhouse.config import S3Settings, StreamingSettings
 from streamhouse.streaming.session import build_spark_session
 from streamhouse.streaming.versions import SPARK_PACKAGES
+from tests.conftest import isolated_settings
 
 # Runtime-generated, so no credential-shaped literal lives in the repository.
 FAKE_ACCESS_KEY = secrets.token_hex(10)
@@ -29,7 +30,8 @@ FAKE_TOKEN = secrets.token_hex(10)
 
 @pytest.fixture(scope="session")
 def s3_settings() -> S3Settings:
-    return S3Settings(
+    return isolated_settings(
+        S3Settings,
         endpoint="http://127.0.0.1:1",  # nothing listens: the session tests never reach S3
         access_key=SecretStr(FAKE_ACCESS_KEY),
         secret_key=SecretStr(FAKE_SECRET_KEY),
@@ -38,7 +40,7 @@ def s3_settings() -> S3Settings:
 
 @pytest.fixture(scope="session")
 def streaming_settings() -> StreamingSettings:
-    return StreamingSettings(control_token=SecretStr(FAKE_TOKEN))
+    return isolated_settings(StreamingSettings, control_token=SecretStr(FAKE_TOKEN))
 
 
 @pytest.fixture(scope="session")

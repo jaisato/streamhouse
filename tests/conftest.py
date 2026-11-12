@@ -6,9 +6,11 @@ import logging
 import os
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 import structlog
+from pydantic_settings import BaseSettings
 
 from streamhouse.config import get_settings
 
@@ -20,12 +22,29 @@ from streamhouse.config import get_settings
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
 
+def _hide_streamhouse_variables(patch: pytest.MonkeyPatch) -> None:
+    """Remove every ``STREAMHOUSE_*`` variable through ``patch``, which puts them back on undo."""
+    for name in list(os.environ):
+        if name.startswith("STREAMHOUSE_"):
+            patch.delenv(name)
+
+
+def isolated_settings[S: BaseSettings](cls: type[S], **values: Any) -> S:
+    """``cls(**values)`` from neither a ``.env`` nor the ``STREAMHOUSE_*`` variables of the caller.
+
+    For settings made outside a test (a session or module fixture, a module constant), which
+    :func:`_isolated_environment` does not cover: the variables are hidden only while they are
+    built.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        _hide_streamhouse_variables(patch)
+        return cls(_env_file=None, **values)
+
+
 @pytest.fixture(autouse=True)
 def _isolated_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
     """Hide STREAMHOUSE_* variables and any .env of the working tree from each test."""
-    for name in list(os.environ):
-        if name.startswith("STREAMHOUSE_"):
-            monkeypatch.delenv(name)
+    _hide_streamhouse_variables(monkeypatch)
     monkeypatch.chdir(tmp_path)
     get_settings.cache_clear()
     yield
