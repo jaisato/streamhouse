@@ -450,13 +450,29 @@ def test_the_quality_page_shows_the_latest_day_its_suites_its_art10_report_and_t
 
     # Today's suites without today's report, once the hour of yesterday's answer is over.
     write_suite(quality_root, TODAY, "gold_marts", "gold")
-    cache.quality_snapshot.clear()
+    cache.quality_results.clear()
     app.run()
 
     assert app.subheader.values[0] == "Resultados del 03/11/2026"
     assert metrics(app)["Informe del Art. 10"] == "Sin informe"
     assert app.info.values == ["Sin informe del Art. 10 de ese día."]
     assert len(app.dataframe) == 1
+
+
+@pytest.mark.usefixtures("dashboard")
+def test_the_quality_page_without_results_shows_the_first_ones_on_its_next_run(
+    quality_root: Path,
+) -> None:
+    # What the runbook asks for when there are none: run the validation. Its results show on the
+    # next run of the page, not an hour later, and nothing has to be emptied.
+    app = opened(started(), QUALITY)
+    assert app.info.values == [views.NO_QUALITY_RESULTS]
+
+    write_suite(quality_root, TODAY, "gold_marts", "gold")
+    app.run()
+
+    assert app.subheader.values[0] == "Resultados del 03/11/2026"
+    assert metrics(app)["Suites"] == "1"
 
 
 @pytest.mark.usefixtures("dashboard")

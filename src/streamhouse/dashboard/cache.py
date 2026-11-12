@@ -12,7 +12,10 @@ not on every run of a page.
 Each read keeps its answers for the time of its source (``st.cache_data``, at most
 :data:`MAX_ENTRIES` answers each): Gold, rebuilt every hour, for :data:`GOLD_TTL_S`; the control
 plane's health for :data:`HEALTH_TTL_S`; the quality results, written once a day, for
-:data:`QUALITY_TTL_S`. A read that fails is not kept: the next run of the page asks again. The
+:data:`QUALITY_TTL_S`. A read of Gold or of the quality results that fails is not kept, nor is
+finding no quality results: the next run of the page asks again. The health's answer is kept
+whatever it says, a failure to ask the control plane among it (:func:`platform_health` does not
+raise). The
 reads that depend on the time take it from :func:`now` when they run instead of as an argument, so
 an answer is kept for its whole time: a window of the network ends when it was computed, and its
 KPIs and its regions come from one read, with one ``now``.
@@ -177,15 +180,21 @@ def gold_last_update() -> datetime | None:
 # --- quality and health ------------------------------------------------------------------------
 
 
+class _NoQualityResults(Exception):
+    """No day of the window has quality results: raised, so the cache keeps nothing."""
+
+
 @st.cache_data(
     ttl=QUALITY_TTL_S,
     max_entries=MAX_ENTRIES,
     show_spinner="Leyendo los resultados de calidad…",
 )
-def quality_snapshot(today: date) -> QualitySnapshot | None:
+def quality_results(today: date) -> QualitySnapshot:
     """The latest day with quality results within :data:`QUALITY_LOOKBACK_DAYS` up to ``today``.
 
-    ``today`` is an argument so a new day is asked for at once, not an hour later. A
+    ``today`` is an argument so a new day is asked for at once, not an hour later. Without such a
+    day it raises instead of answering, as ``st.cache_data`` keeps no exception: the next run asks
+    again (:func:`quality_snapshot` makes it ``None``). A
     :class:`~streamhouse.dashboard.quality.QualityUnreadable` if the store cannot be read or the
     connection cannot be set up (as :class:`GoldReader` does for Gold).
     """
@@ -201,7 +210,22 @@ def quality_snapshot(today: date) -> QualitySnapshot | None:
             duckdb_error=getattr(error, "duckdb_error", type(error).__name__),
         )
         raise QualityUnreadable(type(error).__name__) from None
-    return latest_run(con, root, today, lookback_days=QUALITY_LOOKBACK_DAYS)
+    snapshot = latest_run(con, root, today, lookback_days=QUALITY_LOOKBACK_DAYS)
+    if snapshot is None:
+        raise _NoQualityResults
+    return snapshot
+
+
+def quality_snapshot(today: date) -> QualitySnapshot | None:
+    """:func:`quality_results`, kept for its hour; ``None``, never kept, without results.
+
+    Until the first validation writes its results the page asks again on every run, up to
+    :data:`QUALITY_LOOKBACK_DAYS` listings of the store, so they show as soon as they are there.
+    """
+    try:
+        return quality_results(today)
+    except _NoQualityResults:
+        return None
 
 
 @st.cache_data(

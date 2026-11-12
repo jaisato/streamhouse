@@ -34,6 +34,7 @@ from streamhouse.dashboard.data import GoldUnreadable
 from streamhouse.dashboard.quality import QualityUnreadable
 from streamhouse.lakehouse.duck import HTTP_RETRIES, HTTP_TIMEOUT_S
 from tests.unit.conftest import Gold
+from tests.unit.dashboard.test_quality import write_suite
 
 DASHBOARD = Path(cache.__file__).parent
 #: A day of the fixtures with sessions.
@@ -91,7 +92,7 @@ def test_no_directory_next_to_the_app_is_one_streamlit_discovers_on_its_own() ->
     ("func", "ttl"),
     [
         *((func, cache.GOLD_TTL_S) for func in GOLD_READS),
-        (cache.quality_snapshot, cache.QUALITY_TTL_S),
+        (cache.quality_results, cache.QUALITY_TTL_S),
         (cache.control_plane_health, cache.HEALTH_TTL_S),
     ],
     ids=lambda value: value.__name__ if callable(value) else str(value),
@@ -145,7 +146,8 @@ def test_the_connection_keeps_to_the_memory_limit_and_to_short_network_timeouts(
         con.close()
 
 
-#: Every read of the store in the cache, and what each is asked here.
+#: Every read of the store in the cache, by its name, and the call that asks it here with its
+#: arguments: the quality results through the function a page calls, which makes "none yet" None.
 STORE_READS: dict[str, tuple[Callable[..., Any], tuple[Any, ...]]] = {
     "network": (cache.network, (24,)),
     "sessions_by_region": (cache.sessions_by_region, (DAY, DAY)),
@@ -153,7 +155,7 @@ STORE_READS: dict[str, tuple[Callable[..., Any], tuple[Any, ...]]] = {
     "charge_point_energy": (cache.charge_point_energy, ("CP-ES-BIO-0003", DAY, DAY)),
     "sessions": (cache.sessions, (DAY, DAY, None, None)),
     "gold_last_update": (cache.gold_last_update, ()),
-    "quality_snapshot": (cache.quality_snapshot, (DAY,)),
+    "quality_results": (cache.quality_snapshot, (DAY,)),
 }
 
 
@@ -240,6 +242,21 @@ def test_every_read_of_the_store_waits_for_a_slot_of_the_connection(
     for read, args in STORE_READS.values():
         read(*args)
     assert connection.made > len(STORE_READS)
+
+
+@pytest.mark.usefixtures("store")
+def test_no_quality_results_are_not_kept_and_the_first_ones_are(tmp_path: Path) -> None:
+    # Nothing to show yet is asked again on the next run, so the first validation shows at once;
+    # results, once found, are kept for the hour of their source.
+    assert cache.quality_snapshot(DAY) is None
+
+    written = write_suite(tmp_path, DAY, "gold_marts", "gold")
+    found = cache.quality_snapshot(DAY)
+    assert found is not None
+    assert (found.day, [row.suite for row in found.suites]) == (DAY, ["gold_marts"])
+
+    written.unlink()
+    assert cache.quality_snapshot(DAY) == found
 
 
 def test_the_cache_opens_its_connection_without_loading_the_api_s_packages() -> None:
