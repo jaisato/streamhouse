@@ -29,6 +29,7 @@ import streamlit as st
 import structlog
 from pydantic import SecretStr
 from streamlit.config import ShowErrorDetailsConfigOptions
+from streamlit.proto.NewSession_pb2 import Config
 from streamlit.testing.v1 import AppTest
 from streamlit.web.cli import main_run
 from typer.testing import CliRunner
@@ -57,6 +58,7 @@ STREAMLIT_PARAMS = (
     "browser_serverAddress",
     "server_fileWatcherType",
     "client_showErrorDetails",
+    "client_toolbarMode",
     "logger_level",
 )
 
@@ -96,6 +98,8 @@ def test_the_command_line_runs_the_app_headless_without_statistics_watcher_nor_e
         "none",
         "--client.showErrorDetails",
         "none",
+        "--client.toolbarMode",
+        "viewer",
         "--logger.level",
         "info",
     ]
@@ -116,11 +120,18 @@ def test_streamlit_s_own_run_command_takes_every_option_with_its_type() -> None:
         "browser_serverAddress": "localhost",
         "server_fileWatcherType": "none",
         "client_showErrorDetails": "none",
+        "client_toolbarMode": "viewer",
         "logger_level": "warning",
     }
     # The least the browser is told of an error the pages do not catch: a generic message.
     assert ShowErrorDetailsConfigOptions(params["client_showErrorDetails"]) is (
         ShowErrorDetailsConfigOptions.NONE
+    )
+    # The menu of whoever opens the page offers no "Clear cache" nor "Deploy": emptying the
+    # resource cache would open another DuckDB, with another gate, beside the one in use. The
+    # value is the one of the browser's own options (an unknown one would fail every session).
+    assert getattr(Config.ToolbarMode, params["client_toolbarMode"].upper()) == (
+        Config.ToolbarMode.VIEWER
     )
 
 

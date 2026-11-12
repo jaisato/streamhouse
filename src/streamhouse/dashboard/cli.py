@@ -59,7 +59,10 @@ def streamlit_argv(settings: DashboardSettings, *, log_level: LogLevel) -> list[
     ``localhost``, where compose publishes the port on the host: listening on every interface
     without it, Streamlit asks a service on the internet for the machine's public address to
     print it. An error that a page does not catch reaches the browser as a generic message: its
-    type, its text and its traceback go to the log alone. Streamlit's own log keeps to
+    type, its text and its traceback go to the log alone. The menu of the page offers a viewer's
+    options only, never "Clear cache" nor "Deploy" (which ``auto`` shows to whoever opens it at
+    ``localhost``): emptying the resource cache would open a second DuckDB, with its own gate,
+    beside the one the queries in course hold. Streamlit's own log keeps to
     ``log_level``, the project's, but never below ``info``: at ``debug`` its loggers of the
     WebSocket write a piece of every frame, the content of the pages (the holder's data of the
     portability page among them). The dashboard's own logs keep the project's level.
@@ -85,6 +88,8 @@ def streamlit_argv(settings: DashboardSettings, *, log_level: LogLevel) -> list[
         "none",
         "--client.showErrorDetails",
         "none",
+        "--client.toolbarMode",
+        "viewer",
         "--logger.level",
         streamlit_level,
     ]
