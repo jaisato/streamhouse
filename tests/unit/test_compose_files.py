@@ -1193,6 +1193,9 @@ BUCKETS_READ = {
     # POST /admin/audit/verify checks the chain against (the quality bucket, where the sweep
     # writes them); the lakehouse bucket too, as every client of the store.
     "api": (*BUCKET_SETTINGS, "STREAMHOUSE_STREAMING_BUCKET"),
+    # The default roots of its settings: Gold under the lakehouse bucket (where the gold task
+    # writes it) and the quality results under the quality bucket.
+    "dashboard": ("STREAMHOUSE_S3_LAKEHOUSE_BUCKET", "STREAMHOUSE_S3_QUALITY_BUCKET"),
     # Copied to every task container (FORWARDED_ENV): reconcile, gold, quality and the sweep.
     "airflow-scheduler": (*BUCKET_SETTINGS, "STREAMHOUSE_STREAMING_BUCKET"),
     "streaming": ("STREAMHOUSE_STREAMING_BUCKET",),
