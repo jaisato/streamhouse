@@ -60,7 +60,9 @@ class QueryGate:
     :meth:`cursor` is all it hands out: a query takes a slot before its cursor is made and gives
     it back when the cursor closes, however the block ends, so a read cannot run on the
     connection without one. A query that finds no slot within ``wait_s`` seconds gets
-    :class:`QueryWaitTimeout` instead of waiting on.
+    :class:`QueryWaitTimeout` instead of waiting on. The slots are not handed out in the order the
+    queries came (``threading``'s semaphore is not fair): one that wakes up may lose a freed slot
+    to one that has just arrived, and the wait is what bounds how long that can go on.
     """
 
     def __init__(self, con: duckdb.DuckDBPyConnection, slots: int, wait_s: float) -> None:

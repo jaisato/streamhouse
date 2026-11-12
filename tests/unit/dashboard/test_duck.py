@@ -127,11 +127,32 @@ def test_never_more_queries_than_its_slots_run_at_once(con: duckdb.DuckDBPyConne
         assert cursor.execute("SELECT 1").fetchall() == [(1,)]
 
 
-def test_a_query_that_waits_runs_as_soon_as_a_slot_frees(con: duckdb.DuckDBPyConnection) -> None:
+class WatchedSlots(threading.BoundedSemaphore):
+    """The gate's semaphore, saying when a query finds every slot taken and starts to wait.
+
+    ``waiting`` is set once a try without waiting has failed, inside the gate: from then on the
+    query can only run on a slot that frees up after it came.
+    """
+
+    def __init__(self, value: int) -> None:
+        super().__init__(value)
+        self.waiting = threading.Event()
+
+    def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
+        if super().acquire(blocking=False):
+            return True
+        self.waiting.set()
+        return super().acquire(blocking, timeout)
+
+
+def test_a_query_that_waits_runs_as_soon_as_a_slot_frees(
+    con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
     gate = duck.QueryGate(con, SLOTS, wait_s=GUARD_S)
+    slots = WatchedSlots(SLOTS)
+    monkeypatch.setattr(gate, "_free", slots)
     queries = Queries()
     finish = [threading.Event() for _ in range(SLOTS)]
-    waiting = threading.Event()
     answers: list[object] = []
 
     def holder(index: int) -> Callable[[], None]:
@@ -144,7 +165,6 @@ def test_a_query_that_waits_runs_as_soon_as_a_slot_frees(con: duckdb.DuckDBPyCon
         return run
 
     def waiter() -> None:
-        waiting.set()
         with gate.cursor() as cursor:
             queries.start("waiter")
             answers.append(cursor.execute("SELECT 42").fetchall())
@@ -155,7 +175,8 @@ def test_a_query_that_waits_runs_as_soon_as_a_slot_frees(con: duckdb.DuckDBPyCon
     try:
         assert queries.until(lambda done: done.running == SLOTS)
         waiters = _started(waiter)
-        assert waiting.wait(GUARD_S)
+        # Freed only once the query is waiting inside the gate, every slot taken when it came.
+        assert slots.waiting.wait(GUARD_S)
         finish[0].set()  # one slot frees: the query that waits takes it
         _joined(waiters)
     finally:

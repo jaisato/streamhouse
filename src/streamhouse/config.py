@@ -492,8 +492,10 @@ class DashboardSettings(BaseSettings):
     DuckDB keeps within ``duckdb_memory_limit``, a positive whole number of ``KB``, ``MB`` or
     ``GB`` checked at start, as the API's. At most ``max_concurrent_queries`` queries (at least 1)
     run on that DuckDB at a time, whatever the number of browser sessions: the others wait their
-    turn instead of sharing out the memory limit until one fails. Nothing here is secret: the key
-    of the portability demo lives apart, in :class:`DashboardDemoSettings`.
+    turn instead of sharing out the memory limit until one fails. The two go together: a query of
+    the sessions table takes about 46 MiB with a month of Gold, so more queries at a time need a
+    larger ``duckdb_memory_limit``, and the container's memory limit raised with it. Nothing here
+    is secret: the key of the portability demo lives apart, in :class:`DashboardDemoSettings`.
     """
 
     model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_DASHBOARD_")

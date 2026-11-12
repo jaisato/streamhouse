@@ -1341,6 +1341,7 @@ DEMO_KEY = "STREAMHOUSE_DASHBOARD_DEMO_API_KEY"
 DASHBOARD_ENVIRONMENT = {
     "STREAMHOUSE_DASHBOARD_BIND_HOST",
     "STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES",
+    "STREAMHOUSE_DASHBOARD_DUCKDB_MEMORY_LIMIT",
     DEMO_KEY,
     "STREAMHOUSE_ORCHESTRATION_CONTROL_URL",
     READ_TOKEN,
@@ -1352,6 +1353,11 @@ DASHBOARD_ENVIRONMENT = {
     "STREAMHOUSE_S3_QUALITY_BUCKET",
     "STREAMHOUSE_LOG_LEVEL",
     "HOME",
+}
+#: The two settings of the dashboard's DuckDB that compose forwards, with their defaults.
+DASHBOARD_DUCKDB_KNOBS = {
+    f"STREAMHOUSE_DASHBOARD_{field.upper()}": str(DashboardSettings.model_fields[field].default)
+    for field in ("max_concurrent_queries", "duckdb_memory_limit")
 }
 
 
@@ -1415,17 +1421,32 @@ def test_the_forwarded_defaults_of_the_dashboard_are_the_settings_defaults() -> 
         for field in ("region", "lakehouse_bucket", "quality_bucket")
     }
     defaults["STREAMHOUSE_LOG_LEVEL"] = "INFO"
-    # The queries that run on its DuckDB at a time: four of the sessions of a month fit in its
-    # memory limit, with room to spare.
-    defaults["STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES"] = str(
-        DashboardSettings.model_fields["max_concurrent_queries"].default
-    )
+    # The queries that run on its DuckDB at a time and that DuckDB's memory, which go together:
+    # four of the sessions of a month fit in it, with room to spare.
+    defaults.update(DASHBOARD_DUCKDB_KNOBS)
 
     for name, default in defaults.items():
         assert environment[name] == f"${{{name}:-{default}}}", name
     # The same knobs as the API reads Gold with.
     for name in ("STREAMHOUSE_S3_REGION", "STREAMHOUSE_S3_LAKEHOUSE_BUCKET"):
         assert environment[name] == _environment("api")[name]
+
+
+def test_env_example_documents_the_two_knobs_of_the_dashboard_s_duckdb_with_their_defaults() -> (
+    None
+):
+    example = (ROOT / ".env.example").read_text()
+
+    # Optional, so documented commented out, as compose forwards them.
+    documented = dict(
+        re.findall(
+            r"^# (STREAMHOUSE_DASHBOARD_(?:MAX_CONCURRENT_QUERIES|DUCKDB_MEMORY_LIMIT))=(.*)$",
+            example,
+            re.M,
+        )
+    )
+
+    assert documented == DASHBOARD_DUCKDB_KNOBS
 
 
 def test_the_dashboard_starts_once_the_api_is_healthy() -> None:
