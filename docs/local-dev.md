@@ -444,10 +444,12 @@ COMPOSE_PROFILES=core,streaming,serving make up   # dashboard queda healthy tras
   DATE=<día>`) para Calidad; el perfil `streaming` y el token de solo lectura para Salud; la clave de demostración
   para Portabilidad. Sin cada cosa, su página lo dice y las demás funcionan.
 - **El token de solo lectura del plano de control** (`STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN`): `make env` lo genera
-  en un `.env` nuevo. A uno anterior hay que añadirlo y recrear los dos servicios que lo leen:
+  en un `.env` nuevo. A uno anterior hay que añadirlo y recrear los dos servicios que lo leen, con imágenes de esta PR
+  o posteriores (el driver vive en la imagen de Spark):
 
   ```bash
   printf '\nSTREAMHOUSE_STREAMING_CONTROL_READ_TOKEN=%s\n' "$(openssl rand -hex 24)" >> .env
+  make docker-build docker-build-spark   # si las imágenes son de antes de esta PR
   docker compose up -d streaming dashboard
   ```
 

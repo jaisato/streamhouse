@@ -862,10 +862,12 @@ mantenimiento. Airflow (el scheduler) conserva el completo; el driver recibe los
   configuración (`Valor no válido en STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN: …`), sin el valor. Afecta también al
   de lectura aunque solo lo use el cuadro de mando.
 - **Un `.env` nuevo lo trae**: `make env` lo genera. A uno anterior hay que añadirlo y recrear `streaming` y
-  `dashboard` para que lo tomen:
+  `dashboard` para que lo tomen, con imágenes de esta PR o posteriores (el driver de una imagen de Spark anterior no
+  lo entiende y le responde 401):
 
   ```bash
   printf '\nSTREAMHOUSE_STREAMING_CONTROL_READ_TOKEN=%s\n' "$(openssl rand -hex 24)" >> .env
+  make docker-build docker-build-spark   # si las imágenes son de antes de esta PR
   docker compose up -d streaming dashboard
   ```
 

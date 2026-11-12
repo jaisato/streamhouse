@@ -64,18 +64,22 @@ Detalle en [docs/api.md](docs/api.md) y en el [ADR-0011](docs/adr/0011-api-fasta
 
 Detalle en [docs/dashboard.md](docs/dashboard.md) y en el [ADR-0014](docs/adr/0014-cuadro-de-mando-streamlit-sobre-gold.md).
 
-- **Sin autenticación propia**: en local solo escucha para el host en `127.0.0.1:8501`. Su exposición (TLS, identidad,
-  cabeceras, rechazo de los WebSocket de otro origen) queda para el proxy de producción (PR 18).
+- **Sin autenticación propia**: el host solo lo ve en `127.0.0.1:8501`, pero en compose escucha en todas las
+  interfaces de su contenedor, y cualquier contenedor de la red del proyecto llega a `dashboard:8501` sin credencial.
+  Su exposición (TLS, identidad, cabeceras, rechazo de los WebSocket de otro origen) queda para el proxy de producción
+  (PR 18).
 - **Solo agregados de Gold y de calidad**, leídos con DuckDB: ninguna consulta devuelve columnas del conductor. Lo
   personal solo sale de la API, con la clave de un titular de demostración (`STREAMHOUSE_DASHBOARD_DEMO_API_KEY`), y
   queda en su auditoría.
 - **Secretos**: el servicio recibe el token de solo lectura del plano de control y la clave de demostración, nunca el
   token completo, el pepper de la API ni la contraseña de la base. La clave y el token no aparecen en la página (el
   `curl` lleva la clave enmascarada), ni en el log, ni en los errores: cada página enseña un texto fijo, sin traza ni
-  ubicaciones. Las claves S3 son todavía las de todos los servicios, con escritura; una identidad de solo lectura
-  llega con producción.
-- **Nada sale de la máquina**: sin estadísticas de uso de Streamlit, sin la consulta de la IP pública en el arranque y
-  sin favicon ni iconos de terceros.
+  ubicaciones, y Salud, del estado de cada query, solo la frase con que Spark lo empieza (lo que va detrás puede
+  nombrar una ubicación del almacén o citar un error). Las claves S3 son todavía las de todos los servicios, con
+  escritura; una identidad de solo lectura llega con producción.
+- **Nada sale de la máquina, con una excepción**: sin estadísticas de uso de Streamlit, sin la consulta de la IP pública
+  en el arranque y sin favicon ni iconos de terceros; pero ante un WebSocket de otro origen, Streamlit consulta una
+  dirección externa (`checkip.amazonaws.com`) para conocer su IP pública. Lo cerrará el proxy de producción (PR 18).
 
 Esta página se amplía en cada fase con las medidas que esa fase introduce: datos sintéticos y seudonimización con el
 simulador, y el modelo de amenazas de producción con la infraestructura de despliegue.

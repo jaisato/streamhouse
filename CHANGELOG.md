@@ -12,9 +12,11 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   `STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN` tienen que ser ASCII imprimible, sin espacios ni saltos de línea
   alrededor, y se validan al cargar los ajustes: un token así (por ejemplo, con el salto de línea final de un fichero)
   ya no deja arrancar el driver ni usar `streamhouse streaming control` ni `streamhouse lakehouse show`, y el error
-  nombra la variable sin enseñar el valor. Antes, el servidor nunca lo casaba (recorta la cabecera) y el cliente se
-  caía con una traza que lo enseñaba. Los hexadecimales que genera `make env` valen
-  ([el token de solo lectura](docs/streaming.md#el-token-de-solo-lectura)).
+  nombra la variable sin enseñar el valor. Antes, uno con espacios o saltos de línea alrededor nunca casaba (el
+  servidor recorta la cabecera) y el cliente se caía con una traza que lo enseñaba; uno con letras acentuadas (que
+  caben en latin-1) sí funcionaba de punta a punta, y ahora tampoco deja arrancar el driver. Los hexadecimales que
+  genera `make env` valen ([el token de solo lectura](docs/streaming.md#el-token-de-solo-lectura)). Hay que
+  reconstruir también la imagen de Spark (`make docker-build-spark`): su driver es quien entiende el token de lectura.
 - **Una URL de servicio con un puerto que no es numérico o está fuera de rango para el arranque**: en
   `STREAMHOUSE_S3_ENDPOINT` (y en las dos URL nuevas del cuadro de mando) da el error de formato de su variable; antes
   pasaba la validación.
@@ -100,12 +102,21 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   con un mes de Gold, seis sesiones a la vez agotaban el `memory_limit` compartido (`OutOfMemoryException`). Compose
   reenvía ese ajuste y `STREAMHOUSE_DASHBOARD_DUCKDB_MEMORY_LIMIT` (256MB), que van atados, desde `.env`.
   `streamhouse dashboard serve` valida los ajustes (`STREAMHOUSE_DASHBOARD_*` y los del almacén) y la conexión antes de
-  ceder el proceso a Streamlit; en compose, el servicio `dashboard` del perfil `serving` (`127.0.0.1:8501`, de solo
-  lectura), y `make dashboard` desde el host. Sin estadísticas de uso ni peticiones a terceros. **768 MiB de límite**:
-  con un mes de Gold, lo que DuckDB ocupa fuera de su `memory_limit` pesa tanto como su buffer, y con 512 MiB el
-  contenedor ya usado llegaba al 87 %; con 768, el peor caso medido queda en el 61 % (465 MiB) con seis sesiones, en el
-  69 % con doce y en el 76 % la carga de DuckDB sola ([memoria](docs/dashboard.md#memoria)). Salud vuelve a preguntar
-  al plano de control cada 10 s: refleja la parada del driver en 11,2 s como mucho.
+  ceder el proceso a Streamlit, y no arranca con un puerto fuera de 1–65535 ni con una raíz de Gold o de calidad con
+  `*`, `?` o `[` (DuckDB la leería como un patrón); en compose, el servicio `dashboard` del perfil `serving`
+  (`127.0.0.1:8501`, de solo lectura), que recibe también `STREAMHOUSE_DASHBOARD_DATA_DOCS_URL` desde `.env`, y `make
+  dashboard` desde el host. Sin estadísticas de uso, sin consultar su IP pública al arrancar y sin favicon ni iconos de
+  terceros; queda una salida: ante un WebSocket de otro origen, Streamlit consulta una dirección externa
+  (`checkip.amazonaws.com`) para conocer su IP, y eso lo cerrará el proxy de producción. El menú de Streamlit es el de
+  quien mira (`client.toolbarMode=viewer`), sin «Clear cache». Salud enseña del estado de cada query solo la frase con
+  que Spark lo empieza, nunca la ubicación ni el error que pone detrás, y los nombres solo si son simples. «Sin
+  resultados de calidad» no se guarda en la caché: los primeros salen al recargar la página. Un fallo de lectura de
+  Gold o de calidad deja en el log el tipo del error y su primera línea sin ubicaciones. **768 MiB de límite**: con
+  512 MiB y un mes de Gold, el contenedor ya usado llegaba al 87 % y la carga de DuckDB sola tocaba el límite; con 768,
+  la medida de referencia (seis sesiones con el contenedor ya usado) queda en el 61 % (465 MiB), doce sesiones en el
+  69 % y la carga de DuckDB sola en el 76 % ([memoria](docs/dashboard.md#memoria)). Salud pregunta al plano de control
+  al abrirla o recargarla, con 10 s de caché, y no se refresca sola: repintada cada medio segundo, enseñó la parada del
+  driver en 11,2 s como mucho.
 - **Token de solo lectura del plano de control** (`STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN`, opcional y distinto del
   completo): el driver lo acepta en `GET /health` y `GET /queries`, y con él cualquier ruta de operación responde 403
   sin ejecutar nada. El cuadro de mando solo recibe este; Airflow conserva el completo

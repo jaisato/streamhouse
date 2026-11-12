@@ -224,9 +224,9 @@ dbt corre dentro de `streamhouse gold build`, el reloj que lee el proceso nunca 
 devolvió hasta que el real lo alcanza), y al terminar vuelve a ser el del sistema, también si dbt falla.
 
 Si hubo retroceso, la compilación lo dice una vez al terminar: un aviso `gold_build_clock_stepped_back` con `target`
-(`ci` o `prod`) y `seconds`, el mayor retroceso absorbido, en segundos. Es un aviso, no un error: la compilación sigue y su resultado no cambia. Las duraciones que dbt mide durante el
-retroceso pueden salir algo más cortas. Si aparece en cada ejecución, el reloj de la máquina salta demasiado: revisa
-su sincronización.
+(`ci` o `prod`) y `seconds`, el mayor retroceso absorbido, en segundos. Es un aviso, no un error: la compilación sigue
+y su resultado no cambia. Las duraciones que dbt mide durante el retroceso pueden salir algo más cortas. Si aparece en
+cada ejecución, el reloj de la máquina salta demasiado: revisa su sincronización.
 
 ## Consultar Gold desde el host
 
