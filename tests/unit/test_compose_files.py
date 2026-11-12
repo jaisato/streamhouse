@@ -1177,6 +1177,14 @@ def test_the_api_writes_with_arrow_s_jemalloc_pool() -> None:
     assert _environment("api")["ARROW_DEFAULT_MEMORY_POOL"] == "jemalloc"
 
 
+def test_duckdb_s_allocator_gives_back_to_the_system_what_duckdb_lets_go() -> None:
+    """Measured (docs/api.md): the jemalloc built into DuckDB kept the pages DuckDB had freed, a
+    big share of the peak of ``api`` and, after a large export, hundreds of MiB that DuckDB no
+    longer used. With four arenas and its background threads purging, it gives them back within
+    seconds. The variable is read by DuckDB's own jemalloc, not by Arrow's nor glibc's."""
+    assert _environment("api")["DUCKDB_JE_MALLOC_CONF"] == "narenas:4,background_thread:true"
+
+
 def test_the_api_reuses_its_closed_ports_to_the_store_and_has_room_for_many() -> None:
     """A query opens a connection per file it reads, and each one closed waits a
     minute in TIME_WAIT; with the default 28 232 ports, a minute of steady reads ran out of them."""

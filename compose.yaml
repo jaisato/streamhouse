@@ -432,6 +432,10 @@ services:
       # páginas Parquet: 40 × 5 páginas de 10 000 filas llegaban a unos 800 MiB, y con jemalloc a
       # unos 670 MiB. Solo la variable llega al pool por defecto del C++ de Arrow.
       ARROW_DEFAULT_MEMORY_POOL: jemalloc
+      # El jemalloc que DuckDB lleva dentro se quedaba con la memoria que DuckDB soltaba, en el pico
+      # y después de cada exportación. Con cuatro arenas y sus hilos de purga, la devuelve al
+      # sistema en segundos. Solo lo lee el jemalloc de DuckDB. Medido en docs/api.md.
+      DUCKDB_JE_MALLOC_CONF: "narenas:4,background_thread:true"
     depends_on:
       api-migrate:
         condition: service_completed_successfully
@@ -455,10 +459,12 @@ services:
       resources:
         limits:
           # Dos DuckDB: el de las consultas (sus 4 huecos son cursores de una sola instancia, con
-          # un único memory_limit de 256MB, en el que las páginas se leen y se escriben) y el del
-          # trabajador de exportaciones (otros 256MB, con los búferes de sus subidas al almacén
-          # dentro). Fuera de los dos, la memoria de Arrow y el proceso de Python. Las consultas
-          # están medidas en docs/api.md; el trabajador, aún no.
+          # un único memory_limit de 256MB, en el que las páginas se leen y se escriben: de 4 000
+          # filas como mucho, que DuckDB ordena guardando solo las de la página y no todas las del
+          # titular) y el del trabajador de exportaciones (otros 256MB, con los búferes de sus
+          # subidas al almacén dentro). Fuera de los dos, la memoria de Arrow, el proceso de Python
+          # y lo que los asignadores aún no han devuelto al sistema (DUCKDB_JE_MALLOC_CONF, arriba).
+          # Las medidas, en docs/api.md.
           memory: 1024M
     healthcheck:
       # /health no pregunta a la base ni al almacén: dice que el proceso responde (/ready dice el resto).
