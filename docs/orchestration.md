@@ -54,7 +54,7 @@ con valores fijos o los de `.env`:
 | `STREAMHOUSE_APP_IMAGE` | `${STREAMHOUSE_IMAGE:-streamhouse-app}:${IMAGE_TAG:-local}` | La imagen de las tareas Docker; nunca se descarga: si falta, la tarea falla y pide `make docker-build`. |
 | `STREAMHOUSE_DOCKER_URL` | `tcp://docker-socket-proxy:2375` | El proxy del socket. |
 | `STREAMHOUSE_DOCKER_NETWORK` | `streamhouse` | La red de los contenedores de tarea (la red por defecto de compose tiene ese nombre fijo). Un proyecto que renombre esa red (como hacen `make chaos` y `make perf`) y active `orchestration` tiene que cambiar también este valor, o las tareas Docker arrancarán en una red equivocada. |
-| `STREAMHOUSE_DB_HOST`, `STREAMHOUSE_DB_PASSWORD` | `postgres` y la de `.env` (obligatoria, como en el servicio `api`) | La base de la API para `api sweep`. El puerto, el nombre y el usuario (`STREAMHOUSE_DB_PORT`, `_NAME` y `_USER`) no se fijan en compose: salen de los valores por defecto de `DatabaseSettings`, como en el servicio `api`. Solo el scheduler las recibe; ningún otro servicio de Airflow. |
+| `STREAMHOUSE_DB_HOST`, `STREAMHOUSE_DB_PASSWORD` | `postgres` y la de `.env` (obligatoria, como en el servicio `api`) | La base de la API para `api sweep`. El puerto, el nombre y el usuario (`STREAMHOUSE_DB_PORT`, `_NAME` y `_USER`) no se fijan en compose: salen de los valores por defecto de `DatabaseSettings`, como en el servicio `api`: quien use otro puerto, usuario o nombre de base debe fijarlos también en el scheduler, o el barrido no conectará. Solo el scheduler las recibe; ningún otro servicio de Airflow. |
 | `STREAMHOUSE_S3_*`, `STREAMHOUSE_STREAMING_BUCKET`, `STREAMHOUSE_STREAMING_REFERENCE_PREFIX`, `STREAMHOUSE_LOG_LEVEL` | los de `.env` o los valores por defecto de `S3Settings`, `StreamingSettings` y `StreamingLocationSettings` | Se copian en privado a cada contenedor de tarea (`schedules.FORWARDED_ENV`); el token del plano de control no se copia nunca. El prefijo de la referencia es el mismo mando que leen el productor (dónde la escribe) y el driver; `gold build` lee la referencia ahí; el bucket de streaming es también donde lee los agregados. |
 
 El token y la URL del plano de control viven en el entorno del scheduler, no en Variables ni Connections de Airflow:
@@ -77,7 +77,7 @@ Todos en UTC, con `catchup=False`, `max_active_runs=1`, `start_date` 2026-11-01 
 | `silver_to_gold_dbt` | asset `silver` (tras cada `streaming_backfill`) | `dbt_build` | `docker_tasks` | 45 min | 2, a 10 min | contenedor con `gold build --target prod`: `dbt build` de los ocho marts de Gold y sus 89 tests (85 de datos y 4 unitarios); actualiza el asset `gold` |
 | `quality_gx` | `0 4 * * *` | `validate_layers` | `docker_tasks` | 45 min | 2, a 10 min | contenedor con `quality validate --layer all --date <ayer>`: las ocho suites de Great Expectations sobre las cuatro capas, resultados y Data Docs en `s3://quality/`; falla si falla una expectativa `critical` ([quality.md](quality.md)) |
 | `art10_bias_report` | `30 4 * * *` | `art10_report` | `docker_tasks` | 30 min | 0 | contenedor con `quality art10-report --date <ayer> --fail-on-breach`: el informe del Art. 10 en `s3://quality/art10/`; falla con 3 si alguna métrica está en `breach`, no reintenta ([ai-act-art10-audit.md](ai-act-art10-audit.md)) |
-| `portability_sweep` | `15 * * * *` | `sweep` | `docker_tasks` | 10 min | 2, a 10 min | contenedor con `api sweep --json`: caduca concesiones y exportaciones, recupera las exportaciones abandonadas, borra los ficheros de las caducadas y fallidas y escribe el ancla diaria de la cadena de auditoría ([api.md](api.md)) |
+| `portability_sweep` | `15 * * * *` | `sweep` | `docker_tasks` | 10 min | 2, a 10 min | contenedor con `api sweep --json`: caduca concesiones y exportaciones, recupera las exportaciones abandonadas, borra los ficheros de las caducadas y fallidas y escribe el ancla diaria de la cadena de auditoría ([api.md](api.md#el-barrido)) |
 
 - **`wait_for_driver`**, el sensor antes de cada operación: `GET /health` cada 60 s, en modo `reschedule` (libera el
   hueco entre comprobaciones), hasta 15 minutos. Un 503 o un driver que no contesta es «todavía no»; un 401 (token
@@ -111,10 +111,16 @@ con la contraseña en privado, como las claves S3) y los ajustes del almacén: e
 borra los ficheros, y el de calidad, donde escribe el ancla. Sale con 1 si algún paso falla (un borrado de ficheros, por
 ejemplo): la tarea falla y reintenta dos veces, y lo que no se hizo lo repite el barrido de la hora siguiente.
 
+**Puede llegar tarde.** El pool `docker_tasks` tiene un solo hueco, así que el barrido de las `:15` puede esperar detrás de
+`silver_to_gold_dbt` (hasta 45 minutos), de `quality_gx` o del informe del Art. 10. No es un fallo: la espera no gasta su
+plazo de ejecución y el DAG no se solapa consigo mismo. Pero el borrado de los ficheros caducados y el ancla de la
+auditoría llegan con ese retraso, y la cola sin anclar ([El ancla diaria](api.md#el-ancla-diaria)) puede pasar de una
+hora.
+
 Hay un fallo que no es pasajero: si la cadena de auditoría incumple su ancla anterior (un recorte, o una base restaurada
 desde una copia) o esa ancla no se puede leer, el paso del ancla falla en cada pasada y el DAG queda en rojo hora tras
 hora hasta que un operador actúe. Es un aviso y no una avería del DAG: no se le añaden reintentos ni se silencia. Qué
-hacer está en el runbook de [api.md](api.md).
+hacer está en el runbook de [api.md](api.md#el-barrido-no-escribe-el-ancla).
 
 ### `lakehouse_reconcile` y sus parámetros
 
@@ -268,6 +274,7 @@ En el stack local del 08-11-2026, como un proyecto de compose aparte y con la im
 | `quality_gx` (PR 12) | `make gx-validate DATE=<hoy>` sale con 0 (`quality validate ok`, 8 suites) en 15 s con un aviso real en `gold_fact_charging_session`; la tarea `validate_layers` en verde ejecutada con `airflow tasks test` sobre el día de hoy (una ejecución programada no puede validar hoy, ver el runbook). Un día sin Bronze (el `scheduled__` de un stack recién creado, y el de un día de historia sin ingesta ese día) falla por `bronze_events__profile` y `up_for_retry`: la tarea queda en rojo. Una copia de Gold con `session_key` nulos en un bucket aparte da `FAIL gold_fact_charging_session critical=1` y `Docker container failed: {'StatusCode': 1}`, sin tocar las tablas reales. |
 | `art10_bias_report` (PR 12) | En un stack sin marts: verde, las nueve métricas `insufficient_data`, informe en `s3://quality/art10/date=<ayer>/`. Con 8 días de historia generada (`--backfill-from/--backfill-to`): PSI y cuotas reales, y en rojo por `breach` cuando procede ([ai-act-art10-audit.md](ai-act-art10-audit.md#el-informe-sobre-datos-simulados)). |
 | Matar `validate_layers` (PR 12) | Marcada como fallida con el contenedor en marcha: `Server indicated the task shouldn't be running anymore`, `Stopping docker container`, y el contenedor desaparece 3 s después; `docker ps -a --filter label=org.streamhouse.task` vacío. |
+| `portability_sweep` (PR 15) | En el stack de verificación de la PR 15 (12-11-2026), con el contenedor de tarea apuntado a la red de ese proyecto: al despausarlo, Airflow lanzó al momento la ejecución del último intervalo, y una manual después; las dos verdes (5,0 y 2,1 s). La primera auditó `grant.expired` de una concesión vencida a propósito y la segunda escribió el ancla del día; el log de la tarea trae la línea JSON del barrido. |
 | La UI desde el host | Con `core`, `orchestration` y `compose.override.yaml`: `GET http://127.0.0.1:8088/auth/login` 200, `POST /auth/token` de `admin` 201, `GET /api/v2/dags` 200 (entonces seis DAG, los de la PR 10) con el token en la cabecera y también en la cookie `_token` que usa la UI, `GET /` y `GET /dags` 200; sin token 401 y con una contraseña errónea 401. |
 
 ## Runbook

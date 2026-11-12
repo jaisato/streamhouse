@@ -172,3 +172,16 @@ migración `0002`, con una política de vuelta atrás:
 
 El procedimiento está en el [runbook](../api.md#volver-a-una-imagen-anterior) y las reglas de las revisiones, en
 [Migraciones](../api.md#migraciones). Lo decidido arriba sobre la base no cambia.
+
+## Actualización (12-nov-2026): tres destinos de escritura y 1 536 MiB
+
+- **La API escribe en tres sitios, no en dos.** El contexto de arriba dice que solo escribe en Postgres «(y, desde la
+  PR 15, en el bucket de exportaciones)». Falta el tercero: el prefijo `audit/anchors/` del bucket de calidad, donde el
+  barrido escribe el ancla diaria de la cadena de auditoría. Sigue sin escribir nunca en el lakehouse
+  ([ADR-0013](0013-concesiones-exportaciones-y-barrido.md)).
+- **El límite de `api` es de 1 536 MiB** desde la PR 15: el proceso lleva dos instancias de DuckDB, la de las consultas
+  y la del trabajador de exportaciones, y un contenedor que ya había trabajado no cabía en 1 024. Las páginas de 10 000
+  filas de la actualización anterior ya no se pueden pedir (el máximo es 4 000), y aquellas medidas eran de un contenedor
+  recién creado ([ADR-0013](0013-concesiones-exportaciones-y-barrido.md)).
+
+Lo decidido arriba sobre la base no cambia.

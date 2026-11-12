@@ -15,16 +15,24 @@ se los da a un tercero. Tiene dos entregas:
     y las frescuras `settled` y `live`;
   - `/me/data/schema`;
   - todo auditado antes de responder.
+- **Las concesiones y las exportaciones (PR 15)**:
+  - [concesiones](#las-concesiones) del titular a una organización, con alcance, finalidad y caducidad, revocables al
+    momento, y el acceso del tercero con ellas (`/grants/{grant_id}/…`);
+  - [exportaciones](#las-exportaciones) asíncronas del titular, en ficheros Parquet o CSV con su manifiesto y enlaces
+    firmados;
+  - [el barrido](#el-barrido) de lo que vence y [el ancla diaria](#el-ancla-diaria) de la cadena de auditoría, fuera de
+    la base.
 
-Las concesiones y las exportaciones llegan en la PR 15. Por qué está montada así, con sus alternativas: el
-[ADR-0011](adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md) (la base) y el
-[ADR-0012](adr/0012-acceso-del-titular-fuentes-frescura-y-formatos.md) (el acceso). Qué artículo cubre cada operación:
-[data-act-compliance.md](data-act-compliance.md).
+Por qué está montada así, con sus alternativas: el [ADR-0011](adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md)
+(la base), el [ADR-0012](adr/0012-acceso-del-titular-fuentes-frescura-y-formatos.md) (el acceso) y el
+[ADR-0013](adr/0013-concesiones-exportaciones-y-barrido.md) (concesiones, exportaciones, barrido y memoria). Qué
+artículo cubre cada operación: [data-act-compliance.md](data-act-compliance.md).
 
 El contrato completo está en [openapi.json](openapi.json), que genera `make openapi`. Cada operación tiene un
 `operationId` propio y estable, que no depende del nombre de la función que la sirve y es el que heredan los clientes
 generados: `get_health`, `get_ready`, `get_me`, `list_audit_entries`, `verify_audit_chain`, `list_my_records`,
-`list_my_sessions` y `get_record_schema`. `HEAD /health` no es una operación aparte: es `GET /health` sin cuerpo. Las
+`list_my_sessions`, `get_record_schema`, `create_grant`, `list_my_grants`, `revoke_grant`, `list_received_grants`,
+`list_granted_records`, `list_granted_sessions`, `request_export`, `list_my_exports` y `get_my_export`. `HEAD /health` no es una operación aparte: es `GET /health` sin cuerpo. Las
 descripciones del documento están en castellano y toda respuesta documenta su `X-Request-ID`.
 
 ## Arranque
@@ -40,7 +48,7 @@ El perfil `serving` levanta dos servicios con la imagen `streamhouse-app:local`:
 | Servicio | Qué hace | Límite de memoria |
 |---|---|---|
 | `api-migrate` | Trabajo de un solo uso: `streamhouse api migrate` lleva la base `streamhouse` a la última revisión de Alembic de su código (`migrate.HEAD`), imprime `API database at revision <NNNN>` con ella y termina con 0. Repetirlo no cambia nada. Con la base en una revisión posterior a la de su código (una imagen anterior sobre una base que ya migró otra más nueva), no la toca: avisa en stderr y termina con 0 ([Volver a una imagen anterior](#volver-a-una-imagen-anterior)). Solo recibe la base: nunca ve el pepper. | 256 MiB |
-| `api` | `streamhouse api serve`: FastAPI en un único proceso de uvicorn, en el puerto 8000 (en local, `127.0.0.1:8000`, `compose.override.yaml`). Arranca cuando `api-migrate` y `objectstore-init` han terminado bien. Su healthcheck pide `/health`. De solo lectura salvo `/tmp`. Lleva además `ARROW_DEFAULT_MEMORY_POOL=jemalloc`, sus `sysctls` de red y un intento de 1 s para resolver nombres ([por qué](#memoria-y-rendimiento)). | 1 024 MiB (512 en la PR 13) |
+| `api` | `streamhouse api serve`: FastAPI en un único proceso de uvicorn, en el puerto 8000 (en local, `127.0.0.1:8000`, `compose.override.yaml`), con el hilo que escribe las exportaciones en el mismo proceso. Arranca cuando `api-migrate` y `objectstore-init` han terminado bien. Su healthcheck pide `/health`. De solo lectura salvo `/tmp`. Lleva además `ARROW_DEFAULT_MEMORY_POOL=jemalloc`, `DUCKDB_JE_MALLOC_CONF=narenas:4`, sus `sysctls` de red y un intento de 1 s para resolver nombres ([por qué](#memoria-y-rendimiento)). | 1 536 MiB (512 en la PR 13, 1 024 en la PR 14; [por qué](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)) |
 
 - **Desde el host**, sin contenedores: `make api-migrate`, `make api-serve` (en `127.0.0.1:8000`, así que con el perfil
   `serving` parado) y `make api-audit-verify`. Los tres leen `.env` y necesitan `make up`.
@@ -85,24 +93,26 @@ Postgres si la necesita, su instantánea (el test que falla imprime lo que hay q
 |---|---|---|
 | `STREAMHOUSE_API_KEY_PEPPER` | obligatoria, al menos 16 caracteres; `make env` genera 48 hexadecimales | El secreto de los HMAC de las claves ([Claves](#claves-y-roles)). Solo la recibe `api`. Cambiarlo invalida todas las claves emitidas ([runbook](#el-pepper-perdido-o-cambiado)). |
 | `STREAMHOUSE_API_BIND_HOST`, `STREAMHOUSE_API_PORT` | `127.0.0.1` y 8000; en compose, `0.0.0.0` | Dónde escucha uvicorn. Dentro del contenedor, en todas sus interfaces; el host solo lo ve en `127.0.0.1`. |
-| `STREAMHOUSE_API_PUBLIC_S3_ENDPOINT` | opcional; en compose, `http://localhost:8333` | La dirección del almacén que verá el cliente en los enlaces de descarga. La usan las exportaciones de la PR 15. |
+| `STREAMHOUSE_API_PUBLIC_S3_ENDPOINT` | opcional; en compose, `http://localhost:8333` | La dirección del almacén que ve el cliente en los enlaces de descarga de las exportaciones: la firma incluye el host, así que un enlace firmado para otra dirección no vale. Sin ella, la del almacén (`STREAMHOUSE_S3_ENDPOINT`). |
 | `STREAMHOUSE_API_RATE_LIMIT_PER_MINUTE`, `STREAMHOUSE_API_RATE_LIMIT_BURST` | 120 y 30 | El [límite de peticiones](#límite-de-peticiones). Compose no las pasa al contenedor: allí valen siempre los valores por defecto. |
-| `STREAMHOUSE_API_DUCKDB_MEMORY_LIMIT`, `STREAMHOUSE_API_DUCKDB_THREADS` | `256MB` y 2 | La conexión DuckDB de las consultas y la sonda del lakehouse; los hilos valen también para la del trabajador de exportaciones. |
+| `STREAMHOUSE_API_DUCKDB_MEMORY_LIMIT`, `STREAMHOUSE_API_DUCKDB_THREADS` | `256MB` y 2 | La instancia de DuckDB de las consultas y la sonda del lakehouse; los hilos valen también para la del trabajador de exportaciones. |
 | `STREAMHOUSE_API_MAX_CONCURRENT_QUERIES` | 4 | Los huecos del semáforo: las páginas que se leen y se escriben a la vez ([Los datos del titular](#los-datos-del-titular)). |
 | `STREAMHOUSE_API_REQUEST_THREADS` | 16 (de 4 a 64) | Los hilos en los que corren las rutas síncronas; los de anyio eran 40. |
-| `STREAMHOUSE_API_DEFAULT_PAGE_SIZE`, `STREAMHOUSE_API_MAX_PAGE_SIZE` | 1 000 y 10 000 | El tamaño de una página sin `limit` y el máximo de `limit`. |
+| `STREAMHOUSE_API_DEFAULT_PAGE_SIZE`, `STREAMHOUSE_API_MAX_PAGE_SIZE` | 1 000 y 4 000; el máximo admite hasta 4 999 | El tamaño de una página sin `limit` y el máximo de `limit`. Con más de 4 999, la API no arranca: DuckDB dejaría de leer la página con un Top-N ([por qué](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)). Hasta la PR 14, el máximo era 10 000. |
 | `STREAMHOUSE_API_SETTLE_SECONDS` | 7 200 | El tiempo de asentamiento de `settled` (la marca de agua de 1 hora más el backfill horario). |
 | `STREAMHOUSE_API_EXPORT_WORKER_ENABLED` | `true` | Si el proceso corre el hilo que escribe las exportaciones. |
 | `STREAMHOUSE_API_EXPORT_POLL_SECONDS` | 5 (más de 0) | Cada cuánto busca el hilo una exportación nueva mientras no hay ninguna. |
-| `STREAMHOUSE_API_EXPORT_DUCKDB_MEMORY_LIMIT` | `256MB` | La conexión DuckDB propia del hilo de exportaciones, que no derrama a disco. |
+| `STREAMHOUSE_API_EXPORT_DUCKDB_MEMORY_LIMIT` | `256MB` | La instancia de DuckDB propia del hilo de exportaciones, que no derrama a disco: es lo que fija el [límite de filas de una exportación](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15). |
 | `STREAMHOUSE_API_MAX_OPEN_EXPORTS`, `STREAMHOUSE_API_EXPORT_RETENTION_DAYS` | 3 y 7 (al menos 1) | Las exportaciones pendientes o en curso que puede tener un titular, y los días que se guarda una exportación terminada. |
+| `STREAMHOUSE_API_EXPORT_URL_TTL_SECONDS` | 900 (de 1 a 604 800) | Cuánto vale un enlace firmado de una exportación; nunca más que lo que le queda a la exportación. |
+| `DUCKDB_JE_MALLOC_CONF` | en compose, `narenas:4` | La configuración del jemalloc que lleva dentro DuckDB: cuatro arenas en vez de una por CPU de la máquina, que retienen menos memoria en el pico. No arranca el hilo de purga ([qué hace cada pieza](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)). |
 
 Compose solo pasa al contenedor `STREAMHOUSE_API_BIND_HOST`, el pepper y el endpoint público: los demás
 `STREAMHOUSE_API_*` valen siempre su valor por defecto. Un valor fuera de su rango detiene el arranque con un error que
 nombra la variable, en vez de fallar cada petición. Compose
 fija además la base (`postgres`), el almacén (`http://objectstore:8333` con las claves de `.env`), los buckets y
-`STREAMHOUSE_STREAMING_BUCKET`, porque Silver y los agregados viven en el bucket de streaming. Los ajustes de las
-exportaciones son de la PR 15.
+`STREAMHOUSE_STREAMING_BUCKET`, porque Silver y los agregados viven en el bucket de streaming. El ancla de la auditoría
+va al bucket de calidad con su valor por defecto (`quality`), que compose no pasa a `api`.
 
 **Un `.env` anterior a la PR 13 no tiene `STREAMHOUSE_API_KEY_PEPPER`, y entonces no arranca ningún perfil**, no solo
 `serving`: compose interpola todos los servicios de `compose.yaml` y se para con
@@ -120,6 +130,14 @@ exportaciones son de la PR 15.
 | `GET /me/data?type=…` | `holder` | Una página de los registros del titular de un tipo ([Los datos del titular](#los-datos-del-titular)). |
 | `GET /me/sessions` | `holder` | Una página de las sesiones de carga del titular. |
 | `GET /me/data/schema[?type=…]` | cualquier rol | El JSON Schema de un tipo o de las sesiones; sin `type`, la lista de los tipos con su `$id`. No se audita. |
+| `POST /me/grants` | `holder` | 201 con la concesión creada ([Las concesiones](#las-concesiones)). |
+| `GET /me/grants` | `holder` | Todas las concesiones del titular, con su estado (`active`, `revoked` o `expired`). |
+| `DELETE /me/grants/{grant_id}` | `holder` | 204: la concesión queda revocada desde ese momento (también si ya había terminado). |
+| `GET /grants` | `third_party` | Las concesiones vigentes hechas a la organización de la clave. |
+| `GET /grants/{grant_id}/data?type=…`, `GET /grants/{grant_id}/sessions` | `third_party` | Una página de los registros o las sesiones del titular de la concesión, con los parámetros y formatos de `/me/*`, si el tipo está en su alcance. |
+| `POST /me/exports` | `holder` | 202 con la exportación pedida, pendiente ([Las exportaciones](#las-exportaciones)). |
+| `GET /me/exports` | `holder` | Las exportaciones del titular, la más nueva primero, sin enlaces. |
+| `GET /me/exports/{export_id}` | `holder` | Una exportación; terminada y vigente, con su manifiesto y un enlace firmado por fichero. |
 | `GET /admin/audit?limit=N` | `operator` | Las `N` filas más nuevas de la auditoría (1 a 500; 100 por defecto), con los hashes en hexadecimal. `actor_key_id`, `holder` y `action` dejan las filas iguales a cada uno que se dé, todos a la vez, y `before_id` (el `id` de la última fila de una página) da la página siguiente hacia atrás. |
 | `POST /admin/audit/verify` | `operator` | El resultado de recorrer la cadena entera ([Verificar la cadena](#verificar-la-cadena)), en lotes de 1 000 filas y una verificación a la vez: otra pedida mientras tanto recibe 503 `busy`. |
 
@@ -168,12 +186,13 @@ clave mal formada cuesta lo mismo que una desconocida: una consulta y un HMAC.
 
 | Rol | Sujeto | Para qué |
 |---|---|---|
-| `holder` | su `driver_pseudo_id`: 64 hexadecimales en minúscula | El titular: lee sus propios datos (`/me/data`, `/me/sessions`). |
-| `third_party` | el identificador de la organización: `^[a-z0-9][a-z0-9-]{2,62}$` | Un tercero: leerá los datos de un titular con su concesión (PR 15). |
+| `holder` | su `driver_pseudo_id`: 64 hexadecimales en minúscula | El titular: lee sus propios datos (`/me/data`, `/me/sessions`), los concede y los exporta. |
+| `third_party` | el identificador de la organización: `^[a-z0-9][a-z0-9-]{2,62}$` | Un tercero: lee los datos de un titular con su concesión (`/grants`, `/grants/{grant_id}/…`). |
 | `operator` | ninguno | El personal que opera el servicio: `/admin/*`. |
 
-Cualquier rol puede usar `/me` y `/me/data/schema`; solo `holder`, `/me/data` y `/me/sessions`; solo `operator`,
-`/admin/*`. Las claves se gestionan desde la CLI, dentro del contenedor:
+Cualquier rol puede usar `/me` y `/me/data/schema`; solo `holder`, `/me/data`, `/me/sessions`, `/me/grants` y
+`/me/exports`; solo `third_party`, `/grants`; solo `operator`, `/admin/*`. Un test recorre la matriz entera (rol × ruta
+× método, y sin clave). Las claves se gestionan desde la CLI, dentro del contenedor:
 
 ```bash
 KEY=$(docker compose exec -T api streamhouse api keys create --role operator --label "yo, en local")
@@ -247,9 +266,9 @@ curl -s -H "Authorization: Bearer $HOLDER" "http://127.0.0.1:8000/me/data/schema
 | `type` | `meter_values`, `session_started`, `session_ended`, `payment_receipts` | Obligatorio en `/me/data`: cada tipo tiene sus columnas. |
 | `format` | `json`, `ndjson`, `csv`, `parquet` | Gana a `Accept`. Otro valor (también en mayúsculas) es 422. |
 | `freshness` | `settled` (por defecto), `live` | El corte de la página (abajo). |
-| `limit` | de 1 a 10 000; 1 000 por defecto | Cuántos registros, como mucho. |
+| `limit` | de 1 a 4 000; 1 000 por defecto | Cuántos registros, como mucho. Con más, 422 (`less_than_equal`, `le: 4000`). Hasta la PR 14, el máximo era 10 000 ([por qué bajó](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)). |
 | `cursor` | el de la página anterior | Para seguir; sin él, la primera página. |
-| `since`, `until` | horas con zona | `[since, until)` sobre `event_time`, o sobre `started_at` en las sesiones. `since` posterior a `until` es 422. Con cualquiera de los dos, una sesión sin inicio queda fuera; sin ellos, sale al final. |
+| `since`, `until` | horas con zona | `[since, until)` sobre `event_time`, o sobre `started_at` en las sesiones. `since` posterior a `until` es 422. Con cualquiera de los dos, una sesión con `started_at` nulo queda fuera; sin ellos, sale al final. |
 
 ### Frescura y corte
 
@@ -281,8 +300,8 @@ agregado que un `MERGE` reescribe a medida que llegan el final y el recibo, y la
   `partial` a `false`, trae una sesión que empezó a las 11:00 con su final de las 11:03 y una actualización de dos
   días después. Así que la misma página, pedida otra vez, puede traer otra cosa: `partial` habla del inicio, y es
   `is_complete` quien dice si una sesión todavía puede cambiar.
-- Las sesiones sin inicio (el recibo llegó antes) salen siempre, al final y con cualquier corte, salvo con `since` o
-  `until`. Cuando reciben su inicio pasan a su sitio en el orden: si ese sitio queda en el cursor o detrás de él (en
+- Las sesiones con `started_at` nulo (el recibo llegó antes que el inicio) salen siempre, al final y con cualquier
+  corte, salvo con `since` o `until`. Cuando reciben su inicio pasan a su sitio en el orden: si ese sitio queda en el cursor o detrás de él (en
   lo ya leído), o si el inicio es posterior al `as_of`, la sesión no sale en ese recorrido. Lo segundo es lo habitual
   en `settled`: el inicio llega casi en tiempo real, después del corte (ahora − 2 h), así que una sesión que salía sin
   inicio deja de salir en las páginas `settled` y vuelve, ya en su sitio, cuando el corte alcanza su inicio.
@@ -293,8 +312,8 @@ agregado que un `MERGE` reescribe a medida que llegan el final y el recibo, y la
 
 ### Paginación
 
-El orden es `(event_time, event_id)`, y en las sesiones `(started_at, session_id)`, con las sesiones sin inicio al
-final. Cada página da el cursor de la siguiente: `next_cursor` en JSON (`null` en la última), `X-Next-Cursor` en los
+El orden es `(event_time, event_id)`, y en las sesiones `(started_at, session_id)`, con las sesiones de `started_at`
+nulo al final. Cada página da el cursor de la siguiente: `next_cursor` en JSON (`null` en la última), `X-Next-Cursor` en los
 demás formatos (ausente en la última).
 
 El cursor es opaco y va firmado (HMAC con una subclave del pepper), y mide unos 230 caracteres (unos 280 bajo una
@@ -328,7 +347,8 @@ admite ninguno es 406 `not_acceptable`, con los cuatro tipos de medio en `detail
 
 ### Cuatro consultas a la vez
 
-La API tiene una conexión DuckDB por proceso, con un semáforo de 4 huecos (`max_concurrent_queries`):
+Las páginas se leen con una instancia de DuckDB por proceso (la del trabajador de exportaciones es otra), con un
+semáforo de 4 huecos (`max_concurrent_queries`):
 
 1. La petición espera un hueco 2 s como mucho; si no lo hay, 503 `busy` con `Retry-After: 2`, nunca una cola.
 2. En su hueco: pregunta al almacén si responde (un listado del log de la tabla por httpfs, unos 1,4 ms), lee la
@@ -336,8 +356,10 @@ La API tiene una conexión DuckDB por proceso, con un semáforo de 4 huecos (`ma
 3. Sin el hueco: audita la página con su número exacto de filas y envía el cuerpo.
 
 Antes del semáforo están los hilos de las rutas síncronas (`request_threads`, 16). Con más peticiones simultáneas que
-hilos, las de más esperan a un hilo libre antes de llegar al semáforo: es latencia, no `busy`. Con 40 clientes
-pidiendo páginas JSON de 10 000 filas, la mediana fue de 6–7 s y apenas hubo `busy` (1–6 de 200).
+hilos, las de más esperan a un hilo libre antes de llegar al semáforo: es latencia, no `busy`. En la PR 14, con 40
+clientes pidiendo páginas JSON de 10 000 filas, la mediana fue de 6–7 s y apenas hubo `busy` (1–6 de 200); con las
+páginas de 4 000 de la PR 15, 2,8–3,0 s en JSON, NDJSON y CSV y ningún `busy`, con una exportación a la vez
+([Memoria y límites](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)).
 
 ### El esquema
 
@@ -345,6 +367,122 @@ pidiendo páginas JSON de 10 000 filas, la mediana fue de 6–7 s y apenas hubo 
 el de una sesión: cada columna, su tipo, su patrón y si admite nulos, todas obligatorias y ninguna de más. Su `$id`
 (`https://streamhouse.jasato.com/schemas/export/<tipo>.v1.json`) cambia con la versión. Sin `type`, la lista de los
 tipos con su `$id`. Cada registro lleva además su `schema_version`.
+
+## Las concesiones
+
+Una concesión es el permiso que da un titular a una organización para leer parte de sus datos: qué tipos (`scope`),
+para qué (`purpose`), desde qué día (`data_since`) y hasta cuándo (`expires_at`). Es el reparto con terceros del Data
+Act (Art. 5 y 6) y la transmisión directa del RGPD (Art. 20(2)): [data-act-compliance.md](data-act-compliance.md).
+
+```bash
+GRANT=$(curl -s -X POST -H "Authorization: Bearer $HOLDER" -H "Content-Type: application/json" \
+  -d '{"grantee": "acme-fleet", "scope": ["meter_values", "sessions"], "purpose": "Gestionar la recarga de la flota"}' \
+  http://127.0.0.1:8000/me/grants | jq -r .id)
+curl -s -H "Authorization: Bearer $PARTNER" http://127.0.0.1:8000/grants                       # las vigentes, para la organización
+curl -s -H "Authorization: Bearer $PARTNER" "http://127.0.0.1:8000/grants/$GRANT/data?type=meter_values&limit=100"
+curl -s -X DELETE -H "Authorization: Bearer $HOLDER" http://127.0.0.1:8000/me/grants/$GRANT    # 204: revocada
+```
+
+| Campo | Valores | Qué hace |
+|---|---|---|
+| `grantee` | el sujeto de las claves `third_party` de la organización (`^[a-z0-9][a-z0-9-]{2,62}$`) | A quién se concede. |
+| `scope` | uno o más de `meter_values`, `session_started`, `session_ended`, `payment_receipts` y `sessions`, sin repetir | Lo que puede leer. |
+| `purpose` | de 10 a 500 caracteres, sin caracteres de control (ni saltos de línea ni tabuladores) | La finalidad que declara el titular. Queda en la auditoría de cada lectura. |
+| `expires_at` | hora con zona, después de ahora y como mucho 90 días después | Cuándo deja de valer. Sin ella, a los 30 días. |
+| `data_since` | una fecha | Desde las 00:00 UTC de ese día. Sin ella, todos los datos. |
+
+- **El titular sale de la clave**, nunca del cuerpo: una concesión solo puede darla el dueño de los datos.
+- **La caducidad se cuenta en horas absolutas.** La base repite el límite con un `CHECK` de 2 160 horas, que no depende
+  de la zona de la sesión ni de un cambio de hora. Una concesión de 91 días es 422.
+- **Revocar vale desde que se confirma.** `DELETE /me/grants/{grant_id}` responde 204, también si la concesión ya había
+  terminado (no audita nada otra vez). Una ajena o inexistente es 404.
+- **El estado** de `GET /me/grants` es el del momento de la respuesta: `active`, `revoked` o `expired`. Una concesión
+  termina una sola vez, revocada o caducada.
+
+**El tercero** lee con las mismas rutas de datos, bajo la concesión: `GET /grants/{grant_id}/data?type=…` y `GET
+/grants/{grant_id}/sessions`, con los parámetros, los formatos, la paginación y el corte de `/me/*`
+([Los datos del titular](#los-datos-del-titular)).
+
+- **Cada petición vuelve a leer la concesión**, sin caché, y otra vez justo antes de entregar la página. Una revocada o
+  caducada deja de servir en la petición siguiente, también a mitad de un recorrido. Medido en el stack: la primera
+  lectura tras la revocación dio 404 a los 4 ms del 204 (y a los 5 ms en la segunda verificación). Una lectura cuya
+  segunda comprobación coincide con la revocación (unos milisegundos) todavía sale, con su fila de auditoría detrás de
+  la de la revocación.
+- **404 sin distinguir el motivo**: ajena, revocada, caducada o inexistente dan la misma respuesta, con el mismo cuerpo
+  (`no grant to you in force has that id`), y no se auditan. Así la API no dice a un tercero si una concesión existe.
+- **Fuera del alcance, 403 `out_of_scope`**, auditado como `access.denied` con el tipo pedido, el titular y la
+  concesión ([Qué se audita](#auditoría-encadenada)). Va después del 404: una concesión que no vale da 404 aunque el
+  tipo tampoco esté en su alcance.
+- **`data_since` acota todas las páginas**, también con cursor: el `since` efectivo es el más tardío entre el pedido y
+  las 00:00 UTC de `data_since`. Con un `until` anterior, la página va vacía, no es un error. En las sesiones la cota es
+  sobre el inicio, así que una sesión con `started_at` nulo no sale bajo una concesión con `data_since`.
+- **El cursor queda atado a su concesión**: uno de las rutas del titular, o de otra concesión, es 400 `invalid_cursor`
+  ([Paginación](#paginación)).
+- **Cada página se audita como `grant.data.read`**, con la concesión, el titular, el tercero y las cotas de lo
+  entregado, antes de enviarse.
+- **Las listas no se auditan** (`GET /me/grants`, `GET /grants`), como `/me`: devuelven el seudónimo del titular y van
+  con `no-store`, pero no leen datos.
+
+## Las exportaciones
+
+Una exportación es una copia de los datos del titular en ficheros, que la API escribe aparte y el titular descarga con
+enlaces firmados: el acceso del Art. 4(1) del Data Act y la portabilidad del Art. 20(1) del RGPD. Solo para el propio
+titular: el tercero ya lee de forma continua con su concesión.
+
+```bash
+EXPORT=$(curl -s -X POST -H "Authorization: Bearer $HOLDER" -H "Content-Type: application/json" \
+  -d '{"format": "parquet"}' http://127.0.0.1:8000/me/exports | jq -r .id)     # 202, pending
+curl -s -H "Authorization: Bearer $HOLDER" http://127.0.0.1:8000/me/exports/$EXPORT  # pending, running o succeeded
+```
+
+- **El cuerpo**: `format` (`parquet`, por defecto, con zstd; o `csv`, RFC 4180 con cabecera) y `types` (los de
+  `scope`; sin él, los cuatro tipos de registro y las sesiones).
+- **Un fichero por tipo**, con lo que darían `/me/data` y `/me/sessions` con `freshness=settled` en el momento de
+  escribirse y en el mismo orden (en CSV, el mismo texto, byte a byte), más un `manifest.json` con `export_id`,
+  `format`, `as_of`, `schema_version` y, por tipo, el objeto, sus filas y su SHA-256, releído del almacén.
+- **Como mucho 3 abiertas** (pendientes o en curso) por titular (`STREAMHOUSE_API_MAX_OPEN_EXPORTS`); la cuarta es 409
+  `too_many_exports`. El tope es atómico: dos peticiones simultáneas no dejan cuatro.
+- **`GET /me/exports/{export_id}`**:
+  - pendiente, en curso o fallida: su estado (la fallida, con `error`, el texto que ve el titular);
+  - terminada y sin caducar: su manifiesto y un enlace firmado por fichero (`files`), que valen 15 minutos
+    (`STREAMHOUSE_API_EXPORT_URL_TTL_SECONDS`) y nunca más que lo que le queda a la exportación (`url_expires_at`);
+  - caducada: 410 `export_expired`; ajena o inexistente: 404.
+- **Los enlaces se auditan antes de existir** (`export.url_issued`, con cuántos ficheros y hasta cuándo valen) y no se
+  guardan en ningún sitio: cada consulta firma otros. Sin auditoría no hay enlaces. Un enlace firmado lo puede usar
+  quien lo tenga mientras vale: es un límite ([data-act-compliance.md](data-act-compliance.md#límites-conocidos)).
+- **Caducan a los 7 días** (`STREAMHOUSE_API_EXPORT_RETENTION_DAYS`) y el barrido borra sus ficheros
+  ([El barrido](#el-barrido)).
+
+**El trabajador.** Un hilo del propio proceso de la API escribe las exportaciones, una a una (por qué ahí y no en
+Airflow: [ADR-0013](adr/0013-concesiones-exportaciones-y-barrido.md)).
+
+- **Busca trabajo cada 5 s** (`STREAMHOUSE_API_EXPORT_POLL_SECONDS`). Antes de reclamar pregunta a la base si hay
+  pendientes y al almacén si responde: **con el almacén caído no reclama**, y las exportaciones esperan en la cola. Medido
+  con el almacén parado: tres exportaciones siguieron `pending` 40 s (log `export_store_unavailable` cada 7–10 s, sin el
+  nombre del almacén) y terminaron solas 30 s después de volver a arrancarlo, con un solo intento.
+- **Su propia instancia de DuckDB**, de 256 MB (`STREAMHOUSE_API_EXPORT_DUCKDB_MEMORY_LIMIT`), salida de la misma fábrica
+  de conexiones que la de las consultas: los mismos plazos cortos de httpfs, sin derrame a disco y con subidas en partes
+  de unos 5 MiB, cuatro a la vez. Escribe cada fichero con un `COPY (SELECT …) TO 's3://<exports>/holders/<titular>/
+  <trabajo>/<intento>/<tipo>.<formato>'` directo al almacén: un directorio por intento, para que dos intentos nunca
+  escriban los mismos objetos.
+- **Cuánto tarda**: en el stack, de 4,8 a 5,5 s desde el 202 hasta `succeeded` (peor caso visto, 5,46 s, en seis
+  exportaciones Parquet y CSV de un titular real), casi todo la espera del sondeo; la escritura, menos de un segundo. Con
+  la máquina cargada por otras pruebas.
+- **El límite de tamaño**: una exportación que no cabe en la memoria de su DuckDB falla limpia, con el texto
+  `ExportTooLarge: the export does not fit in the memory of the service: ask for it with fewer types, or in CSV`, sin
+  ficheros ni subidas a medias. Las cifras medidas, en [Memoria y
+  límites](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15).
+- **Un final que la base no puede anotar** (no responde, el cerrojo de la cadena tarda demasiado o el pool no da
+  conexión) se reintenta tres veces (a 1, 2 y 4 s) y, si sigue sin poder, el trabajo queda en curso con sus ficheros: el
+  barrido lo devuelve a la cola pasados 30 minutos. No se marca fallido, porque fallar es definitivo. Cualquier otro
+  error del final falla el trabajo con su causa, salvo que la fila pruebe que una llamada anterior ya lo había
+  confirmado.
+- **Al fallar, el trabajador borra lo que escribió** (y aborta sus subidas multiparte), como mejor esfuerzo; el barrido
+  es la red. Si duda de si su intento llegó a confirmarse, deja los ficheros para el barrido.
+- **Al parar la API** deja de reclamar y espera 5 s como mucho; un trabajo que sigue en curso queda `running` y el
+  barrido lo devuelve a la cola.
+- `streamhouse api exports run` (`make export-run`) vacía la cola a mano, con el mismo código; se apaga el hilo con
+  `STREAMHOUSE_API_EXPORT_WORKER_ENABLED=false`.
 
 ## Errores
 
@@ -357,12 +495,15 @@ decidir según ellos.
 | `invalid_cursor` | 400 | El cursor no es uno que la API haya dado para esta misma consulta: de otro tipo, frescura o vía (las rutas del titular u otra concesión), alterado, mal formado o de más de 512 caracteres. El texto nunca cita el cursor. | |
 | `unauthorized` | 401 | Sin cabecera, otro esquema o una clave mal formada, desconocida, revocada o caducada. La respuesta es idéntica en todos los casos. Un 401 no se audita: solo queda la línea del log. | `WWW-Authenticate: Bearer` |
 | `forbidden` | 403 | El rol de la clave no puede usar la ruta. Antes de responder se audita `access.denied`, con el método, la plantilla de la ruta, los roles que pide y el `request_id`. | |
+| `out_of_scope` | 403 | Bajo una concesión vigente, el tipo pedido (o las sesiones) no está en su alcance. Se audita como `access.denied`, con el tipo en `details` y el titular y la concesión en sus columnas. | |
 | `not_acceptable` | 406 | Ningún formato cabe en la cabecera `Accept`. `detail.available` da cada formato con su tipo de medio. | |
-| `invalid_request` | 422 | Un parámetro no vale (también un `format` desconocido, un `limit` fuera de rango o un `since` posterior a `until`). `detail` es la lista de problemas de Pydantic sin los valores recibidos. | |
-| `not_found` | 404 | Ninguna ruta casa, tampoco con una barra final de más (`/me/`): no hay redirecciones. | |
+| `invalid_request` | 422 | Un parámetro o un cuerpo no vale: un `format` desconocido, un `limit` fuera de 1–4 000, un `since` posterior a `until`, un `grant_id` o `export_id` que no es un UUID, una concesión de más de 90 días o con una finalidad fuera de 10–500 caracteres o con caracteres de control. `detail` es la lista de problemas de Pydantic sin los valores recibidos. | |
+| `not_found` | 404 | Ninguna ruta casa, tampoco con una barra final de más (`/me/`): no hay redirecciones. También la concesión que no vale para el tercero (ajena, revocada, caducada o inexistente, sin distinguir el motivo y sin auditar), la concesión ajena o inexistente al revocarla, y la exportación ajena o inexistente. | |
+| `too_many_exports` | 409 | El titular ya tiene el máximo de exportaciones pendientes o en curso (3 por defecto). | |
+| `export_expired` | 410 | La exportación caducó (o le queda menos de un segundo): sus ficheros se borran. Se pide otra. | |
 | `method_not_allowed` | 405 | La ruta existe con otro método. | `Allow` |
 | `rate_limited` | 429 | La clave gastó su límite. | `Retry-After` (segundos enteros, al menos 1), `X-RateLimit-Remaining: 0` |
-| `audit_unavailable` | 503 | No se pudo escribir la fila de auditoría de un acceso, así que el acceso no se hace: la base no responde, otra transacción retiene el bloqueo de la cadena más de 5 s o la cadena rechaza la fila. | `Retry-After: 5` |
+| `audit_unavailable` | 503 | No se pudo escribir la fila de auditoría de un acceso, así que el acceso no se hace (no se entregan datos ni enlaces): la base no responde, otra transacción retiene el bloqueo de la cadena más de 5 s o la cadena rechaza la fila. También un cambio auditado en su misma transacción que no se pudo hacer: crear o revocar una concesión, pedir una exportación. | `Retry-After: 5` |
 | `database_unavailable` | 503 | La base no responde en cualquier paso, también al autenticar: no conecta en 5 s (`connect_timeout`) o el pool no da una conexión en 5 s (`pool_timeout`). | `Retry-After: 5` |
 | `busy` | 503 | `POST /admin/audit/verify` mientras corre otra verificación: va una a la vez. En `/me/data` y `/me/sessions`, ningún hueco del semáforo de DuckDB se liberó en 2 s. | `Retry-After: 5` (verificación) o `Retry-After: 2` (datos) |
 | `lakehouse_unavailable` | 503 | El almacén no respondió, o la tabla que hay que leer aún no existe. Nunca es una página vacía: no dice que el titular no tenga datos. No se audita. | `Retry-After: 5` |
@@ -416,19 +557,33 @@ row_hash = SHA-256(prev_hash ‖ canonical_json(fila))       prev_hash de la pri
 - **La sesión** va en UTC (`TimeZone=UTC`, así que `timestamptz` vuelve en UTC), con un pool de 5 conexiones (más 10 de
   desborde, el valor de SQLAlchemy) y los plazos de 5 s de la tabla de errores.
 
-Qué se audita hoy (PR 13 y PR 14):
+Qué se audita:
 
 | Acción | Cuándo | Detalles |
 |---|---|---|
 | `key.created`, `key.revoked` | Crear o revocar una clave (CLI). `holder` es el sujeto si la clave es de un titular; el actor, nulo, porque la CLI no tiene identidad. | `key_id`, `role` y, si es de un tercero, `subject` (la organización) |
-| `access.denied` | Un 403. | `method`, `path` (la plantilla), `required_roles` |
-| `data.read`, `sessions.read` | Una página de `/me/data` o `/me/sessions` (PR 14), antes de enviarla. `holder` es el titular de la clave. | `type`, `format`, `freshness`, `rows` (el número exacto de filas de la página), `as_of`, `since` y `until` (las cotas efectivas, en UTC, o nulas) y la clave de la primera y la última fila: `first_instant`, `first_id`, `last_instant` y `last_id` (`event_time` y `event_id`, o `started_at` y `session_id`; nulas si la página va vacía) |
+| `access.denied` | Un 403. Por rol (`forbidden`): actor y rol de la clave. Por alcance (`out_of_scope`, PR 15): además, el titular y la concesión en sus columnas. | `method`, `path` (la plantilla) y `required_roles` (por rol) o `type` (por alcance: el tipo pedido, o `sessions`) |
+| `data.read`, `sessions.read` | Una página de `/me/data` o `/me/sessions` (PR 14), antes de enviarla. `holder` es el titular de la clave. | `type`, `format`, `freshness`, `rows` (el número exacto de filas de la página), `as_of`, `since` y `until` (las cotas efectivas, en UTC, o nulas) y la clave de la primera y la última fila: `first_instant`, `first_id`, `last_instant` y `last_id` (`event_time` y `event_id`, o `started_at` y `session_id`; nulas si la página va vacía, y el instante nulo en una sesión con `started_at` nulo) |
+| `grant.data.read` | Una página del tercero bajo una concesión, antes de enviarla. Actor: la clave del tercero; `holder` y `grant_id`, los de la concesión. | Los mismos que `data.read` (con `type` = `sessions` en las sesiones); `since` ya es el efectivo, con el `data_since` de la concesión |
+| `grant.created` | El titular crea una concesión. | `grantee`, `scope`, `purpose`, `expires_at` y `data_since` |
+| `grant.revoked` | El titular revoca una concesión vigente (revocar una ya terminada no escribe nada). | `grantee` |
+| `grant.expired` | El barrido, una vez por concesión que pasó su `expires_at` sin revocarse. Sin actor. | `grantee`, `expires_at` |
+| `export.requested` | El titular pide una exportación. | `export_id`, `format`, `types` |
+| `export.url_issued` | Antes de firmar los enlaces de una exportación terminada; la consulta que no llega a firmar (le queda menos de 1 s) deja la fila igual: puede sobrar, nunca faltar. | `export_id`, `files` (cuántos), `url_expires_at`; nunca una URL |
+| `export.succeeded` | El trabajador termina una exportación. Sin actor. | `export_id`, `expires_at` |
+| `export.failed` | Una exportación falla, o se da por perdida tras su último intento. Sin actor. | `export_id`, `attempts`, `error` (el texto que ve el titular) |
+| `export.expired` | El barrido marca caducada una exportación. Sin actor. | `export_id` |
 
-Las otras acciones del registro (`grant.*`, incluida `grant.data.read`, y `export.*`) las escribe la PR 15. No se
-auditan un 401 (queda en el log), un error de parámetros o de cursor (no se lee nada), un 503 del lakehouse, `/me`,
-`/me/data/schema` ni la lectura de `/admin/audit` por un operador: esa lectura queda en el log de peticiones con su
-`key_id`, no en la cadena. Si un operador tiene que dejar rastro en la cadena al mirar
-seudónimos, la salida es una acción `audit.read`.
+Los cambios de estado de las concesiones y las exportaciones se auditan en la misma transacción que el cambio, con el
+`request_id` de la petición cuando la hay. **No se auditan**: un 401 (queda en el log), un error de parámetros o de
+cursor (no se lee nada), un 503 del lakehouse, `/me`, `/me/data/schema`, las listas (`GET /me/grants`, `GET /grants`,
+`GET /me/exports`), la consulta de una exportación que aún no tiene enlaces, los 404 de una concesión o una
+exportación que no vale, el reclamo de un trabajo por el trabajador y su vuelta a la cola, ni la lectura de
+`/admin/audit` por un operador: esa lectura queda en el log de peticiones con su `key_id`, no en la cadena. Si un
+operador tiene que dejar rastro en la cadena al mirar seudónimos, la salida es una acción `audit.read`.
+
+**La retención de la auditoría.** En esta fase `audit_log` no se borra nunca y guarda seudónimos sin plazo. Fijar un
+plazo, y un recorte que la cadena y el ancla puedan verificar, es una decisión pendiente del operador del servicio.
 
 ### Verificar la cadena
 
@@ -464,7 +619,8 @@ Cuánto suma cada manipulación a `breaks`:
 |---|---|
 | Ninguna: la cadena está intacta | 0 |
 | Editar el contenido de una fila | 1: su hash propio |
-| Editar el `row_hash` guardado de una fila | 2: su hash propio y el enlace de la siguiente |
+| Editar el `row_hash` guardado de una fila del medio | 2: su hash propio y el enlace de la siguiente |
+| Editar el `row_hash` guardado de la última fila | 1: su hash propio (no hay siguiente) |
 | Editar el `prev_hash` guardado de una fila | 2: su enlace y su hash propio |
 | Borrar una fila del medio | 1: el enlace de la siguiente |
 | Borrar una racha de filas seguidas | 1: un solo hueco, sin forma de saber cuántas eran |
@@ -506,8 +662,10 @@ un ancla (otra forma, un objeto ajeno, o la fecha de dentro no es la de su clave
 `first_broken_id` siguen describiendo la primera, y `anchor_ok` dice además si falla el ancla. Sin ninguna ancla, o
 con el almacén sin responder, no falla nada: la verificación es la de la cadena sola, y el error del almacén va al log
 (`audit_anchor_unavailable`, sin el bucket ni la dirección del almacén). Las anclas tienen su propio cliente, que espera
-2 s a conectar y 5 s cada respuesta y no reintenta: un almacén colgado cuesta a la verificación unos segundos (14 como
-mucho, entre listar y leer), no minutos con su turno tomado. La CLI la lee con los ajustes del almacén
+2 s a conectar y 5 s cada respuesta y no reintenta (el cliente común del almacén reintenta 3 veces: 4 intentos de hasta
+30 s cada uno): un almacén colgado cuesta a la verificación unos segundos (14 como
+mucho, entre listar y leer, mientras las anclas quepan en una página de listado: menos de 1 000), no minutos con su
+turno tomado. La CLI la lee con los ajustes del almacén
 (`STREAMHOUSE_S3_*`), nunca con el pepper; sin esos ajustes verifica la cadena sola y lo dice en stderr.
 
 ```text
@@ -523,9 +681,24 @@ que la cadena actual la cumple, igual que `verify`. Si no la cumple, no escribe 
 ancla: sin comprobar la de antes no pone otra encima. Así, el barrido de cada hora es además un detector de recortes,
 y uno que ya se vio no se da por bueno a la hora siguiente ([El barrido no escribe el ancla](#el-barrido-no-escribe-el-ancla)).
 
-Lo que el ancla no ve: el recorte hecho por quien también puede reescribirla (quien escribe en el bucket de calidad),
-y el de las filas escritas desde la última, que no cubre ninguna: entre dos anclas hay hasta una hora de cola sin
-anclar, el intervalo del barrido.
+«Las anclas solo avanzan» vale entre barridos sucesivos, no entre dos a la vez: dos barridos simultáneos escriben la
+misma clave del día y gana el último, que puede dejar el ancla unas filas por detrás de la cabeza. El barrido siguiente
+la adelanta. El DAG no se solapa consigo mismo; dos a la vez solo llegan con un `api sweep` lanzado a mano.
+
+**Qué protege el ancla y qué no.** Solo delata el recorte hecho por quien puede escribir en la base **y no** en
+`audit/anchors/` del bucket de calidad. No ve:
+
+- **el recorte de quien también puede reescribirla.** Hoy, en el stack, `api` y el barrido usan la misma identidad del
+  almacén, y el contenedor `api` lleva a la vez la contraseña de la base y la clave del almacén: en local, el ancla no
+  separa nada. Para que separe hacen falta identidades distintas: la de `api`, que solo liste y lea ese prefijo; la del
+  barrido, que además escriba en él y, en el bucket de exportaciones, liste, aborte subidas multiparte y borre. Y, si el
+  almacén lo admite, versionado del prefijo de las anclas. Es trabajo del despliegue de producción, no está hecho;
+- **la cola escrita desde la última ancla**, que no cubre ninguna. Con el barrido de cada hora, hasta una hora de filas.
+  **Mientras el paso del ancla falla no se escribe ninguna**, así que esa cola crece sin límite hasta que alguien
+  resuelva el fallo ([El barrido no escribe el ancla](#el-barrido-no-escribe-el-ancla));
+- **nada, si nadie mira.** No hay una verificación programada de la cadena entera: `audit verify` se lanza a mano. El
+  barrido de cada hora comprueba la cadena contra el ancla anterior antes de escribir la nueva (por eso un recorte ya
+  anclado deja el DAG en rojo), pero no recorre los hashes de todas las filas.
 
 ### Lo que la cadena no detecta
 
@@ -544,8 +717,9 @@ anclar, el intervalo del barrido.
 
 ## El barrido
 
-`streamhouse api sweep` (`make api-sweep` desde el host) hace de una vez lo que vence con el tiempo, y está pensado
-para correr cada hora. Da cinco pasos, en este orden:
+`streamhouse api sweep` (`make api-sweep` desde el host) hace de una vez lo que vence con el tiempo. Lo lanza cada hora,
+al minuto 15, el DAG `portability_sweep` de Airflow ([orchestration.md](orchestration.md#portability_sweep-y-un-dag-en-rojo-que-no-se-arregla-solo)),
+que puede esperar su turno detrás de otras tareas de Docker. Da cinco pasos, en este orden:
 
 1. **Concesiones caducadas**: audita `grant.expired` una vez por cada concesión que ha pasado su `expires_at` sin
    revocarse. Una cuya fila tiene bloqueada otra transacción queda para el barrido siguiente.
@@ -560,7 +734,9 @@ para correr cada hora. Da cinco pasos, en este orden:
    barrido siguiente: son datos personales que deben desaparecer a su plazo. Tampoco borra ni anota, y lo cuenta como
    limpieza fallida, si el titular no es un seudónimo (64 hexadecimales) o si los ficheros del trabajo están fuera de
    ese directorio (su `object_prefix`, como tras cambiar `STREAMHOUSE_S3_EXPORTS_BUCKET`): borraría nada y el
-   borrado anotado escondería los que se quedan.
+   borrado anotado escondería los que se quedan ([runbook](#la-limpieza-de-ficheros-falla)). Una exportación fallida no
+   guarda dónde escribió: si el bucket de exportaciones cambia, lo que un trabajador colgado dejase en el anterior ya no
+   se encuentra.
 5. **Ancla de la auditoría**, al final, para que recoja las filas que acaba de escribir el propio barrido, y solo
    si la cadena cumple el ancla anterior ([El ancla diaria](#el-ancla-diaria)).
 
@@ -611,12 +787,27 @@ Cada petición deja una sola línea JSON, `api_request`, con `method`, `path`, `
   ancla con una fecha posterior a hoy, que no cuenta. Un error de la base sale solo con sus tipos y su SQLSTATE, como
   en `audit_append_failed`; cualquier otro, con su tipo y su primera línea sin el bucket, la dirección del almacén ni
   lo que va entre comillas, como en `api_lakehouse_unavailable`.
+- El trabajador de exportaciones (PR 15) registra cada trabajo con su `export_id` y su intento (`attempt`), **nunca el
+  titular, el directorio, el bucket ni una URL**: `export_succeeded` (con las filas), `export_failed` (el tipo del
+  error y su primera línea sin ubicaciones), `export_overtaken` (otro intento se le adelantó y borra lo suyo),
+  `export_completion_retried`, `export_left_running`, `export_not_completed`, `export_failure_not_recorded`,
+  `export_outcome_unknown`, `export_cleanup_failed`, `export_store_unavailable` (el almacén no contestó: no reclama) y
+  `export_worker_round_failed`. Los enlaces firmados no van nunca a un log.
 - Un error de SQL nunca muestra los parámetros de su sentencia (`hide_parameters` en el motor): una traza que llegue
   al log del servidor dice `[SQL parameters hidden due to hide_parameters=True]`.
 
 Comprobado sobre unas 100 000 líneas de log de todos los servicios (88 639 `api_request`) tras crear 53 claves y
 usarlas: ninguna clave, ningún secreto, ningún `shk_` y ninguna query string. La única línea con «Bearer» es un aviso de
-SeaweedFS sobre su propio filer.
+SeaweedFS sobre su propio filer. En la PR 15, sobre 5 815 líneas de los logs de `api` (724, con 693 `api_request`) y de
+todos los servicios del proyecto, Airflow incluido, tras crear 36 claves, firmar los enlaces de varias exportaciones
+y fallar otra por tamaño: ninguna clave ni su parte secreta, ninguno de los 13 secretos del `.env`, ningún `X-Amz-Signature` ni
+`X-Amz-Credential`. En el log de `api`, ningún `s3://`, nombre del almacén, `holders/`, query string ni seudónimo.
+
+**El log del propio almacén no es tan discreto.** SeaweedFS registra en el suyo cada directorio que vacía, y al borrar
+los ficheros de una exportación escribe su ruta, con el seudónimo del titular: `EmptyFolderCleaner: deleting empty
+folder /buckets/exports/holders/<seudónimo>/<trabajo>` (5 líneas en la verificación de la PR 15). No es un log de la
+API ni lo controla su código: quien guarde o envíe los logs del almacén guarda seudónimos, y su retención es la de esos
+logs ([data-act-compliance.md](data-act-compliance.md#límites-conocidos)).
 
 ## Memoria y rendimiento
 
@@ -643,7 +834,8 @@ persistente:
 - **El pico del cgroup fue de 239 MiB, un 47 % del límite de 512 MiB**, y el límite no cambió en la PR 13. Incluye el
   `python` del healthcheck, que cada 10 s suma unos 10–14 MiB durante un instante (de ahí muestras sueltas de 141–144
   MiB en reposo). Las páginas de datos de la PR 14 lo llevaron a 1 024 MiB
-  ([abajo](#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)).
+  ([abajo](#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)), y las dos instancias de DuckDB de la PR 15, a 1 536
+  ([abajo](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)).
 - **`/me` casi no mueve la memoria.** Con 50 clientes, ninguna petición dio 503: el pool de Postgres (5 conexiones y
   10 de desborde) bastó.
 - **`/ready` es la ruta cara.** Cada ejecución de la sonda del lakehouse abre una conexión DuckDB nueva (extensiones
@@ -657,6 +849,13 @@ persistente:
   abajo.
 
 ### Memoria y rendimiento del acceso a los datos (PR 14)
+
+> **Nota (12-11-2026).** Desde la PR 15 una página trae como mucho 4 000 filas, así que las páginas de 10 000 de este
+> apartado ya no se pueden pedir. Estas medidas son de entonces y siguen siendo ciertas como tales, con dos límites que
+> no se vieron: el titular sintético tenía 25 000 lecturas (con uno de 100 000, la misma carga pedía 1 044–1 051 MiB) y
+> **se midió solo con el contenedor recién creado**, no con uno que ya hubiera trabajado. Lo medido ahora, con dos
+> instancias de DuckDB y 1 536 MiB, está en
+> [Memoria y límites (PR 15)](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15).
 
 Medido el 11-11-2026 en el mismo portátil y en un proyecto de compose aislado (`streamhouse-verify-pr14`), con los
 perfiles `core`, `streaming` y `serving`:
@@ -760,6 +959,163 @@ conexiones ni de peticiones en vuelo por clave: el límite de peticiones (120 po
 memoria retenida. Hoy la API solo escucha en local. El tope de conexiones y de peticiones en vuelo por clave es
 trabajo de la PR 18 (infraestructura de producción), con la exposición a Internet.
 
+### Memoria y límites de las concesiones y las exportaciones (PR 15)
+
+Medido el 12-11-2026 en el mismo portátil, en un proyecto de compose aislado (`streamhouse-verify-pr15`, perfiles `core`
+y `serving`), con tablas sintéticas de Silver en buckets aparte, porque ningún titular del simulador pasa de unos cientos
+de lecturas:
+
+- **«tramos»**: 2,5 M de lecturas, con siete titulares de 100 000, 200 000, 250 000, 300 000, 350 000, 400 000 y 500 000;
+- **«mixta»**: 1,3 M, con titulares de 25 000 (el tamaño de la carga de referencia de la PR 14) y de 300 000;
+- **la memoria**, del cgroup de `api`: una traza cada 0,2 s de la memoria (`memory.current`), la memoria anónima, el
+  swap y los eventos `max`, y el pico (`memory.peak`);
+- **una tanda**: 40 clientes × 5 páginas Parquet del tamaño máximo, con 8 claves del mismo titular. «Con exportación»:
+  una exportación Parquet de 300 000 filas a la vez.
+
+Los tiempos llevan la carga de otras pruebas que corrían en la misma máquina; la memoria no.
+
+**Qué suma el presupuesto de `api`.**
+
+- El proceso: Python, FastAPI y sus bibliotecas, unos 180 MiB en reposo tras la primera página.
+- La instancia de DuckDB de las consultas: su `memory_limit` de 256 MB para los cuatro huecos juntos (lo que lee y ordena
+  cada página y la caché de ficheros del almacén).
+- La instancia del trabajador de exportaciones: otros 256 MB, con los búferes de sus subidas dentro.
+- Los búferes de cada página (sus filas en Arrow y el cuerpo escrito), acotados por el tamaño de página y los huecos.
+- Lo que los asignadores aún no han devuelto al sistema: el jemalloc de DuckDB, el de Arrow y las arenas de glibc.
+
+**Las dos causas de lo que no cabía**, medidas al verificar esta PR con 1 024 MiB:
+
+1. **Con más de 5 000 filas pedidas, DuckDB ordena todas las del titular.** La consulta de una página es `… WHERE
+   driver_pseudo_id = ? … ORDER BY event_time, event_id LIMIT ? + 1`. Con 10 001 filas pedidas (el máximo de entonces),
+   `EXPLAIN ANALYZE` da `ORDER_BY` + `STREAMING_LIMIT` y no un Top-N: la ordenación recibe todas las lecturas del
+   titular para devolver 10 001.
+   - Lo que DuckDB contaba de esa ordenación crece con el titular: 5, 21–24, 100 y 178 MiB por consulta con 25 000,
+     100 000, 300 000 y 500 000 lecturas.
+   - Con cuatro a la vez pasa de los 256 MB desde unas 250 000 lecturas: DuckDB intenta derramar a disco, el sistema de
+     ficheros del contenedor es de solo lectura (`IOException … Read-only file system` en el log), y la página sale
+     como 503 `lakehouse_unavailable`. Fue así en 185 de 200 páginas con 300 000 lecturas, y en 138 y 196 de 200 con
+     250 000 y 500 000, con 1,5–1,8 GiB de memoria anónima.
+   - Un titular de 100 000 lecturas, sin exportaciones, ya pedía 1 044–1 051 MiB.
+2. **Lo que DuckDB no cuenta son páginas que los asignadores no devuelven.** Medido dentro de un proceso con el camino de
+   una página de la API (titular de 100 000, cuatro huecos, 16 hilos, 200 páginas de 10 000), el pico de 1 024 MiB se
+   repartía así:
+   - unos 455 del jemalloc de DuckDB (lo que soltaba y retenía);
+   - 147 de las arenas de glibc (96 montones: 8 por CPU);
+   - 61 del jemalloc de Arrow;
+   - y lo vivo: 233 contados por DuckDB, 52 en uso de glibc y 72 de la base del proceso.
+
+   Tras una exportación de 300 000 filas, el proceso se quedaba con 296 MiB más mientras DuckDB decía usar 7, y no los
+   devolvía.
+
+**Por qué 4 000 filas por página, y no más.**
+
+- **La regla de DuckDB 1.5.6**: hasta 5 000 filas pedidas usa siempre un Top-N, que guarda solo las de la página; por
+  encima, ordena todas si el límite pasa del 0,7 % de las filas que estima.
+- **La consulta pide una fila de más** para saber si hay otra página, así que la página más grande que sale siempre con
+  Top-N, estime lo que estime, es de 4 999 filas.
+- **El máximo por defecto es 4 000.** El ajuste no admite más de 4 999: con más, la API no arranca y el error nombra la
+  variable.
+- **5 000 no basta**: pide 5 001 y ya es `ORDER_BY`. En la medida de las palancas, las páginas de 5 000 dieron lo mismo
+  que las de 10 000 (1 022 frente a 1 039 MiB).
+- **Un test vigila el plan**: saca el plan (`EXPLAIN`) de una página del tamaño máximo para cada tipo, vía y cursor, y
+  exige `TOP_N`.
+- **Con Top-N, una página guarda solo sus filas.** Con páginas de 4 000 y sin exportación (medido con 2 GiB):
+  - titular de 100 000: 734 MiB, frente a 1 039 con páginas de 10 000;
+  - titular de 500 000: 830 MiB y ningún 503, frente a 1 837 con 196 páginas en 503.
+- **Lo que aún crece con el titular** es la caché de ficheros de DuckDB: 35, 84 y 105 MiB tras una página de los
+  titulares de 100 000, 250 000 y 500 000. Va dentro del `memory_limit` y se puede desalojar, así que tiene tope.
+
+**Qué hace cada pieza del asignador, que no son lo mismo:**
+
+- **`DUCKDB_JE_MALLOC_CONF=narenas:4`**, en el entorno de `api` (compose).
+  - Qué hace: el jemalloc de DuckDB trabaja con cuatro arenas en vez de una por CPU de la máquina, y retiene menos en el
+    pico. Con páginas de 10 000 y 2 GiB: 804–858 MiB frente a 1 039–1 067.
+  - Quién la lee: solo el jemalloc de DuckDB.
+  - Lo que no hace: **no arranca el hilo de purga**. En DuckDB 1.5.6, `background_thread:true` en esa variable deja el
+    hilo apagado; lo comprobé leyendo el estado del asignador con el `duckdb_je_mallctl` que exporta la librería.
+- **El ajuste de DuckDB `allocator_background_threads`**, que fija la función que monta cada instancia de DuckDB del
+  servicio (`store_connections`: la de las consultas y la del trabajador).
+  - Qué hace: arranca el hilo de purga de ese jemalloc, que devuelve al sistema en segundos lo que DuckDB suelta.
+  - Medido en el stack: tras una exportación de 300 000 filas, el proceso pasa de 178 MiB en reposo a 242, y a los 10 s
+    se queda en 230. Son 52 MiB más, frente a los 296 que antes no volvían nunca.
+- **Cuándo se apaga el hilo de purga.**
+  - El hilo es del proceso, y lo decide la última instancia de DuckDB que se abre o se cierra: una abierta sin el ajuste,
+    o cerrar una de las dos mientras la otra sigue abierta, lo apaga para todo el proceso.
+  - Hoy ningún camino vivo lo hace: la instancia del trabajador solo se cierra al apagarse la aplicación.
+  - Un test lee el estado real del asignador tras abrir las dos instancias, en los dos órdenes; solo vale donde DuckDB
+    lleva jemalloc (Linux).
+
+**Lo medido con la configuración definitiva:**
+
+| Caso | Pico de memoria anónima / `memory.peak` | Eventos `max` / swap | Páginas |
+|---|---:|---|---|
+| **Contenedor ya usado, la medida de referencia** (1 536 MiB): una tanda, una exportación sola, otra tanda, y cuatro tandas, cada una con una exportación a la vez (300 000 en Parquet; 400 000 en CSV, que falla; 350 000 en Parquet, que falla; 350 000 en CSV, la mayor que sale), titular de 500 000; dos repeticiones | 1 145–1 152 / 1 174–1 203 MiB (**76–78 % de 1 536**) | 0 / 0 | 200 de 200 en las 12 tandas |
+| Contenedor recién creado (1 536 MiB): titular de 500 000, una tanda con exportación | 768 / 789 MiB (51 %) | 0 / 0 | 200 × 200, p50 de 2,3 s |
+| Recién creado (con 1 024 MiB, la demanda no depende del límite mientras no lo alcance): titulares de 500 000, 100 000 y 25 000 (la referencia), una tanda con exportación | 766 / 787, 701 / 724 y 666 / 691 MiB | 0 / 0 | 200 × 200; p50 de 2,0, 1,4 y 1,0 s |
+| Recién creado (1 024 MiB): titular de 100 000 en JSON, NDJSON y CSV, con exportación | 613 / 632, 606 / 629 y 629 / 650 MiB | 0 / 0 | 200 × 200; p50 de 2,8–3,0 s |
+
+- **El contenedor ya usado es el peor caso y la medida que vale.** Uno en marcha no vuelve a su reposo:
+  - entre tandas se queda en 490–650 MiB: la caché de ficheros de DuckDB, las arenas de glibc y la instancia del
+    trabajador;
+  - una exportación sube unos 300 MiB al momento;
+  - y una tanda lo lleva a 830–890.
+- **Lo que deja cada cosa** (con 1 024 MiB):
+  - en reposo, 178 MiB;
+  - tras una exportación de 300 000 filas: 242 al momento y 230 a los 10, 30 y 60 s;
+  - tras una tanda de páginas: 660 al momento y 462 a los 10, 30 y 60 s.
+
+**Por qué el límite subió de 1 024 a 1 536 MiB.**
+
+- 1 024 MiB se fijó en la PR 14 para un proceso con una sola instancia de DuckDB; ahora lleva dos.
+- Con 1 024, el contenedor ya usado llegó al límite y pasó a swap (125–203 MiB, con 1 146–3 274 eventos `max`); con
+  2 GiB, su demanda real fue de 1 211–1 218 MiB. En 1 536 queda en el 79 %; medido en 1 536, en el 76–78 %.
+
+Las alternativas medidas y descartadas:
+
+| Alternativa | Medido | Por qué no |
+|---|---|---|
+| `MALLOC_ARENA_MAX=2` y seguir en 1 024 MiB | El contenedor ya usado cabe: 883 / 897 MiB, el 88 %, sin eventos ni swap | Por encima del 85 % de margen, y un 18–45 % más de latencia en las páginas |
+| El DuckDB del trabajador con 128 MB | 997 / 1 004 MiB con el contenedor ya usado | Fallan **todas** las exportaciones desde 300 000 filas (el límite cae a entre 100 000 y 200 000 en Parquet) y el pico apenas baja |
+| Que el trabajador comparta el presupuesto de las consultas (un hueco del semáforo) | Sin medir | Es código; queda como posibilidad |
+| 3 huecos en vez de 4 (páginas de 10 000, 2 GiB) | 948 / 974 MiB sin exportación, 1 085 / 1 110 con ella | Casi no baja |
+| 1 hilo de DuckDB en vez de 2 | 1 069 / 1 103 y 1 246 / 1 287 MiB | Peor, y la exportación tarda 6,8 s en vez de 3,7 |
+| Purga inmediata (`dirty_decay_ms:0,muzzy_decay_ms:0` en `DUCKDB_JE_MALLOC_CONF`) | 560 / 625 y 609 / 661 MiB con páginas de 10 000 | Un 30 % más de latencia, las exportaciones hasta 3 veces más lentas con páginas de 4 000, y no arregla la ordenación: el titular de 250 000 siguió con 154 de 200 páginas en 503 |
+
+**El límite de filas de una exportación**, un tipo por titular, sin cambios antes y después del arreglo:
+
+- **Parquet**: 300 000 filas bien (15,3 MiB); 350 000 fallan.
+- **CSV**: 350 000 bien (105,7 MiB); 400 000 fallan.
+- El límite es por fichero (un tipo), porque cada tipo se escribe aparte: pedir menos tipos no ayuda si uno solo no
+  cabe; en CSV caben más filas.
+- **Cómo falla**: con el texto que ve el titular (`ExportTooLarge: the export does not fit in the memory of the
+  service: ask for it with fewer types, or in CSV`), sin objetos del trabajo en el bucket, sin subidas multiparte a
+  medias, sin reiniciar `api`, y la exportación siguiente sale bien.
+- **Para comparar**, un conductor que carga a diario genera del orden de 40 000 lecturas al año.
+- **Levantar el límite** pide un volumen de disco propio para que el DuckDB del trabajador derrame (`temp_directory` y
+  `max_temp_directory_size`), y medirlo: es trabajo de la PR 18.
+- **Los plazos cortos de red** del trabajador (`http_timeout` de 3 s y un reintento) no hicieron fallar ninguna: la
+  mayor, un CSV de 105,7 MiB, unas 22 partes de 5 MiB.
+
+**Lo que no se midió:**
+
+- las sesiones y las rutas del tercero con páginas del tamaño máximo (la consulta de sesiones sigue la misma regla de
+  Top-N, y un titular tiene cientos de sesiones, no cientos de miles);
+- el comportamiento del hilo de purga durante horas y su coste exacto de CPU;
+- el umbral de Top-N sobre Silver real. Se midió en tablas sintéticas; la cota de 5 000 no depende de la estimación,
+  pero lo que pasa por encima sí;
+- un host sin swap;
+- el reparto del presupuesto entre el trabajador y las consultas.
+
+**Límites que quedan:**
+
+- **El umbral de Top-N y el asignador son los de DuckDB 1.5.6.** Un test vigila el plan; el estado del hilo de purga, otro.
+  **Una subida de versión de DuckDB obliga a repetir estas medidas.**
+- **Las exportaciones siguen acotadas por la memoria de su DuckDB:** el límite de filas de arriba.
+- **El contenedor usa swap si no se le prohíbe.** Compose solo fija el límite de memoria, y Docker le da entonces tanto
+  swap como memoria (`memory.swap.max` = el límite). Fue lo que escondió el problema en la primera verificación: ningún
+  `oom_kill`, y hasta 292 MiB en swap. La política de swap de los servicios es trabajo de la infraestructura de
+  producción (PR 18).
+
 ## Lo verificado
 
 ### Lo verificado en la base (PR 13)
@@ -807,7 +1163,7 @@ El 11-11-2026, en un proyecto de compose aislado (`streamhouse-verify-pr14`), co
 | `live` con una sesión en curso | La última lectura llega con 14,8–28,3 s de retraso (12 muestras); con la imagen final, 1,5–16,9 s (otras 12, fuera del corte de emisión del simulador). `partial: true` y `complete_until` = `as_of` − 2 h. |
 | Recorrer todas las páginas en NDJSON y comparar con DuckDB | Con `settled`, 262 lecturas en 6 páginas, y en la ronda final 393 en 8, iguales a DuckDB con el mismo `as_of`; inicios, finales, recibos y sesiones, también. Un solo `as_of` por recorrido, en orden, sin duplicados y solo filas del titular. Con `live`, iguales salvo en una: DuckDB, consultado justo después, contó 677 lecturas y el recorrido 676 (`partial`: lo reciente puede completarse después). |
 | Descargas abiertas con DuckDB | Parquet (zstd, `TIMESTAMP WITH TIME ZONE`), CSV, NDJSON y JSON con las mismas filas (262; 395 en la ronda final); Parquet frente a CSV, `EXCEPT` en los dos sentidos: 0. Todas con `Content-Length` y `no-store`. |
-| Errores | 422 para `format=xml`, `format=JSON`, sin `type`, `type=heartbeats`, `limit=10001` y `0`, `since` posterior a `until` o sin zona, y `freshness=now`. 406 para un `Accept` imposible. 400 `invalid_cursor` para un cursor alterado, de otro tipo, de otra frescura, de registros en `/me/sessions`, basura o de 600 caracteres. Ninguno deja fila de auditoría. |
+| Errores | 422 para `format=xml`, `format=JSON`, sin `type`, `type=heartbeats`, `limit=10001` (el máximo de entonces; desde la PR 15, 4 001) y `0`, `since` posterior a `until` o sin zona, y `freshness=now`. 406 para un `Accept` imposible. 400 `invalid_cursor` para un cursor alterado, de otro tipo, de otra frescura, de registros en `/me/sessions`, basura o de 600 caracteres. Ninguno deja fila de auditoría. |
 | Esquema y roles | El índice con sus cinco `$id`; el esquema en `application/schema+json`; una clave `operator` en `/me/data`, 403. |
 | Descargas Parquet de 10 000 filas a la vez | Cinco a la vez: las cinco dieron 200. Con 4 y con 8 a la vez (32 en total), todas 200, con picos de 364 y 455 MiB. Una quinta solo recibe `busy` si ningún hueco se libera en 2 s: con carga sostenida, 1–6 de 200 con 40 clientes JSON. `/ready`, con el semáforo lleno, tardó hasta 2,4 s y siempre dio 200, sin llegar a `busy`. |
 | Auditoría | Una fila `data.read` o `sessions.read` por página, con su número exacto de filas; la segunda página de un recorrido lleva el `as_of` del cursor. `audit verify` sale con 0. |
@@ -815,6 +1171,37 @@ El 11-11-2026, en un proyecto de compose aislado (`streamhouse-verify-pr14`), co
 | Almacén parado y vuelto a arrancar | Ver [Memoria y rendimiento](#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14): 503 `lakehouse_unavailable` en 2–4 s y recuperación sin reiniciar `api`. |
 | Logs | En unas 34 000 líneas de todos los servicios, ninguna clave, ningún `shk_` ni query string. |
 | **Defectos encontrados y arreglados** en la PR 14 | (1) El kernel mataba `api` (512 MiB) con 40 clientes × 5 páginas de 10 000 filas. (2) Cada consulta abría una conexión por fichero, y en un minuto se agotaban los puertos (503 durante un minuto). (3) Con el almacén caído, el 503 tardaba 53–59 s y retenía los huecos. Las cifras de antes y después, en [Memoria y rendimiento](#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14). |
+
+### Lo verificado en las concesiones y las exportaciones (PR 15)
+
+El 12-11-2026, en un proyecto de compose aislado (`streamhouse-verify-pr15`, sin `compose.override.yaml` ni puertos en el
+host, con su red, sus volúmenes, su fichero de entorno con secretos propios y sus etiquetas de imagen, borrado al
+terminar). Tuvo dos fases:
+
+- **La primera**: perfiles `core`, `streaming` y `serving` (y `orchestration` para el DAG), con tres horas de historia
+  por backfill (540 996 registros; 397 371 lecturas y 2 628 sesiones en Silver).
+- **La segunda**, tras el arreglo de la memoria: `core` y `serving`, con las tablas sintéticas de
+  [Memoria y límites](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15).
+
+Las peticiones salen de contenedores efímeros en la red del proyecto; los cambios de fechas, de SQL en la base del
+proyecto. Los tiempos llevan la carga de otras pruebas que corrían en la máquina.
+
+| Comprobación | Resultado |
+|---|---|
+| Concesiones | Creada (201, `no-store`, 30,000 días por defecto); el tercero la ve en `GET /grants` (otra organización, ninguna) y lee páginas solo del titular, con cursor. Un tipo fuera de su alcance y las sesiones sin `sessions`: 403 `out_of_scope`. Otra organización y un id inexistente: 404 con el mismo cuerpo; un id que no es UUID, 422. 91 días o una finalidad con un carácter de control: 422; 90 días menos un minuto: 201. |
+| Revocación | 204, y la siguiente lectura del tercero, 404 a los 4 ms (5 ms en la segunda fase); revocarla otra vez, 204; desaparece de `GET /grants` y sale `revoked` en `GET /me/grants`. |
+| `data_since` | Con `data_since` de un día, la concesión devuelve exactamente las lecturas de ese día en adelante: 181 de las 587 del titular (comparadas por `event_id`); en la segunda fase, 118 de 207. Un `until` anterior: página vacía. |
+| Cursores entre vías | Un cursor del titular en la ruta del tercero, y al revés: 400 `invalid_cursor`. |
+| Auditoría del recorrido | `grant.created`, `grant.data.read` con sus cotas (`since`, `until`, `first_*`, `last_*`), `access.denied` con `type` y la concesión, y `grant.revoked`, cada una con el `request_id` de su respuesta. |
+| Exportaciones | Tres rondas de Parquet y CSV de los cinco tipos: de 4,8 a 5,5 s desde el 202 hasta `succeeded` (peor caso, 5,46 s). Los 30 ficheros, descargados con sus enlaces firmados: SHA-256 y filas iguales al manifiesto; las filas, iguales a las de DuckDB con el mismo `as_of`. Otro titular pide la exportación: 404. La cuarta abierta: 409 `too_many_exports`. |
+| Almacén caído | Con el almacén parado, tres exportaciones siguen `pending` 40 s sin gastar intentos (`export_store_unavailable` en el log, sin el nombre del almacén) y terminan solas a los 30 s de arrancarlo. |
+| Barrido | Con una concesión, una exportación vencida y otra abandonada (fechas cambiadas con SQL), `api sweep --json` sale con 0: `grants_expired 1`, `requeued 1`, `exports_expired 1`, `exports_cleaned 1`, `objects_deleted 6`. El directorio de la exportación queda vacío en el bucket (0 objetos, 0 subidas multiparte), la fila `expired` con su borrado anotado, y la abandonada termina en su segundo intento. Un segundo barrido no hace nada dos veces. |
+| Ancla | El barrido la escribe y `audit verify` da `anchor of 2026-11-12 holds`. Con las dos últimas filas borradas (con los disparadores desactivados, en esa base): `anchor_mismatch`, salida 1. Un barrido después sale con 1 (`AnchorNotHeld`), el objeto del ancla no cambia (mismo ETag) y `audit verify` sigue en `anchor_mismatch`. El paso de apartar anclas del runbook, con la AWS CLI, funciona tal cual (cambiando solo el endpoint y con las credenciales del almacén). Un objeto que no es un ancla en su clave: `anchor_unreadable`, y el barrido falla con `UnreadableAnchor`. |
+| DAG `portability_sweep` | Al despausarlo, Airflow lanzó la ejecución del último intervalo, y además una manual: las dos `success` (5,0 y 2,1 s), con `grant.expired` auditado y el ancla escrita por el contenedor de la tarea. |
+| Página del tamaño máximo | `limit=4000`: 200, en `/me/data` y bajo una concesión; `limit=4001`: 422 (`less_than_equal`, `le: 4000`). |
+| Memoria y límites | [Memoria y límites (PR 15)](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15): el contenedor ya usado, al 76–78 % de 1 536 MiB, sin eventos `max` ni swap; las exportaciones, hasta 300 000 filas en Parquet y 350 000 en CSV, y más fallan limpias. |
+| Logs | Ni claves, ni secretos, ni enlaces firmados, ni ubicaciones en el log de `api` ([Logs](#logs)); el del almacén sí registra rutas con seudónimos. |
+| **Defecto encontrado y arreglado** en la PR 15 | Con 1 024 MiB, el contenedor `api` no cabía con el trabajador: páginas que ordenaban todas las lecturas del titular (503 desde unas 250 000) y asignadores que no devolvían la memoria; un contenedor ya usado llegaba al límite y pasaba a swap. Se arregló con la página de 4 000 filas, el asignador de DuckDB y 1 536 MiB. |
 
 ## Runbook
 
@@ -870,38 +1257,114 @@ que la copia que guardaste. Trátalo como un incidente:
 El servicio sigue funcionando: las filas nuevas se encadenan con la última que haya. Pero `verify` seguirá dando la
 fila N como primera rotura, porque no hay orden para «reparar» la cadena: reescribirla es justo lo que la cadena existe
 para delatar. Como `verify` recorre la cadena entera y mira las dos comprobaciones de cada fila, una manipulación nueva
-no queda oculta tras la rotura conocida, tampoco en la misma fila N. Para saber si la hay, anota `breaks`,
-`first_broken_id` y `reason` de cada verificación y compáralos con los de la anterior: cualquier cambio es un incidente
-nuevo. Dos límites: una racha de filas borradas seguidas suma 1 aunque fueran varias, y un recorte del final de la
-cadena no suma nada: lo delata el ancla (`anchor_mismatch`, abajo), salvo en la cola escrita desde la última
-([Lo que la cadena no detecta](#lo-que-la-cadena-no-detecta)).
+en otra fila no queda oculta tras la rotura conocida. Para saber si la hay, anota `breaks`, `first_broken_id` y
+`reason` de cada verificación y compáralos con los de la anterior: cualquier cambio es un incidente nuevo. Tres límites:
+
+- una racha de filas borradas seguidas suma 1 aunque fueran varias;
+- un recorte del final de la cadena no suma nada: lo delata el ancla (`anchor_mismatch`, abajo), salvo en la cola
+  escrita desde la última ([Lo que la cadena no detecta](#lo-que-la-cadena-no-detecta));
+- volver a editar una fila que ya falla su hash propio deja el mismo resultado: la rotura de la fila N ya contaba, y
+  editarla otra vez no suma nada. Solo lo delata una copia de esa fila guardada al investigar la primera rotura (el
+  `pg_dump` del paso 1).
 
 ### El barrido no escribe el ancla
 
-`api sweep` sale con 1 con `audit_anchor` entre los pasos fallidos, y el log dice por qué en `sweep_step_failed`
-(`step: audit_anchor`):
+`api sweep` sale con 1 con `audit_anchor` entre los pasos fallidos, y su stderr dice `the sweep did not finish
+audit_anchor: the anchor was not written, and if the chain no longer holds the anchor before it, or that anchor cannot
+be read, no later sweep will fix it: see the runbook in docs/api.md`. El log dice por qué en `sweep_step_failed` (`step:
+audit_anchor`), y el DAG `portability_sweep` queda en rojo cada hora. **Mientras dure no se escribe ningún ancla**, así
+que la cola sin anclar crece. Según el error:
 
-- **`AnchorNotHeld`**: la cadena no cumple el ancla más reciente. Faltan filas hasta su cabeza, o se reescribieron.
-  `audit verify` da `anchor_mismatch` con su fecha. Es la cadena rota del apartado anterior: trátalo como un incidente
-  y **no toques las anclas**, que son la prueba de cuántas filas había. Cada barrido seguirá fallando, y es lo
-  esperado: el ancla anterior no se sustituye mientras la cadena no la cumpla.
-- **`UnreadableAnchor`**: el objeto del ancla más reciente no es un ancla (`audit verify` da `anchor_unreadable`). Mira
-  quién lo escribió: el barrido solo escribe anclas que se leen. Mientras siga ahí, el barrido no escribe otra.
+- **`AnchorNotHeld`** (`the audit chain does not hold its anchor of <día>: no new anchor is written over it`): la
+  cadena no cumple el ancla más reciente, y `audit verify` da `anchor_mismatch`. Tiene tres causas:
+  - **Un recorte o una reescritura.** Es la cadena rota del apartado anterior: trátalo como un incidente y **no toques
+    las anclas**, que son la prueba de cuántas filas había. Cada barrido seguirá fallando, y es lo esperado: el ancla
+    anterior no se sustituye mientras la cadena no la cumpla.
+  - **La base se restauró desde una copia.** La cadena restaurada es la de la copia: le faltan las filas escritas
+    después, así que es más corta que las anclas de esos días. Aparta a sabiendas las anclas posteriores a la copia
+    ([Apartar anclas](#apartar-anclas)).
+  - **La base se recreó y no hay copia que restaurar.** Es el caso corriente en local: el volumen de Postgres se borró
+    y el bucket conserva las anclas viejas. La cadena nueva no puede cumplir ninguna de ellas: apártalas todas
+    ([Apartar anclas](#apartar-anclas)).
+- **`UnreadableAnchor`** (`the object of the anchor of <día> holds no anchor`): el objeto del ancla más reciente no es
+  un ancla, y `audit verify` da `anchor_unreadable`. Mira quién lo escribió: el barrido solo escribe anclas que se leen.
+  Mientras siga ahí, el barrido no escribe otra: guarda constancia y apártalo ([Apartar anclas](#apartar-anclas)).
 - **Un error del almacén** (`ClientError`, `EndpointConnectionError`…): no se pudo leer la anterior. El barrido
   siguiente lo vuelve a intentar; si persiste, revisa el bucket de calidad y las credenciales del almacén.
 
-**Tras restaurar la base desde una copia.** La cadena restaurada es la de la copia: le faltan las filas escritas
-después, así que es más corta que las anclas de esos días, y el barrido fallará con `AnchorNotHeld` hasta que un
-operador, a sabiendas, las aparte. Hazlo así:
+### Apartar anclas
 
-1. Guarda constancia de la restauración y de las anclas que apartas: son el registro de cuántas filas se perdieron.
-2. Aparta las anclas posteriores a la copia, de la más reciente hacia atrás, fuera del prefijo que se lee (por ejemplo,
-   a `audit/anchors-set-aside/`), hasta que `audit verify` dé `anchor_ok: true` con la más reciente que quede (o no
-   quede ninguna):
-   `aws --endpoint-url http://localhost:8333 s3 mv s3://quality/audit/anchors/2026-11-18.json s3://quality/audit/anchors-set-aside/2026-11-18.json`.
-3. El barrido siguiente vuelve a escribir el ancla del día, sobre la cadena restaurada.
+Es el procedimiento común de los casos de arriba que lo piden. Se hace solo a sabiendas, porque las anclas son la prueba
+de cuántas filas tenía la cadena.
+
+1. Guarda constancia de por qué las apartas y de cuáles: son el registro de cuántas filas se perdieron.
+2. Muévelas, de la más reciente hacia atrás, fuera del prefijo que se lee (a `audit/anchors-set-aside/`), hasta que
+   `audit verify` dé `anchor_ok: true` con la más reciente que quede, o no quede ninguna. Usa un nombre de destino que no
+   pise otro ya apartado (con la hora, por ejemplo): apartar dos veces el mismo día con el mismo nombre sobrescribe la
+   primera copia.
+
+   ```bash
+   set -a; . ./.env; set +a        # las claves del almacén, sin imprimirlas
+   AWS_ACCESS_KEY_ID=$STREAMHOUSE_S3_ACCESS_KEY AWS_SECRET_ACCESS_KEY=$STREAMHOUSE_S3_SECRET_KEY AWS_DEFAULT_REGION=us-east-1 \
+     aws --endpoint-url http://localhost:8333 s3 mv s3://quality/audit/anchors/2026-11-18.json \
+     s3://quality/audit/anchors-set-aside/2026-11-18-0930.json
+   ```
+
+   `http://localhost:8333` es el puerto que publica `compose.override.yaml`; desde un contenedor de la red del stack, el
+   almacén es `http://objectstore:8333`. El paso está comprobado en el stack de verificación de la PR 15 con la AWS CLI
+   1.46, con ese segundo endpoint.
+3. `audit verify` da la cadena sin ancla (`; no anchor`) o con la que queda (`holds`), y el barrido siguiente vuelve a
+   escribir la del día sobre la cadena actual.
 
 No borres las apartadas ni escribas un ancla a mano: el barrido es el único que las escribe.
+
+### Una exportación fallida o demasiado grande
+
+`GET /me/exports/{export_id}` da `failed`, y `error` dice por qué (lo mismo que la línea `export_failed` del log, con
+su `export_id` y su intento):
+
+- **`ExportTooLarge: …`**: un tipo no cabe en la memoria del DuckDB del trabajador. Pasa con más de unas 300 000 filas
+  de un tipo en Parquet, o 350 000 en CSV ([el límite](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)).
+  El log dice `OutOfMemoryException`. El titular puede pedirla en CSV o sin el tipo que no cabe; un tipo no se puede
+  partir. Levantar el límite (un volumen de disco para que el trabajador derrame) es trabajo de la PR 18.
+- **`the export did not finish in any of its attempts`**: se dio por perdida en su tercer intento, porque cada uno se
+  quedó en curso más de 30 minutos ([Un trabajo abandonado](#un-trabajo-abandonado)).
+- **Otro error** (`IOException`, `OperationalError`…): el tipo y su primera línea, sin ubicaciones. El almacén que deja
+  de responder a mitad de un trabajo lo falla; uno que ya estaba caído no, porque el trabajador no reclama.
+
+El titular pide otra: una fallida no cuenta para el tope de abiertas. El barrido borra sus ficheros pasados 30 minutos.
+
+### La limpieza de ficheros falla
+
+`api sweep` sale con 1 con `file_cleanup` entre los pasos fallidos, y el log tiene una línea `sweep_cleanup_failed` con
+el `export_id` (nunca el titular ni el directorio). El borrado no se anota y el barrido siguiente lo repite.
+
+- **Si es el almacén** (caído, o sin permiso de borrar), se resuelve solo cuando vuelve o tiene el permiso.
+- **Si los ficheros están fuera del directorio que borra el barrido**, la exportación cuenta como limpieza fallida en
+  cada pasada, y el barrido sale con 1 cada hora. Pasa cuando su `object_prefix` es de otro bucket porque cambió
+  `STREAMHOUSE_S3_EXPORTS_BUCKET`. No hay comando para ello:
+  1. `SELECT id, holder, object_prefix FROM export_jobs WHERE id = '<export_id>'` (con el `psql` de [Una clave
+     filtrada](#una-clave-filtrada)).
+  2. Borra a mano su directorio, `holders/<titular>/<trabajo>/`, en el bucket donde esté, con la AWS CLI como en
+     [Apartar anclas](#apartar-anclas): `aws --endpoint-url … s3 rm --recursive s3://<bucket>/holders/<titular>/<trabajo>/`.
+  3. Anota el borrado: `UPDATE export_jobs SET files_deleted_at = now() WHERE id = '<export_id>'`.
+
+Una exportación fallida no guarda dónde escribió: lo que un trabajador colgado dejase en un bucket anterior no aparece
+en la base, y solo se encuentra listando ese bucket.
+
+### Un trabajo abandonado
+
+Una exportación que se queda `running` tiene dos causas: su trabajador murió (la API se reinició a mitad o la paró el
+kernel), o no pudo anotar el final (`export_left_running` en el log: la base o el cerrojo de la cadena no respondieron
+en sus reintentos). No hace falta tocar nada:
+
+- el barrido la devuelve a la cola cuando lleva más de 30 minutos en curso (`requeued` en su resumen);
+- el trabajador la escribe otra vez, en un directorio de intento nuevo, y en el stack de verificación la terminó en su
+  segundo intento;
+- en el tercer intento se da por fallida (`export.failed`).
+
+Los ficheros de los intentos anteriores se borran con el directorio entero del trabajo cuando la exportación caduca o
+falla. Para verlas: `SELECT id, attempts, started_at FROM export_jobs WHERE status = 'running' ORDER BY started_at`.
 
 ### La API no arranca o no está lista
 
@@ -927,8 +1390,9 @@ No borres las apartadas ni escribas un ancla a mano: el barrido es el único que
 - **503 `database_unavailable`**: la base no respondió en 5 s. Mira `make ps` y `make logs SERVICE=postgres`; la API se
   recupera sola cuando vuelve, porque el pool sustituye las conexiones muertas. La línea `api_database_unavailable`
   del log dice la causa (`cause`, `sqlstate`).
-- **503 `audit_unavailable` con `cause: LockNotAvailable`** en la línea `audit_append_failed`, o `keys create|revoke`
-  dicen `the audit chain is busy, try again in a moment`: otra transacción retiene
+- **503 `audit_unavailable` con `cause: LockNotAvailable`** en la línea `audit_append_failed` (una lectura o una
+  entrega de enlaces) o `audited_change_failed` (crear o revocar una concesión, pedir una exportación), o `keys
+  create|revoke` dicen `the audit chain is busy, try again in a moment`: otra transacción retiene
   el bloqueo de la cadena más de 5 s. Para verla:
   `SELECT a.pid, a.state, a.xact_start, a.query FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE l.locktype = 'advisory' AND l.objid = 7243 AND l.granted`.
   Si no termina sola, `SELECT pg_terminate_backend(<pid>)` cierra su sesión y revierte su transacción (cancelar solo la
@@ -961,7 +1425,7 @@ no cuenta cuántas lleva de ventaja la base, pero nadie ha comprobado que funcio
   ([el límite](#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)). `make optimize` compacta en el driver; el DAG de
   mantenimiento lo hace a las 02:30. Ese remedio vale para `/me/data` (Silver), no para `/me/sessions`: en
   `charging_sessions`, `OPTIMIZE` no toca la partición de hoy, que el `MERGE` reescribe en cada micro-lote, ni la de
-  las sesiones sin inicio (`start_date` nulo).
+  las sesiones con `started_at` nulo (`start_date` nulo).
 - **503 `lakehouse_unavailable`**: la línea `api_lakehouse_unavailable` dice el tipo del error.
   - `Could not resolve hostname` o `Could not connect`: el almacén no responde (`make ps`, `make logs
     SERVICE=objectstore`). La API se recupera sola cuando vuelve: no hace falta reiniciarla.

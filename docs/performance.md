@@ -234,11 +234,11 @@ Una estimación razonada desde lo medido, no una medición.
 
 `tests/perf` mide con pytest-benchmark, en Spark local (`local[2]`), las piezas de Silver que más cuestan:
 
-| Benchmark | Qué hace | Media en local |
-|---|---|---:|
-| `test_decode_10000_mixed_messages` | El decodificador del contrato sobre 10 000 mensajes (2 % malformados), sin Spark | 194 ms (unos 51 000 msg/s) |
-| `test_typed_payload_of_20000_meter_values_rows` | `typed_payload` de unas 15 000 filas de MeterValues (de 20 000 decodificadas, creadas con `createDataFrame`), evaluado con el sumidero `noop` | 318 ms |
-| `test_write_silver_batch_of_20000_rows_into_local_delta` | `write_silver_batch` de las 20 000 filas en las siete tablas Delta locales (la DLQ, simulada) | 3,6 s |
+| Benchmark | Qué hace | Media en local | Media en el runner |
+|---|---|---:|---:|
+| `test_decode_10000_mixed_messages` | El decodificador del contrato sobre 10 000 mensajes (2 % malformados), sin Spark | 194 ms (unos 51 000 msg/s) | 264 ms (unos 37 900 msg/s) |
+| `test_typed_payload_of_20000_meter_values_rows` | `typed_payload` de unas 15 000 filas de MeterValues (de 20 000 decodificadas, creadas con `createDataFrame`), evaluado con el sumidero `noop` | 318 ms | 567 ms |
+| `test_write_silver_batch_of_20000_rows_into_local_delta` | `write_silver_batch` de las 20 000 filas en las siete tablas Delta locales (la DLQ, simulada) | 3,6 s | 7,8 s |
 
 Los tiempos son de la máquina de la tabla de condiciones (medidos mientras corría la prueba de resistencia, así que
 con algo de ruido); el módulo entero tarda unos 40 s.
@@ -247,21 +247,25 @@ con algo de ruido); el módulo entero tarda unos 40 s.
 
 | Benchmark | Qué hace | Media en local | Media en el runner |
 |---|---|---:|---:|
-| `test_canonical_json_of_a_data_read_entry` (PR 13) | El JSON canónico de una entrada de auditoría `data.read` | 7,4–7,8 µs | 9,8 µs |
-| `test_chain_hash_of_a_data_read_entry` (PR 13) | Su SHA-256 encadenado | 8,1–8,2 µs | 11,0 µs |
-| `test_first_page_of_a_holder_in_a_million_rows` (PR 14) | `fetch_page` de la primera página de 1 000 filas de un titular sobre un millón de lecturas | 8,9–9,2 ms | sin referencia |
-| `test_middle_page_of_a_holder_in_a_million_rows` (PR 14) | La misma, a partir de su fila 5 000 | 8,9–9,3 ms | sin referencia |
+| `test_canonical_json_of_a_data_read_entry` (PR 13) | El JSON canónico de una entrada de auditoría `data.read` | 7,4–7,8 µs | 8,7 µs |
+| `test_chain_hash_of_a_data_read_entry` (PR 13) | Su SHA-256 encadenado | 8,1–8,2 µs | 9,5 µs |
+| `test_first_page_of_a_holder_in_a_million_rows` (PR 14) | `fetch_page` de la primera página de 1 000 filas de un titular sobre un millón de lecturas | 8,9–9,2 ms | 19,1 ms |
+| `test_middle_page_of_a_holder_in_a_million_rows` (PR 14) | La misma, a partir de su fila 5 000 | 8,9–9,3 ms | 18,9 ms |
 
 - **El millón de lecturas** tiene todas las columnas de `silver_meter_values`, en Parquet por `event_date` (30 días) y
   ordenado por titular dentro del día, como lo deja el Z-order de Silver. Se lee con `read_parquet`, porque generar
   Delta exigiría Spark en el benchmark, y con un cursor de un pool con los límites de la API.
 - **Generarlo cuesta 2,8–4,5 s** por sesión, y el fichero entero suma unos 5–6 s en local.
 - **Las medias en local** son del portátil de la tabla de condiciones, de dos ejecuciones al escribir el benchmark.
-- **Las del runner** salen de la referencia: el artefacto `benchmark` del CI de `main` sobre `c34f86c` (la última ejecución en `main` antes de dejar de correr allí; las siguientes salen del CI de la PR, como explica [CONTRIBUTING.md](../CONTRIBUTING.md#ci-y-protección-de-main)), un Intel Xeon
-  Platinum 8573C (la anterior era de un AMD EPYC 7763), sin las muestras de cada ronda (`stats.data`, 1,4 MB que
-  `bench_compare.py` no lee y que el gancho `check-added-large-files`, a 512 KB, no admite).
-- **Esa referencia trae los dos benchmarks de la PR 13**; los del millón de filas no están en ella, así que
-  `bench_compare.py` los marca `new` y no falla hasta que la PR siguiente añada su referencia.
+- **Las del runner**, en las dos tablas, salen de la referencia: el artefacto `benchmark` del CI de la PR 14 (commit
+  `1ad6837`, 11-11-2026), un AMD EPYC 9V74 (la anterior, del CI de `main` sobre `c34f86c`, era de un Intel Xeon
+  Platinum 8573C), sin las muestras de cada ronda (`stats.data`, 1,5 MB que `bench_compare.py` no lee y que el gancho
+  `check-added-large-files`, a 512 KB, no admite). Desde que el CI no corre en `main`, la referencia sale del CI de
+  una PR ([CONTRIBUTING.md](../CONTRIBUTING.md#ci-y-protección-de-main)).
+- **Esa referencia trae ya los siete**, también los dos del millón de filas de la PR 14, que hasta entonces
+  `bench_compare.py` marcaba `new`. En la PR 15 ningún benchmark cambia: los de la página piden 1 000 filas, no el
+  máximo de una página (que pasa de 10 000 a 4 000, [api.md](api.md#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)),
+  así que la referencia sigue siendo comparable.
 
 En el CI, el job Calidad ejecuta todos los micro-benchmarks después de los tests unitarios y `scripts/bench_compare.py`
 falla si una media pasa de 3 veces la media de `tests/perf/baseline.json`, una

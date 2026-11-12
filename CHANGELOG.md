@@ -15,6 +15,11 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 - **El límite de memoria de `api` pasa de 1 024 a 1 536 MiB** (`compose.yaml`): el proceso lleva ahora dos
   instancias de DuckDB, la de las consultas y la del trabajador de exportaciones, cada una con su `memory_limit` de
   256MB, y un contenedor que ya había trabajado no cabía en 1 024 MiB con las dos a la vez.
+- **El asignador de DuckDB devuelve lo que suelta.** `api` lleva `DUCKDB_JE_MALLOC_CONF=narenas:4` (cuatro arenas en vez
+  de una por CPU de la máquina, que retienen menos en el pico), y cada instancia de DuckDB del servicio activa el hilo de
+  purga de su jemalloc (`allocator_background_threads`), que la variable no arranca: tras una exportación de 300 000
+  filas, el proceso se quedaba con unos 296 MiB que no devolvía, y ahora con unos 52
+  ([memoria](docs/api.md#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)).
 - **La API vuelve atrás sin bajar la base** ([runbook](docs/api.md#volver-a-una-imagen-anterior),
   [ADR-0011](docs/adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md)). Los cambios de esquema solo añaden, y
   las revisiones son cuatro cifras que se comparan como números. Con la base en una revisión posterior a la del
@@ -64,6 +69,13 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
+- **La documentación de la PR 15**: el [ADR-0013](docs/adr/0013-concesiones-exportaciones-y-barrido.md) (concesiones,
+  exportaciones, barrido, ancla y memoria de la API, con las alternativas medidas); en [docs/api.md](docs/api.md), las
+  concesiones, las exportaciones, la tabla de errores y lo que se audita al día, la memoria con sus dos causas y lo
+  medido con el contenedor ya usado, lo verificado en un stack aislado y los runbooks de las anclas, las exportaciones
+  fallidas, la limpieza y los trabajos abandonados; y el mapa de [docs/data-act-compliance.md](docs/data-act-compliance.md)
+  completo (Data Act, Art. 5(1), 6(1) y 6(2); RGPD, Art. 7(3), 20(1) y 20(2)), cotejado con EUR-Lex, con sus límites.
+  `tests/perf/baseline.json` pasa a la del CI de la PR 14, que ya trae los dos benchmarks del millón de filas.
 - **DAG `portability_sweep`**, cada hora al minuto 15 (UTC): ejecuta `streamhouse api sweep --json` en un contenedor
   de la imagen de la aplicación, que caduca concesiones y exportaciones, recupera las exportaciones abandonadas,
   borra los ficheros de las caducadas y fallidas y escribe el ancla diaria de la auditoría. Dos reintentos y 10
@@ -81,9 +93,9 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   página se audita como `grant.data.read`. Un test recorre la matriz de autorización de toda la API (rol × ruta ×
   método, y sin clave).
 - **Exportaciones asíncronas del titular**. El titular pide una copia de sus datos en ficheros (`POST /me/exports`,
-  202; Parquet con zstd o CSV, de algunos tipos o de todos; con 3 abiertas, o las de
-  `STREAMHOUSE_API_MAX_OPEN_EXPORTS`, 409 `too_many_exports`), lista las suyas
-  con su estado (`GET /me/exports`) y consulta una (`GET /me/exports/{export_id}`): terminada y sin caducar, trae su
+  202; Parquet con zstd o CSV, de algunos tipos o de todos; con 3 abiertas, o las de `STREAMHOUSE_API_MAX_OPEN_EXPORTS`,
+  409 `too_many_exports`), lista las suyas con su estado (`GET /me/exports`) y consulta una (`GET
+  /me/exports/{export_id}`): terminada y sin caducar, trae su
   manifiesto y un enlace firmado por fichero, que vale 15 minutos y nunca más allá de la caducidad de la exportación;
   caducada, 410 `export_expired`; ajena o inexistente, 404. La entrega de enlaces se audita (`export.url_issued`)
   antes de responder, y sin auditoría no hay enlaces; los enlaces no se guardan en ningún sitio. Un hilo del proceso
@@ -121,7 +133,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   leerla), y entonces falla y sale con 1, así que un recorte ya anclado no se da por bueno a la hora siguiente. Sin
   ancla, o con el almacén sin responder, se verifica la cadena sola, como antes. La línea de `audit verify`
   termina en `; no anchor` o `; anchor of <día> holds` (o `does not hold`), y `docs/openapi.json` cambia con el modelo
-  de la respuesta. Entre dos anclas queda hasta una hora de cola sin anclar.
+  de la respuesta. Entre dos anclas queda hasta una hora de cola sin anclar, y más mientras el paso del ancla falla o el
+  barrido espera su turno en Airflow.
 - **Concesiones y cola de exportaciones en la base de la API** (revisión `0002`; las rutas llegan después). La tabla
   `grants` guarda a qué organización concede el titular qué tipos de registro, para qué (`purpose`, de 10 a 500
   caracteres, sin caracteres de control) y hasta cuándo: 30 días si no dice otra cosa y 90 como mucho. La base repite

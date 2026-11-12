@@ -1,13 +1,15 @@
-# Cumplimiento del Data Act y del RGPD: el acceso del titular
+# Cumplimiento del Data Act y del RGPD
 
 > **Sin valor de asesoramiento legal.** Este documento relaciona lo que hace la API con los artículos que la motivan.
 > No certifica nada, no interpreta el Reglamento (UE) 2023/2854 ni el RGPD para ningún caso concreto y no sustituye a
 > quien tenga que valorar el cumplimiento. Los resúmenes de los artículos son propios, no literales: el texto que vale
 > es el del Diario Oficial.
 
-Esta es la primera versión, la de la PR 14: el acceso del titular a sus datos. La PR 15 añade lo que falta para
-compartirlos con terceros ([Pendiente](#pendiente-para-la-pr-15)). Cómo se usa la API y lo medido están en
-[api.md](api.md); por qué está hecha así, en el [ADR-0012](adr/0012-acceso-del-titular-fuentes-frescura-y-formatos.md).
+Cubre la API de portabilidad entera: el acceso del titular a sus datos (PR 14) y, desde la PR 15, el reparto con
+terceros por concesión, las exportaciones del titular y el registro de auditoría con su ancla fuera de la base. Cómo se
+usa la API y lo medido están en [api.md](api.md); por qué está hecha así, en el
+[ADR-0012](adr/0012-acceso-del-titular-fuentes-frescura-y-formatos.md) (el acceso) y el
+[ADR-0013](adr/0013-concesiones-exportaciones-y-barrido.md) (concesiones, exportaciones y barrido).
 
 ## Alcance y vocabulario
 
@@ -23,11 +25,16 @@ Todos los datos son de un simulador: una red de puntos de carga de vehículos el
   del proyecto, no una conclusión jurídica: depende de los contratos y de a quién pertenece cada punto.
 - `driver_pseudo_id` es un seudónimo (HMAC del identificador del conductor con un pepper). Un dato seudonimizado sigue
   siendo dato personal (RGPD, Art. 4(5) y considerando 26), así que se trata como tal.
+- **Tercero**, en la API y en este documento, es una organización con claves del rol `third_party`, identificada por su
+  sujeto (`acme-fleet`, por ejemplo). Es a quien el usuario pide que se pongan sus datos a disposición (Data Act, Art.
+  5) y otro responsable del tratamiento para el RGPD (Art. 20(2)). Que la organización sea quien dice ser lo garantiza
+  quien le entrega la clave, no la API.
 
 ## Fechas
 
 El Reglamento (UE) 2023/2854 (Data Act) se publicó en el DOUE el 22-12-2023 y entró en vigor a los veinte días, el
-11-01-2024. Según su Art. 50, consultado en EUR-Lex (CELEX 32023R2854) el 11-11-2026:
+11-01-2024. Según su Art. 50, consultado en EUR-Lex (CELEX 32023R2854) el 11-11-2026 (los Art. 5 y 6 se cotejaron allí el
+12-11-2026, y los Art. 7(3) y 20 del RGPD, CELEX 32016R0679, el mismo día):
 
 - **Se aplica desde el 12-09-2025.** Desde esa fecha valen, entre otros, el acceso del usuario (Art. 4) y el derecho a
   compartir con terceros (Art. 5).
@@ -67,8 +74,9 @@ además, `region` y `event_date` del lakehouse, y `schema_version`.
 
 - **Una sola forma de sesión**: `/me/sessions` da las columnas del agregado más `is_complete`, y lee siempre
   `aggregates/charging_sessions`, en los dos modos de frescura. La API no lee Gold.
-- **Las sesiones sin inicio** (`started_at` nulo: el recibo llegó antes que el inicio) son del titular. Salen al
-  final con cualquier corte, y con `since` o `until`, que son cotas sobre el inicio, quedan fuera.
+- **Las sesiones con `started_at` nulo** (el recibo llegó antes que el inicio) son del titular. Salen al final con
+  cualquier corte, y con `since` o `until`, que son cotas sobre el inicio, quedan fuera; también bajo una concesión con
+  `data_since`.
 - **Sin columnas derivadas en el dato bruto**: `meter_values` lleva `driver_pseudo_id` sin `pepper_version`. La
   versión del pepper viaja en `session_started` y en las sesiones, y cada lectura enlaza con ellas por `session_id`.
 - **Horas en UTC**: toda hora sale con `Z` y seis decimales.
@@ -78,19 +86,36 @@ además, `region` y `event_date` del lakehouse, y `schema_version`.
 
 ## Artículo, operación y evidencia
 
+### El acceso del titular
+
 | Artículo | Qué pide (resumen propio) | Dónde | Evidencia |
 |---|---|---|---|
-| Data Act, Art. 4(1) | Que el titular de datos ponga a disposición del usuario los datos fácilmente disponibles **sin demora indebida** | `GET /me/data`, `GET /me/sessions` | Responden en la misma petición. Medido con el almacén sano: una página `live` de 1 000 lecturas, p50 de 66 ms; 200 páginas a 10 por segundo, sin ningún `lakehouse_unavailable` (con 1 020 ficheros del día sin compactar, 73 recibieron `busy`) ([api.md](api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)). |
+| Data Act, Art. 4(1) | Que el titular de datos ponga a disposición del usuario los datos fácilmente disponibles **sin demora indebida** | `GET /me/data`, `GET /me/sessions`; las exportaciones | Las páginas responden en la misma petición. Medido con el almacén sano: una página `live` de 1 000 lecturas, p50 de 66 ms; 200 páginas a 10 por segundo, sin ningún `lakehouse_unavailable` (con 1 020 ficheros del día sin compactar, 73 recibieron `busy`) ([api.md](api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)). Una exportación pasa a terminada en 4,8–5,5 s ([api.md](api.md#las-exportaciones)). |
 | Data Act, Art. 4(1) | **De la misma calidad** que la que tiene el titular de datos | Silver | Silver es la tabla validada que usa el resto de la plataforma, con todas sus columnas salvo las del proceso. |
 | Data Act, Art. 4(1) | **Fácilmente y de forma segura** | Clave `Bearer` por rol | El titular sale siempre de su clave: ningún parámetro ni cursor lo cambia, y el cursor va firmado. Toda respuesta con datos personales lleva `Cache-Control: no-store`. TLS llega con el proxy de la PR 18. |
 | Data Act, Art. 4(1) | **Gratuitamente** | Todas | Sin coste. El límite de 120 peticiones por minuto y clave (ráfaga de 30) es técnico, no un precio. |
-| Data Act, Art. 4(1) | En un formato **completo, estructurado, de uso común y legible por máquina** | `format=json`, `ndjson`, `csv` o `parquet`, o la cabecera `Accept` | Los cuatro formatos dan los mismos valores: abiertos con DuckDB, las mismas filas en los cuatro (262 en una ronda y 395 en otra) ([api.md](api.md#lo-verificado-en-el-acceso-a-los-datos-pr-14)). |
-| Data Act, Art. 4(1) | Con los **metadatos necesarios para interpretar y usar** los datos | `GET /me/data/schema` | El JSON Schema (Draft 2020-12) de cada tipo, con un `$id` versionado, y la columna `schema_version` en cada registro. |
+| Data Act, Art. 4(1) | En un formato **completo, estructurado, de uso común y legible por máquina** | `format=json`, `ndjson`, `csv` o `parquet`, o la cabecera `Accept`; exportaciones en Parquet o CSV | Los cuatro formatos dan los mismos valores: abiertos con DuckDB, las mismas filas en los cuatro (262 en una ronda y 395 en otra) ([api.md](api.md#lo-verificado-en-el-acceso-a-los-datos-pr-14)). Una exportación trae un fichero por tipo, completo hasta su corte, con su manifiesto. |
+| Data Act, Art. 4(1) | Con los **metadatos necesarios para interpretar y usar** los datos | `GET /me/data/schema`; el manifiesto de cada exportación | El JSON Schema (Draft 2020-12) de cada tipo, con un `$id` versionado, y la columna `schema_version` en cada registro. El manifiesto de una exportación da su `as_of`, su `schema_version` y las filas y el SHA-256 de cada fichero. |
 | Data Act, Art. 4(1) | **De forma continua y en tiempo real**, cuando sea pertinente y técnicamente viable | `freshness=live` | Medido: la última lectura de una sesión en curso llega con 15–28 s de retraso en una ronda y 1,5–17 s en otra, con 12 muestras cada una ([api.md](api.md#lo-verificado-en-el-acceso-a-los-datos-pr-14)). Excepción: el simulador deja de emitir 270 s cada 10 minutos, y durante ese corte `live` va hasta 4,5 minutos por detrás. |
 | Data Act, Art. 4(1) | **Por una solicitud sencilla y por medios electrónicos** | Una petición HTTP con la clave | Las claves las crea el operador con la CLI. La verificación de la identidad del conductor queda fuera del proyecto. |
-| RGPD, Art. 15(1) | Derecho de acceso del interesado a sus datos personales | `GET /me/data`, `GET /me/sessions`; `GET /me` para el sujeto de la propia clave | La información del Art. 15(1)(a)–(h) (fines, destinatarios, plazos…) no la da la API. |
-| RGPD, Art. 20(1) | Recibir sus datos en un formato estructurado, de uso común y de lectura mecánica, cuando el tratamiento se basa en el consentimiento o en un contrato y se efectúa por medios automatizados | Los mismos cuatro formatos | Son lecturas del proyecto que el tratamiento se basa en el contrato del servicio de carga y que los datos observados al usarlo cuentan como «facilitados» por el interesado. |
-| RGPD, Art. 5(2) | Responsabilidad proactiva: poder demostrar el cumplimiento | La auditoría encadenada y `GET /admin/audit` | Cada página queda en la cadena antes de enviarse, con su número de filas. Si no se puede auditar, no se envía (503). |
+| RGPD, Art. 15(1) | Derecho de acceso del interesado a sus datos personales | `GET /me/data`, `GET /me/sessions`; `GET /me` para el sujeto de la propia clave; `GET /me/grants` | `GET /me/grants` dice a qué organizaciones dio acceso el titular, con qué alcance, para qué y hasta cuándo. El resto de la información del Art. 15(1)(a)–(h) (fines, plazos…) no la da la API. |
+| RGPD, Art. 20(1) | Recibir sus datos en un formato estructurado, de uso común y de lectura mecánica, cuando el tratamiento se basa en el consentimiento o en un contrato y se efectúa por medios automatizados | Las exportaciones (`POST /me/exports`) y los cuatro formatos de las páginas | Una exportación de los cinco tipos en Parquet o CSV: en el stack, los 30 ficheros de seis exportaciones dieron el SHA-256 y las filas de su manifiesto ([api.md](api.md#lo-verificado-en-las-concesiones-y-las-exportaciones-pr-15)). Que el tratamiento se basa en el contrato del servicio de carga y que los datos observados al usarlo cuentan como «facilitados» por el interesado son lecturas del proyecto. |
+
+### El reparto con terceros
+
+| Artículo | Qué pide (resumen propio) | Dónde | Evidencia |
+|---|---|---|---|
+| Data Act, Art. 5(1) | A petición del usuario, que el titular de datos ponga a disposición de un tercero los datos fácilmente disponibles y sus metadatos, sin demora indebida, con la misma calidad, con facilidad y seguridad, gratis para el usuario, en un formato completo, estructurado, de uso común y legible por máquina y, cuando proceda, de forma continua y en tiempo real | `POST /me/grants` (la petición del usuario); `GET /grants/{grant_id}/data` y `/sessions` (el acceso del tercero) | El tercero lee con las mismas rutas, formatos, esquemas y frescuras que el titular, mientras dura la concesión y desde su `data_since`. En el stack, el tercero leyó en la misma petición (páginas de 10 lecturas en 50–80 ms) y solo filas del titular de su concesión ([api.md](api.md#lo-verificado-en-las-concesiones-y-las-exportaciones-pr-15)). Las condiciones entre el titular de datos y el tercero (Art. 8 y 9: compensación, condiciones justas) no las cubre la API. |
+| Data Act, Art. 6(1) | Que el tercero trate los datos solo para la finalidad y en las condiciones acordadas con el usuario, y los suprima cuando ya no sean necesarios para esa finalidad | La finalidad (`purpose`) y el alcance de cada concesión; `grant.created` y `grant.data.read` en la auditoría | La finalidad queda escrita en la concesión y en su fila `grant.created`, y cada página que lee el tercero queda en la cadena (`grant.data.read`) con la concesión, el tipo, las filas y las cotas de lo entregado: se puede reconstruir qué recibió y bajo qué finalidad. Lo que haga el tercero después, y que suprima los datos, no lo puede ver ni impedir el sistema: es su obligación y del contrato con el usuario. |
+| Data Act, Art. 6(2) | Lo que el tercero no puede hacer: dificultar las decisiones del usuario, elaborar perfiles salvo que lo pida el servicio, pasar los datos a otro tercero (salvo por contrato con el usuario) o a un guardián de acceso, desarrollar con ellos un producto competidor, perjudicar la seguridad del producto, saltarse las medidas sobre secretos comerciales o impedir que un consumidor los comparta | Ninguna operación: es contractual | La API acota lo que llega al tercero (alcance, `data_since`, caducidad, revocación inmediata) y deja constancia de lo entregado, pero no puede impedir ninguna de esas conductas una vez entregados los datos. |
+| RGPD, Art. 7(3) | Retirar el consentimiento en cualquier momento, sin afectar a la licitud de lo anterior, y que sea tan fácil retirarlo como darlo | `DELETE /me/grants/{grant_id}` | Revocar es una petición, como conceder. Vale desde que se confirma: medido, la lectura siguiente del tercero dio 404 a los 4 ms de la revocación ([api.md](api.md#las-concesiones)). Lo leído antes sigue en la auditoría. Que la base del tratamiento del tercero sea el consentimiento es una lectura del proyecto: puede ser otra. |
+| RGPD, Art. 20(2) | Que los datos se transmitan directamente de un responsable a otro, cuando sea técnicamente posible | El acceso del tercero con su concesión | El tercero lee directamente de la API, sin pasar por el titular. Las exportaciones con enlace firmado son solo para el titular: no son una transmisión entre responsables. |
+
+### La responsabilidad proactiva
+
+| Artículo | Qué pide (resumen propio) | Dónde | Evidencia |
+|---|---|---|---|
+| RGPD, Art. 5(2) | Responsabilidad proactiva: poder demostrar el cumplimiento | La auditoría encadenada, `GET /admin/audit`, `audit verify` y el ancla diaria | Cada página (del titular o del tercero), cada concesión y su revocación o caducidad, cada exportación y cada entrega de enlaces quedan en la cadena antes de responder; si no se pueden auditar, no se hacen (503). La cadena delata una fila editada o borrada, y el ancla diaria, fuera de la base, un recorte del final ([Lo que demuestra el registro](#lo-que-demuestra-el-registro-de-auditoría)). |
 
 ### La base legal en el OpenAPI
 
@@ -105,9 +130,31 @@ datos personales: `/me/data/schema` declara la suya, pero es un esquema estátic
 | `GET /me` | `GDPR Art. 15(1)` | Sí |
 | `GET /admin/audit` | `GDPR Art. 5(2)` | Sí |
 | `GET /me/data/schema` | `Data Act Art. 4(1) (metadatos necesarios para interpretar los datos)` | No |
+| `POST /me/grants` | `Data Act Art. 5(1)`, `GDPR Art. 7(3)` | Sí |
+| `DELETE /me/grants/{grant_id}` | `Data Act Art. 5(1)`, `GDPR Art. 7(3)` | No: responde 204 sin cuerpo |
+| `GET /me/grants` | `GDPR Art. 15(1)` | Sí |
+| `GET /grants` | `Data Act Art. 5(1)` | Sí |
+| `GET /grants/{grant_id}/data`, `GET /grants/{grant_id}/sessions` | `Data Act Art. 5(1)`, `Data Act Art. 6(1)`, `GDPR Art. 20(2)` | Sí |
+| `POST /me/exports`, `GET /me/exports`, `GET /me/exports/{export_id}` | `Data Act Art. 4(1)`, `GDPR Art. 20(1)` | Sí |
 
 `/health`, `/ready` y `POST /admin/audit/verify` no tratan datos personales ni declaran base legal: no llevan
 ninguna de las tres cosas.
+
+## Lo que demuestra el registro de auditoría
+
+- **Qué guarda**: una fila por acción, encadenada con SHA-256 con la anterior. Cada página entregada (`data.read`,
+  `sessions.read`, `grant.data.read`) lleva el tipo, el formato, la frescura, el número exacto de filas, el corte y las
+  cotas de lo entregado: `since` y `until` efectivos y la clave de la primera y la última fila. Las concesiones, sus
+  revocaciones y caducidades, las exportaciones y cada entrega de enlaces firmados tienen su fila
+  ([api.md](api.md#auditoría-encadenada)).
+- **Qué no guarda**: los datos entregados, las URL firmadas, las listas de concesiones y exportaciones, los 404 de una
+  concesión que no vale, ni la lectura de la auditoría por un operador.
+- **El ancla diaria**: el barrido guarda cada día, en el bucket de calidad, cuántas filas tiene la cadena y el hash de
+  la última, y no escribe una nueva sobre una cadena que incumple la anterior. `audit verify` compara la cadena con la
+  más reciente.
+- **Comprobado en el stack**: con las dos últimas filas borradas saltándose los disparadores, `audit verify` dio
+  `anchor_mismatch`, el barrido siguiente falló sin tocar el ancla, y un objeto que no es un ancla en su clave dio
+  `anchor_unreadable` ([api.md](api.md#lo-verificado-en-las-concesiones-y-las-exportaciones-pr-15)).
 
 ## Límites conocidos
 
@@ -115,28 +162,41 @@ ninguna de las tres cosas.
   detrás del cursor de un recorrido ya hecho. En la verificación, DuckDB, consultado justo después de un recorrido
   `live`, contó una lectura más que el recorrido (677 frente a 676).
 - **Las páginas de sesiones no son fijas**, ni con `settled`: el corte acota el inicio y cada sesión sale con su
-  estado actual, y una sesión sin inicio, cuando lo recibe, pasa a su sitio en el orden, así que un recorrido en curso
-  puede no verla. Un cliente que sincroniza vuelve a leer las sesiones con `is_complete` falso
+  estado actual, y una sesión con `started_at` nulo, cuando recibe su inicio, pasa a su sitio en el orden, así que un
+  recorrido en curso puede no verla. Un cliente que sincroniza vuelve a leer las sesiones con `is_complete` falso
   ([api.md](api.md#frescura-y-corte)).
 - **El CSV no neutraliza fórmulas**: la portabilidad debe el valor exacto. Una hoja de cálculo puede leer como
   fórmula un texto que empiece por `=`.
 - **La disponibilidad tiene límites medidos** ([api.md](api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)):
   - el coste de una consulta crece con los ficheros sin compactar de la partición del día;
   - cuatro consultas a la vez: una quinta espera hueco hasta 2 s, y solo recibe 503 `busy` si ninguno se libera;
+  - una página trae como mucho 4 000 filas, y un recorrido largo pide más páginas
+    ([por qué](api.md#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15));
   - un almacén que cae después de la pregunta previa retiene un hueco cerca de un minuto;
   - de vez en cuando, bajo carga, la auditoría no consigue a tiempo su bloqueo (503 `audit_unavailable`);
   - un cliente que no lee las respuestas retiene su memoria: el tope de conexiones y de peticiones en vuelo por clave
     es trabajo de la PR 18 (infraestructura de producción).
-- **Sin TLS ni identidad del conductor.** Las claves se crean por CLI y viajan en claro en local; el proxy con TLS es
-  de la PR 18.
-- **El Art. 15(1)(a)–(h)**, la información sobre el tratamiento, no lo cubre la API.
-
-## Pendiente para la PR 15
-
-| Artículo | Qué pide (resumen propio) | Cómo lo cubrirá la PR 15 |
-|---|---|---|
-| Data Act, Art. 5 | Que el titular de datos ponga los datos a disposición de un tercero cuando el usuario lo pida | Concesiones del titular a una organización, con alcance, finalidad y caducidad, revocables; el tercero lee por `/grants/{grant_id}/…` |
-| Data Act, Art. 6 | Que el tercero trate esos datos solo para los fines y en las condiciones acordados con el usuario | La finalidad de cada concesión, visible en la auditoría (`grant.data.read`), y su alcance por tipo |
-| RGPD, Art. 20(2) | Que los datos se transmitan directamente de un responsable a otro cuando sea técnicamente posible | El acceso del tercero con su concesión. Las exportaciones con URL firmada de la PR 15 son solo para el titular: no son una transmisión entre responsables |
-
-Además, la PR 15 trae el ancla diaria de la cadena de auditoría, fuera de la base.
+- **Una exportación tiene un tamaño máximo**: unas 300 000 filas de un tipo en Parquet y 350 000 en CSV. Más falla con un
+  texto que lo dice ([api.md](api.md#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)); levantarlo es
+  trabajo de la PR 18.
+- **Un enlace firmado lo puede usar quien lo tenga mientras vale** (15 minutos como mucho, y nunca más que la
+  exportación): reenviarlo es reenviar los datos. La API audita cada entrega de enlaces, no cada descarga.
+- **La cola de la cadena entre dos anclas no la cubre ninguna**: hasta una hora con el barrido de cada hora, y más si el
+  barrido espera su turno en Airflow o si el paso del ancla falla. El ancla solo delata el recorte de quien puede
+  escribir en la base y no en el bucket de calidad: hoy, en el stack, la misma identidad hace las dos cosas, así que no
+  separa nada hasta que el despliegue de producción use identidades distintas. Y nadie verifica la cadena entera de
+  forma programada: `audit verify` se lanza a mano.
+- **El pepper de los seudónimos puede rotarse** (`pepper_version`): el mismo conductor pasa a tener otro
+  `driver_pseudo_id`. Sus claves, concesiones y exportaciones siguen atadas al anterior y no ven los datos nuevos, y la
+  auditoría guarda los dos sin enlazarlos. La API no gestiona la rotación.
+- **El log del almacén registra seudónimos.** Al borrar los ficheros de una exportación, SeaweedFS escribe en su propio
+  log la ruta del directorio, con el seudónimo del titular. No es un log de la API: quien guarde los logs del almacén
+  guarda seudónimos ([api.md](api.md#logs)).
+- **La auditoría no tiene plazo de conservación**: en esta fase no se borra y guarda seudónimos sin límite. Fijar un
+  plazo, y un recorte verificable, es una decisión pendiente del operador del servicio.
+- **La finalidad es texto libre**: la API la guarda y la audita, pero no comprueba que el tercero la cumpla
+  (Art. 6(1) y 6(2), arriba).
+- **Sin TLS ni identidad del conductor ni de la organización.** Las claves se crean por CLI y viajan en claro en local;
+  el proxy con TLS es de la PR 18.
+- **El Art. 15(1)(a)–(h)**, la información sobre el tratamiento, no lo cubre la API, salvo a quién dio acceso el propio
+  titular (`GET /me/grants`).

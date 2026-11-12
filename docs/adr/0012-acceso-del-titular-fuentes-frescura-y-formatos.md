@@ -234,3 +234,21 @@ personales) y Gold.
 - **Las horas en Parquet** son `timestamp[us, tz=UTC]` y en los formatos de texto llevan siempre seis decimales; un
   cliente que compare texto con texto no ve dos formas del mismo instante.
 - **El benchmark mide Parquet, no Delta**, y su referencia del runner llega en la PR siguiente.
+
+## Actualización (12-nov-2026)
+
+- **El tamaño de página máximo es de 4 000 filas**, no de 10 000 ([ADR-0013](0013-concesiones-exportaciones-y-barrido.md)).
+  Con más de 5 000 filas pedidas (la página y una más), DuckDB 1.5.6 ordena todas las lecturas del titular en vez de
+  quedarse solo con las de la página, así que la memoria de una página crecía con el titular. El ajuste ya no admite más
+  de 4 999.
+- **Las medidas de memoria de arriba** (623–684 MiB con 40 clientes × 5 páginas de 10 000 filas) se tomaron con un
+  titular sintético de 25 000 lecturas y **solo con el contenedor recién creado**. Siguen siendo ciertas como medidas de
+  entonces, pero no son el peor caso: con uno de 100 000 lecturas, la misma carga pedía 1 044–1 051 MiB. Lo medido con
+  la configuración de la PR 15, y con un contenedor que ya ha trabajado, está en
+  [docs/api.md](../api.md#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15).
+- **«Sin inicio»**, en las sesiones de este ADR, quiere decir **con `started_at` nulo** (el recibo llegó antes que
+  ningún evento con hora de inicio). Desde que `is_complete` exige el evento de inicio, también hay sesiones sin ese
+  evento que tienen `started_at` relleno (lo trae una copia en el evento de fin): esas van en su sitio del orden y
+  salen con `is_complete` falso.
+
+Lo decidido arriba no cambia.
