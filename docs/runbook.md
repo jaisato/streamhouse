@@ -97,8 +97,8 @@ El caos no lo ensaya (tumba el worker, el driver y el broker): esto es lo que se
 
 **Qué pasa.** Sin almacén no hay commits de Delta ni checkpoints. Agotados los reintentos de S3A, el lote que no puede
 escribir falla, y con él la query y el driver, que sale con 1; compose lo reinicia. Al arrancar, el driver comprueba
-las tablas: mientras el almacén no responde registra `startup_retry` con `service="S3"` (seis intentos, con esperas de
-5 a 60 s) y después sale con `StartupError: S3 is not available after 6 attempts`, y compose vuelve a empezar. Kafka
+las tablas: mientras el almacén no responde registra `startup_retry` con `dependency="S3"` (seis intentos, con esperas
+de 5 a 60 s) y después sale con `StartupError: S3 is not available after 6 attempts`, y compose vuelve a empezar. Kafka
 guarda mientras tanto lo que se produce.
 
 **Qué ves.** `objectstore` parado o `unhealthy`, `streaming` reiniciándose sin llegar a `healthy`, y `make smoke` y
@@ -167,17 +167,48 @@ ejecución inserta 0 ([El backfill](streaming.md#el-backfill)):
 make backfill HOURS=2    # lo que Bronze ingirió en las últimas 2 horas; HOURS de 1 a 720
 ```
 
+Su caché va al `/tmp` de `spark-worker`, la capa de escritura del contenedor, en el disco del anfitrión que comparten
+Kafka, el almacén y Postgres: unos 350 bytes por registro de la ventana, unos 126 MB el horario (2 horas a 50 ev/s) y
+del orden de 45 GB con `HOURS=720` a ese ritmo (una estimación). Antes de un backfill largo a mano, mira el disco libre
+del anfitrión ([El backfill](streaming.md#el-backfill), «El disco»).
+
 | En la respuesta | Qué significa | Qué haces |
 |---|---|---|
 | `inserted_by_type`, `quarantined` | Lo insertado por tabla y los rechazados añadidos a la cuarentena (no a `ev.dlq`) | Nada |
 | `note` | Silver aún no ha confirmado un lote, o sigue leyendo la instantánea inicial de Bronze | Repetirlo más tarde |
 | `skipped_by_txn` no vacío | Delta no añadió filas porque su `txnVersion` no superaba la última: un reloj atrasado entre dos arranques (también el error `backfill_skipped_by_txn`) | Revisar el reloj y repetirlo |
 | 500 `BackfillPositionError` | Silver va por detrás más que el log de Bronze o que el `VACUUM` de 7 días | Reiniciar Silver ([Reinicios](#reinicios)) |
-| 409 `busy` | Otra operación del plano de control en curso | Repetirlo cuando acabe |
+| 500 con `Py4JJavaError: org.apache.spark.SparkException: Job aborted due to stage failure`, que acaba con el fallo del último intento de la tarea (el `OutOfMemoryError` o una secuela de la muerte del ejecutor, como `RejectedExecutionException`), y en el log del driver `Lost task` con `OutOfMemoryError: Java heap space` y `Lost executor` con el código 52 | El ejecutor se quedó sin heap. El backfill cachea en el disco local, no en el heap: su lectura pide lo que lee cada tarea a la vez (un grupo de filas de Bronze, de hasta 128 MiB en los ficheros compactados), y lo que más aprieta son sus escrituras en Silver (insertar 5,6 millones de registros en una Silver vacía con 768 MB de heap costó 158 GC completos). Un OOM puede salir, por tanto, en una escritura (`oNNN.save`) y no solo en un `count` ([La memoria](streaming.md#el-backfill)) | Mirar qué más ocupaba el ejecutor (las queries de streaming), repetirlo y, si vuelve a morir, darle más heap (`STREAMHOUSE_STREAMING_EXECUTOR_MEMORY`, con el límite de `spark-worker`) |
+| 500 con `Py4JJavaError: org.apache.spark.SparkException: Job aborted due to stage failure`, y en el log del driver `Lost task` con `No space left on device` | En el disco local del ejecutor (el `/tmp` de `spark-worker`, en el disco del anfitrión) no cabe la caché del backfill: unos 350 bytes por registro de la ventana (1,9 GB para 5,7 millones). El 500 trae el fallo del último intento de la tarea, que puede ser ese u otro | Hacerle sitio o repetirlo con menos `HOURS`. Recrear `spark-worker` vacía su `/tmp`, también los bloques que deja un ejecutor matado con `SIGKILL` o un contenedor que Docker reinicia a medias: un reinicio conserva la capa de escritura ([El disco](streaming.md#el-backfill)). El estado de RocksDB se reconstruye desde el checkpoint |
+| 409 `busy` | Otra operación del plano de control en curso | Repetirlo cuando acabe. Si lo que corre es un `backfill` que no acaba: [Un backfill que no termina](#un-backfill-que-no-termina) |
 
 Lo que el backfill mete en Silver no llega a `cp_metrics_1m` ni a `site_power_15m` (su marca de agua ya pasó), ni por
 tanto a `fact_meter_reading_1min` de Gold, que lee `cp_metrics_1m` ([data-model.md](data-model.md#límites)).
 `charging_sessions` sí lo funde, y Gold lo recoge en la siguiente reconstrucción.
+
+### Un backfill que no termina
+
+**Qué pasa.** Se vio una vez en las 30 ejecuciones de la reproducción local del arreglo de la memoria, con la caché en
+disco y en lotes de 1 000 como ahora, y no se repitió: la tarea, que escribía la caché en el disco, esperaba el
+siguiente lote Arrow del trabajador de Python, y el trabajador esperaba su entrada. Sin `OutOfMemoryError`, sin GC
+completos y sin perder el ejecutor. Si pasa en el stack, el hilo de la petición se queda en el driver con el candado de
+las operaciones tomado hasta que se reinicia el driver.
+
+**Qué ves.**
+
+- `make streaming-health` sigue en 200 si las queries están sanas, con `maintenance.running` en `"backfill"`, sin hora
+  de inicio: la da la línea `maintenance_started` del driver.
+- Cualquier otra operación responde 409 `busy` con `"running": "backfill"`. En Airflow, `backfill_late_events` agota
+  su plazo HTTP (25 minutos) y sus cuatro reintentos, cada 10 minutos, reciben 409; también las tareas de `compact`,
+  `optimize`, `vacuum` y `retention`.
+- En el log del driver (`make streaming-logs`), desde la línea `maintenance_started` del backfill no llega nada más
+  suyo: ni `backfill_appended`, ni `maintenance_finished` o `maintenance_failed`, ni un `Lost task` o un
+  `OutOfMemoryError` de Spark.
+
+**Qué haces.** Si `maintenance.running` dice `backfill` durante más que su plazo (30 minutos el horario, el
+`execution_timeout` de su tarea; uno a mano, la hora que espera la CLI) y todo lo demás responde 409, reinicia el
+driver: `docker compose restart streaming`. El backfill es idempotente y la siguiente pasada horaria lo repite; al
+terminar la aplicación de Spark, el reinicio libera también su caché en el disco de `spark-worker`.
 
 ## Reinicios
 
@@ -220,9 +251,10 @@ reintenta a los 10 minutos; el objetivo de `make` sale con 1 y hay que repetirlo
   ([Ficheros pequeños y compactación](streaming.md#ficheros-pequeños-y-compactación)).
 
 **La compactación horaria** junta cada hora los ficheros pequeños de las particiones de ayer y de hoy
-([Compactación horaria](streaming.md#compactación-horaria)). Su resultado, por tabla, está en la respuesta (el XCom de
-la tarea en Airflow) y en `maintenance.last` de `make streaming-health` hasta la operación siguiente; las líneas del
-driver, en `make streaming-logs`:
+([Compactación horaria](streaming.md#compactación-horaria)). Su resultado, por tabla y con la duración de cada una
+(`duration_ms`), está en la respuesta (el XCom de la tarea en Airflow) y en `maintenance.last_by_op.compact` de
+`make streaming-health` hasta la pasada siguiente, con las tablas saltadas en `tables_skipped`; las líneas del driver,
+en `make streaming-logs`:
 
 | Si ves | Qué significa | Qué haces |
 |---|---|---|
@@ -231,8 +263,8 @@ driver, en `make streaming-logs`:
 | `merge_conflict_retry` mientras corre una pasada | No debería pasar: algo que no es la compactación reescribió `charging_sessions` (la compactación nunca se cruza con el `MERGE`) | Lo mismo que arriba |
 | `merge_waited_for_compaction` | Un lote de sesiones esperó al candado un segundo o más (`waited_ms`) mientras se compactaba su tabla | Nada, si son segundos. Una espera que se acerque a la ventana de salud de la query (15 s como mínimo: tres disparadores) puede dejar `/health` en 503 un momento |
 
-**Si una pasada tarda** (su `duration_ms`: en la respuesta, en `maintenance.last` y en las líneas `maintenance_finished`
-y `control_request` del driver):
+**Si una pasada tarda** (su `duration_ms`: en la respuesta, en `maintenance.last_by_op.compact` y en las líneas
+`maintenance_finished` y `control_request` del driver; el de cada tabla, en su resultado):
 
 - Lo medido a 500 ev/s, en un worker de 2 núcleos ([el día simulado](performance.md#lo-que-cuesta-una-pasada)): la
   única pasada limpia con el streaming en marcha tardó 81 s; mientras duró, el lote de Silver pasó a 33 s de mediana y
@@ -337,8 +369,9 @@ make perf-day                     # el día simulado de la compactación horaria
 
 `make perf-day` levanta su propio proyecto aislado (`streamhouse-perf-day`, con la API) y no construye nada: usa las
 imágenes de `IMAGE_TAG`, así que constrúyelas antes. Tiene que empezar antes de las 19:50 UTC (si no, sale con 2 sin
-medir) y pide la máquina sin otra suite ni otro stack. Hoy sale con 1: el backfill de 4 horas del final muere por falta
-de memoria en el ejecutor ([El resultado: salida 1](performance.md#el-resultado-salida-1)). Qué mide y lo medido, en
+medir) y pide la máquina sin otra suite ni otro stack. La medición del 13-11 salió con 1: el backfill de 4 horas del
+final murió por falta de memoria en el ejecutor ([El resultado: salida 1](performance.md#el-resultado-salida-1)); desde
+la PR 17 el backfill cachea en disco y no en el heap, y la medición está por repetir. Qué mide y lo medido, en
 [performance.md](performance.md#la-compactación-horaria-un-día-simulado).
 
 Cada tasa escribe `perf/perf-<tasa>.json` (fuera de git) e imprime una fila Markdown; los informes de las cifras

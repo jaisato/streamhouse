@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import secrets
+import urllib.error
+import urllib.request
 
 import pytest
 
+from streamhouse.orchestration import control_client
 from streamhouse.orchestration.control_client import (
     CONTROL_READ_TOKEN_ENV,
     CONTROL_TOKEN_ENV,
@@ -223,10 +226,39 @@ def test_an_unreachable_driver_raises_naming_the_url_but_not_the_token(closed_ur
     assert TOKEN not in str(caught.value)
 
 
+def test_errors_never_carry_the_credentials_of_the_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refused(_request: urllib.request.Request, _timeout_s: float) -> tuple[int, bytes]:
+        raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+    # A double for the connection: urllib leaves the credentials in the host it resolves, and the
+    # resolver refuses "u:p@127.0.0.1" (a gaierror), so a real call would never be refused.
+    monkeypatch.setattr(control_client, "send", refused)
+    client = ControlClient("http://u:p@127.0.0.1:9", "t")
+
+    with pytest.raises(ControlPlaneError) as caught:
+        client.health()
+
+    message = str(caught.value)
+    assert "127.0.0.1:9" in message
+    assert "u:p@" not in message
+    assert message.endswith(": ConnectionRefusedError: [Errno 111] Connection refused")
+    assert "127.0.0.1:9" in repr(client)
+    assert "u:p@" not in repr(client)
+
+
 @pytest.mark.parametrize("url", ["file:///etc/passwd", "ftp://127.0.0.1/", "127.0.0.1:8090", ""])
-def test_only_http_urls_are_accepted(url: str) -> None:
-    with pytest.raises(ValueError, match="http"):
+def test_only_http_urls_are_accepted_and_the_url_is_not_repeated(url: str) -> None:
+    with pytest.raises(ValueError, match="http") as excinfo:
         ControlClient(url, TOKEN)
+
+    assert not url or url not in str(excinfo.value)
+
+
+def test_a_url_that_is_not_ascii_is_refused_without_repeating_it() -> None:
+    with pytest.raises(ValueError, match="ASCII") as excinfo:
+        ControlClient("http://stréaming:8090", "t")
+
+    assert "stréaming" not in str(excinfo.value)
 
 
 @pytest.mark.parametrize("token", ["", "   "])

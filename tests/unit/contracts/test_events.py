@@ -48,6 +48,7 @@ from tests.unit.contracts.factories import (
     status_notification,
     wire,
 )
+from tests.unit.wall_clock import WALL_CLOCK_SLACK
 
 type FieldPath = tuple[str, ...]
 
@@ -1151,7 +1152,8 @@ def test_new_event_id_embeds_the_current_time() -> None:
     after = time.time()
 
     embedded_seconds = (event_id.int >> 80) / 1000  # the 48 most significant bits are Unix ms
-    assert before - 1 <= embedded_seconds <= after + 1
+    slack = WALL_CLOCK_SLACK.total_seconds()
+    assert before - slack <= embedded_seconds <= after + slack
 
 
 def test_new_event_ids_are_unique() -> None:

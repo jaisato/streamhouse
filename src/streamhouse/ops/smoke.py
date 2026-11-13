@@ -8,6 +8,7 @@ up as one readable line instead of a traceback. Details never contain secrets.
 from __future__ import annotations
 
 import math
+import sys
 import time
 import uuid
 from collections.abc import Callable, Iterable, Sequence
@@ -31,6 +32,7 @@ from confluent_kafka.cimpl import NewTopic
 from psycopg.conninfo import conninfo_to_dict
 
 from streamhouse.config import REDACTED, DatabaseSettings, KafkaSettings, S3Settings
+from streamhouse.error_text import MAX_ERROR_TEXT, describe
 from streamhouse.storage.s3 import make_s3_client
 
 if TYPE_CHECKING:
@@ -52,12 +54,6 @@ class CheckResult:
 
 def _elapsed_ms(start: float) -> float:
     return (time.perf_counter() - start) * 1000
-
-
-def _describe(error: Exception) -> str:
-    """Return ``Type: message`` on a single line (just ``Type`` when there is no message)."""
-    message = " ".join(str(error).split())
-    return f"{type(error).__name__}: {message}" if message else type(error).__name__
 
 
 def check_object_store(client: S3Client, buckets: Sequence[str]) -> CheckResult:
@@ -85,7 +81,7 @@ def check_object_store(client: S3Client, buckets: Sequence[str]) -> CheckResult:
         if body != payload:
             raise ValueError("el contenido leído no coincide con el escrito")
     except Exception as error:
-        detail = f"{service}: {step}: {_describe(error)}"
+        detail = f"{service}: {step}: {describe(error)}"
         return CheckResult("s3", False, detail, _elapsed_ms(start))
     detail = f"{service}: buckets {', '.join(buckets)}; put/get/delete de {key}"
     return CheckResult("s3", True, detail, _elapsed_ms(start))
@@ -201,7 +197,7 @@ def check_kafka(
         step = f"leer {SMOKE_TOPIC}[0]@{offset}"
         _read_back(consumer_factory, bootstrap, offset, payload, timeout_s)
     except Exception as error:
-        detail = f"{service}: {step}: {_describe(error)}"
+        detail = f"{service}: {step}: {describe(error)}"
         return CheckResult("kafka", False, detail, _elapsed_ms(start))
     detail = (
         f"{service}: {len(metadata.brokers)} broker(s); ida y vuelta por {SMOKE_TOPIC}[0]@{offset}"
@@ -251,7 +247,9 @@ def check_postgres(
             rows = connection.execute("select 1, current_setting('server_version')").fetchall()
         [(_, version)] = rows
     except Exception as error:
-        message = _redact(_describe(error), (dsn, password, quote(password, safe="")))
+        # The secrets go before the cut, which could otherwise keep half of one.
+        whole = describe(error, limit=sys.maxsize)
+        message = _redact(whole, (dsn, password, quote(password, safe="")))[:MAX_ERROR_TEXT]
         return CheckResult("postgres", False, f"{service}: {message}", _elapsed_ms(start))
     return CheckResult("postgres", True, f"{service}: PostgreSQL {version}", _elapsed_ms(start))
 
@@ -262,7 +260,7 @@ def _check_s3(s3: S3Settings) -> CheckResult:
     try:
         client = make_s3_client(s3)
     except Exception as error:
-        detail = f"s3 {s3.endpoint}: crear el cliente: {_describe(error)}"
+        detail = f"s3 {s3.endpoint}: crear el cliente: {describe(error)}"
         return CheckResult("s3", False, detail, _elapsed_ms(start))
     return check_object_store(client, s3.buckets)
 

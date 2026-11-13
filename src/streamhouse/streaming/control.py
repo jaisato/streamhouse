@@ -9,9 +9,10 @@ token is taken too, but only on the ``GET`` routes: on the routes of an operatio
 the health with it and never holds the token that runs the maintenance.
 
 - ``GET /health``: per requested query ``healthy`` (started, active and progressing within the
-  heartbeat's window), ``active``, ``last_progress`` and ``status``, plus ``maintenance.running``
-  and ``maintenance.last``. 200 when every requested query has started and is healthy, 503 otherwise
-  (so also during start-up, until the last one is up).
+  heartbeat's window), ``active``, ``last_progress`` and ``status``, plus ``maintenance.running``,
+  ``maintenance.last`` and ``maintenance.last_by_op`` (the last run of each operation). 200 when
+  every requested query has started and is healthy, 503 otherwise (so also during start-up, until
+  the last one is up).
 - ``GET /queries``: the ``last_progress`` of each started query, with its ``status``.
 
 ``status`` is :attr:`StreamingQuery.status` read at request time: ``is_trigger_active``,
@@ -20,8 +21,9 @@ be read. Unlike the progress, which only changes when a batch ends, it shows a b
 - ``POST /maintenance/optimize``, ``POST /maintenance/compact``,
   ``POST /maintenance/vacuum[?retain_hours=168]``, ``POST /maintenance/retention``,
   ``POST /backfill[?hours=24]``: run the operation in the request's thread and answer 200 with
-  ``op``, ``result`` and ``duration_ms``; 409 ``{"error": "busy", "running": <op>}`` while another
-  one runs, 400 on a bad parameter, 500 with the error class and first line if it fails.
+  ``op``, ``result``, ``duration_ms`` and, for an operation on tables, ``tables_skipped``; 409
+  ``{"error": "busy", "running": <op>}`` while another one runs, 400 on a bad parameter, 500 with
+  the error class and first line if it fails.
   ``compact`` gathers the small files of the recent partitions without Z-order (see
   :mod:`streamhouse.streaming.maintenance`).
 
@@ -38,7 +40,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, dataclass
 from datetime import timedelta
 from enum import Enum
 from http import HTTPStatus
@@ -49,6 +51,7 @@ from urllib.parse import parse_qs, urlsplit
 from pyspark.sql import SparkSession
 from pyspark.sql.streaming.query import StreamingQuery
 
+from streamhouse.error_text import MAX_OPERATOR_ERROR_TEXT, describe
 from streamhouse.logging import get_logger
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.maintenance import (
@@ -56,7 +59,7 @@ from streamhouse.streaming.maintenance import (
     BackfillResult,
     MaintenanceBusyError,
     MaintenanceOps,
-    short_error,
+    tables_skipped,
 )
 
 #: Largest ``retain_hours`` accepted: a year.
@@ -87,6 +90,10 @@ class Operations(Protocol):
     @property
     def last(self) -> dict[str, Any] | None:
         """The last finished operation, JSON-ready."""
+
+    @property
+    def last_by_op(self) -> dict[str, dict[str, Any]]:
+        """The last finished run of each operation, by its name, JSON-ready."""
 
     def optimize(self) -> Mapping[str, Any]:
         """Compact the tables."""
@@ -272,7 +279,11 @@ class ControlServer:
         body = {
             "status": "ok" if ok else "unhealthy",
             "queries": queries,
-            "maintenance": {"running": self.ops.running, "last": self.ops.last},
+            "maintenance": {
+                "running": self.ops.running,
+                "last": self.ops.last,
+                "last_by_op": self.ops.last_by_op,
+            },
         }
         return (200 if ok else 503), body, {}
 
@@ -320,19 +331,21 @@ def _parse(query: str, accepted: Mapping[str, _Param]) -> dict[str, int]:
     return values
 
 
-def _operation(op: str, call: Callable[[], object]) -> Answer:
+def _operation(op: str, call: Callable[[], Mapping[str, Any] | BackfillResult]) -> Answer:
     start = time.monotonic()
     try:
         result = call()
     except MaintenanceBusyError as busy:
         return 409, {"error": "busy", "running": busy.running}, {}
     except Exception as error:
-        detail = short_error(error)
+        detail = describe(error, limit=MAX_OPERATOR_ERROR_TEXT)
         _log.error("control_operation_failed", op=op, error=detail)
         return 500, {"error": "operation_failed", "detail": detail}, {}
-    if is_dataclass(result) and not isinstance(result, type):
-        result = asdict(result)
-    return 200, {"op": op, "result": result, "duration_ms": _ms_since(start)}, {}
+    if isinstance(result, BackfillResult):
+        body: dict[str, Any] = {"op": op, "result": asdict(result)}
+    else:  # one result per table
+        body = {"op": op, "result": result, "tables_skipped": tables_skipped(result)}
+    return 200, body | {"duration_ms": _ms_since(start)}, {}
 
 
 def _is_active(query: StreamingQuery) -> bool:
@@ -376,7 +389,9 @@ def _handler_for(plane: ControlServer) -> type[BaseHTTPRequestHandler]:
                     self.command, self.path, self.headers.get("Authorization")
                 )
             except Exception as error:  # the listener, the ops' state: still a JSON answer
-                _log.error("control_request_failed", error=short_error(error))
+                _log.error(
+                    "control_request_failed", error=describe(error, limit=MAX_OPERATOR_ERROR_TEXT)
+                )
                 status, body, headers = 500, {"error": "internal_error"}, {}
             # Logged before the answer is written, not after: once a client has the response, the
             # request's log record already exists (a test, or an operator tailing the log, never

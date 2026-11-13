@@ -255,18 +255,26 @@ Todo lo demás de la salida se cumplió:
 - ningún duplicado, los 28 650 malformados en la cuarentena y ningún `merge_conflict_retry` ni
   `merge_waited_for_compaction`.
 
-**No es un fallo de lo que cambia la compactación.** Ni el backfill (de Bronze a Silver, que no escribe con
-`append_idempotent`) ni la memoria del ejecutor cambian con ella, y un backfill de una ventana de 4 horas a 500 ev/s no
-se había probado nunca: aquí la ventana cubría toda la ejecución, unos 5,7 millones de mensajes en un solo trabajo
-(4 horas enteras a 500 ev/s serían 7,2 millones). Es el mismo límite que ya se vio con una historia de 8 días ingerida
-de golpe: 7,87 millones de filas en una ventana de 2 horas, también con el código 52
+**La compactación no es la causa, aunque lo agrava.** El backfill (de Bronze a Silver) no escribe con
+`append_idempotent`, pero lee los ficheros que dejan la compactación horaria y el `OPTIMIZE` nocturno, con grupos de
+filas de unos 126 MiB, y leerlos con dos tareas a la vez pide unos 500 MB más de heap que los ficheros pequeños de los
+micro-lotes (medido después, sin caché: [El backfill](streaming.md#el-backfill), «La memoria»). Y un backfill de una
+ventana de 4 horas a 500 ev/s no se había probado nunca: aquí la ventana cubría toda la ejecución, unos 5,7 millones
+de mensajes en un solo trabajo (4 horas enteras a 500 ev/s serían 7,2 millones). Es el mismo límite que ya se vio con
+una historia de 8 días ingerida de golpe: 7,87 millones de filas en una ventana de 2 horas, también con el código 52
 ([local-dev.md](local-dev.md#backfill)). Con el volumen normal de 50 ev/s, una hora son unos 180 000 registros. Lo que
 sí coincide con las pasadas es la presión de memoria en el worker: el cgroup tocó por primera vez su límite de medida
 al empezar la primera, sin matar nada, y dos de sus cuatro OOM fueron al empezar la segunda y la tercera
 ([La memoria en el día simulado](#la-memoria-en-el-día-simulado)).
 
-**Queda pendiente**: el backfill de una ventana larga tiene que partirse por horas o acotar su memoria. Hasta entonces,
-un backfill de una ventana con millones de registros puede acabar igual.
+**Lo que dejó pendiente**: partir por horas el backfill de una ventana larga o acotar su memoria, porque uno de una
+ventana con millones de registros podía acabar igual. La PR 17 acotó su memoria (abajo).
+
+**Diagnóstico y arreglo (PR 17).** Reproducido en local con una Bronze sintética de la misma forma (5,7 millones de
+registros, ficheros compactados de un grupo de filas de hasta 128 MiB): la causa era la caché en el heap de la lectura
+decodificada (`persist()`), que moría también sin compactar y con una ventana de 1 hora. La compactación no lo causa,
+aunque sus ficheros de un solo grupo de filas suben lo que pide la lectura. El backfill cachea ahora en el disco local
+y termina con 768 MB de heap ([El backfill](streaming.md#el-backfill), «La memoria»); falta repetir esta medición.
 
 Lo que mide la compactación (los ficheros, la API, las pasadas, las esperas del candado y los conflictos) sí quedó
 medido, y es lo que sigue. La memoria tampoco salió limpia

@@ -834,9 +834,13 @@ Cada petición deja una sola línea JSON, `api_request`, con `method`, `path`, `
   `api_probe_timed_out` y `api_probe_failed` llevan la sonda y, la segunda, el error como `api_lakehouse_unavailable`
   (abajo).
 - `api_lakehouse_unavailable` (PR 14) lleva el `request_id`, el tipo de registro, el tipo del error (`error`) y su
-  primera línea (`message`), recortada a 300 caracteres y sin la URI, sin lo que va entre comillas, sin URL, sin
-  `host:puerto` y sin direcciones IPv4. Puede quedar una ruta o un nombre de host que no tenga ninguna de esas formas
-  (una ruta sin comillas, un host sin puerto). Si la conexión no llegó a prepararse, solo los tipos (`error`,
+  primera línea (`message`), recortada a 300 caracteres. Antes se quitan la URI, las credenciales de una URL, lo que
+  va entre comillas (también `b'…'`), las URL, los `host:puerto` (salvo una palabra de contador como `line:12` o
+  `offset:3`), las IPv4 y las IPv6 entre corchetes, las rutas absolutas, las relativas de tres partes o más o que acaban
+  en un fichero con extensión, y los nombres de los servicios del stack, con puerto o sin él. Son patrones, y algo con
+  otra forma se queda: un host de fuera del stack sin puerto, una IPv6 sin corchetes, una ruta `file:` sin `//`, una
+  que empieza por `./`, `../` o `~/`, una entre acentos graves o pegada tras `:` o `;`, o una relativa de dos partes
+  sin extensión. Si la conexión no llegó a prepararse, solo los tipos (`error`,
   `cause`), porque su texto nombra el almacén. La traza de un error interno (500), que el servidor registra, lleva el
   texto completo del error. Los mensajes de error de la CLI (`streamhouse api …`), que lee el operador en su
   terminal, conservan las ubicaciones.

@@ -159,6 +159,16 @@ def test_gives_up_after_the_timeout_with_an_error_that_names_kafka_and_the_addre
     assert all(pause > 0 for pause in fake_time.sleeps)
 
 
+def test_the_error_gives_the_first_line_of_the_last_failure_without_credentials() -> None:
+    failure = TimeoutError("no answer from sasl://ana:s3cr3t@kafka:19092\nsecond line")
+    admin = FakeAdmin(list_failures=[failure] * 1000)
+
+    with pytest.raises(TopicProvisioningError) as excinfo:
+        _ensure(admin, timeout_s=10)
+
+    assert str(excinfo.value).endswith(": TimeoutError: no answer from sasl://kafka:19092")
+
+
 def test_a_future_that_never_completes_is_also_bounded() -> None:
     fake_time = FakeTime()
 

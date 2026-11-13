@@ -25,6 +25,7 @@ import pyarrow as pa
 import pytest
 from delta.exceptions import ConcurrentAppendException, ConcurrentDeleteReadException
 from delta.tables import DeltaTable
+from pyspark import StorageLevel
 from pyspark.sql import DataFrame, DataFrameWriter, SparkSession
 from pyspark.sql.types import DateType, StructType
 
@@ -32,6 +33,7 @@ from streamhouse.config import StreamingSettings
 from streamhouse.contracts.enums import EventType
 from streamhouse.contracts.events import Event
 from streamhouse.contracts.serde import encode_event
+from streamhouse.error_text import MAX_OPERATOR_ERROR_TEXT
 from streamhouse.lakehouse.specs import (
     AGGREGATE_TABLES,
     BRONZE_DDL,
@@ -72,6 +74,8 @@ from tests.unit.contracts.factories import ALL_EVENTS, EVENT_TIME
 NOW = datetime.now(UTC).replace(microsecond=0)
 TODAY = NOW.date()
 BY_TYPE: dict[EventType, Event] = {event.event_type: event for event in ALL_EVENTS}
+#: Spark's rows per batch of a cached DataFrame, which the backfill lowers while it runs.
+CACHE_BATCH_SIZE_CONF = "spark.sql.inMemoryColumnarStorage.batchSize"
 
 
 @dataclass(frozen=True)
@@ -89,17 +93,25 @@ class FakeContext:
 
 
 class FakeClock:
-    """A clock that stands still at ``now`` and records what it was asked to sleep."""
+    """A wall clock that stands still at ``now`` and a monotonic one that only its sleeps move.
+
+    It records what it was asked to sleep; a test may also move ``elapsed`` by hand.
+    """
 
     def __init__(self, now: datetime = NOW) -> None:
         self.current = now
+        self.elapsed = 0.0
         self.slept: list[float] = []
 
     def now(self) -> datetime:
         return self.current
 
+    def monotonic(self) -> float:
+        return self.elapsed
+
     def sleep(self, seconds: float) -> None:
         self.slept.append(seconds)
+        self.elapsed += seconds
 
 
 def as_context(ctx: FakeContext) -> StreamingContext:
@@ -114,7 +126,9 @@ def ctx(tmp_path: Path, streaming_settings: StreamingSettings) -> FakeContext:
 def ops_for(
     spark: SparkSession, ctx: FakeContext, clock: FakeClock | None = None, **kwargs: Any
 ) -> MaintenanceOps:
-    return MaintenanceOps(spark, as_context(ctx), clock=clock or FakeClock(), **kwargs)
+    clock = clock or FakeClock()
+    kwargs.setdefault("monotonic", clock.monotonic)
+    return MaintenanceOps(spark, as_context(ctx), clock=clock, **kwargs)
 
 
 def version(spark: SparkSession, uri: str) -> int:
@@ -209,8 +223,8 @@ def test_retention_deletes_only_the_old_partitions_as_metadata_deletes(
     result = ops.retention()
 
     assert result == {
-        "bronze_events": {"rows_deleted": 3},
-        "silver_quarantine": {"rows_deleted": 2},
+        "bronze_events": {"rows_deleted": 3, "duration_ms": 0},
+        "silver_quarantine": {"rows_deleted": 2, "duration_ms": 0},
     }
     kept = spark.read.format("delta").load(bronze).select("ingest_date").collect()
     assert sorted(r.ingest_date for r in kept) == [TODAY - timedelta(days=30), TODAY]
@@ -231,8 +245,8 @@ def test_retention_deletes_only_the_old_partitions_as_metadata_deletes(
 
     versions = {uri: version(spark, uri) for uri in (bronze, quarantine)}
     assert ops.retention() == {
-        "bronze_events": {"rows_deleted": 0},
-        "silver_quarantine": {"rows_deleted": 0},
+        "bronze_events": {"rows_deleted": 0, "duration_ms": 0},
+        "silver_quarantine": {"rows_deleted": 0, "duration_ms": 0},
     }
     assert {uri: version(spark, uri) for uri in (bronze, quarantine)} == versions
 
@@ -252,8 +266,8 @@ def test_retention_follows_the_configured_days_and_skips_a_missing_table(
     result = ops_for(spark, ctx, clock).retention()
 
     assert result == {
-        "bronze_events": {"rows_deleted": 1},
-        "silver_quarantine": {"skipped": "missing"},
+        "bronze_events": {"rows_deleted": 1, "duration_ms": 0},
+        "silver_quarantine": {"skipped": "missing", "duration_ms": 0},
     }
 
 
@@ -599,17 +613,23 @@ def test_a_bronze_version_no_longer_kept_fails_naming_it(
 
 
 class PersistCounter:
-    """Counts ``DataFrame.persist`` and ``unpersist`` calls: the backfill must release its cache."""
+    """Counts ``DataFrame.persist`` and ``unpersist`` calls: the backfill must release its cache.
+
+    ``levels`` keeps the storage level each persisted frame got, as Spark reports it.
+    """
 
     def __init__(self, spark: SparkSession, monkeypatch: pytest.MonkeyPatch) -> None:
         self.persisted = 0
         self.released = 0
+        self.levels: list[StorageLevel] = []
         frames = type(spark.range(1))  # the classic DataFrame, which defines both
         persist, unpersist = frames.persist, frames.unpersist
 
-        def counted_persist(frame: DataFrame, *args: Any) -> DataFrame:
+        def counted_persist(frame: DataFrame, *args: Any, **kwargs: Any) -> DataFrame:
             self.persisted += 1
-            return persist(frame, *args)
+            persisted = persist(frame, *args, **kwargs)
+            self.levels.append(persisted.storageLevel)
+            return persisted
 
         def counted_unpersist(frame: DataFrame, *args: Any) -> DataFrame:
             self.released += 1
@@ -637,6 +657,69 @@ def test_a_bronze_version_whose_files_were_vacuumed_fails_naming_it_and_releases
     assert "is no longer readable: its data files were deleted (VACUUM)" in str(e.value)
     assert "An error occurred" not in str(e.value)
     assert counter.persisted == counter.released == 1
+
+
+def test_backfill_caches_on_local_disk_only_and_releases_every_cache(
+    spark: SparkSession, ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ensure_table(spark, ctx.uri(BRONZE_EVENTS), BRONZE_EVENTS)
+    hour_ago = NOW - timedelta(hours=1)
+    rows = [
+        bronze_row(encode_event(event(EventType.Heartbeat)), hour_ago),  # late: inserted
+        bronze_row(b'{"event_id": "truncated', hour_ago),  # rejected: quarantined
+    ]
+    append(spark, ctx, BRONZE_EVENTS, bronze_frame(spark, rows))  # version 1
+    write_position(ctx, 0, 2, watermark=NOW - timedelta(minutes=30))  # version 1 consumed
+    counter = PersistCounter(spark, monkeypatch)
+
+    result = ops_for(spark, ctx).backfill(24)
+
+    assert (result.scanned, result.inserted_by_type, result.quarantined) == (2, {"Heartbeat": 1}, 1)
+    # The decoded read, the heartbeat's append and the quarantine's: none of them in the heap.
+    assert counter.levels == [StorageLevel.DISK_ONLY] * 3
+    assert counter.persisted == counter.released == 3
+
+
+class ConfSeenFiles:
+    """A Silver checkpoint that records the session's cache batch size when it is listed.
+
+    Then it is empty (Silver has committed nothing: nothing to backfill) or it fails with
+    ``error``.
+    """
+
+    def __init__(self, spark: SparkSession, error: Exception | None = None) -> None:
+        self.spark = spark
+        self.error = error
+        self.seen: list[str | None] = []
+
+    def names(self, directory: str) -> list[str]:
+        self.seen.append(self.spark.conf.get(CACHE_BATCH_SIZE_CONF, None))
+        if self.error is not None:
+            raise self.error
+        return []
+
+    def text(self, path: str) -> str:
+        raise AssertionError(f"an empty checkpoint has no {path} to read")
+
+
+def test_backfill_sets_its_cache_batch_size_only_while_it_runs(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    succeeds = ConfSeenFiles(spark)
+    fails = ConfSeenFiles(spark, RuntimeError("the object store is gone"))
+    spark.conf.set(CACHE_BATCH_SIZE_CONF, "777")  # set before the first run, not the second
+    try:
+        assert ops_for(spark, ctx, files=succeeds).backfill(1).note is not None
+        after_success = spark.conf.get(CACHE_BATCH_SIZE_CONF, None)
+        spark.conf.unset(CACHE_BATCH_SIZE_CONF)
+        with pytest.raises(RuntimeError, match="object store"):
+            ops_for(spark, ctx, files=fails).backfill(1)
+        after_failure = spark.conf.get(CACHE_BATCH_SIZE_CONF, None)
+    finally:
+        spark.conf.unset(CACHE_BATCH_SIZE_CONF)
+
+    assert succeeds.seen == fails.seen == ["1000"]  # rows per cached batch; Spark's default 10 000
+    assert (after_success, after_failure) == ("777", None)
 
 
 def test_any_other_error_reading_bronze_is_raised_as_it_is(
@@ -794,11 +877,11 @@ def test_optimize_compacts_small_files_zorders_where_set_and_spares_the_live_ses
     result = ops.optimize(specs)
 
     assert result == {
-        "silver_heartbeats": {"files_added": 1, "files_removed": 2},
-        "silver_session_started": {"files_added": 1, "files_removed": 2},
+        "silver_heartbeats": {"files_added": 1, "files_removed": 2, "duration_ms": 0},
+        "silver_session_started": {"files_added": 1, "files_removed": 2, "duration_ms": 0},
         # only yesterday's partition: today's is the one the MERGE keeps rewriting
-        "charging_sessions": {"files_added": 1, "files_removed": 2},
-        "silver_quarantine": {"skipped": "missing"},
+        "charging_sessions": {"files_added": 1, "files_removed": 2, "duration_ms": 0},
+        "silver_quarantine": {"skipped": "missing", "duration_ms": 0},
     }
     assert active_files(spark, ctx.uri(SILVER_HEARTBEATS)) == 1
     zordered = last_commit(spark, ctx.uri(SILVER_SESSION_STARTED))
@@ -826,8 +909,8 @@ def test_optimize_compacts_small_files_zorders_where_set_and_spares_the_live_ses
         spark.conf.unset("spark.databricks.delta.retentionDurationCheck.enabled")
 
     assert vacuumed == {
-        "silver_heartbeats": {"vacuumed": True},
-        "silver_quarantine": {"skipped": "missing"},
+        "silver_heartbeats": {"vacuumed": True, "duration_ms": 0},
+        "silver_quarantine": {"skipped": "missing", "duration_ms": 0},
     }
     assert len(data_files(uri)) == 1
     assert spark.read.format("delta").load(uri).count() == 2
@@ -845,7 +928,8 @@ def test_vacuum_keeps_seven_days_by_default_and_never_disables_the_check(
 
     ops = ops_for(spark, ctx, delta_table=FakeDeltaTable(Table()))
 
-    assert ops.vacuum((SILVER_HEARTBEATS,)) == {"silver_heartbeats": {"vacuumed": True}}
+    vacuumed = {"silver_heartbeats": {"vacuumed": True, "duration_ms": 0}}
+    assert ops.vacuum((SILVER_HEARTBEATS,)) == vacuumed
     assert calls == [168]
     # Only a test may switch Delta's retention check off, on its own session.
     assert "retentionDurationCheck" not in Path(maintenance.__file__).read_text()
@@ -917,10 +1001,11 @@ def test_a_conflict_is_retried_once_and_a_second_one_skips_only_that_table(
 
     result = ops.optimize((CHARGING_SESSIONS, SILVER_HEARTBEATS))
 
-    # charging_sessions: two conflicts, skipped; silver_heartbeats: one conflict, then done
+    # charging_sessions: two conflicts, skipped; silver_heartbeats: one conflict, then done. The
+    # one-second wait before each retry is part of the table's duration.
     assert result == {
-        "charging_sessions": {"skipped": "ConcurrentDeleteReadException"},
-        "silver_heartbeats": {"files_added": 1, "files_removed": 2},
+        "charging_sessions": {"skipped": "ConcurrentDeleteReadException", "duration_ms": 1000},
+        "silver_heartbeats": {"files_added": 1, "files_removed": 2, "duration_ms": 1000},
     }
     assert table.attempts == 4
     assert clock.slept == [1.0, 1.0]
@@ -941,6 +1026,22 @@ def test_an_error_that_is_not_a_conflict_fails_the_operation_and_is_recorded(
     assert ops.last["error"] == "RuntimeError: the object store is gone"
     assert "result" not in ops.last
     assert ops.running is None
+
+
+def test_the_recorded_error_is_bounded_and_leaves_out_the_credentials_of_a_url(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    error = RuntimeError("cannot list s3a://ana:s3cr3t@lakehouse/silver/x " + "y" * 1_200)
+    ops = ops_for(spark, ctx, delta_table=FakeDeltaTable(ConflictingOptimize([error])))
+
+    with pytest.raises(RuntimeError):
+        ops.optimize((SILVER_HEARTBEATS,))
+
+    assert ops.last is not None
+    recorded = ops.last["error"]
+    assert recorded.startswith("RuntimeError: cannot list s3a://lakehouse/silver/x yyy")
+    assert len(recorded) == MAX_OPERATOR_ERROR_TEXT  # only the operator reads it
+    assert "s3cr3t" not in recorded
 
 
 def test_every_operation_runs_in_the_maintenance_pool_of_its_own_thread(
@@ -980,6 +1081,104 @@ def test_the_optimize_targets_default_to_every_known_table(
     assert fake.paths == [ctx.uri(spec) for spec in KNOWN_TABLES]
 
 
+class TimedOptimize(ConflictingOptimize):
+    """An OPTIMIZE whose attempts take the next of ``seconds`` of ``clock``'s monotonic time."""
+
+    def __init__(self, errors: list[Exception], clock: FakeClock, seconds: list[float]) -> None:
+        super().__init__(errors)
+        self.clock = clock
+        self.seconds = seconds
+
+    def executeCompaction(self) -> Metrics:
+        self.clock.elapsed += self.seconds.pop(0)
+        return super().executeCompaction()
+
+
+def test_each_table_takes_its_own_duration_from_the_monotonic_clock(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    clock = FakeClock()  # its wall clock stands still: only the monotonic one moves
+    # charging_sessions: 0.25 s, a conflict, the 1 s wait and 0.5 s more; silver_heartbeats: 1.5 s
+    table = TimedOptimize([conflict()], clock, [0.25, 0.5, 1.5])
+    ops = ops_for(spark, ctx, clock, delta_table=FakeDeltaTable(table))
+
+    result = ops.optimize((CHARGING_SESSIONS, SILVER_HEARTBEATS))
+
+    assert result == {
+        "charging_sessions": {"files_added": 1, "files_removed": 2, "duration_ms": 1750},
+        "silver_heartbeats": {"files_added": 1, "files_removed": 2, "duration_ms": 1500},
+    }
+    assert ops.last is not None
+    assert ops.last["duration_ms"] == 3250
+
+
+def test_the_record_of_an_operation_on_tables_counts_the_tables_it_skipped(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    lost_twice = ConflictingOptimize([conflict(), conflict()])
+    ops = ops_for(spark, ctx, delta_table=FakeDeltaTable(lost_twice))
+    missing = ops_for(spark, ctx, delta_table=FakeDeltaTable(lost_twice, exists=False))
+
+    ops.optimize((CHARGING_SESSIONS, SILVER_HEARTBEATS))
+    vacuumed = missing.vacuum((BRONZE_EVENTS, SILVER_HEARTBEATS))
+
+    assert ops.last is not None
+    assert ops.last["tables_skipped"] == 1
+    assert vacuumed == {
+        "bronze_events": {"skipped": "missing", "duration_ms": 0},
+        "silver_heartbeats": {"skipped": "missing", "duration_ms": 0},
+    }
+    assert missing.last is not None
+    assert missing.last["tables_skipped"] == 2
+
+
+class UnreadableFiles:
+    """The files of a checkpoint on a store that is gone."""
+
+    def names(self, _directory: str) -> list[str]:
+        raise OSError("the object store is gone")
+
+    def text(self, _path: str) -> str:
+        raise OSError("the object store is gone")
+
+
+def test_the_last_run_of_each_operation_is_kept_when_another_one_runs_after_it(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    # A backfill that fails at :10 and the compaction at :40: the failure must still be there.
+    clock = FakeClock()
+    fake = FakeDeltaTable(ConflictingOptimize([]))
+    ops = ops_for(spark, ctx, clock, delta_table=fake, files=UnreadableFiles())
+
+    with pytest.raises(OSError, match="object store"):
+        ops.backfill(2)
+    clock.current = NOW + timedelta(minutes=30)
+    ops.compact((SILVER_HEARTBEATS,))
+    clock.current = NOW + timedelta(minutes=90)
+    ops.compact((SILVER_HEARTBEATS,))
+
+    by_op = ops.last_by_op
+    assert list(by_op) == ["backfill", "compact"]
+    assert by_op["backfill"] == {
+        "op": "backfill",
+        "started_at": NOW.isoformat(),
+        "duration_ms": 0,
+        "error": "OSError: the object store is gone",
+    }
+    assert by_op["compact"] == ops.last
+    assert by_op["compact"]["started_at"] == (NOW + timedelta(minutes=90)).isoformat()
+    json.dumps(by_op)  # what /health shows
+    by_op["backfill"]["error"] = "changed by a reader"
+    assert ops.last_by_op["backfill"]["error"] == "OSError: the object store is gone"
+
+
+def test_no_operation_has_run_yet() -> None:
+    ops = MaintenanceOps(cast(SparkSession, None), cast(StreamingContext, None))
+
+    assert ops.last is None
+    assert ops.last_by_op == {}
+
+
 def test_the_conflicts_retried_are_the_merge_ones() -> None:
     assert maintenance.CONFLICTS is CONFLICTS
 
@@ -1010,7 +1209,8 @@ def test_only_one_operation_runs_at_a_time(spark: SparkSession, ctx: FakeContext
     assert ops.running is None
     assert ops.last is not None
     assert ops.last["op"] == "optimize"
-    assert ops.last["result"] == {"silver_heartbeats": {"files_added": 1, "files_removed": 2}}
+    counts = {"files_added": 1, "files_removed": 2, "duration_ms": 0}
+    assert ops.last["result"] == {"silver_heartbeats": counts}
     assert ops.last["started_at"] == NOW.isoformat()
     assert isinstance(ops.last["duration_ms"], int)
     json.dumps(ops.last)  # what /health shows
@@ -1035,6 +1235,7 @@ def test_a_finished_backfill_is_recorded_as_json(spark: SparkSession, ctx: FakeC
         "note": None,
         "silver_watermark_ms": watermark_ms,
     }
+    assert "tables_skipped" not in ops.last  # no tables to skip
     json.dumps(ops.last)
 
 
@@ -1071,9 +1272,10 @@ def test_compact_rewrites_the_small_files_of_yesterday_and_today_and_nothing_old
 
     result = ops.compact((SILVER_HEARTBEATS, SILVER_QUARANTINE))
 
+    counts = {"files_added": 2, "files_removed": 5, "files_considered": 5, "duration_ms": 0}
     assert result == {
-        "silver_heartbeats": {"files_added": 2, "files_removed": 5, "files_considered": 5},
-        "silver_quarantine": {"skipped": "missing"},
+        "silver_heartbeats": counts,
+        "silver_quarantine": {"skipped": "missing", "duration_ms": 0},
     }
     partitions = Counter(Path(path).parent.name for path in live_files(spark, uri))
     # the day before yesterday is left to the nightly OPTIMIZE
@@ -1106,9 +1308,8 @@ def test_compact_leaves_alone_files_at_or_above_the_minimum_size(
 
     result = ops.compact((SILVER_HEARTBEATS,))
 
-    assert result == {
-        "silver_heartbeats": {"files_added": 1, "files_removed": 2, "files_considered": 3}
-    }
+    counts = {"files_added": 1, "files_removed": 2, "files_considered": 3, "duration_ms": 0}
+    assert result == {"silver_heartbeats": counts}
     after = live_files(spark, uri)
     assert len(after) == 2
     assert compacted in after
@@ -1265,7 +1466,8 @@ def test_compact_lets_go_of_the_sessions_lock_before_waiting_to_retry(
 
     result = ops.compact((CHARGING_SESSIONS,))
 
-    counts = {"files_added": 1, "files_removed": 2, "files_considered": 3}
+    # The one-second wait before the retry is part of the table's duration.
+    counts = {"files_added": 1, "files_removed": 2, "files_considered": 3, "duration_ms": 1000}
     assert result == {"charging_sessions": counts}
     assert table.held == [True, True]  # each attempt holds it...
     assert clock.watched == [(1.0, False)]  # ...and the wait between them does not
@@ -1293,7 +1495,7 @@ def test_compact_defaults_to_every_known_table(spark: SparkSession, ctx: FakeCon
 
     assert list(result) == [spec.name for spec in KNOWN_TABLES]
     assert fake.paths == [ctx.uri(spec) for spec in KNOWN_TABLES]
-    counts = {"files_added": 1, "files_removed": 2, "files_considered": 3}
+    counts = {"files_added": 1, "files_removed": 2, "files_considered": 3, "duration_ms": 0}
     assert all(table == counts for table in result.values())
 
 

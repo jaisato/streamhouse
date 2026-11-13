@@ -24,6 +24,7 @@ from pydantic import SecretStr
 from structlog.testing import capture_logs
 
 from streamhouse.config import KafkaSettings, S3Settings, StreamingSettings
+from streamhouse.error_text import MAX_OPERATOR_ERROR_TEXT
 from streamhouse.streaming import control
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.control import ControlServer, control_plane
@@ -72,6 +73,11 @@ class FakeOps:
     @property
     def last(self) -> dict[str, Any] | None:
         return {"op": "vacuum", "started_at": "2026-11-07T03:00:00+00:00", "duration_ms": 9}
+
+    @property
+    def last_by_op(self) -> dict[str, dict[str, Any]]:
+        failed = {"op": "backfill", "started_at": "2026-11-07T02:10:00+00:00", "error": "OSError"}
+        return {"backfill": failed | {"duration_ms": 4}, "vacuum": cast(dict[str, Any], self.last)}
 
     def _run(self, op: str, result: Any, **kwargs: Any) -> Any:
         if not self._lock.acquire(blocking=False):
@@ -471,7 +477,11 @@ def test_health_is_200_with_each_query_and_the_maintenance_state(plane: Plane) -
                 "status": None,
             },
         },
-        "maintenance": {"running": None, "last": plane.ops.last},
+        "maintenance": {
+            "running": None,
+            "last": plane.ops.last,
+            "last_by_op": plane.ops.last_by_op,
+        },
     }
     assert set(plane.listener.windows) == {WITHIN}
 
@@ -626,6 +636,7 @@ def test_optimize_runs_the_operation_and_returns_its_counts_and_duration(plane: 
     assert status == 200
     assert body["op"] == "optimize"
     assert body["result"] == {"bronze_events": {"files_added": 1, "files_removed": 9}}
+    assert body["tables_skipped"] == 0
     assert isinstance(body["duration_ms"], int)
     assert plane.ops.calls == [("optimize", {})]
 
@@ -640,6 +651,20 @@ def test_compact_runs_the_operation_and_returns_its_counts_and_duration(plane: P
     }
     assert isinstance(body["duration_ms"], int)
     assert plane.ops.calls == [("compact", {})]
+
+
+def test_an_operation_on_tables_answers_how_many_it_skipped(
+    plane: Plane, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = {
+        "bronze_events": {"skipped": "missing", "duration_ms": 0},
+        "silver_heartbeats": {"vacuumed": True, "duration_ms": 3},
+    }
+    monkeypatch.setattr(plane.ops, "vacuum", lambda *, retain_hours: result)
+
+    status, body, _ = call(plane, "POST", "/maintenance/vacuum")
+
+    assert (status, body["result"], body["tables_skipped"]) == (200, result, 1)
 
 
 def test_vacuum_keeps_seven_days_unless_told_otherwise(plane: Plane) -> None:
@@ -670,6 +695,7 @@ def test_backfill_takes_the_hours_and_returns_the_result_as_json(plane: Plane) -
         "note": None,
         "silver_watermark_ms": 1_700_000_000_000,
     }
+    assert "tables_skipped" not in body  # a backfill works on no table of its own
     assert plane.ops.calls == [("backfill", {"hours": 6})]
     assert call(plane, "POST", "/backfill")[0] == 200
     assert plane.ops.calls[-1] == ("backfill", {"hours": 24})
@@ -746,6 +772,20 @@ def test_a_failing_operation_is_500_with_its_error_class_only(plane: Plane) -> N
         "error": "operation_failed",
         "detail": "RuntimeError: s3a://lakehouse/bronze/events is gone",
     }
+
+
+def test_the_detail_of_a_failure_keeps_what_the_operator_needs_past_a_public_line(
+    plane: Plane,
+) -> None:
+    # Only the full token reads it. Spark spends most of a public line before the root cause.
+    cause = "x" * 400 + " Caused by: java.io.FileNotFoundException: gone"
+    plane.ops.error = RuntimeError(cause)
+    _, body, _ = call(plane, "POST", "/maintenance/retention")
+    plane.ops.error = RuntimeError("y" * 2_000)
+    _, longest, _ = call(plane, "POST", "/maintenance/retention")
+
+    assert body["detail"] == f"RuntimeError: {cause}"
+    assert len(longest["detail"]) == MAX_OPERATOR_ERROR_TEXT
 
 
 # --- logging ---------------------------------------------------------------------------------

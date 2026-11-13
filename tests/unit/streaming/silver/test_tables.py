@@ -56,6 +56,7 @@ from tests.unit.contracts.factories import (
     SESSION_ID,
     STARTED_AT,
 )
+from tests.unit.wall_clock import WALL_CLOCK_SLACK
 
 INGESTED = datetime(2026, 11, 3, 10, 15, 31, tzinfo=UTC)
 BY_TYPE: dict[EventType, Event] = {event.event_type: event for event in ALL_EVENTS}
@@ -299,7 +300,7 @@ def test_the_envelope_columns_carry_the_event_and_where_it_came_from(
     assert row["offset"] == 100 + list(EventType).index(event_type)
     assert row["kafka_timestamp"] == row["ingested_at"] == INGESTED
     assert row["event_date"] == date(2026, 11, 3)
-    assert typed.before <= row["processed_at"] <= typed.after
+    assert typed.before - WALL_CLOCK_SLACK <= row["processed_at"] <= typed.after + WALL_CLOCK_SLACK
 
 
 def test_connector_id_is_an_int_and_null_for_a_heartbeat(typed: TypedRun) -> None:
@@ -523,6 +524,7 @@ def test_quarantine_rows_keep_the_record_and_say_why_it_was_rejected(spark: Spar
     rejected = [b"{not json", json.dumps(document).encode()]
 
     rows = quarantine_rows(decode(spark, rejected)).orderBy("offset").toArrow().to_pylist()
+    after = datetime.now(UTC)
 
     assert [r["offset"] for r in rows] == [100, 101]
     assert [r["reason"] for r in rows] == ["INVALID_JSON", "VALIDATION_FAILED"]
@@ -533,7 +535,7 @@ def test_quarantine_rows_keep_the_record_and_say_why_it_was_rejected(spark: Spar
         assert r["headers"] == [{"key": "event_type", "value": "x"}]
         assert r["kafka_timestamp"] == r["ingested_at"] == INGESTED
         assert r["ingest_date"] == INGESTED.date()
-        assert before <= r["quarantined_at"] <= datetime.now(UTC)
+        assert before - WALL_CLOCK_SLACK <= r["quarantined_at"] <= after + WALL_CLOCK_SLACK
 
 
 # --- Delta and DuckDB ------------------------------------------------------------------------

@@ -338,7 +338,7 @@ def test_a_session_that_never_starts_is_tried_six_times_and_the_error_names_spar
     assert "org.apache" not in message  # first line only: no stack trace
     retries = [log for log in logs if log["event"] == "startup_retry"]
     assert [log["attempt"] for log in retries] == [1, 2, 3, 4, 5]
-    assert all(log["service"] == "Spark" for log in retries)
+    assert all(log["dependency"] == "Spark" for log in retries)
     assert all(log["log_level"] == "warning" for log in retries)
     details = [log for log in logs if log["event"] == "startup_failure_detail"]
     assert len(details) == 6
@@ -354,7 +354,9 @@ def test_a_table_check_that_keeps_failing_names_s3_and_reuses_the_session(
 
     with (
         capture_logs(),  # also keeps structlog from rendering six rich tracebacks
-        pytest.raises(StartupError, match="S3 is not available after 6 attempts: bucket gone"),
+        pytest.raises(
+            StartupError, match=r"^S3 is not available after 6 attempts: OSError: bucket gone$"
+        ),
     ):
         run_streaming(ctx, ["bronze"], threading.Event(), session_factory=sessions, clock=clock)
 
@@ -397,7 +399,10 @@ def test_a_session_factory_value_error_is_not_retried(ctx: StreamingContext) -> 
     factory = MagicMock(side_effect=ValueError("master URL must start with spark:// or local"))
     clock = FakeClock()
 
-    with capture_logs(), pytest.raises(StartupError, match=r"^Spark cannot start: master URL"):
+    with (
+        capture_logs(),
+        pytest.raises(StartupError, match=r"^Spark cannot start: ValueError: master URL"),
+    ):
         run_streaming(ctx, ["bronze"], threading.Event(), session_factory=factory, clock=clock)
 
     factory.assert_called_once()
@@ -496,7 +501,7 @@ def test_a_missing_reference_is_retried_like_an_outage_and_the_query_starts_once
     assert checked_at == [0, 5, 15]  # once per attempt: the same check twice runs once
     assert started == [15]
     retries = [log for log in logs if log["event"] == "startup_retry"]
-    assert [(log["service"], log["attempt"]) for log in retries] == [
+    assert [(log["dependency"], log["attempt"]) for log in retries] == [
         ("Reference data", 1),
         ("Reference data", 2),
     ]
@@ -624,7 +629,7 @@ def test_a_query_that_cannot_start_fails_the_run_and_stops_the_others(
         {
             "event": "query_failed",
             "query": "broken",
-            "error": "Kafka unreachable",
+            "error": "RuntimeError: Kafka unreachable",
             "log_level": "error",
         }
     ]
@@ -644,7 +649,9 @@ def test_a_failure_recorded_in_the_tick_of_a_stop_still_ends_the_run_with_one(
 
     assert code == 1
     failed = [log for log in logs if log["event"] == "query_failed"]
-    assert [(log["query"], log["error"]) for log in failed] == [("broken", "Kafka unreachable")]
+    assert [(log["query"], log["error"]) for log in failed] == [
+        ("broken", "RuntimeError: Kafka unreachable")
+    ]
 
 
 def test_a_query_that_cannot_be_stopped_does_not_keep_the_others_running(
@@ -823,6 +830,45 @@ def test_query_progress_logs_the_state_of_its_operators() -> None:
     assert set(listener.last_progress("silver") or {}) == {
         "at", "batch_id", "input_rows", "batch_duration_ms", "max_offsets_behind_latest", "healthy",
     }  # fmt: skip
+
+
+#: A failure as Spark words it: most of a public line goes before the root cause.
+LONG_FAILURE = (
+    "[STREAM_FAILED] Query [id = 3f1c, runId = 9a2b] terminated with exception: "
+    + "x" * 260
+    + " Caused by: java.io.FileNotFoundException: gone"
+)
+
+
+def test_the_driver_keeps_the_root_cause_of_a_failure_past_a_public_line(
+    ctx: StreamingContext,
+) -> None:
+    query = FakeQuery("bronze")
+    listener = ProgressListener(FakeClock())
+    listener.register("bronze", str(query.id))
+
+    def broken(_spark: Any, _ctx: Any) -> Any:
+        raise RuntimeError(LONG_FAILURE)
+
+    with capture_logs() as logs:
+        listener.onQueryTerminated(cast(Any, SimpleNamespace(id=query.id, exception=LONG_FAILURE)))
+        run_with(ctx, ["broken"], {"broken": broken}, FakeClock(), threading.Event())
+    factory = MagicMock(side_effect=RuntimeError(LONG_FAILURE))
+    with capture_logs() as starting, pytest.raises(StartupError) as raised:
+        run_streaming(
+            ctx, ["bronze"], threading.Event(), session_factory=factory, clock=FakeClock()
+        )
+
+    errors = {log["event"]: log["error"] for log in logs if log["log_level"] == "error"}
+    assert errors == {
+        "query_terminated": LONG_FAILURE,
+        "query_failed": f"RuntimeError: {LONG_FAILURE}",
+    }
+    retries = [log["error"] for log in starting if log["event"] == "startup_retry"]
+    assert retries == [f"RuntimeError: {LONG_FAILURE}"] * 5
+    assert str(raised.value) == (
+        f"Spark is not available after 6 attempts: RuntimeError: {LONG_FAILURE}"
+    )
 
 
 def test_the_listener_logs_an_error_only_for_a_query_that_ended_with_an_exception() -> None:

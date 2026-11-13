@@ -578,7 +578,7 @@ def test_a_step_that_fails_stops_none_of_the_others_and_the_summary_says_so(
     for bucket in (QUALITY, BUCKET):
         assert bucket not in logged.get("message", ""), bucket
     if step == "audit_anchor":
-        assert logged["message"] == "the bucket <source> refused audit/anchors/2026-11-18.json"
+        assert logged["message"] == "the bucket <source> refused <location>"
 
 
 # --- whose files are deleted ----------------------------------------------------------------------

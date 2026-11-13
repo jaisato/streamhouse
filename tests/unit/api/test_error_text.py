@@ -11,6 +11,7 @@ from streamhouse.api.error_text import (
     without_locations,
 )
 from streamhouse.lakehouse.duck import DuckDBSetupError
+from tests.unit.test_error_text import PY4J_LINE, PY4J_TEXT, SCHEMES_INSIDE_WORDS, Py4JJavaError
 
 
 def test_describe_gives_the_type_and_the_first_line_keeping_the_places() -> None:
@@ -26,6 +27,18 @@ def test_describe_gives_the_type_alone_for_an_error_without_text() -> None:
 
 def test_describe_is_bounded() -> None:
     assert len(describe(RuntimeError("x" * 1_000))) == MAX_ERROR_TEXT
+
+
+def test_every_line_of_the_api_gives_the_jvm_error_under_a_py4j_call() -> None:
+    error = Py4JJavaError(PY4J_TEXT)
+    without_places = PY4J_LINE.replace("172.30.0.7", "<location>")
+
+    assert describe(error) == PY4J_LINE
+    assert describe_without_locations(error) == without_places
+    assert log_fields(error) == {
+        "error": "Py4JJavaError",
+        "message": without_places.removeprefix("Py4JJavaError: "),
+    }
 
 
 @pytest.mark.parametrize(
@@ -103,6 +116,23 @@ def test_a_line_without_places_gives_the_type_alone_without_text_and_the_cause_w
 
     assert describe_without_locations(RuntimeError()) == "RuntimeError"
     assert describe_without_locations(error) == "DuckDBSetupError: IOException"
+
+
+def test_no_line_of_the_api_carries_the_credentials_of_a_url() -> None:
+    error = OSError("GET http://ana:s3cr3t@store.internal:8333/bucket/key failed")
+
+    assert describe(error) == "OSError: GET http://store.internal:8333/bucket/key failed"
+    assert describe_without_locations(error) == "OSError: GET <location> failed"
+    assert log_fields(error) == {"error": "OSError", "message": "GET <location> failed"}
+
+
+@pytest.mark.parametrize("text", SCHEMES_INSIDE_WORDS.values(), ids=SCHEMES_INSIDE_WORDS.keys())
+def test_no_line_of_the_api_carries_the_login_of_a_scheme_inside_a_word(text: str) -> None:
+    error = OSError(text)
+
+    for line in (describe(error), describe_without_locations(error), log_fields(error)["message"]):
+        assert "s3cr3t" not in line
+        assert "ana" not in line
 
 
 def test_a_line_without_places_is_bounded_once_the_places_are_out() -> None:

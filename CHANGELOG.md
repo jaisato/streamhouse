@@ -8,6 +8,26 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Cambiado
 
+- **Los textos de error del driver, del mantenimiento, del plano de control y de las comprobaciones salen de un solo
+  módulo** (`streamhouse.error_text`): el tipo y la primera línea del error, sin el `usuario:contraseña@` de ninguna
+  URL. Los del driver (`startup_retry`, `query_failed`, `query_stop_failed` y el error con el que no arranca) llevan
+  ahora el tipo, y los del driver y del mantenimiento (también `query_terminated` y el `error` de una operación fallida
+  en su registro, en `/health` y en el 500 del plano de control) llegan hasta 1 000 caracteres (antes, 500). De un
+  `Py4JJavaError` se toma la línea del error de la JVM, con su causa: la primera solo nombra la llamada
+  (`An error occurred while calling o2297451.count.`) y era todo lo que decía el 500 del backfill en el
+  [día simulado](docs/performance.md#el-resultado-salida-1). `streamhouse ops smoke` y `streamhouse topics init` dan,
+  del error de la dependencia, el tipo y la primera línea hasta 300 caracteres (antes, su texto entero en una línea), y
+  los logs de la API y del cuadro de mando quitan del `message` más formas de lugar: rutas, IPv6 entre corchetes y los
+  nombres de los servicios del stack ([api.md](docs/api.md#logs)). Hay que reconstruir las tres imágenes, que llevan
+  el módulo: `make docker-build docker-build-spark docker-build-airflow`.
+- **`startup_retry` y `startup_failure_detail` nombran la dependencia en `dependency`** (antes, `service`): quien filtre
+  el log del driver por ese campo tiene que cambiar el filtro. Hay que reconstruir la imagen de Spark
+  (`make docker-build-spark`).
+- **`ControlClient` y `DemoApiClient` rechazan una URL que no es ASCII** al construirse, sin repetirla (urllib
+  codificaría su host para el DNS), y `DemoApiClient` también una ruta que no lo es. El `ControlClient` tampoco repite
+  ya una URL que no es `http://` ni `https://`, y su error de conexión la da sin credenciales. Hay que reconstruir las
+  imágenes de la aplicación (el cuadro de mando) y de Airflow (sus tareas usan el `ControlClient`):
+  `make docker-build docker-build-airflow`.
 - **Silver y los agregados escriben un fichero por partición y commit.** `append_idempotent`, el `append` de cada
   tabla tipada de Silver, de la cuarentena, de `cp_metrics_1m` y de `site_power_15m`, escribe con la opción de escritor
   `optimizeWrite`: Delta reparte las filas por partición de la tabla antes de escribir, y cada commit deja un fichero
@@ -102,6 +122,14 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
+- **`/health` guarda lo último de cada operación** en `maintenance.last_by_op`, por su nombre (`op`, `started_at`,
+  `duration_ms` y `result` o `error`): un backfill fallido a las :10 sigue a la vista aunque la compactación corra a las
+  :40, y `maintenance.last` sigue siendo solo la última. En las operaciones sobre tablas (`optimize`, `compact`,
+  `vacuum` y `retention`), el resultado de cada tabla lleva su `duration_ms`, medido con el reloj monótono y con el
+  reintento y su espera dentro, y la respuesta y el registro, `tables_skipped`: cuántas tablas se saltaron
+  ([`/health` y el latido](docs/streaming.md#health-y-el-latido),
+  [Plano de control](docs/streaming.md#plano-de-control)). Hay que reconstruir la imagen de Spark
+  (`make docker-build-spark`).
 - **Compactación horaria de las particiones recientes** ([streaming.md](docs/streaming.md#compactación-horaria),
   [ADR-0015](docs/adr/0015-compactacion-horaria-de-las-particiones-recientes.md)). La operación `compact` del plano de
   control (`POST /maintenance/compact`; con el token de solo lectura, 403) junta sin Z-order los ficheros de menos de
@@ -810,6 +838,15 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Corregido
 
+- **El backfill ya no se queda sin memoria con una ventana de millones de registros.** Cacheaba la lectura decodificada
+  de Bronze en el heap del ejecutor (la caché por defecto de `persist()`), y en el día simulado un backfill de 4 horas a
+  500 ev/s (5,7 millones de registros) murió por `OutOfMemoryError`. Ahora cachea esa lectura y cada `append` en el
+  disco local de los ejecutores (`DISK_ONLY`), en lotes de 1 000 filas mientras corre, sin cambiar su resultado
+  (idempotencia, cuarentena, `skipped_by_txn`). Reproducido en local con el mismo Spark y una Bronze sintética de la
+  misma forma: con 1 500 MB de heap moría con Bronze compactada o sin compactar y con una ventana de 1 hora; ahora
+  termina con 768 MB, y lo que pide ya no crece con la ventana ([El backfill](docs/streaming.md#el-backfill)). Lo que
+  crece es el disco: unos 350 bytes por registro de la ventana en el `/tmp` de `spark-worker`, en el disco del
+  anfitrión. El driver va en la imagen de Spark: hay que reconstruirla (`make docker-build-spark`).
 - **`streamhouse gold build` ya no falla de forma intermitente cuando el reloj del sistema retrocede** mientras dbt
   analiza el proyecto. dbt enlaza los nodos comparando marcas del reloj de pared; si el reloj iba hacia atrás, algunos
   nodos se quedaban sin sus dependencias y sus tests se ejecutaban antes que su modelo («dbt was unable to infer all

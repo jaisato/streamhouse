@@ -1024,7 +1024,9 @@ def test_merges_and_compactions_together_never_conflict(
             errors.append(error)
 
     clock = StillClock()
-    ops = MaintenanceOps(spark, as_context(ctx), clock=clock, sessions_lock=lock)
+    ops = MaintenanceOps(
+        spark, as_context(ctx), clock=clock, sessions_lock=lock, monotonic=lambda: 0.0
+    )
     worker = threading.Thread(target=merge, daemon=True)
     worker.start()
     try:
@@ -1041,9 +1043,8 @@ def test_merges_and_compactions_together_never_conflict(
     history = {h["operation"]: h for h in DeltaTable.forPath(spark, uri).history().collect()}
     assert history["MERGE"]["readVersion"] >= history["OPTIMIZE"]["version"]
     # One file for today's sessions and one for the NULL start_date: the pass took both.
-    assert result == {
-        "charging_sessions": {"files_added": 2, "files_removed": 53, "files_considered": 53}
-    }
+    counts = {"files_added": 2, "files_removed": 53, "files_considered": 53, "duration_ms": 0}
+    assert result == {"charging_sessions": counts}
     assert files_by_partition(spark, uri, history["OPTIMIZE"]["version"]) == {
         f"start_date={DAY}": 1,
         NULL_START_DATE: 1,

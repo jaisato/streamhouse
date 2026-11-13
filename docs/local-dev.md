@@ -75,7 +75,7 @@ OK     postgres       6 ms  postgres localhost:5432/streamhouse: PostgreSQL 17.1
 | `make chaos` | Caos reproducible ([runbook](runbook.md#caos-reproducible)): en un proyecto de compose aislado (`streamhouse-chaos`, volúmenes nuevos y sin puertos en el host) produce 6 minutos a 200 eventos/s, tumba con `SIGKILL` el worker, el driver y el broker, espera a que vuelvan, rellena y reconcilia en modo estricto. Unos 12 minutos; reconstruye antes las dos imágenes. `SEED=` y `MINUTES=` lo cambian; informe en `chaos-report.json`. Usa `.env` (`ENV_FILE=` para otro). |
 | `make chaos-plan` | Imprime los instantes de cada caída y los comandos de `make chaos`, sin ejecutar nada. |
 | `make perf` | Rendimiento del pipeline ([performance.md](performance.md)): en un proyecto de compose aislado (`streamhouse-perf`, volúmenes nuevos por tasa y sin puertos en el host) produce `MINUTES` (6) minutos a cada tasa de `PERF_RATES` (`500,1000,2000`), descarta los 2 primeros y mide con DuckDB filas por minuto, latencias p50/p95/p99 y retraso de Kafka, más memoria y CPU con `docker stats`. Unos 12 minutos por tasa; reconstruye antes las dos imágenes. `SOAK=45` añade una prueba de resistencia de 45 minutos a 500 ev/s. Informes JSON en `perf/` (fuera de git) y una tabla Markdown en la salida. Usa `.env` (`ENV_FILE=` para otro). |
-| `make perf-day` | El día simulado de la compactación horaria ([performance.md](performance.md#la-compactación-horaria-un-día-simulado)): en un proyecto aislado (`streamhouse-perf-day`, con la API), 190 minutos a 500 ev/s, una compactación en los minutos 60, 120 y 180, la API y los ficheros de las particiones recientes cada 5 minutos, la memoria de cada contenedor cada minuto, y al final el backfill, la reconciliación estricta y dos `OPTIMIZE` nocturnos. Unas 3 h 30 min, empezando antes de las 19:50 UTC (si no, sale con 2). Hoy sale con 1: el backfill de 4 horas del final muere por falta de memoria en el ejecutor ([performance.md](performance.md#el-resultado-salida-1)). No construye imágenes: usa las de `IMAGE_TAG`. Informe en `perf/perf-day.json`, con lo medido en bruto al lado. Usa `.env` (`ENV_FILE=` para otro). |
+| `make perf-day` | El día simulado de la compactación horaria ([performance.md](performance.md#la-compactación-horaria-un-día-simulado)): en un proyecto aislado (`streamhouse-perf-day`, con la API), 190 minutos a 500 ev/s, una compactación en los minutos 60, 120 y 180, la API y los ficheros de las particiones recientes cada 5 minutos, la memoria de cada contenedor cada minuto, y al final el backfill, la reconciliación estricta y dos `OPTIMIZE` nocturnos. Unas 3 h 30 min, empezando antes de las 19:50 UTC (si no, sale con 2). La medición del 13-11 salió con 1: el backfill de 4 horas del final murió por falta de memoria en el ejecutor ([performance.md](performance.md#el-resultado-salida-1)); desde la PR 17 el backfill cachea en disco y no en el heap, y la medición está por repetir. No construye imágenes: usa las de `IMAGE_TAG`. Informe en `perf/perf-day.json`, con lo medido en bruto al lado. Usa `.env` (`ENV_FILE=` para otro). |
 | `make bench` | Micro-benchmarks con pytest-benchmark (`tests/perf`): el decodificador, `typed_payload` y `write_silver_batch` sobre 20 000 filas en Spark local (unos 2 minutos). El CI los ejecuta y compara con `tests/perf/baseline.json` (falla por encima de 3 veces la media). |
 | `make bench-save` | Lo mismo, guardando el resultado en `tests/perf/baseline.json`. La referencia que vale es la del runner del CI: ver [CONTRIBUTING](../CONTRIBUTING.md#micro-benchmarks-y-su-referencia). |
 | `make ps` | Estado de todos los servicios, también los parados. |
@@ -229,7 +229,9 @@ antigua y comprueba con `make lakehouse-show` que Bronze y Silver dejaron de cre
 topic, Spark los lee a la vez por particiones y la marca de agua tira gran parte del más antiguo. Y el **tamaño de la
 ventana** del backfill horario: una ventana de 2 horas que contenga millones de registros (toda una historia ingerida de
 golpe, 7,87 M filas) mató al ejecutor de Spark por memoria (código de salida 52); a 50 ev/s una hora son unos 180 000
-registros y cabe sin problema.
+registros y cabe sin problema. Eso fue antes de la PR 17: desde entonces el backfill cachea en el disco local y el heap
+que pide ya no crece con la ventana; lo que crece es el disco del worker, unos 350 bytes por registro
+([El backfill](streaming.md#el-backfill)).
 
 ### La imagen
 
@@ -654,7 +656,7 @@ docker compose exec postgres psql -U streamhouse -d streamhouse
 - **`/ready` de la API da 503.** En un stack nuevo es lo esperado (`lakehouse: no Delta table`); el resto de causas,
   en el [runbook de la API](api.md#la-api-no-arranca-o-no-está-lista).
 - **`streaming` no llega a `healthy`.** `make streaming-logs` dice por qué: sin topics o sin buckets el driver reintenta
-  y sale con 1 (compose lo reinicia); sin la referencia del productor, lo mismo con `service="Reference data"`
+  y sale con 1 (compose lo reinicia); sin la referencia del productor, lo mismo con `dependency="Reference data"`
   ([streaming.md](streaming.md#las-tablas-de-referencia)); `heartbeat_withheld` repetido es una query que no progresa.
   `make streaming-health` dice cuál, y el [runbook](runbook.md#recuperación) qué hacer. En la UI del master
   (`127.0.0.1:8080`) la aplicación `streamhouse-streaming` tiene que figurar como `RUNNING` con 2 núcleos; si se queda

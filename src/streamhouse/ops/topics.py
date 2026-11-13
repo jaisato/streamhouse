@@ -19,6 +19,7 @@ from confluent_kafka.admin import AdminClient
 from confluent_kafka.cimpl import NewTopic
 
 from streamhouse.contracts.topics import TopicSpec
+from streamhouse.error_text import describe
 
 #: Bound of every single call to the broker; the overall bound is ``timeout_s``.
 _CALL_TIMEOUT_S = 10.0
@@ -28,12 +29,6 @@ _MAX_PAUSE_S = 5.0
 
 class TopicProvisioningError(RuntimeError):
     """The topics were not ensured in time; the message names Kafka and the bootstrap address."""
-
-
-def _describe(error: Exception) -> str:
-    """Return ``Type: message`` on a single line (just ``Type`` when there is no message)."""
-    message = " ".join(str(error).split())
-    return f"{type(error).__name__}: {message}" if message else type(error).__name__
 
 
 def _ensure_once(
@@ -111,7 +106,7 @@ def ensure_topics(
             if remaining <= 0:
                 raise TopicProvisioningError(
                     f"no se pudieron crear los topics en Kafka ({bootstrap}) en {timeout_s:g} s: "
-                    f"{_describe(error)}"
+                    f"{describe(error)}"
                 ) from error
             sleep(min(pause, remaining))
             pause = min(pause * 2, _MAX_PAUSE_S)

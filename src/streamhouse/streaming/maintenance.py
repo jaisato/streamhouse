@@ -5,13 +5,17 @@ and the backfill run in its process, from the control plane's request threads, w
 keep running. :class:`MaintenanceOps` runs one operation at a time: a second one while another
 runs raises :class:`MaintenanceBusyError` at once (the control plane answers 409). Each runs in
 the FAIR pool :data:`MAINTENANCE_POOL` of its own thread, so its jobs share the cluster with the
-queries' pools instead of queueing behind them, and records ``last`` (operation, start, duration,
-result or error) for ``/health``.
+queries' pools instead of queueing behind them. For ``/health`` it records ``last`` (operation,
+start, duration, result or error), and the same for the last run of each operation in
+``last_by_op``: the compaction of every hour does not hide a backfill that failed before it.
 
 Per table, a Delta commit conflict (:data:`CONFLICTS`, the same seven classes the sessions MERGE
 retries) is retried once after :data:`_CONFLICT_WAIT_S`; a second one skips that table
 (``{"skipped": "<exception class>"}``) and the operation goes on with the next. A table that does
-not exist yet is skipped as ``"missing"``. Any other error fails the operation.
+not exist yet is skipped as ``"missing"``. Any other error fails the operation. Each table's
+result also carries its ``duration_ms``, the retry and its wait included, and the record of an
+operation on tables counts in ``tables_skipped`` the ones it skipped. Durations are read from the
+monotonic clock, which the wall clock's steps do not move.
 
 - ``optimize``: compaction, or Z-order by ``spec.z_order`` where the spec has one. Its commits are
   ``dataChange=false``, so the Delta streams that read the tables ignore them. ``charging_sessions``
@@ -58,7 +62,9 @@ not exist yet is skipped as ``"missing"``. Any other error fails the operation.
   error and counted in ``skipped_by_txn``. It never publishes to Kafka (a backfilled reject
   reaches the quarantine only, not the dead-letter topic), never writes an aggregate table and
   never writes a checkpoint: the aggregation streams read the new Silver rows as late input like
-  any other.
+  any other. Its caches (the decoded read and each append) go to the executors' local disk, in
+  batches of :data:`BACKFILL_CACHE_BATCH_ROWS` rows (:data:`BACKFILL_STORAGE_LEVEL`,
+  :data:`BACKFILL_CONFS`): what it holds in the heap does not grow with the window.
 """
 
 from __future__ import annotations
@@ -75,12 +81,14 @@ from typing import Any, Protocol, TypeVar
 
 from delta.tables import DeltaTable
 from py4j.protocol import Py4JJavaError  # type: ignore[import-untyped]  # no stubs
+from pyspark import StorageLevel
 from pyspark.errors import AnalysisException
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
 from streamhouse.clock import Clock, SystemClock
 from streamhouse.contracts.enums import EventType
+from streamhouse.error_text import MAX_OPERATOR_ERROR_TEXT, describe
 from streamhouse.lakehouse.specs import (
     BRONZE_EVENTS,
     CHARGING_SESSIONS,
@@ -128,6 +136,20 @@ COMPACT_CONFS: Mapping[str, str] = MappingProxyType(
         MAX_FILE_SIZE_CONF: str(COMPACT_MAX_FILE_BYTES),
     }
 )
+#: How the backfill caches its decoded read of Bronze and each of its appends: on the executors'
+#: local disk only. ``persist()``'s default (``MEMORY_AND_DISK_DESER``) kept the decoded window in
+#: the executor's heap, as much of it as the storage memory took, and a window of millions of rows
+#: died of ``OutOfMemoryError`` building that cache, whatever the layout of Bronze or the hours.
+BACKFILL_STORAGE_LEVEL = StorageLevel.DISK_ONLY
+#: Spark's rows per batch of a cached DataFrame (10 000 by default), which the backfill lowers while
+#: it runs (:func:`session_confs`). A cached partition reaches the disk, and comes back from it,
+#: through a Java serialization stream that keeps every batch it handled until its reset, one in
+#: every 100 batches: up to a million decoded rows per task with the default, a tenth with this.
+CACHE_BATCH_SIZE_CONF = "spark.sql.inMemoryColumnarStorage.batchSize"
+BACKFILL_CACHE_BATCH_ROWS = 1000
+BACKFILL_CONFS: Mapping[str, str] = MappingProxyType(
+    {CACHE_BATCH_SIZE_CONF: str(BACKFILL_CACHE_BATCH_ROWS)}
+)
 #: Seconds before the one retry of a table whose commit lost a conflict.
 _CONFLICT_WAIT_S = 1.0
 _POOL_PROPERTY = "spark.scheduler.pool"
@@ -142,8 +164,6 @@ _VERSION_GONE_CONDITIONS = {
 #: The error condition of a scan whose files were deleted (VACUUM), inside a ``Py4JJavaError``.
 _FILE_GONE_CONDITION = "FAILED_READ_FILE.FILE_NOT_EXIST"
 _FILE_GONE_MESSAGE = "its data files were deleted (VACUUM)"
-#: Longest piece of an exception message that is recorded.
-_MAX_ERROR_CHARS = 500
 
 _log = get_logger(__name__)
 
@@ -262,18 +282,16 @@ def read_silver_position(files: CheckpointFiles, checkpoint: str) -> SilverPosit
     except (IndexError, KeyError, TypeError, ValueError) as error:
         raise BackfillPositionError(
             f"Silver's checkpoint {checkpoint}/offsets/{batch} is not a Delta source offset: "
-            f"{short_error(error)}"
+            f"{describe(error)}"
         ) from None
     consumed = None if starting and index != -1 else version - 1
     watermark = datetime.fromtimestamp(watermark_ms / 1000, tz=UTC)
     return SilverPosition(batch, consumed, watermark)
 
 
-def short_error(error: BaseException) -> str:
-    """``<class>: <first line of the message>``, bounded: JVM errors carry whole stack traces."""
-    lines = str(error).strip().splitlines()
-    first = lines[0] if lines else ""
-    return f"{type(error).__name__}: {first}"[:_MAX_ERROR_CHARS]
+def tables_skipped(result: Mapping[str, TableResult]) -> int:
+    """How many tables an operation on tables skipped (missing, or lost a conflict twice)."""
+    return sum("skipped" in table for table in result.values())
 
 
 def recent_partitions(spec: TableSpec, today: date) -> str:
@@ -295,8 +313,11 @@ def session_confs(spark: SparkSession, confs: Mapping[str, str]) -> Iterator[Non
     """Set ``confs`` on ``spark`` for the block, then put back what each one was, also on error.
 
     A conf that was not set before is unset again. Two blocks over the same keys must not
-    overlap: each puts back what it saw, so they restore out of order. ``compact``, the only user,
-    runs one at a time under the operations' lock.
+    overlap: each puts back what it saw, so they restore out of order. ``compact`` and
+    ``backfill``, its users, run one at a time under the operations' lock. The streaming queries
+    already started do not see these confs: each runs on a copy of the session taken when it
+    started. One built meanwhile (only in the driver's first seconds, while each query starts in
+    its own thread and the control plane already answers) would copy them.
     """
     before = {key: spark.conf.get(key, None) for key in confs}
     try:
@@ -321,7 +342,7 @@ class MaintenanceOps:
     ``specs`` are the tables ``optimize``, ``compact`` and ``vacuum`` work on when given none.
     ``delta_table`` stands in for :class:`delta.tables.DeltaTable` in tests. ``sessions_lock`` is
     the lock ``compact`` holds while it compacts ``charging_sessions``: the one every merge of the
-    sessions query holds.
+    sessions query holds. ``monotonic`` is the clock of the durations, seconds from any origin.
     """
 
     def __init__(
@@ -334,6 +355,7 @@ class MaintenanceOps:
         delta_table: Any = DeltaTable,
         files: CheckpointFiles | None = None,
         sessions_lock: threading.Lock = SESSIONS_MERGE_LOCK,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.spark = spark
         self.ctx = ctx
@@ -342,9 +364,12 @@ class MaintenanceOps:
         self._delta = delta_table
         self._files = files
         self._sessions_lock = sessions_lock
+        self._monotonic = monotonic
         self._lock = threading.Lock()
         self._running: str | None = None
         self._last: dict[str, Any] | None = None
+        # Replaced, never changed in place: ``/health`` reads it from another thread.
+        self._last_by_op: dict[str, dict[str, Any]] = {}
         self._last_version = 0
 
     @property
@@ -356,10 +381,16 @@ class MaintenanceOps:
     def last(self) -> dict[str, Any] | None:
         """A JSON-ready copy of the last finished operation.
 
-        ``op``, ``started_at``, ``duration_ms`` and either ``result`` or ``error``.
+        ``op``, ``started_at``, ``duration_ms`` and either ``result`` or ``error``; one on tables
+        that finished also has ``tables_skipped``.
         """
         last = self._last
         return None if last is None else dict(last)
+
+    @property
+    def last_by_op(self) -> dict[str, dict[str, Any]]:
+        """A JSON-ready copy of the last run of each operation that has run, as :attr:`last`."""
+        return {op: dict(record) for op, record in self._last_by_op.items()}
 
     # --- operations ------------------------------------------------------------------------
 
@@ -414,10 +445,19 @@ class MaintenanceOps:
         return self._run("retention", lambda: self._each(targets, delete))
 
     def backfill(self, hours: int) -> BackfillResult:
-        """Insert into Silver the events of the last ``hours`` of Bronze that it lacks."""
+        """Insert into Silver the events of the last ``hours`` of Bronze that it lacks.
+
+        Its caches go to the executors' local disk (:data:`BACKFILL_STORAGE_LEVEL`) in batches of
+        :data:`BACKFILL_CACHE_BATCH_ROWS` rows (:data:`BACKFILL_CONFS`, set only while it runs).
+        """
         if hours < 1:
             raise ValueError(f"hours must be at least 1, not {hours}")
-        return self._run("backfill", lambda: self._backfill(hours))
+
+        def backfill() -> BackfillResult:
+            with session_confs(self.spark, BACKFILL_CONFS):
+                return self._backfill(hours)
+
+        return self._run("backfill", backfill)
 
     # --- plumbing --------------------------------------------------------------------------
 
@@ -428,22 +468,26 @@ class MaintenanceOps:
         self._running = op
         context = self.spark.sparkContext
         started_at = self._clock.now()
-        start = time.monotonic()
+        start = self._monotonic()
         record: dict[str, Any] = {"op": op, "started_at": started_at.isoformat()}
         context.setLocalProperty(_POOL_PROPERTY, MAINTENANCE_POOL)
         _log.info("maintenance_started", op=op)
         try:
             result = work()
         except Exception as error:
-            record |= {"duration_ms": _ms_since(start), "error": short_error(error)}
+            text = describe(error, limit=MAX_OPERATOR_ERROR_TEXT)
+            record |= {"duration_ms": self._ms_since(start), "error": text}
             _log.error("maintenance_failed", **record)
             raise
         else:
-            record |= {"duration_ms": _ms_since(start), "result": _jsonable(result)}
+            record |= {"duration_ms": self._ms_since(start), "result": _jsonable(result)}
+            if isinstance(result, Mapping):  # one result per table
+                record["tables_skipped"] = tables_skipped(result)
             _log.info("maintenance_finished", op=op, duration_ms=record["duration_ms"])
             return result
         finally:
             self._last = record
+            self._last_by_op = {**self._last_by_op, op: record}
             context.setLocalProperty(_POOL_PROPERTY, None)  # type: ignore[arg-type]
             self._running = None
             self._lock.release()
@@ -454,6 +498,14 @@ class MaintenanceOps:
         return {spec.name: self._table(spec, action) for spec in specs}
 
     def _table(
+        self, spec: TableSpec, action: Callable[[TableSpec, str], TableResult]
+    ) -> TableResult:
+        """:meth:`_attempt` on one table, with how long it took as ``duration_ms``."""
+        start = self._monotonic()
+        result = self._attempt(spec, action)
+        return result | {"duration_ms": self._ms_since(start)}
+
+    def _attempt(
         self, spec: TableSpec, action: Callable[[TableSpec, str], TableResult]
     ) -> TableResult:
         """``action`` on one table: skipped if missing, retried once on a commit conflict."""
@@ -498,6 +550,10 @@ class MaintenanceOps:
             "files_considered": int(metrics["totalConsideredFiles"]),
         }
 
+    def _ms_since(self, start: float) -> int:
+        """Whole milliseconds of the monotonic clock since ``start``."""
+        return int((self._monotonic() - start) * 1000)
+
     def _today(self) -> date:
         """The clock's UTC date: "today" for the retention and the ``OPTIMIZE`` predicates."""
         return self._clock.now().astimezone(UTC).date()
@@ -508,7 +564,7 @@ class MaintenanceOps:
         return self._last_version
 
     def _backfill(self, hours: int) -> BackfillResult:
-        start = time.monotonic()
+        start = self._monotonic()
         now = self._clock.now()
         checkpoint = silver_checkpoint(self.ctx)
         position = read_silver_position(self._files or HadoopFiles(self.spark), checkpoint)
@@ -520,7 +576,7 @@ class MaintenanceOps:
             else:
                 note = "Silver has consumed no Bronze version yet: nothing to backfill"
             _log.info("backfill_nothing_to_do", note=note)
-            return BackfillResult(0, {}, 0, _ms_since(start), note=note)
+            return BackfillResult(0, {}, 0, self._ms_since(start), note=note)
         since = now - timedelta(hours=hours)
         snapshot = position.consumed
         try:
@@ -531,7 +587,7 @@ class MaintenanceOps:
                 .filter(F.col("ingest_date") >= F.lit(since.date()))  # partition pruning
                 .filter(F.col("ingested_at") >= F.lit(since))
                 .mapInArrow(decode_arrow_batches, decoded_schema())
-                .persist()
+                .persist(BACKFILL_STORAGE_LEVEL)
             )
         except (AnalysisException, Py4JJavaError) as error:  # the log lacks the version
             raise _unreadable(error, position) from None
@@ -560,7 +616,7 @@ class MaintenanceOps:
             scanned,
             inserted,
             quarantined,
-            _ms_since(start),
+            self._ms_since(start),
             skipped,
             silver_watermark_ms=round(position.watermark.timestamp() * 1000),
         )
@@ -613,9 +669,11 @@ class MaintenanceOps:
         ``userMetadata`` ``backfill:<txnVersion>``, so it is told apart from any other commit made
         meanwhile (a Silver stream's): no commit with that tag after the version read before the
         write means the append was skipped, which is logged as an error and counted in
-        ``skipped[key]``.
+        ``skipped[key]``. ``rows`` are cached like the decoded read
+        (:data:`BACKFILL_STORAGE_LEVEL`): they are every event of the window that Silver lacks,
+        which can be most of it.
         """
-        rows = rows.persist()
+        rows = rows.persist(BACKFILL_STORAGE_LEVEL)
         try:
             count = rows.count()
             if not count:
@@ -696,7 +754,3 @@ def _gone_condition(error: Exception) -> str | None:
     if isinstance(error, AnalysisException):
         return _VERSION_GONE_CONDITIONS.get(error.getCondition() or "")
     return _FILE_GONE_MESSAGE if _FILE_GONE_CONDITION in str(error) else None
-
-
-def _ms_since(start: float) -> int:
-    return int((time.monotonic() - start) * 1000)
