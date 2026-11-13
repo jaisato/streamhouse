@@ -22,8 +22,10 @@ sesiones, así que nunca se solapan: un lote que espera el candado un segundo o 
 el log del driver (`merge_waited_for_compaction`).
 
 Una sola operación a la vez (pool `control_plane`): si a las 02:40 aún corre el mantenimiento
-diario (02:30), o el domingo a las 03:40 el VACUUM (03:30), espera su turno. Un 409 (una operación
-lanzada a mano) hace fallar el intento, que se reintenta a los 10 minutos.
+diario (02:30), o el domingo a las 03:40 el VACUUM (03:30), espera su turno mientras dure ese
+intento (60 minutos como mucho). Si el intento agota su plazo HTTP (55 minutos), suelta el turno,
+pero el driver sigue con la operación y la compactación recibe 409. Un 409, también el de una
+operación lanzada a mano, hace fallar el intento, que se reintenta a los 10 minutos.
 """
 
 with streamhouse_dag("lakehouse_compaction_hourly", layer="lakehouse", doc_md=DOC):

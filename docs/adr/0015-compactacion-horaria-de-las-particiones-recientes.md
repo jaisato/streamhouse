@@ -9,8 +9,8 @@ Las queries de streaming escriben un commit por micro-lote en cada tabla, y hast
 `OPTIMIZE` de las 02:30 ([ADR-0008](0008-airflow-por-componentes-y-proxy-del-socket.md)). La partición del día crecía
 sin parar hasta la noche: el `append` de Silver y el de los agregados de ventana dejaban un fichero por partición de
 Spark (cuatro, `shuffle_partitions`) y de la tabla, y Bronze, uno por topic y lote. La API lee todo el día los ficheros
-de la partición de hoy que no puede podar, a unos 0,7 ms por fichero (medido: 688 ficheros, 280 ms de mediana); al
-final de un día serían unos 17 000 ficheros en una tabla de Silver, varios segundos por consulta
+de la partición de hoy que no puede podar, a unos 0,7 ms por fichero (medido: 280 ms de mediana con 688 y 516 ms con
+1 020); al final de un día serían unos 17 000 ficheros en una tabla de Silver, varios segundos por consulta
 ([api.md](../api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)). Además, cada checkpoint del log Delta (cada
 10 commits) lista todos los ficheros vivos de la tabla.
 
@@ -85,6 +85,9 @@ cuenta, y el backfill deja sus ficheros a la compactación (los de hoy y ayer) o
   medidas.
 - Cada `append` de Silver y de los agregados cuesta un barajado más, que relee el micro-lote en caché, y escribe con una
   tarea por partición de la tabla en vez de cuatro.
+- Más disco: cada pasada reescribe lo nuevo del día (y en las tablas pequeñas, todo lo que llevan de ayer y de hoy), y
+  lo sustituido sigue en el almacén hasta el `VACUUM` semanal, de 7 a 14 días después. Es más disco que con solo el
+  `OPTIMIZE` nocturno.
 - Un lote de sesiones puede esperar a que acabe la compactación de su tabla (segundos); la línea
   `merge_waited_for_compaction` lo dice. Una pasada que coincide con otra operación da 409 a mano y espera turno en
   Airflow.

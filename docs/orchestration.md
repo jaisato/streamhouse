@@ -169,8 +169,11 @@ directorio del manifiesto en `s3://lakehouse/manifests/`.
   el backfill terminó (5,3 s) antes de que empezara la retención.
 - **La compactación de las 02:40 y la del domingo a las 03:40 pueden esperar.** Coinciden con el mantenimiento diario
   (02:30: retención y `OPTIMIZE`) y con el `VACUUM` del domingo (03:30). Si siguen en marcha, el sensor de la
-  compactación pasa igual (no usa el pool), pero `compact_recent_partitions` queda `scheduled` hasta que el hueco se
-  libera: sin 409 y sin gastar intentos, y su plazo de 30 minutos solo cuenta desde que arranca.
+  compactación pasa igual (no usa el pool), pero `compact_recent_partitions` queda `scheduled` mientras dure el intento
+  del `OPTIMIZE` o del `VACUUM` (60 minutos como mucho, su `execution_timeout`), sin gastar intentos; su propio plazo
+  de 30 minutos solo cuenta desde que arranca. Si ese intento agota su plazo HTTP (55 minutos), falla y suelta el
+  hueco, pero el driver sigue con la operación ([Un DAG atascado](#un-dag-atascado)): la compactación recibe entonces
+  409 y reintenta a los 10 minutos.
 - **`docker_tasks`, 1 hueco.** Un contenedor de tarea a la vez.
 - **Un 409 solo llega de fuera**, por ejemplo un `make optimize` lanzado a mano mientras el DAG corre. La tarea falla
   con `ControlPlaneBusy` («another operation (optimize) is running»), queda `up_for_retry` y lo intenta otra vez a los
@@ -295,6 +298,7 @@ En el stack local del 08-11-2026, como un proyecto de compose aparte y con la im
 | `art10_bias_report` (PR 12) | En un stack sin marts: verde, las nueve métricas `insufficient_data`, informe en `s3://quality/art10/date=<ayer>/`. Con 8 días de historia generada (`--backfill-from/--backfill-to`): PSI y cuotas reales, y en rojo por `breach` cuando procede ([ai-act-art10-audit.md](ai-act-art10-audit.md#el-informe-sobre-datos-simulados)). |
 | Matar `validate_layers` (PR 12) | Marcada como fallida con el contenedor en marcha: `Server indicated the task shouldn't be running anymore`, `Stopping docker container`, y el contenedor desaparece 3 s después; `docker ps -a --filter label=org.streamhouse.task` vacío. |
 | `portability_sweep` (PR 15) | En el stack de verificación de la PR 15 (12-11-2026), con el contenedor de tarea apuntado a la red de ese proyecto: al despausarlo, Airflow lanzó al momento la ejecución del último intervalo, y una manual después; las dos verdes (5,0 y 2,1 s). La primera auditó `grant.expired` de una concesión vencida a propósito y la segunda escribió el ancla del día; el log de la tarea trae la línea JSON del barrido. |
+| `lakehouse_compaction_hourly` | En un stack de verificación aislado (13-11-2026), con cinco minutos de datos y los `MERGE` de sesiones en marcha, y solo este DAG despausado: Airflow lanzó al momento la ejecución del último intervalo, y una manual después; las dos verdes. El driver registró `control_request` `POST /maintenance/compact` 200 en 10,6 y 10,8 s, y ningún `merge_conflict_retry`. |
 | La UI desde el host | Con `core`, `orchestration` y `compose.override.yaml`: `GET http://127.0.0.1:8088/auth/login` 200, `POST /auth/token` de `admin` 201, `GET /api/v2/dags` 200 (entonces seis DAG, los de la PR 10) con el token en la cabecera y también en la cookie `_token` que usa la UI, `GET /` y `GET /dags` 200; sin token 401 y con una contraseña errónea 401. |
 
 ## Runbook

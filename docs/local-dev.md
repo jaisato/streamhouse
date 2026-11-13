@@ -70,7 +70,7 @@ OK     postgres       6 ms  postgres localhost:5432/streamhouse: PostgreSQL 17.1
 | `make lakehouse-fixtures` | Regenera `tests/fixtures/lakehouse` con Spark local (Java 17 o 21): las tablas Delta y de referencia que lee `--target ci`. Los tests comparan una regeneración con lo versionado. |
 | `make lakehouse-show` | Lista las once tablas del lakehouse con sus filas, versión y protocolo (`streamhouse lakehouse show`, con DuckDB y el `.env`). Necesita `make up`. |
 | `make streaming-health` | Salud de cada query del driver de streaming y el último mantenimiento (`GET /health` del plano de control); sale con 1 si alguna no está sana. Necesita el perfil `streaming`. |
-| `make optimize`, `make vacuum`, `make retention` | Mantenimiento de las tablas en el driver de streaming: compactación, borrado de ficheros de más de 7 días y retención de Bronze y de la cuarentena ([streaming.md](streaming.md#plano-de-control)). Una operación a la vez. |
+| `make optimize`, `make compact`, `make vacuum`, `make retention` | Mantenimiento de las tablas en el driver de streaming: compactación (con Z-order donde toca), compactación sin Z-order de los ficheros pequeños de ayer y de hoy, borrado de ficheros de más de 7 días y retención de Bronze y de la cuarentena ([streaming.md](streaming.md#plano-de-control)). Una operación a la vez. |
 | `make backfill HOURS=2` | Inserta en Silver los eventos tardíos de las últimas `HOURS` (24 por defecto) de Bronze que Silver descartó, de forma idempotente. |
 | `make chaos` | Caos reproducible ([runbook](runbook.md#caos-reproducible)): en un proyecto de compose aislado (`streamhouse-chaos`, volúmenes nuevos y sin puertos en el host) produce 6 minutos a 200 eventos/s, tumba con `SIGKILL` el worker, el driver y el broker, espera a que vuelvan, rellena y reconcilia en modo estricto. Unos 12 minutos; reconstruye antes las dos imágenes. `SEED=` y `MINUTES=` lo cambian; informe en `chaos-report.json`. Usa `.env` (`ENV_FILE=` para otro). |
 | `make chaos-plan` | Imprime los instantes de cada caída y los comandos de `make chaos`, sin ejecutar nada. |
@@ -282,7 +282,7 @@ más; las sesiones, segundos (medido en un stack vacío: los primeros cubos, a l
 las primeras ventanas de sitio, a los 18; las primeras sesiones, en el primer minuto).
 
 El driver sirve su plano de control en `127.0.0.1:8090` (`compose.override.yaml`), con el token
-`STREAMHOUSE_STREAMING_CONTROL_TOKEN` de `.env`. `make optimize`, `make vacuum`, `make retention` y
+`STREAMHOUSE_STREAMING_CONTROL_TOKEN` de `.env`. `make optimize`, `make compact`, `make vacuum`, `make retention` y
 `make backfill HOURS=2` lanzan el mantenimiento y el backfill dentro del driver, el único escritor Delta, y esperan su
 resultado en JSON; una segunda operación mientras corre otra responde 409. Con el perfil `orchestration`, los DAG de
 Airflow los programan ([orchestration.md](orchestration.md)); qué hace cada uno y con qué frecuencia lanzarlo, en
@@ -424,8 +424,10 @@ curl -s -H "Authorization: Bearer $HOLDER" "http://127.0.0.1:8000/me/data?type=m
   `grant.expired` ni ancla. Suple el DAG con `make api-sweep` a mano o desde un cron cada hora
   ([El barrido](api.md#el-barrido)). Al revés, el DAG necesita la base de la API migrada (`api-migrate`, del perfil
   `serving`, o `make api-migrate`).
-- **Las páginas tardan más a lo largo del día.** Una consulta lee los ficheros sin compactar de la partición del día:
-  unos 0,7 ms por fichero, y Silver escribe unos 12 por minuto hasta el `OPTIMIZE` de las 02:30 (o un `make optimize`).
+- **Las páginas tardan más a medida que se acumulan ficheros.** Una consulta lee los ficheros sin compactar de la
+  partición del día: unos 0,7 ms por fichero. Silver escribe uno por commit (unos 3 por minuto con el tráfico del
+  simulador), y los junta la [compactación horaria](streaming.md#compactación-horaria) o, con los DAG en pausa como en
+  local, un `make compact`.
 
 ## Cuadro de mando (perfil `serving`)
 

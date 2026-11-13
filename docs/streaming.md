@@ -962,11 +962,12 @@ Silver con `driver_pseudo_id` y `charging_sessions`), los ordena por ellas (`exe
 tabla, `files_added` y `files_removed`. Sus commits llevan `dataChange=false`: las fuentes Delta de las queries no los
 releen. Los ficheros sustituidos dejan de estar vivos, pero siguen en el almacén hasta un `VACUUM`.
 
-**`OPTIMIZE` frente al `MERGE`.** `charging_sessions` solo se compacta antes de hoy (`start_date < current_date()`): las
-sesiones de hoy son las que el `MERGE` reescribe en cada lote, y sus ficheros pequeños los junta la
-[compactación horaria](#compactación-horaria), que se excluye con el `MERGE` con un candado. El `OPTIMIZE` no lo toma:
-si aun así se cruzan, el `MERGE` reintenta (avisos `merge_conflict_retry`, normales durante un `OPTIMIZE`) y el
-`OPTIMIZE` de esa tabla, tras un reintento, queda `skipped`. Lánzalo como mucho una vez al día, nunca en bucle.
+**`OPTIMIZE` frente al `MERGE`.** El `OPTIMIZE` solo compacta `charging_sessions` antes de hoy
+(`start_date < current_date()`): las sesiones de hoy son las que el `MERGE` reescribe en cada lote, y sus ficheros
+pequeños los junta la [compactación horaria](#compactación-horaria), que se excluye con el `MERGE` con un candado. El
+`OPTIMIZE` no lo toma: si aun así se cruzan, el `MERGE` reintenta (avisos `merge_conflict_retry`, normales durante un
+`OPTIMIZE`) y el `OPTIMIZE` de esa tabla, tras un reintento, queda `skipped`. Lánzalo como mucho una vez al día, nunca
+en bucle.
 
 Medido en compose, sobre un stack recién creado: 55 s para las once tablas. Bronze pasó de 272 ficheros a 5, cada
 tabla de Silver y la cuarentena de 54–68 a 1, `cp_metrics_1m` de 20 a 1 y `site_power_15m` de 4 a 1;
@@ -1002,9 +1003,9 @@ las queries que leen estas tablas como flujo no releen nada.
   eran. Delta solo reescribe los ficheros de menos de 32 MiB, agrupados en ficheros de hasta 128 MiB: cada pasada junta
   lo escrito desde la anterior y lo que las anteriores dejaron por debajo del umbral, y no vuelve a tocar lo que ya lo
   pasó. Con los valores por defecto, cada pasada reescribiría todo lo que lleva el día. Con estos, una hora de
-  `silver_meter_values`, la tabla más grande, a 500 ev/s (unos 55 MB compactados, estimados en local con filas como las
-  del simulador) pasa el umbral y no se vuelve a escribir, y las tablas pequeñas se juntan cada hora con lo nuevo
-  mientras no lleguen a 32 MiB. El Z-order y el tamaño final siguen siendo del `OPTIMIZE` de las 02:30.
+  `silver_meter_values`, la tabla de Silver más grande, a 500 ev/s (unos 55 MB compactados, estimados en local con filas
+  como las del simulador) pasa el umbral y no se vuelve a escribir, y las tablas pequeñas se juntan cada hora con lo
+  nuevo mientras no lleguen a 32 MiB. El Z-order y el tamaño final siguen siendo del `OPTIMIZE` de las 02:30.
 - **Cuántos ficheros quedan.** Con un fichero por partición y commit
   ([Silver](#una-sola-rama-de-bronze-a-las-tablas) y los agregados), la partición del día de una tabla tiene lo escrito
   desde la última pasada, un fichero por cada hora ya compactada que pasó el umbral y uno más. En una tabla de Silver
@@ -1015,6 +1016,9 @@ las queries que leen estas tablas como flujo no releen nada.
   topic y lote; la partición de hoy de `charging_sessions` se queda en uno o pocos, porque cada `MERGE` que actualiza
   una sesión de hoy reescribe el fichero que la tiene (al empezar el día, mientras solo llegan altas, deja uno por
   lote).
+- **Más disco hasta el `VACUUM`.** Cada pasada reescribe lo nuevo del día (y en las tablas pequeñas, todo lo que llevan
+  de ayer y de hoy), y lo que sustituye sigue en el almacén hasta el [`VACUUM`](#vacuum) semanal, que lo borra de 7 a
+  14 días después: es más disco que con solo el `OPTIMIZE` nocturno.
 - **El candado con el `MERGE`.** `charging_sessions` se compacta con `SESSIONS_MERGE_LOCK` tomado, el mismo candado
   que toma cada `MERGE` de la query de sesiones mientras se funde y se reintenta: nunca se solapan, así que ni el
   `MERGE` reintenta (`merge_conflict_retry`) ni la compactación de la tabla queda `skipped` por él. Solo lo toma para
@@ -1026,7 +1030,7 @@ las queries que leen estas tablas como flujo no releen nada.
 
 Como las demás operaciones, una pasada lanzada mientras corre otra operación responde 409, y en Airflow espera su turno
 en el pool `control_plane`: a las 02:40, si aún corre el mantenimiento diario, y el domingo a las 03:40, si aún corre el
-`VACUUM`.
+`VACUUM` (cuándo recibe 409 aun así, en [orchestration.md](orchestration.md#pools-reintentos-y-el-409)).
 
 ### VACUUM
 

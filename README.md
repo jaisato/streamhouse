@@ -36,7 +36,7 @@ make produce                              # el simulador desde el host (RATE=<ev
 make streaming-logs                       # sigue el driver de streaming (progreso de cada micro-lote)
 make lakehouse-show                       # las once tablas del lakehouse con sus filas y su versión (DuckDB)
 make streaming-health                     # salud de las cinco queries del driver (plano de control, 127.0.0.1:8090)
-make optimize                             # mantenimiento dentro del driver; también make vacuum, retention y backfill HOURS=2
+make optimize                             # mantenimiento dentro del driver; también make compact, vacuum, retention y backfill HOURS=2
 
 make docker-build-airflow   # imagen de Airflow con los DAG horneados (streamhouse-airflow:local)
 COMPOSE_PROFILES=core,streaming,orchestration WAIT_TIMEOUT=600 make up   # además, Airflow en 127.0.0.1:8088
@@ -79,7 +79,7 @@ Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md
   Data Docs, cómo leer un fallo y cómo añadir una expectativa.
 - [Auditoría del Art. 10](docs/ai-act-art10-audit.md): qué mira el informe de representatividad y sesgos, su
   metodología y sus límites (sin valor de asesoramiento legal).
-- [Orquestación](docs/orchestration.md): Airflow, sus diez DAG, los pools y el 409, el proxy del socket de Docker,
+- [Orquestación](docs/orchestration.md): Airflow, sus once DAG, los pools y el 409, el proxy del socket de Docker,
   los usuarios `admin` y `demo`, la memoria medida y qué hacer cuando un DAG se atasca.
 - [API de portabilidad](docs/api.md): claves con roles, errores, límite de peticiones, auditoría encadenada con su
   verificación, su ancla diaria y sus límites, el acceso del titular a sus datos (formatos, frescura, cursor), las

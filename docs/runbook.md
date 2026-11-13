@@ -212,8 +212,8 @@ reintenta a los 10 minutos; el objetivo de `make` sale con 1 y hay que repetirlo
 - **Una operación a la vez.** Una segunda responde 409 `busy` al momento: es «reintenta más tarde». Un 5xx o un 503
   son un fallo. Las operaciones son síncronas: la CLI espera hasta una hora.
 - **Primero la retención** y después el `OPTIMIZE`, para no compactar particiones que se van a borrar.
-- **El `OPTIMIZE`, una vez al día como mucho.** `charging_sessions` solo se compacta antes de hoy; si aun así se cruza
-  con su `MERGE`, los avisos `merge_conflict_retry` son normales ([OPTIMIZE](streaming.md#optimize)).
+- **El `OPTIMIZE`, una vez al día como mucho.** El `OPTIMIZE` solo compacta `charging_sessions` antes de hoy; si aun
+  así se cruza con su `MERGE`, los avisos `merge_conflict_retry` son normales ([OPTIMIZE](streaming.md#optimize)).
 - **El `VACUUM` acota el viaje en el tiempo a 7 días** y es la operación más lenta ([VACUUM](streaming.md#vacuum)).
 - Sin la compactación horaria ni el `OPTIMIZE`, Bronze acumula unos 5 ficheros por lote en local
   ([Ficheros pequeños y compactación](streaming.md#ficheros-pequeños-y-compactación)).
