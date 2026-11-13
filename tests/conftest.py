@@ -23,9 +23,12 @@ os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
 
 def _hide_streamhouse_variables(patch: pytest.MonkeyPatch) -> None:
-    """Remove every ``STREAMHOUSE_*`` variable through ``patch``, which puts them back on undo."""
+    """Remove every ``STREAMHOUSE_*`` variable through ``patch``, which puts them back on undo.
+
+    In any case: pydantic-settings matches the variables' names regardless of case.
+    """
     for name in list(os.environ):
-        if name.startswith("STREAMHOUSE_"):
+        if name.upper().startswith("STREAMHOUSE_"):
             patch.delenv(name)
 
 

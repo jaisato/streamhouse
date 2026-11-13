@@ -44,21 +44,23 @@ def test_no_dotenv_is_loaded_even_from_the_working_directory(
     assert PROBE not in os.environ
 
 
-@pytest.mark.parametrize("source", ["dotenv", "exported"])
+@pytest.mark.parametrize("source", ["dotenv", "exported", "exported in lower case"])
 def test_settings_made_outside_a_test_read_neither_a_dotenv_nor_an_exported_variable(
     source: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # As whoever runs the suite may have them: a .env where it is launched, or the variable
-    # exported in the shell. The value is invented.
+    # exported in the shell, in any case (pydantic-settings matches names in any case). The value
+    # is invented.
     read_token = secrets.token_hex(16)
+    name = READ_TOKEN.lower() if source == "exported in lower case" else READ_TOKEN
     if source == "dotenv":
         (tmp_path / ".env").write_text(f"{READ_TOKEN}={read_token}\n", encoding="utf-8")
         monkeypatch.chdir(tmp_path)
     else:
-        monkeypatch.setenv(READ_TOKEN, read_token)
+        monkeypatch.setenv(name, read_token)
 
     settings = isolated_settings(StreamingSettings, control_token=SecretStr(secrets.token_hex(10)))
 
     assert settings.control_read_token is None
     # Hidden while the settings are built, not removed: the caller's variables are back.
-    assert os.environ.get(READ_TOKEN) == (read_token if source == "exported" else None)
+    assert os.environ.get(name) == (None if source == "dotenv" else read_token)
