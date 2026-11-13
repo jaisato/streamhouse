@@ -16,7 +16,6 @@ few rows of the fixtures, a Top-N on a table of millions).
 from __future__ import annotations
 
 import json
-import os
 import secrets
 from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
@@ -34,6 +33,7 @@ from streamhouse.api.portability.query import fetch_page, fetch_sessions_page
 from streamhouse.api.portability.records import RECORD_SPECS, SESSIONS, RecordType
 from streamhouse.api.portability.sources import DataSources, relation_sql
 from streamhouse.config import PAGE_QUERY_MAX_ROWS, ApiSettings, S3Settings
+from tests.conftest import isolated_settings
 from tests.unit.api.support import HOLDERS, LAKEHOUSE_FIXTURES
 
 SOURCES = DataSources.from_root(LAKEHOUSE_FIXTURES)
@@ -99,18 +99,15 @@ def pool() -> Iterator[DuckPool]:
     threads. The tables are local, so the store it is set up for is never asked.
 
     Made once for the module, before ``tests/conftest.py`` hides the developer's environment from
-    each test: its settings hide it themselves, neither a ``.env`` nor a ``STREAMHOUSE_*``
-    variable."""
-    with pytest.MonkeyPatch.context() as environment:
-        for name in [name for name in os.environ if name.startswith("STREAMHOUSE_")]:
-            environment.delenv(name)
-        settings = ApiSettings(key_pepper=SecretStr(secrets.token_hex(24)), _env_file=None)
-        store = S3Settings(
-            endpoint="http://127.0.0.1:1",  # nothing listens: the tables are local
-            access_key=SecretStr(secrets.token_hex(8)),
-            secret_key=SecretStr(secrets.token_hex(16)),
-            _env_file=None,
-        )
+    each test: its settings go through ``isolated_settings``, neither a ``.env`` nor a
+    ``STREAMHOUSE_*`` variable."""
+    settings = isolated_settings(ApiSettings, key_pepper=SecretStr(secrets.token_hex(24)))
+    store = isolated_settings(
+        S3Settings,
+        endpoint="http://127.0.0.1:1",  # nothing listens: the tables are local
+        access_key=SecretStr(secrets.token_hex(8)),
+        secret_key=SecretStr(secrets.token_hex(16)),
+    )
     made = DuckPool(duckdb_factory(settings, store), max_concurrent=1)
     yield made
     made.close()

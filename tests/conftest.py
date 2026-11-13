@@ -22,10 +22,11 @@ from streamhouse.config import get_settings
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
 
-def _hide_streamhouse_variables(patch: pytest.MonkeyPatch) -> None:
+def hide_streamhouse_variables(patch: pytest.MonkeyPatch) -> None:
     """Remove every ``STREAMHOUSE_*`` variable through ``patch``, which puts them back on undo.
 
-    In any case: pydantic-settings matches the variables' names regardless of case.
+    In any case: pydantic-settings matches the variables' names regardless of case. Also for what
+    runs outside a test in its own ``MonkeyPatch.context()`` (a session or module build of Gold).
     """
     for name in list(os.environ):
         if name.upper().startswith("STREAMHOUSE_"):
@@ -40,14 +41,14 @@ def isolated_settings[S: BaseSettings](cls: type[S], **values: Any) -> S:
     built.
     """
     with pytest.MonkeyPatch.context() as patch:
-        _hide_streamhouse_variables(patch)
+        hide_streamhouse_variables(patch)
         return cls(_env_file=None, **values)
 
 
 @pytest.fixture(autouse=True)
 def _isolated_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
     """Hide STREAMHOUSE_* variables and any .env of the working tree from each test."""
-    _hide_streamhouse_variables(monkeypatch)
+    hide_streamhouse_variables(monkeypatch)
     monkeypatch.chdir(tmp_path)
     get_settings.cache_clear()
     yield

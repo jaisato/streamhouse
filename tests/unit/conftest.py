@@ -20,7 +20,7 @@ from streamhouse.cli import app
 from streamhouse.config import S3Settings, StreamingSettings
 from streamhouse.streaming.session import build_spark_session
 from streamhouse.streaming.versions import SPARK_PACKAGES
-from tests.conftest import isolated_settings
+from tests.conftest import hide_streamhouse_variables, isolated_settings
 
 # Runtime-generated, so no credential-shaped literal lives in the repository.
 FAKE_ACCESS_KEY = secrets.token_hex(10)
@@ -89,9 +89,7 @@ def gold(tmp_path_factory: pytest.TempPathFactory) -> Gold:
     """
     root = tmp_path_factory.mktemp("gold")
     with pytest.MonkeyPatch.context() as patch:
-        for name in list(os.environ):
-            if name.startswith("STREAMHOUSE_"):
-                patch.delenv(name)
+        hide_streamhouse_variables(patch)
         patch.chdir(root)
         patch.setenv("DBT_TARGET_PATH", str(root / "dbt-target"))
         patch.setenv("DBT_LOG_PATH", str(root / "dbt-logs"))
