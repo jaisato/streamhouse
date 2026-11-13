@@ -1023,7 +1023,7 @@ las queries que leen estas tablas como flujo no releen nada.
   `silver_meter_values` llegó a 483, 433 y 394 ficheros justo antes de las pasadas (en la primera hora, algo más que la
   cota) y tenía 29, 26 y 6 cinco minutos después; cada pasada le dejó 2, y 1 a las otras tablas de Silver. Las
   particiones recientes de `charging_sessions` (ayer, hoy y `start_date` NULL, contadas juntas) llegaron a 62 ficheros
-  antes de una pasada y a 16, 6 y 2 después.
+  en el minuto 30, tenían 48, 24 y 19 justo antes de las pasadas y 16, 6 y 2 cinco minutos después.
 - **Cuánto tarda.** En el [día simulado](performance.md#lo-que-cuesta-una-pasada) (500 ev/s, un worker de 2 núcleos),
   la única pasada limpia con el streaming en marcha, la primera, tardó 81,0 s, juntando 2 642 ficheros de Bronze y unos
   486 por tabla de Silver. La segunda, 99,8 s, perdió un ejecutor por un OOM a los 14 s, y la tercera, 65,4 s, corrió

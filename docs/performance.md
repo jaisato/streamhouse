@@ -276,8 +276,8 @@ medido, y es lo que sigue. La memoria tampoco salió limpia
 
 Con el escritor nuevo y antes del día, una ejecución de `make perf` a 500 ev/s (6 minutos, 13-11-2026) frente a la fila
 de 500 ev/s de [la matriz](#la-matriz-500-1-000-y-2-000-evs-y-2-450-el-techo-del-simulador) (8-11-2026). Los umbrales
-se fijaron antes de medir y son sobre medianas, que no mueve un salto suelto del reloj pero sí uno cada pocos segundos
-([El reloj](#el-reloj)):
+se fijaron antes de medir y son sobre medianas, que no mueve un salto suelto del reloj pero sí uno de +2,7 s cada 30 s
+como los del día simulado ([El reloj](#el-reloj)):
 
 | | 8-11 (cuatro ficheros por commit) | 13-11 (uno) | Umbral |
 |---|---:|---:|---:|
@@ -292,9 +292,9 @@ se fijaron antes de medir y son sobre medianas, que no mueve un salto suelto del
 Ninguna cifra pasa su umbral. Bajan las medianas de lote, las colas de latencia y la CPU; solo la CPU no depende del
 reloj de pared (Spark mide los lotes con él), así que una sola ejecución no prueba que sea el escritor. La mediana de
 extremo a extremo sube 1,6 s (la de Bronze a Silver, 3,1 s), dentro del umbral, y **esa subida no se atribuye a
-nada**: sale de restar marcas de pared, y el reloj de esta máquina mete en el p50 de pared un sesgo del orden de esa
-diferencia cuyo sentido cambia de un día a otro; en ninguna de las dos ejecuciones se muestreó el reloj
-([El reloj](#el-reloj)). El `MERGE` de sesiones no pasa por el escritor: su subida (+12 %) es deriva o ruido.
+nada**: sale de restar marcas de pared, y en ninguna de las dos ejecuciones se muestreó el reloj. Horas después, el
+mismo 13-11, sus saltos metían en el p50 de pared del día simulado un sesgo de alrededor de +1,8 s, del orden de esa
+diferencia ([El reloj](#el-reloj)). El `MERGE` de sesiones no pasa por el escritor: su subida (+12 %) es deriva o ruido.
 
 ### Los ficheros y la API, muestra a muestra
 
@@ -406,16 +406,22 @@ máximos de la tabla (84,7 s en Silver, 46,8 en sesiones y 16,7 en Bronze) son d
 **Extremo a extremo.** En toda la ventana, p50 19,5 s, p95 27,6 s, p99 47,7 s y máximo 123,0 s (de Bronze a Silver,
 15,3 y 22,3 s de p50 y p95; de Kafka a Bronze, 3,9 y 8,5 s), con Silver sostenido (29 598 filas escritas por minuto).
 La serie por minuto del informe va en minutos de pared, los de `kafka_timestamp`, y las pasadas, en minutos del guion,
-que se separaron hasta 13 minutos ([El reloj](#el-reloj)): por eso su campo `in_pass` marca los minutos 60–61, 120–122
-y 179–181, que no son los de las pasadas. Con la hora de pared de cada pasada (su `started_at` y la línea
-`maintenance_finished` del driver), las dos primeras solaparon los minutos 64–66 y 128–130 de la serie, y la tercera
-llegó después del último evento:
+que se separaron hasta 13 minutos ([El reloj](#el-reloj)). El guion que midió marcaba los minutos con pasada
+(`in_pass`) por la hora monótona de cada una, así que el informe publicado, [`perf/perf-day.json`](perf/perf-day.json),
+anterior al arreglo, marca los minutos 60–61, 120–122 y 179–181, que no son los de las pasadas: ese campo no vale. El
+guion los marca ahora por la hora de pared de cada pasada (su `started_at` y su duración en el driver), como esta
+tabla: las dos primeras solaparon los minutos 64–66 y 128–130 de la serie, y la tercera llegó después del último
+evento:
 
 | Minutos de la serie | p50 por minuto | p95 por minuto |
 |---|---:|---:|
 | Los 184 sin pasada, del 0 al 189 (el 190, parcial, queda fuera) | 19,6 s de mediana (28,9 s el peor) | 25,4 s de mediana (41,2 s el peor) |
 | 64, 65 y 66 (primera pasada) | 21,1 · 41,0 · 16,5 s | 83,6 · 63,9 · 26,2 s |
 | 128, 129 y 130 (segunda) | 22,9 · 78,3 · 33,4 s | 101,4 · 105,3 · 47,0 s |
+
+El criterio fijado antes de medir, que la mediana de extremo a extremo de los minutos con pasada no pase del doble de
+la de los minutos sin ella, se cumple: la mediana de los seis p50 por minuto con pasada es de 28,1 s, frente a 19,6 s
+sin ella, 1,44 veces.
 
 Una pasada comparte el worker de dos núcleos con las cinco queries (en el pool FAIR `maintenance`). En la primera, el
 lote de Silver pasó de 7,7 a 33 s de mediana y el p95 por minuto de extremo a extremo llegó a 84 s, y la latencia
@@ -457,9 +463,9 @@ ejecución, 14,5. Eso deja tres cosas:
   latencia a la mayoría de los eventos les cae uno), y a las duraciones de los lotes, que Spark mide con el reloj de
   pared (un salto dentro de un lote lo alarga). Las medianas no se libran: con un salto de +2,7 s cada 30 s y unos
   20 s de latencia, el p50 de pared del día lleva de media un sesgo de alrededor de +1,8 s (2,7 × 20 / 30, una
-  estimación). En la pasada corta y en la referencia del 8-11 no se muestreó el reloj, y esos días se le conocía otro
-  patrón (retroceder unos 7 s cada 30 s y volver), así que su sesgo pudo ir en otro sentido: los p50 de pared de
-  ejecuciones distintas no se comparan cifra a cifra.
+  estimación). En la pasada corta, unas horas antes el mismo 13-11, y en la referencia del 8-11 no se muestreó el
+  reloj, así que no se sabe qué sesgo llevan ni en qué sentido: los p50 de pared de ejecuciones distintas no se
+  comparan cifra a cifra.
 - **A qué cifras no afectan**: a los recuentos de ficheros, a los `busy`, a la latencia de la API (`perf_counter`) y a
   la duración de las pasadas (el driver la mide con un reloj monótono). Con lo medido no se sabe cuál de los dos
   relojes se apartó de la hora real: si fue el monótono, que habría ido un 7 % más despacio, esas duraciones se
@@ -470,7 +476,7 @@ ejecución, 14,5. Eso deja tres cosas:
 - **Los ficheros.** Antes de cada pasada, la partición del día de una tabla de Silver tiene lo escrito en la última
   hora (unos 390–485 ficheros) más lo que dejaron las pasadas anteriores, que no se reescribe: 2 por pasada en
   `silver_meter_values`. A las 23:40 serían unos 530 justo antes de la pasada y unos 50 después, frente a unos 10 800 a
-  las 23:59 sin compactar (y unos 17 000 con los cuatro ficheros por commit de antes).
+  las 23:59 sin compactar (y unos 43 000 con los cuatro ficheros por commit de antes).
 - **La API.** La serie de `/me/data` no es una recta: llana hasta el minuto 110, un escalón en el 115 y una subida
   lenta después. Una recta sobre las 35 muestras con productor (mínimos cuadrados) llevaría la mediana a alrededor de
   1 s al final del día y el p95 a 1,3 s, pero se apoya en ese escalón; sobre las 13 muestras de después (minutos 115 a
@@ -533,11 +539,12 @@ da la fórmula de la regla:
   Su límite propuesto, 5 760 MiB, es solo un suelo: el pico está cortado por el límite de medida (4 584 de 4 608).
 - **`streaming` (el driver) llegó a 2 939 MiB**, el 96 % de su límite de 3 072, sin ningún evento `max`.
 - **`api` no creció en línea recta.** Estuvo casi llana hasta el minuto 114 (unos 1,1 MiB por minuto desde el 40, y
-  416 MiB entre los minutos 96 y 105); en la muestra del 115 dio un escalón de 434 a 575 MiB, a la vez que la mediana
-  de `/me/data` pasaba de 52 a 91 ms, y desde ahí subió unos 5,2 MiB por minuto (mínimos cuadrados entre los minutos
-  115 y 190) hasta 964. En línea recta sobre ese último tramo llegaría a su límite de 1 536 MiB hacia el minuto 300. El
-  informe no dice qué crece (937 MiB de pico de memoria anónima); el escalón y su coincidencia con la latencia quedan
-  para la PR 17.
+  plana en 416 MiB entre los minutos 96 y 105); en la muestra del 115 dio un escalón de 434 a 575 MiB, a la vez que la
+  mediana de `/me/data` pasaba de 52 a 91 ms, y desde ahí subió unos 5,2 MiB por minuto (mínimos cuadrados entre los
+  minutos 115 y 190) hasta 964. La pendiente de la tabla, 6,05 MiB por minuto, es la de la regla (minutos 90–190) y
+  lleva dentro ese escalón. En línea recta sobre el tramo del 115 al 190 llegaría a su límite de 1 536 MiB hacia el
+  minuto 300. El informe no dice qué crece (937 MiB de pico de memoria anónima); el escalón y su coincidencia con la
+  latencia quedan para la PR 17.
 - **`objectstore`**, sin límite, llegó a 4 834 MiB en `docker stats` y 6 578 en el cgroup, casi todo caché de páginas
   (1 043 de memoria anónima).
 - Las pendientes del worker y del driver salen negativas, pero no dicen nada: los minutos 90–190 incluyen los
@@ -601,10 +608,13 @@ Una estimación razonada desde lo medido, no una medición.
   `spark.sql.shuffle.partitions` y `snapshotPartitions` a 16–32 y `max_offsets_per_trigger` por encima de los 100 000
   que entran en un trigger (hoy 50 000: a 20 000 ev/s Bronze iría siempre detrás). Un driver para las cinco queries
   sigue bastando (a 2 000 ev/s usó 0,7 núcleos); lo que crece es el trabajo de los ejecutores.
-- **RocksDB.** El estado de deduplicación de Silver guarda una clave por evento durante la marca de agua (1 hora). En
-  el [día simulado](#la-memoria-en-el-día-simulado), a 500 ev/s, se estabilizó en unos 3,6 millones de filas y Spark
-  declaraba unos 42 MiB; a 20 000 ev/s (×40) serían unos 140 millones de filas y, si escalara igual, del orden de
-  1,7 GiB declarados (una estimación). Pero lo declarado no explicó lo que creció el worker en el día (unos 3 GiB), así
+- **RocksDB.** El estado de deduplicación de Silver guarda una clave por evento hasta que la marca de agua pasa la hora
+  de ese evento más el retraso de la marca (1 hora); como la marca va a su vez una hora por detrás del evento más
+  nuevo, cada clave vive unas dos horas de tiempo de evento. A 500 ev/s, dos horas son 3,6 millones de claves, las
+  filas en que se estabilizó el estado en el [día simulado](#la-memoria-en-el-día-simulado) desde el minuto 120; a
+  20 000 ev/s (×40) serían unos 140 millones. Lo que declaraba Spark apenas siguió a las filas (37,4 MiB con 0,91
+  millones en el minuto 31, 42,1 MiB con 3,57 millones en el 120), así que no da un coste por fila con el que
+  extrapolarlo. Y lo declarado tampoco explicó lo que creció el worker en el día (unos 3 GiB), así
   que dimensionar los ejecutores solo por el estado no basta: hay que medir a más tasa qué ocupa el worker. Acotar la
   memoria de RocksDB (`spark.sql.streaming.stateStore.rocksdb.boundedMemoryUsage` y `maxMemoryUsageMB` por ejecutor),
   dar disco local rápido a los ejecutores para el estado y, si no basta, acortar la marca de agua de la deduplicación
@@ -616,11 +626,12 @@ Una estimación razonada desde lo medido, no una medición.
   commits (y menos ficheros pequeños que compactar), a cambio de 5 a 10 s más de latencia. El `OPTIMIZE` diario y la
   compactación horaria pasan a ser imprescindibles: a 20 000 ev/s Bronze escribe unos 17 000 ficheros al día si cada
   lote deja uno por partición de Kafka con datos.
-- **La compactación horaria.** Los ficheros salen de los commits, no de los eventos: a ×10 una pasada junta en Silver
-  los mismos ficheros por hora, pero diez veces más bytes. A 500 ev/s, en un worker de 2 núcleos, la única pasada
-  limpia con carga, la primera, tardó 81 s y alargó el lote de Silver de 7,7 a 33 s de mediana mientras duraba (la
-  segunda, 100 s, perdió un ejecutor por un OOM; [el día simulado](#lo-que-cuesta-una-pasada)). A ×10 necesita
-  capacidad propia en los ejecutores, o los lotes que coincidan con ella tardarán todavía más.
+- **La compactación horaria.** Los ficheros salen de los commits, no de los eventos: a 20 000 ev/s una pasada junta en
+  Silver los mismos ficheros por hora, pero unas cuarenta veces más bytes que a 500 ev/s, la tasa a la que se midió. A
+  500 ev/s, en un worker de 2 núcleos, la única pasada limpia con carga, la primera, tardó 81 s y alargó el lote de
+  Silver de 7,7 a 33 s de mediana mientras duraba (la segunda, 100 s, perdió un ejecutor por un OOM;
+  [el día simulado](#lo-que-cuesta-una-pasada)). A 20 000 ev/s necesita capacidad propia en los ejecutores, o los
+  lotes que coincidan con ella tardarán todavía más.
 - **Un fichero por partición y commit.** Silver y los agregados escriben con una tarea por valor de partición de la
   tabla (antes, cuatro). Con el escritor nuevo solo se ha medido a 500 ev/s; en la matriz, con cuatro tareas, el lote
   mediano de Silver tenía 16 400 filas a 2 000 ev/s y 23 800 a 2 450. A ×10 serían unas 150 000 filas por lote y por
@@ -660,7 +671,7 @@ con algo de ruido); el módulo entero tarda unos 40 s.
 - **Las del runner**, en las dos tablas, salen de la referencia: el artefacto `benchmark` del CI de la PR 14 (commit
   `1ad6837`, 11-11-2026), un AMD EPYC 9V74 (la anterior, del CI de `main` sobre `c34f86c`, era de un Intel Xeon
   Platinum 8573C), sin las muestras de cada ronda (`stats.data`, 1,5 MB que `bench_compare.py` no lee y que el gancho
-  `check-added-large-files`, a 512 KB, no admite). Desde que el CI no corre en `main`, la referencia sale del CI de
+  `check-added-large-files`, a 512 KiB, no admite). Desde que el CI no corre en `main`, la referencia sale del CI de
   una PR ([CONTRIBUTING.md](../CONTRIBUTING.md#ci-y-protección-de-main)).
 - **Esa referencia trae ya los siete**, también los dos del millón de filas de la PR 14, que hasta entonces
   `bench_compare.py` marcaba `new`. En la PR 15 ningún benchmark cambia: los de la página piden 1 000 filas, no el

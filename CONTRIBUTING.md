@@ -95,7 +95,7 @@ rendimiento a propósito (o la referencia se queda vieja tras cambiar de tipo de
 
    Las muestras no hacen falta: `scripts/bench_compare.py` solo lee `stats.mean`. Con ellas, el artefacto pasa de 1 MB
    (los benchmarks de la auditoría guardan unas 17 000 muestras cada uno), y el gancho `check-added-large-files` de
-   pre-commit corta en 512 KB.
+   pre-commit corta en 512 KiB.
 3. Explica el cambio de números en la descripción de la PR.
 
 `make bench-save` genera el mismo fichero en local; sirve para mirar los números, no para hacer commit de ellos
