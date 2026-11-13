@@ -233,9 +233,10 @@ driver, en `make streaming-logs`:
 **Si una pasada tarda** (su `duration_ms`: en la respuesta, en `maintenance.last` y en las líneas `maintenance_finished`
 y `control_request` del driver):
 
-- Lo medido a 500 ev/s, en un worker de 2 núcleos ([el día simulado](performance.md#lo-que-cuesta-una-pasada)): de
-  81 a 100 s por pasada con el streaming en marcha. Mientras dura, el lote de Silver pasa a 31 s de mediana y el p95
-  por minuto de extremo a extremo, a 84–105 s; al minuto siguiente de acabar, vuelve a su nivel.
+- Lo medido a 500 ev/s, en un worker de 2 núcleos ([el día simulado](performance.md#lo-que-cuesta-una-pasada)): la
+  única pasada limpia con el streaming en marcha tardó 81 s; mientras duró, el lote de Silver pasó a 33 s de mediana y
+  el p95 por minuto de extremo a extremo a 84 s, y al minuto siguiente de acabar volvió a su nivel. Otra, que perdió un
+  ejecutor por un OOM a los 14 s, tardó 100 s, y la latencia tardó dos minutos en volver.
 - Lo normal es que tarde más la primera tras una parada de Airflow o un stack sin él: junta todo lo que se acumuló de
   ayer y de hoy. Las siguientes juntan sobre todo lo escrito en la última hora.
 - Mientras corre, cualquier otra operación responde 409 (en Airflow, espera su turno en `control_plane`), y la pasada

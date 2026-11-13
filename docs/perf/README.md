@@ -21,7 +21,7 @@ minutos de productor (salvo la prueba de resistencia) y los 2 primeros descartad
 `make perf` escribe `perf/perf-<tasa>.json` (y `perf/perf-soak.json`), y `make perf-day`, `perf/perf-day.json`. Para
 sustituir un informe de aquí, mide en la misma máquina y con la misma semilla, copia el JSON con el nombre de la tabla
 y actualiza las cifras de [performance.md](../performance.md) en el mismo commit. Los de `make perf` se copian tal
-cual; el del día simulado, sin sangría y con el mismo contenido (con ella pesa unos 700 KB, sobre todo por la lista de
-los perdidos de la reconciliación, y el gancho `check-added-large-files` corta en 512 KB). Los logs del driver y del
+cual; el del día simulado, sin sangría y con el mismo contenido (con ella pesa 684 KiB, sobre todo por la lista de
+los perdidos de la reconciliación, y el gancho `check-added-large-files` corta en 512 KiB). Los logs del driver y del
 productor de cada ejecución no se guardan, ni los ficheros en bruto del día simulado (`perf-day.load.jsonl`,
-`perf-day.clock.json` y sus dos logs, unos 4,5 MB): pesan demasiado y los informes ya traen lo que se publica.
+`perf-day.clock.json` y sus dos logs, 4,2 MiB): pesan demasiado y los informes ya traen lo que se publica.

@@ -127,8 +127,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   con lo medido en bruto al lado; el de las cifras publicadas, en `docs/perf/`. Medido el 13-11-2026: **salió con 1**,
   porque el backfill de 4 horas murió por memoria del ejecutor y quedaron 6 433 eventos muy tardíos sin restaurar, y el
   worker tuvo cuatro OOM de ejecutores (veredicto de memoria `invalid`); la compactación cumplió: `silver_meter_values`
-  bajó de 483, 433 y 394 ficheros a 29, 26 y 6, ninguna de 7 600 lecturas recibió `busy` y cada pasada tardó de 65 a
-  100 s.
+  bajó de 483, 433 y 394 ficheros a 29, 26 y 6, ninguna de 7 600 lecturas recibió `busy` y la única pasada limpia con
+  el streaming en marcha tardó 81 s (otra, que perdió un ejecutor por un OOM, 100 s, y la tercera, sin productor, 65 s).
 - **El cuadro de mando** ([docs/dashboard.md](docs/dashboard.md),
   [ADR-0014](docs/adr/0014-cuadro-de-mando-streamlit-sobre-gold.md)): Streamlit 1.67 con seis páginas y rutas en
   castellano (Red en `/`, `/punto-de-carga`, `/sesiones`, `/calidad`, `/salud` y `/portabilidad`). Lee Gold y los

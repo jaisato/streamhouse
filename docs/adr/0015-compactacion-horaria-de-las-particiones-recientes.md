@@ -12,7 +12,9 @@ Spark (cuatro, `shuffle_partitions`) y de la tabla, y Bronze, uno por topic y lo
 de la partición de hoy que no puede podar, a unos 0,7 ms por fichero (medido: 280 ms de mediana con 688 y 516 ms con
 1 020); al final de un día serían unos 17 000 ficheros en una tabla de Silver, varios segundos por consulta
 ([api.md](../api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)). Además, cada checkpoint del log Delta (cada
-10 commits) lista todos los ficheros vivos de la tabla.
+10 commits) lista todos los ficheros vivos de la tabla. Este ADR sustituye la previsión del
+[ADR-0012](0012-acceso-del-titular-fuentes-frescura-y-formatos.md), que dejaba compactar cada hora para la fase
+siguiente.
 
 Las restricciones de siempre: un solo escritor Delta, así que la compactación corre dentro del driver como una
 operación más del plano de control ([ADR-0005](0005-un-solo-escritor-delta-y-driver-unico.md)); ninguna característica

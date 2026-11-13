@@ -1006,9 +1006,10 @@ clave de un titular:
 - **Ninguna de las 7 600 lecturas recibió `busy` ni `lakehouse_unavailable`.** En los 10 minutos anteriores a cada
   pasada, el p95 no pasó de 225 ms en `/me/data` ni de 97 ms en `/me/sessions`.
 - **El límite ya no son los ficheros.** La mediana de `/me/data` fue de 46–60 ms hasta el minuto 110, con 29 a 483
-  ficheros, y de 91–176 ms desde el 115, con 26 a 433: siguió a la hora del día y no a los ficheros, y el informe no
-  dice qué creció. Extrapolada en línea recta, rondaría 1 s al final del día
-  ([extrapolación](performance.md#extrapolación-a-24-horas)). La de `/me/sessions`, 48–72 ms todo el día.
+  ficheros; en el 115 dio un escalón a 91 ms, a la vez que la memoria de `api` saltaba de 434 a 575 MiB, y siguió en
+  91–176 ms con 26 a 433. El informe no dice qué cambió. Extrapolada en línea recta, pasaría de 1 s al final del día
+  (de 1 a 1,5 s según el tramo; solo orientativo, porque la recta cruza ese escalón:
+  [extrapolación](performance.md#extrapolación-a-24-horas)). La de `/me/sessions`, 48–72 ms todo el día.
 - Las dos medidas no se comparan cifra a cifra (la API del día ya lleva los cambios de la PR 15), pero con 483
   ficheros la mediana de `/me/data` fue de 50 ms, frente a 280 ms con 688.
 - Sin Airflow, o con los DAG en pausa como en local, la partición vuelve a crecer hasta un `make compact`.
