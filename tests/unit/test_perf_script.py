@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import itertools
 import json
+import os
 import secrets
+import signal
 import subprocess
 import sys
 import threading
@@ -1266,6 +1268,45 @@ def test_the_load_code_counts_each_answer_and_sends_the_key_from_its_file(
     assert key not in done.stdout + done.stderr
 
 
+def test_a_503_whose_body_is_cut_still_counts_and_the_burst_ends(
+    perf: ModuleType, tmp_path: Path
+) -> None:
+    key_file = tmp_path / "holder.key"
+    key_file.write_text(f"shk_{secrets.token_hex(8)}_{secrets.token_urlsafe(32)}")
+
+    class Cut(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            # Promises 1 000 bytes, sends a few and closes: reading the body fails.
+            self.send_response(503)
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            self.wfile.write(b'{"error": "bu')
+            self.wfile.flush()
+            self.close_connection = True
+
+        def log_message(self, format: str, *args: Any) -> None:
+            """Quiet."""
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Cut)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        done = subprocess.run(
+            [
+                sys.executable, "-c", perf.LOAD_CODE, str(key_file),
+                f"http://127.0.0.1:{server.server_port}", "/me/sessions", "3", "100",
+            ],
+            capture_output=True, text=True, timeout=60,
+        )  # fmt: skip
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert done.returncode == 0, done.stderr
+    result = json.loads(done.stdout)
+    assert result["statuses"] == {"503": 3}
+    assert len(result["latencies_ms"]) == 3
+
+
 # -- the simulated day: the memory rule ------------------------------------------------------
 
 
@@ -1422,6 +1463,76 @@ def test_an_oom_makes_the_memory_verdict_invalid(perf: ModuleType) -> None:
     assert (short_verdict["plateau"], short_verdict["stop"]) == (False, "invalid")
 
 
+def test_a_driver_that_grows_while_the_worker_holds_is_not_state(perf: ModuleType) -> None:
+    """The state lives in the executors (the worker): R is only weighed against W."""
+
+    def holding(minute: int) -> float:
+        return 2000 + 0.2 * minute
+
+    def growing(minute: int) -> float:
+        return 1500 + 2.5 * minute
+
+    series = day_series(holding, streaming=memory_rows(growing))
+    rising_state = {"silver": 0.1, "cp_metrics_1m": 0.1, "site_power_15m": 0.1}  # R: 0.3
+
+    summary = perf.memory_summary(series, state_batches(perf, rising_state), 190, T0)
+    verdict = perf.memory_verdict(summary, LIMITS)
+
+    assert summary["services"]["spark-worker"]["slope_90_mib_per_min"] == 0.2
+    assert summary["services"]["streaming"]["slope_90_mib_per_min"] == 2.5
+    assert summary["state_mib"]["total"]["slope_90_mib_per_min"] == 0.3
+    assert verdict["plateau"] is False
+    assert verdict["stop"] == "not_state"
+
+
+def test_a_restart_of_any_service_or_a_new_cgroup_invalidates_the_memory_verdict(
+    perf: ModuleType,
+) -> None:
+    batches = state_batches(perf, FLAT_STATE)
+    calm = perf.memory_summary(day_series(plateau_worker), batches, 190, T0)
+    # A container restarted with a new cgroup: its peak starts again between two samples.
+    reset = memory_rows(flat(700.0))
+    for row in reset[100:]:
+        row[3] = 50.0
+    restarted = perf.memory_summary(day_series(plateau_worker, api=reset), batches, 190, T0)
+
+    assert calm["services"]["api"]["peak_drops"] == 0
+    assert restarted["services"]["api"]["peak_drops"] == 1
+    assert perf.memory_verdict(restarted, LIMITS)["stop"] == "invalid"
+    assert perf.memory_verdict(calm, LIMITS, restarts={"api": 1})["stop"] == "invalid"
+    assert perf.memory_verdict(calm, LIMITS, restarts={"api": 0, "kafka": None})["stop"] is None
+
+
+def test_a_batch_is_in_a_pass_when_it_overlaps_it(perf: ModuleType) -> None:
+    window = perf.PassWindow(60, T0 + timedelta(minutes=60), T0 + timedelta(minutes=61))
+
+    def batch(end: timedelta, ms: int) -> Any:
+        return perf.Batch("silver", 1, 9, ms, T0 + end, None, None, None)
+
+    # Ended after the pass, began during it.
+    assert perf.batch_in_pass(batch(timedelta(minutes=61, seconds=5), 10_000), [window])
+    # Ended during it.
+    assert perf.batch_in_pass(batch(timedelta(minutes=60, seconds=30), 1_000), [window])
+    # Ended before it began, and began after it ended.
+    assert not perf.batch_in_pass(batch(timedelta(minutes=59, seconds=55), 1_000), [window])
+    assert not perf.batch_in_pass(batch(timedelta(minutes=61, seconds=20), 10_000), [window])
+    assert not perf.batch_in_pass(batch(timedelta(minutes=60, seconds=30), 1_000), [])
+
+
+def test_a_minute_is_with_a_pass_when_its_events_were_in_flight_during_one(
+    perf: ModuleType,
+) -> None:
+    def minute(m: int, p95_ms: float | None) -> dict[str, Any]:
+        return {"minute": m, "total_p95_ms": p95_ms}
+
+    rows = [minute(1, 20_000), minute(2, 20_000), minute(3, None), minute(4, 20_000)]
+
+    # A pass from 180 s to 225 s: minute 2 runs from 120 s to 180 s plus its 20 s of p95.
+    assert perf.minutes_with_pass(rows, [(180.0, 225.0)]) == {2, 3}
+    assert perf.minutes_with_pass(rows, [(181.0, 181.0)]) == {2, 3}  # a pass without duration
+    assert perf.minutes_with_pass(rows, []) == set()
+
+
 def test_two_nightly_optimizes_are_reported(perf: ModuleType, stack: ModuleType) -> None:
     first = {
         "silver_meter_values": {"files_added": 2, "files_removed": 90},
@@ -1563,10 +1674,19 @@ class FakeDayDocker:
         self.key_roles = ("holder", "third_party", "operator")
         self.key_code = 0
         self.fail: set[str] = set()
+        #: Exceptions raised by the command of each kind, as a runner that breaks would.
+        self.raise_on: dict[str, BaseException] = {}
+        #: The ``down`` (counted from 1) during which a second Ctrl-C arrives.
+        self.interrupt_at_down: int | None = None
+        self.downs = 0
+        #: A signal sent to this process on the command of a kind, once.
+        self.signal_at: tuple[str, int] | None = None
         self.worker: Callable[[float], float] = flat(2000.0)
         self.state_rate = 0.1
-        self.restarts = "0"
+        #: ``RestartCount`` by service; "0" for any other.
+        self.restarts: dict[str, str] = {}
         self.query_failed = False
+        self.files_errors: dict[str, str] = {}
         self.reconciliation: dict[str, Any] = {
             "ok": True, "missing": [], "duplicated": [], "pending_late": 0,
         }  # fmt: skip
@@ -1579,6 +1699,15 @@ class FakeDayDocker:
             self.calls.append(argv)
         kind = self.kind(self.perf, argv)
         done = sys.modules["_stack"].Completed
+        if kind == "down":
+            self.downs += 1
+            if self.downs == self.interrupt_at_down:
+                raise KeyboardInterrupt
+        if self.signal_at is not None and self.signal_at[0] == kind:
+            signum, self.signal_at = self.signal_at[1], None
+            os.kill(os.getpid(), signum)
+        if kind in self.raise_on:
+            raise self.raise_on[kind]
         if kind in self.fail:
             return done(1, "", f"{kind} broke")
         if kind == "keys":
@@ -1629,7 +1758,7 @@ class FakeDayDocker:
         if kind == "container id":
             return f"id-{argv[-1]}\n"
         if kind == "inspect":
-            return f"{self.restarts}\n"
+            return f"{self.restarts.get(argv[-1].removeprefix('id-'), '0')}\n"
         if kind == "listing":
             return "\n".join(self.memory(minute)) + "\n"
         if kind == "stats":
@@ -1681,9 +1810,9 @@ class FakeDayDocker:
         if kind == "sockets":
             return PROC_NET_TCP
         if kind == "files":
-            return json.dumps(
-                {"silver_meter_values": 120, "charging_sessions": 30, "bronze_events": 60}
-            )
+            files = {"silver_meter_values": 120, "charging_sessions": 30, "bronze_events": 60}
+            files.update(dict.fromkeys(self.files_errors))
+            return json.dumps({"files": files, "errors": self.files_errors})
         if kind == "analysis":
             per_minute = [
                 {"minute": m, "rows": 30_000, "total_p50_ms": 15_000.0, "total_p95_ms": 20_000.0}
@@ -1723,6 +1852,10 @@ class FakeDayDocker:
                     state = (round((100 + self.state_rate * minute) * MIB), 1000)
                 ms = 2000 + 100 * minute if query == "charging_sessions" else 3000
                 lines.append(progress_line(query, minute, 500, ms, at, state=state))
+        # A Silver batch from 3:40 to 3:50: it began during the pass of minute 3 (3:00-3:45).
+        lines.append(
+            progress_line("silver", 99, 500, 10_000, T0 + timedelta(minutes=3, seconds=50))
+        )
         waits = (
             (timedelta(minutes=3, seconds=20), 36, 2500),
             (timedelta(minutes=6, seconds=40), 72, 1200),
@@ -1816,6 +1949,7 @@ def test_a_short_day_runs_every_step_and_writes_its_report(
         "charging_sessions": 30,
         "bronze_events": 60,
     }
+    assert samples[0]["files_errors"] == {}
     assert samples[0]["load"]["/me/sessions"] == {
         "p50_ms": 120.0, "p95_ms": 219.0, "max_ms": 2100.0,
         "ok": 19, "busy": 1, "unavailable": 0, "other": 0,
@@ -1835,11 +1969,12 @@ def test_a_short_day_runs_every_step_and_writes_its_report(
             "tables": {"silver_meter_values": {"files_added": 2, "files_removed": 9}},
         },
     ]
-    assert report["restarts"] == {"streaming": 0, "spark-worker": 0}
+    assert report["restarts"] == dict.fromkeys(FakeDayDocker.LONG_RUNNING, 0)
     assert report["reconciliation"]["ok"] is True
     assert report["backfill"]["op"] == "backfill"
-    # The driver's log: batches in and out of the passes, sessions by hour, the merges' waits.
-    assert report["batches"]["in_pass"]["silver"]["count"] == 2  # minutes 3 and 6
+    # The driver's log: batches in and out of the passes (by overlap: the one that began during
+    # the pass at minute 3 and ended after it counts too), sessions by hour, the merges' waits.
+    assert report["batches"]["in_pass"]["silver"]["count"] == 3
     assert report["batches"]["outside_pass"]["silver"]["count"] == 6
     # Minutes 0-7: 2 000 to 2 700 ms; the p95 interpolates 2 600 + 0.65 x 100.
     assert report["sessions_hourly"] == [
@@ -1854,8 +1989,19 @@ def test_a_short_day_runs_every_step_and_writes_its_report(
     assert set(memory) == {"series", "summary", "verdict"}
     assert {"spark-worker", "streaming", "kafka", "api", "producer"} <= set(memory["series"])
     assert {row[1] for row in memory["series"]["streaming"]} == {1500.0}
-    assert all(len(row) == 7 for rows in memory["series"].values() for row in rows)
-    assert memory["series"]["spark-worker"][0][:4] == [0.0, 2000.0, 1800.0, 2100.0]
+    # [t_s, usage, anon, peak, swap, max events, oom kills] and then the page cache and the CPU.
+    assert all(len(row) == 9 for rows in memory["series"].values() for row in rows)
+    assert memory["series"]["spark-worker"][0] == [
+        0.0,
+        2000.0,
+        1800.0,
+        2100.0,
+        0.0,
+        0,
+        0,
+        100.0,
+        50.0,
+    ]
     assert memory["series"]["spark-worker"][-1][0] > 8 * 60  # read once more after the night
     assert memory["verdict"]["stop"] == "invalid"
     # The clock, from the start to the end of the run, and the minutes it marks.
@@ -1865,10 +2011,13 @@ def test_a_short_day_runs_every_step_and_writes_its_report(
         "steps_back": 1, "steps_forward": 1, "max_back_s": 7.0, "max_forward_s": 7.0,
         "minutes_with_step": [2],
     }  # fmt: skip
+    # A minute is "with a pass" when its events were in flight during one: from its start to its
+    # end plus its p95 (20 s here). Minute 2 reaches the pass at 180 s, minute 5 the one at 360 s.
     marks = {row["minute"]: (row["in_pass"], row["clock_step"]) for row in report["per_minute"]}
-    assert (marks[2], marks[3], marks[4], marks[6]) == (
-        (False, True), (True, False), (False, False), (True, False),
-    )  # fmt: skip
+    assert [marks[m] for m in range(1, 8)] == [
+        (False, False), (True, True), (True, False), (False, False),
+        (True, False), (True, False), (False, False),
+    ]  # fmt: skip
     # The producer at 500 ev/s for 8 minutes, and a teardown of the project with the API's
     # profile.
     (produced,) = day_world["spawned"]
@@ -1963,7 +2112,7 @@ def test_each_criterion_of_the_day_fails_it(
     if breakage in ("compact", "optimize"):
         docker.fail.add(f"control {breakage}")
     elif breakage == "restart":
-        docker.restarts = "2"
+        docker.restarts["streaming"] = "2"
     elif breakage == "query_failed":
         docker.query_failed = True
     elif breakage == "inspect":
@@ -1993,11 +2142,13 @@ def test_failed_samples_are_kept_as_gaps_without_failing_the_day(
     report = day_report(day_world)
     sample = report["samples"][0]
     assert sample["files"] is None
+    assert sample["files_errors"] == {"all": "files broke"}
     assert sample["load"]["/me/sessions"] == {"error": "load broke"}
     assert sample["sockets"]["/me/sessions"] is None
     rows = report["memory"]["series"]["spark-worker"]
     assert rows
-    assert all(row[1] == 2000.0 and row[2:] == [None] * 5 for row in rows)
+    # Without the cgroup, docker stats still gives the memory and the CPU.
+    assert all(row[1] == 2000.0 and row[2:8] == [None] * 6 and row[8] == 50.0 for row in rows)
     messages = day_world["messages"]
     assert any(m.startswith(f"cgroup of {DAY}-spark-worker-1 failed at ") for m in messages)
     assert any(m.startswith("load of /me/sessions failed at minute 6: ") for m in messages)
@@ -2032,6 +2183,125 @@ def test_the_memory_verdict_never_changes_the_exit_code(
     assert [p["minute"] for p in report["compactions"]] == [60, 120, 180]
     assert len(report["samples"]) == 38
     assert report["memory"]["summary"]["services"]["spark-worker"]["slope_90_mib_per_min"] == 3.0
+
+
+def test_a_restarted_api_invalidates_the_memory_verdict_but_not_the_day(
+    perf: ModuleType, day_world: dict[str, Any]
+) -> None:
+    """An OOM of a PID 1 restarts the container with a new cgroup: its counters start again."""
+    docker = FakeDayDocker(perf, day_world["clock"], 190)
+    docker.worker = lambda minute: 1600 + 3.0 * minute
+    docker.state_rate = 2.0 / 3  # without the restart, the verdict would be "state"
+    docker.restarts["api"] = "1"
+    day_world["docker"] = docker
+
+    code = run_day(perf, day_world, ["--day"])
+
+    report = day_report(day_world)
+    assert report["restarts"]["api"] == 1
+    assert report["memory"]["verdict"]["stop"] == "invalid"
+    assert code == 0  # the day fails on a restart of the driver or the worker only
+    assert report["failures"] == []
+    assert any(m.startswith("api restarted 1 times") for m in day_world["messages"])
+
+
+def test_the_raw_measures_go_to_files_next_to_the_report(
+    perf: ModuleType, day_world: dict[str, Any]
+) -> None:
+    day_world["docker"].files_errors = {"silver_quarantine": "IOException: no table"}
+
+    assert run_day(perf, day_world) == 0
+
+    out = day_world["out"]
+    report = day_report(day_world)
+    assert report["raw_files"] == {
+        "load": "perf-day.load.jsonl",
+        "clock": "perf-day.clock.json",
+        "driver_log": "perf-day.driver.log",
+        "producer_log": "perf-day.producer.log",
+    }
+    # Every burst, with every status and every latency.
+    bursts = [json.loads(line) for line in (out / "perf-day.load.jsonl").read_text().splitlines()]
+    assert [(b["minute"], b["path"]) for b in bursts] == [
+        (6, "/me/data?type=meter_values"), (6, "/me/sessions"),
+        (8, "/me/data?type=meter_values"), (8, "/me/sessions"),
+    ]  # fmt: skip
+    assert bursts[0]["statuses"] == {"200": 19, "503:busy": 1}
+    assert bursts[0]["latencies_ms"] == [120.0] * 19 + [2100.0]
+    # The clock's pairs and its steps, from the producer's start.
+    clock = json.loads((out / "perf-day.clock.json").read_text())
+    assert clock["threshold_s"] == 1.0
+    assert clock["samples"] == [list(pair) for pair in FixedClockSampler.SAMPLES]
+    assert clock["steps"] == [{"at_s": 125.0, "step_s": -7.0}, {"at_s": 130.0, "step_s": 7.0}]
+    # The reason of a table that could not be counted reaches the report.
+    assert report["samples"][0]["files"]["silver_quarantine"] is None
+    assert report["samples"][0]["files_errors"] == {"silver_quarantine": "IOException: no table"}
+
+
+def test_a_pass_that_raises_keeps_its_error_in_the_report(
+    perf: ModuleType, day_world: dict[str, Any]
+) -> None:
+    day_world["docker"].raise_on["control compact"] = RuntimeError("boom")
+
+    assert run_day(perf, day_world) == 1
+
+    report = day_report(day_world)
+    assert [p["error"] for p in report["compactions"]] == ["RuntimeError('boom')"] * 2
+    assert "the compaction at minute 3 raised: RuntimeError('boom')" in report["failures"]
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_sigterm_and_sighup_tear_the_day_down_and_write_its_report(
+    perf: ModuleType, day_world: dict[str, Any], signum: int
+) -> None:
+    def unhandled(_signum: int, _frame: Any) -> None:
+        raise RuntimeError("the script did not handle the signal")
+
+    previous = signal.signal(signum, unhandled)  # so a red run fails instead of killing pytest
+    try:
+        day_world["docker"].signal_at = ("keys", signum)
+        with pytest.raises(KeyboardInterrupt):
+            run_day(perf, day_world)
+        assert signal.getsignal(signum) is unhandled  # the script puts the handler back
+    finally:
+        signal.signal(signum, previous)
+
+    calls = day_world["docker"].calls
+    assert calls[-1][-3:] == ["down", "-v", "--remove-orphans"]
+    report = day_report(day_world)
+    assert list(report) == list(perf.DAY_REPORT_KEYS)
+    assert report["ok"] is False
+    assert set(report["memory"]) == {"series", "summary", "verdict"}
+    assert report["clock"]["minutes_with_step"] == [2]
+
+
+def test_the_report_is_written_before_the_teardown(
+    perf: ModuleType, day_world: dict[str, Any]
+) -> None:
+    day_world["docker"].interrupt_at_down = 2  # a second Ctrl-C during the final down
+
+    with pytest.raises(KeyboardInterrupt):
+        run_day(perf, day_world)
+
+    report = day_report(day_world)
+    assert report["ok"] is True
+    assert report["finished_at"] is not None
+
+
+def test_an_exception_still_leaves_the_memory_and_the_clock_in_the_report(
+    perf: ModuleType, day_world: dict[str, Any]
+) -> None:
+    day_world["docker"].raise_on["files"] = RuntimeError("files exploded")
+
+    with pytest.raises(RuntimeError, match="files exploded"):
+        run_day(perf, day_world)
+
+    report = day_report(day_world)
+    assert set(report["memory"]) == {"series", "summary", "verdict"}
+    assert report["memory"]["series"]["spark-worker"]
+    assert report["clock"]["steps_back"] == 1
+    assert [p["minute"] for p in report["compactions"]] == [3]
+    assert day_world["docker"].calls[-1][-3:] == ["down", "-v", "--remove-orphans"]
 
 
 def test_the_day_options_and_their_usage_errors(perf: ModuleType) -> None:

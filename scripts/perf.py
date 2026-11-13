@@ -48,8 +48,12 @@ built (``IMAGE_TAG`` from the environment):
   changes the exit code; and the steps of the wall clock against the monotonic one.
 
 It writes ``<out>/perf-day.json`` (:data:`DAY_REPORT_KEYS`) and prints its tables in Markdown.
-It exits with 2 before starting if it would cross 00:00 UTC (the producer's minutes plus 60 for
-what comes after it: "today" would change in the middle).
+Next to the report go what it only summarises (its ``raw_files``): ``perf-day.load.jsonl`` (every
+burst, with every status and every latency), ``perf-day.clock.json`` (every pair of the clock
+sampler and every step) and the logs of the driver and of the producer. SIGTERM and SIGHUP stop
+it as Ctrl-C does: the report is written and the project removed. It exits with 2 before
+starting if it would cross 00:00 UTC (the producer's minutes plus 60 for what comes after it:
+"today" would change in the middle).
 
 Exit code 0 when every run's producer delivered everything and its pipeline drained (for the day,
 see :class:`DayReport`); 1 otherwise; 2 on a usage error. Nothing reads or prints the values of
@@ -64,19 +68,23 @@ import json
 import math
 import os
 import re
+import signal
 import sys
 import tempfile
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import FrameType
 from typing import Any, NamedTuple, Protocol
 
 from _stack import (
     DEFAULT_FAULTS,
     DEFAULT_PRODUCER_ID,
     NETWORK_FILE,
+    SERVICES,
     Background,
     CgroupSample,
     Clock,
@@ -947,6 +955,8 @@ API_RATE_LIMITS: tuple[tuple[str, str], ...] = (
 #: The worker and the driver: the two the memory rule judges.
 WORKER = "spark-worker"
 DRIVER = "streaming"
+#: The day's long-running services: a restart of any of them leaves the memory verdict invalid.
+DAY_SERVICES: tuple[str, ...] = (*SERVICES, "api")
 #: Services whose limit the measuring override copies into ``memswap_limit``: none of them can
 #: use swap. The worker's is its measuring limit.
 NO_SWAP: tuple[str, ...] = ("spark-master", WORKER, DRIVER, "api")
@@ -1104,7 +1114,8 @@ def day_override(project: str, limits: Mapping[str, str], *, worker_memory: str 
 #: before), with the key of ``key_file`` as a bearer token, times each with the monotonic clock
 #: and prints one JSON object: the path, every latency in ms and the count of each answer (``200``,
 #: ``503:<error>`` for a 503 with the API's error body, the status otherwise, ``error:<class>``
-#: without an answer). The key is never printed.
+#: without an answer). Every request leaves its answer, also when reading a 503's body fails.
+#: The key is never printed.
 LOAD_CODE = """\
 import json, sys, threading, time, urllib.error, urllib.request
 key_file, base_url, path, requests, rate = sys.argv[1:6]
@@ -1112,12 +1123,13 @@ with open(key_file, encoding="utf-8") as handle:
     key = handle.read().strip()
 requests, rate = int(requests), float(rate)
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-results = [None] * requests
+results = [("error:no_answer", None)] * requests
 
 
 def get(index):
     request = urllib.request.Request(base_url + path, headers={"Authorization": "Bearer " + key})
     start = time.perf_counter()
+    status = "error:no_answer"
     try:
         with opener.open(request, timeout=60) as response:
             response.read()
@@ -1127,11 +1139,12 @@ def get(index):
         if error.code == 503:
             try:
                 status += ":" + json.loads(error.read())["error"]
-            except (ValueError, KeyError, TypeError):
+            except Exception:
                 pass
     except Exception as error:
         status = "error:" + type(error).__name__
-    results[index] = (status, (time.perf_counter() - start) * 1000)
+    finally:
+        results[index] = (status, (time.perf_counter() - start) * 1000)
 
 
 threads = []
@@ -1148,7 +1161,7 @@ for thread in threads:
 statuses = {}
 for status, _ in results:
     statuses[status] = statuses.get(status, 0) + 1
-latencies = [round(ms, 1) for _, ms in results]
+latencies = [round(ms, 1) for _, ms in results if ms is not None]
 print(json.dumps({"path": path, "latencies_ms": latencies, "statuses": statuses}))
 """
 
@@ -1158,7 +1171,8 @@ print(json.dumps({"path": path, "latencies_ms": latencies, "statuses": statuses}
 #: (``recent_partitions``): the files a read of today pays for, not the ones a ``MERGE`` or a
 #: pass leave behind until the ``VACUUM``. ``recent_partitions`` lives with the maintenance
 #: operations, which import PySpark: it comes from Spark's own distribution, as the image's
-#: entrypoint puts it on the path. A table that cannot be read is ``null``, its error on stderr.
+#: entrypoint puts it on the path. It prints ``{"files": {table: live files}, "errors": {table:
+#: why}}``: a table that cannot be read is ``null`` in ``files`` and says why in ``errors``.
 FILES_CODE = """\
 import glob, json, sys
 sys.path[:0] = [
@@ -1172,7 +1186,7 @@ from streamhouse.streaming.maintenance import recent_partitions
 streaming, s3 = StreamingSettings(), S3Settings()
 today = date.fromisoformat(sys.argv[1])
 con = duck.connect(s3)
-out = {}
+files, errors = {}, {}
 for spec in KNOWN_TABLES:
     uri = duck.delta_uri(table_uri(streaming, spec))
     sql = (
@@ -1180,12 +1194,12 @@ for spec in KNOWN_TABLES:
         f"WHERE {recent_partitions(spec, today)}"
     )
     try:
-        out[spec.name] = con.execute(sql).fetchone()[0]
+        files[spec.name] = con.execute(sql).fetchone()[0]
     except Exception as error:
         first = (str(error).splitlines() or [""])[0][:300]
-        print(f"{spec.name}: {type(error).__name__}: {first}", file=sys.stderr)
-        out[spec.name] = None
-print(json.dumps(out))
+        files[spec.name] = None
+        errors[spec.name] = f"{type(error).__name__}: {first}"
+print(json.dumps({"files": files, "errors": errors}))
 """
 
 
@@ -1385,8 +1399,30 @@ def _timestamp(value: Any) -> datetime | None:
         return None
 
 
-def _within(moment: datetime, windows: Sequence[PassWindow]) -> bool:
-    return any(window.start <= moment <= window.end for window in windows)
+def batch_in_pass(batch: Batch, windows: Sequence[PassWindow]) -> bool:
+    """Whether ``batch`` ran while a pass ran: its interval (from its end less its duration to its
+    end, in wall time) overlaps one of ``windows``."""
+    began = batch.at - timedelta(milliseconds=batch.duration_ms)
+    return any(began <= window.end and batch.at >= window.start for window in windows)
+
+
+def minutes_with_pass(
+    per_minute: Sequence[Mapping[str, Any]], passes: Sequence[tuple[float, float]]
+) -> set[int]:
+    """The minutes of the end-to-end series whose events were in flight while a pass ran.
+
+    A minute's events go from its start to its end plus its p95 end to end (``total_p95_ms``;
+    nothing when it has none); ``passes`` are ``(start, end)`` in seconds from the producer's
+    start. A minute counts when that interval overlaps one of them.
+    """
+    found: set[int] = set()
+    for row in per_minute:
+        minute = int(row.get("minute", -1))
+        lo = minute * 60.0
+        hi = lo + 60 + (_number(row.get("total_p95_ms")) or 0.0) / 1000
+        if any(lo <= end and hi >= start for start, end in passes):
+            found.add(minute)
+    return found
 
 
 def _pass_of(moment: datetime, windows: Sequence[PassWindow]) -> float | None:
@@ -1515,6 +1551,16 @@ def _whole(value: float | None) -> int | None:
     return None if value is None else int(value)
 
 
+def _peak_drops(rows: Sequence[Sequence[float | None]]) -> int:
+    """How many times the cgroup's peak fell from one sample to the next.
+
+    ``memory.peak`` never falls within one cgroup: a fall is a new one, the container restarted
+    (an OOM of its main process, say) with its counters back at zero.
+    """
+    peaks = _column(rows, 3)
+    return sum(1 for before, after in itertools.pairwise(peaks) if after < before)
+
+
 def _service_memory(rows: Sequence[Sequence[float | None]], minutes: float) -> dict[str, Any]:
     kept = [row for row in rows if row and row[0] is not None and row[0] >= 0]
     usage: list[tuple[float, float]] = []
@@ -1532,6 +1578,7 @@ def _service_memory(rows: Sequence[Sequence[float | None]], minutes: float) -> d
         "slope_90_mib_per_min": _rounded(slope(late), 2),
         "max_events": _whole(max(_column(kept, 5), default=None)),
         "oom_kills": _whole(max(_column(kept, 6), default=None)),
+        "peak_drops": _peak_drops(rows),
         "swap_peak_mib": _rounded(max(_column(kept, 4), default=None), 1),
         "at_minutes_mib": {
             str(mark): _rounded(_nearest(usage, mark), 1) if usage else None
@@ -1583,12 +1630,13 @@ def memory_summary(
     """The memory of the day by service and by stateful query; minute 0 is the producer's start.
 
     ``services``: from each service's rows (``[t_s, usage, anon, peak, swap, max events, oom
-    kills]``, the samples before the producer left out), ``peak_mib`` of ``docker stats`` and
-    ``peak_after_60_mib`` (over minutes [60, ``minutes``]), the cgroup's own peak and the
-    anonymous memory's, ``slope_90_mib_per_min`` (least squares of ``docker stats`` over minutes
-    [90, ``minutes``]), the ``max`` events, the OOM kills (counters since the container
-    started) and the swap's peak, and the memory at each of :data:`MEMORY_MARKS` (the nearest
-    sample within :data:`NEAREST_MINUTES`).
+    kills, file, cpu]``, the samples before the producer left out), ``peak_mib`` of ``docker
+    stats`` and ``peak_after_60_mib`` (over minutes [60, ``minutes``]), the cgroup's own peak and
+    the anonymous memory's, ``slope_90_mib_per_min`` (least squares of ``docker stats`` over
+    minutes [90, ``minutes``]), the ``max`` events, the OOM kills (counters since the container
+    started), ``peak_drops`` (falls of the cgroup's peak over every sample: restarts), the
+    swap's peak, and the memory at each of :data:`MEMORY_MARKS` (the nearest sample within
+    :data:`NEAREST_MINUTES`).
 
     ``state_mib``: for each of :data:`STATEFUL_QUERIES` and their ``total`` (R), the last
     ``state_memory_bytes`` of each minute in the driver's progress lines (``t0``: the producer's
@@ -1628,10 +1676,13 @@ def memory_verdict(
     - Proposed limit of each service: ``ceil64(MEMORY_MARGIN x peak over [60, 190])``, and never
       under today's limit when it has one (``limits``: what ``docker compose config`` gives). It
       is the rule for the worker and the driver, information for the rest.
-    - Without a plateau, ``stop`` says where the growth is: ``state`` when the slope of R (the
-      state of the stateful queries) is at least half the worker's, ``not_state`` otherwise.
-    - ``invalid`` instead, when a container was OOM-killed, the driver or the worker restarted
-      (``restarts``), or a slope could not be measured (a run shorter than the window).
+    - Without a plateau, ``stop`` says where the growth is. The state lives in the executors, in
+      the worker, so it is weighed against W alone: ``state`` when the slope of R (the state of
+      the stateful queries) is at least half the worker's, ``not_state`` otherwise, and
+      ``not_state`` too when W holds and only D grows.
+    - ``invalid`` instead, when a container was OOM-killed or restarted (any service of
+      ``restarts``, or a cgroup whose peak fell: ``peak_drops``), or a slope could not be
+      measured (a run shorter than the window).
     - ``worker_over_production_limit``: the worker's cgroup went past today's limit at some
       point (its ``memory.peak``, page cache included): the measuring override acted, and the
       day's streaming had more memory than production has.
@@ -1661,14 +1712,18 @@ def memory_verdict(
     production = limit_mib(limits[WORKER]) if WORKER in limits else None
     peaks = [p for p in (worker.get("cgroup_peak_mib"), worker.get("peak_mib")) if p is not None]
     over = production is not None and bool(peaks) and max(peaks) > production
-    broken = any((stats.get("oom_kills") or 0) > 0 for stats in services.values()) or any(
-        (count or 0) > 0 for count in (restarts or {}).values()
+    broken = (
+        any((stats.get("oom_kills") or 0) > 0 for stats in services.values())
+        or any((stats.get("peak_drops") or 0) > 0 for stats in services.values())
+        or any((count or 0) > 0 for count in (restarts or {}).values())
     )
     stop: str | None
     if broken or w_slope is None or d_slope is None:
         stop = "invalid"
     elif plateau:
         stop = None
+    elif w_slope <= PLATEAU_MIB_PER_MIN:
+        stop = "not_state"  # only the driver grows, and the state is not there
     elif r_slope is None:
         stop = "invalid"
     else:
@@ -1749,6 +1804,7 @@ DAY_REPORT_KEYS: tuple[str, ...] = (
     "resources",
     "restarts",
     "clock",
+    "raw_files",
     "failures",
     "finished_at",
     "ok",
@@ -1769,6 +1825,8 @@ class DayReport(Report):
     memory: dict[str, Any] = field(default_factory=dict)
     restarts: dict[str, int | None] = field(default_factory=dict)
     clock: dict[str, Any] = field(default_factory=dict)
+    #: The files next to the report with what it only summarises, by what they hold.
+    raw_files: dict[str, str] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -1801,6 +1859,8 @@ class _Pass:
     def __init__(self, record: dict[str, Any], work: Callable[[], Completed]) -> None:
         self.record = record
         self.done: Completed | None = None
+        #: What the call raised instead of answering, as ``repr``.
+        self.error: str | None = None
         self._work = work
         self._thread = threading.Thread(
             target=self._run, name=f"compact-{record['minute']:g}", daemon=True
@@ -1808,7 +1868,10 @@ class _Pass:
         self._thread.start()
 
     def _run(self) -> None:
-        self.done = self._work()
+        try:
+            self.done = self._work()
+        except Exception as error:
+            self.error = repr(error)
 
     @property
     def running(self) -> bool:
@@ -1854,15 +1917,31 @@ class DayRun(PerfRun):
         self.limits: dict[str, str] = {}
         self.app_image: str | None = None
         self.key_file: Path | None = None
-        #: ``[monotonic, usage, anon, peak, swap, max events, oom kills]`` by service.
+        #: ``[monotonic, usage, anon, peak, swap, max events, oom kills, file, cpu]`` by service.
         self.memory_rows: dict[str, list[list[float | None]]] = {}
+        #: The driver's progress lines, once its log is read.
+        self.batches_found: list[Batch] = []
         self._pass: _Pass | None = None
+        #: Next to the report: every burst of the load and every pair of the clock sampler.
+        self.load_path = out_dir / f"{self.plan.name}.load.jsonl"
+        self.clock_path = out_dir / f"{self.plan.name}.clock.json"
+        self.day_report.raw_files = {
+            "load": self.load_path.name,
+            "clock": self.clock_path.name,
+            "driver_log": f"{self.plan.name}.driver.log",
+            "producer_log": f"{self.plan.name}.producer.log",
+        }
 
     # -- the whole day ---------------------------------------------------------------------
 
     def execute_day(self) -> dict[str, Any]:
-        """The whole day but the teardown; returns the report as it stands."""
+        """The whole day but the teardown; returns the report as it stands.
+
+        The clock, the memory and the marks of the minutes are summed up in the ``finally``, so
+        they reach the report also when the day stops with an exception (Ctrl-C, SIGTERM).
+        """
         self.clock_sampler.start()
+        self.load_path.write_text("", encoding="utf-8")
         try:
             if self.start():
                 producer = self.produce()
@@ -1873,9 +1952,18 @@ class DayRun(PerfRun):
         finally:
             samples = self.clock_sampler.stop()
             self.forget_key()
-        self.summarise_clock(samples)
-        self.mark_minutes()
+            self.guarded("the clock", lambda: self.summarise_clock(samples))
+            self.guarded("the memory", self.summarise_memory)
+            self.guarded("the minutes with a pass", self.mark_minutes)
         return self.day_report.to_dict()
+
+    def guarded(self, what: str, step: Callable[[], None]) -> None:
+        """A step of the ``finally`` of the day: an error in it is a failure of the run, never a
+        reason to lose the rest of the report or the exception already on its way out."""
+        try:
+            step()
+        except Exception as error:
+            self.fail(f"summing up {what} failed: {error!r}")
 
     def start(self) -> bool:
         """The limits and the override, a clean project, the infrastructure, the API, the driver
@@ -1986,7 +2074,7 @@ class DayRun(PerfRun):
             cgroup = self.read_cgroup(name)
             row: list[float | None] = [now, usage.memory_mib]
             if cgroup is None:
-                row += [None] * 5
+                row += [None] * 6
             else:
                 row += [
                     cgroup.anon_mib,
@@ -1994,7 +2082,9 @@ class DayRun(PerfRun):
                     cgroup.swap_mib,
                     cgroup.max_events,
                     cgroup.oom_kills,
+                    cgroup.file_mib,
                 ]
+            row.append(usage.cpu_percent)
             self.memory_rows.setdefault(service, []).append(row)
 
     def read_cgroup(self, container: str) -> CgroupSample | None:
@@ -2040,11 +2130,14 @@ class DayRun(PerfRun):
 
     def load_sample(self, minute: float) -> None:
         """The files of the recent partitions, then each path's burst, each followed by the API's
-        sockets to the store; a part that fails is logged and left ``null``."""
+        sockets to the store; a part that fails is logged and left ``null``, and why a table
+        could not be counted goes to ``files_errors``."""
+        files, files_errors = self.count_files(minute)
         sample: dict[str, Any] = {
             "minute": minute,
             "at_s": round(self._elapsed(), 1),
-            "files": self.count_files(minute),
+            "files": files,
+            "files_errors": files_errors,
             "load": None,
             "sockets": {},
         }
@@ -2058,24 +2151,42 @@ class DayRun(PerfRun):
             sample["load"] = loads
         self.day_report.samples.append(sample)
 
-    def count_files(self, minute: float) -> dict[str, Any] | None:
+    def count_files(self, minute: float) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        """The live files of each table and why each ``null`` one could not be counted (all of
+        them, under ``all``, when the command itself failed)."""
         today = self.clock.now().astimezone(UTC).date().isoformat()
         done = self.run(files_command(self.plan, today), FILES_TIMEOUT_S)
         answer = _last_json_object(done.stdout) if done.code == 0 else None
-        if answer is None:
+        files = None if answer is None else answer.get("files")
+        if not isinstance(files, dict):
             failure = tail(done.stderr)
             self.log(f"files of the recent partitions failed at minute {minute:g}: {failure}")
-        return answer
+            return None, {"all": failure}
+        errors = (answer or {}).get("errors") or {}
+        for table, why in errors.items():
+            self.log(f"the files of {table} could not be counted at minute {minute:g}: {why}")
+        return files, dict(errors)
 
     def burst(self, minute: float, path: str, key_file: Path, image: str) -> dict[str, Any]:
+        """One path's burst: its summary for the report, and every status and every latency, as
+        the load printed them, to :attr:`load_path`."""
         user = f"{os.getuid()}:{os.getgid()}"
         timeout = self.day.load_requests / self.day.load_rate + BURST_SLACK_S
         done = self.run(load_command(self.day, image, key_file, path, user), timeout)
         raw = _last_json_object(done.stdout) if done.code == 0 else None
+        line: dict[str, Any] = {"minute": minute, "at_s": round(self._elapsed(), 1), "path": path}
         if raw is None:
             self.log(f"load of {path} failed at minute {minute:g}: {tail(done.stderr)}")
+            line["error"] = tail(done.stderr)
+            self.keep_burst(line)
             return {"error": tail(done.stderr)}
+        line |= {"statuses": raw.get("statuses"), "latencies_ms": raw.get("latencies_ms")}
+        self.keep_burst(line)
         return load_summary(raw)
+
+    def keep_burst(self, line: Mapping[str, Any]) -> None:
+        with self.load_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(line) + "\n")
 
     def sockets(self, minute: float) -> dict[str, int] | None:
         done = self.run(sockets_command(self.plan), self.timeouts.sample)
@@ -2121,8 +2232,8 @@ class DayRun(PerfRun):
         record, done = current.record, current.done
         minute = record["minute"]
         if done is None:
-            record["error"] = "the call raised before answering"
-            self.fail(f"the compaction at minute {minute:g} raised before answering")
+            record["error"] = current.error or "no answer"
+            self.fail(f"the compaction at minute {minute:g} raised: {record['error']}")
             return
         record["exit_code"] = done.code
         answer = _json_object(done.stdout) if done.code == 0 else None
@@ -2150,7 +2261,8 @@ class DayRun(PerfRun):
 
     def finish_day(self) -> None:
         """The drain, the analysis of Silver, the backfill and the strict reconciliation, the
-        night, the driver's log, the restarts and the memory."""
+        night, the driver's log and the restarts (the memory is summed up by
+        :meth:`execute_day`)."""
         self.report.drained = self.drain()
         t0 = self._t0_wall or self.clock.now()
         end = t0 + timedelta(minutes=self.day.minutes)
@@ -2162,10 +2274,8 @@ class DayRun(PerfRun):
         self.log("the night: two optimize in a row")
         self.day_report.nightly_optimize = nightly_optimize(self)
         self.sample()  # once more: the cgroups' peaks then include the night's
-        found = self.read_driver_log(t0, end)
+        self.read_driver_log(t0, end)
         self.read_restarts()
-        self.summarise_memory(found, t0)
-        self.report.resources = resources(self.samples, 0, self.day.minutes * 60)
 
     def backfill(self) -> None:
         self.log(f"backfill of the last {DAY_BACKFILL_HOURS} h")
@@ -2196,18 +2306,18 @@ class DayRun(PerfRun):
                 f" {pending} pending late"
             )
 
-    def read_driver_log(self, t0: datetime, end: datetime) -> list[Batch]:
-        """The batches inside and outside the passes, the sessions' batches by hour and the
-        driver's events; a ``query_failed`` is a failure of the day."""
+    def read_driver_log(self, t0: datetime, end: datetime) -> None:
+        """The batches inside and outside the passes (by overlap), the sessions' batches by hour
+        and the driver's events; a ``query_failed`` is a failure of the day."""
         done = self.run(logs_command(self.plan, "streaming"), self.timeouts.operation)
         if done.code != 0:
             self.fail(f"compose logs failed: {tail(done.stderr)}")
-            return []
+            return
         (self.out_dir / f"{self.plan.name}.driver.log").write_text(done.stdout, encoding="utf-8")
-        found = parse_progress(done.stdout)
+        found = self.batches_found = parse_progress(done.stdout)
         windows = self.pass_windows()
-        inside = [batch for batch in found if _within(batch.at, windows)]
-        outside = [batch for batch in found if not _within(batch.at, windows)]
+        inside = [batch for batch in found if batch_in_pass(batch, windows)]
+        outside = [batch for batch in found if not batch_in_pass(batch, windows)]
         self.report.batches = {
             "in_pass": batch_stats(inside, t0, end),
             "outside_pass": batch_stats(outside, t0, end),
@@ -2220,16 +2330,23 @@ class DayRun(PerfRun):
         failed = events["query_failed"]["count"]
         if failed:
             self.fail(f"the driver logged query_failed {failed} times")
-        return found
 
     def read_restarts(self) -> None:
-        for service in (DRIVER, WORKER):
+        """The ``RestartCount`` of every long-running service, for the memory verdict: an OOM of a
+        container's main process restarts it with a new cgroup and its counters at zero. Only a
+        restart of the driver or the worker fails the day."""
+        for service in DAY_SERVICES:
             count = self.restart_count(service)
             self.day_report.restarts[service] = count
-            if count is None:
+            judged = service in (DRIVER, WORKER)
+            if count is None and judged:
                 self.fail(f"cannot read the restart count of {service}")
-            elif count > 0:
+            elif count is None:
+                self.log(f"cannot read the restart count of {service}")
+            elif count > 0 and judged:
                 self.fail(f"{service} restarted {count} times")
+            elif count > 0:
+                self.log(f"{service} restarted {count} times: the memory verdict is invalid")
 
     def restart_count(self, service: str) -> int | None:
         found = self.run(container_id_command(self.plan, service))
@@ -2242,7 +2359,12 @@ class DayRun(PerfRun):
         except ValueError:
             return None
 
-    def summarise_memory(self, found: Sequence[Batch], t0: datetime) -> None:
+    def summarise_memory(self) -> None:
+        """The series, the summary and the verdict of the memory, and ``docker stats``' summary;
+        with what the run got to read when it stopped early."""
+        t0 = self._t0_wall or self.clock.now()
+        found = self.batches_found
+        self.report.resources = resources(self.samples, 0, self.day.minutes * 60)
         origin = self._t0 if self._t0 is not None else 0.0
         series = {
             service: [
@@ -2263,23 +2385,32 @@ class DayRun(PerfRun):
         )
 
     def summarise_clock(self, samples: Sequence[tuple[float, float]]) -> None:
-        """The steps of the wall clock, from the producer's start (the run's, without one)."""
+        """The steps of the wall clock, from the producer's start (the run's, without one): their
+        summary to the report, and every step and every pair to :attr:`clock_path`."""
         steps = clock_steps(samples)
+        origin = None
         if samples:
             origin = self._t0 if self._t0 is not None else samples[0][1]
             lead = samples[0][1] - origin
             steps = [{"at_s": round(s["at_s"] + lead, 3), "step_s": s["step_s"]} for s in steps]
         self.day_report.clock = clock_summary(steps, self.day.minutes)
+        raw = {
+            "threshold_s": CLOCK_STEP_S,
+            "origin_monotonic": origin,
+            "steps": steps,
+            "samples": [list(pair) for pair in samples],
+        }
+        self.clock_path.write_text(json.dumps(raw) + "\n", encoding="utf-8")
 
     def mark_minutes(self) -> None:
-        """Marks the minutes of the end-to-end series with a pass and with a clock step."""
-        passes: set[int] = set()
+        """Marks the minutes of the end-to-end series with a pass (:func:`minutes_with_pass`) and
+        with a clock step."""
+        windows: list[tuple[float, float]] = []
         for record in self.day_report.compactions:
             started = record.get("started_s")
-            if not isinstance(started, int | float):
-                continue
-            seconds = (record.get("duration_ms") or 0) / 1000
-            passes.update(range(math.floor(started / 60), math.floor((started + seconds) / 60) + 1))
+            if isinstance(started, int | float):
+                windows.append((started, started + (record.get("duration_ms") or 0) / 1000))
+        passes = minutes_with_pass(self.report.per_minute, windows)
         steps = set(self.day_report.clock.get("minutes_with_step") or [])
         for row in self.report.per_minute:
             minute = int(row.get("minute", -1))
@@ -2527,6 +2658,24 @@ def day_plan(args: argparse.Namespace, clock: Clock, network_file: str) -> DayPl
     )
 
 
+@contextmanager
+def interrupted_by(*signums: int) -> Iterator[None]:
+    """While the block runs, each signal of ``signums`` raises ``KeyboardInterrupt``, as Ctrl-C
+    does: the ``finally`` clauses then write the report and remove the project. In the
+    background, SIGTERM (``kill``) and SIGHUP (the terminal closing) are the usual ends. The
+    handlers before the block are put back after it."""
+
+    def interrupt(signum: int, _frame: FrameType | None) -> None:
+        raise KeyboardInterrupt(f"stopped by {signal.Signals(signum).name}")
+
+    previous = {signum: signal.signal(signum, interrupt) for signum in signums}
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, signal.SIG_DFL if handler is None else handler)
+
+
 def run_day(
     args: argparse.Namespace,
     clock: Clock,
@@ -2549,7 +2698,10 @@ def run_day(
         return 2
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="streamhouse-perf-day-") as scratch:
+    with (
+        interrupted_by(signal.SIGTERM, signal.SIGHUP),
+        tempfile.TemporaryDirectory(prefix="streamhouse-perf-day-") as scratch,
+    ):
         plan = day_plan(args, clock, str(Path(scratch) / NETWORK_FILE))
         run = DayRun(
             plan,
@@ -2564,9 +2716,12 @@ def run_day(
         try:
             run.execute_day()
         finally:
-            run.teardown(args.keep)
-            run.report.finished_at = iso(clock.now())
-            write_report(run.day_report, run.path)
+            # The report first: a second Ctrl-C during the teardown does not lose it.
+            try:
+                run.report.finished_at = iso(clock.now())
+                write_report(run.day_report, run.path)
+            finally:
+                run.teardown(args.keep)
     for failure in run.report.failures:
         run.log(f"FAILED: {failure}")
     run.log(f"report in {run.path}: ok={run.day_report.ok}")
