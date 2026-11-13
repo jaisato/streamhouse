@@ -29,7 +29,7 @@ PERF_RATES ?= 500,1000,2000
 SOAK ?= 0
 PERF_ARGS = --rates=$(PERF_RATES) --minutes $(MINUTES) --soak $(SOAK) --env-file $(ENV_FILE)
 
-.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf audit repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
+.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf perf-day audit repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -198,6 +198,11 @@ chaos: docker-build docker-build-spark ## Caos reproducible: tumba worker, drive
 # Proyecto aislado (streamhouse-perf), uno nuevo por tasa; informes JSON en perf/ (fuera de git).
 perf: docker-build docker-build-spark ## Rendimiento a PERF_RATES ev/s durante MINUTES (unos 12 min por tasa); SOAK=<min> añade la de resistencia
 	$(UV) run python scripts/perf.py $(PERF_ARGS)
+
+# Proyecto aislado (streamhouse-perf-day) con las imágenes ya construidas: no construye nada. Unas 3 h 40 min,
+# empezando antes de las 19:50 UTC (si no, sale con 2), y la máquina sin otra suite ni otro stack.
+perf-day: ## Un día simulado: 500 ev/s durante 190 min, una compactación por hora desde el minuto 60, la API medida cada 5 min, la memoria de cada contenedor y dos pasadas nocturnas al final (IMAGE_TAG del entorno; informe en perf/perf-day.json)
+	$(UV) run python scripts/perf.py --day --env-file $(ENV_FILE)
 
 chaos-plan: ## Imprime el guion de `make chaos` (instantes de cada caída y comandos) sin ejecutar nada
 	$(UV) run python scripts/chaos.py $(CHAOS_ARGS) --plan

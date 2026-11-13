@@ -74,6 +74,7 @@ from _stack import (
     producer_progress,
     producer_summary,
     ps_command,
+    reconcile_command,
     service_of,
     stack_ready,
     stats_command,
@@ -92,6 +93,7 @@ __all__ = [
     "Completed",
     "ServiceState",
     "batches",
+    "compose",
     "drained",
     "parse_memory_mib",
     "parse_ps",
@@ -250,23 +252,6 @@ def crash_command(pid: int) -> list[str]:
     return [
         "docker", "run", "--rm", "--pid=host", "--entrypoint", "kill", KILLER_IMAGE,
         "-KILL", str(pid),
-    ]  # fmt: skip
-
-
-def reconcile_command(plan: ChaosPlan) -> list[str]:
-    """The strict reconciler in a one-off container of the Spark image, which has DuckDB.
-
-    No ``--late-cutoff``: after the drain and the backfill every expected event absent from
-    Silver is missing, none is merely pending. ``HOME=/tmp``: DuckDB keeps its extensions under
-    the home directory, and the image's root file system is read-only.
-    """
-    return [
-        *compose(plan), "run", "--rm", "-T", "--no-deps", "-e", "HOME=/tmp", "streaming",
-        "driver", "lakehouse", "reconcile",
-        "--run-id", plan.run_id,
-        "--manifest", f"s3://{plan.bucket}/manifests",
-        "--producer-id", plan.producer_id,
-        "--json",
     ]  # fmt: skip
 
 

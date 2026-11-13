@@ -29,7 +29,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 
 from pyspark.sql import SparkSession
 from pyspark.sql.streaming.listener import (
@@ -188,6 +188,29 @@ def offsets_behind_latest(progress: Any) -> int | None:
     return None
 
 
+class StateTotals(NamedTuple):
+    """The state a query keeps, summed over its stateful operators."""
+
+    memory_bytes: int
+    rows: int
+
+
+def state_totals(progress: Any) -> StateTotals | None:
+    """``memoryUsedBytes`` and ``numRowsTotal`` summed over the ``stateOperators`` of ``progress``.
+
+    ``None`` for a query without stateful operators: Bronze, and the sessions, whose ``MERGE``
+    runs in ``foreachBatch``. Read by attribute, as :func:`offsets_behind_latest` reads the
+    sources.
+    """
+    operators = getattr(progress, "stateOperators", None) or ()
+    if not operators:
+        return None
+    return StateTotals(
+        memory_bytes=sum(int(operator.memoryUsedBytes) for operator in operators),
+        rows=sum(int(operator.numRowsTotal) for operator in operators),
+    )
+
+
 class ProgressListener(StreamingQueryListener):
     """Logs one INFO line per progress event and remembers when each query last made progress.
 
@@ -315,6 +338,7 @@ class ProgressListener(StreamingQueryListener):
         # how long the next batch with data takes.
         batch_ms = progress.batchDuration if progress.numInputRows > 0 else None
         behind = offsets_behind_latest(progress)
+        state = state_totals(progress)
         report = (progress.batchId, progress.numInputRows, progress.batchDuration, behind)
         self._touch(str(progress.id), progress.name, batch_ms, report)
         _log.info(
@@ -326,6 +350,8 @@ class ProgressListener(StreamingQueryListener):
             batch_duration_ms=progress.batchDuration,
             sink_rows=output_rows if output_rows >= 0 else None,
             max_offsets_behind_latest=behind,
+            state_memory_bytes=None if state is None else state.memory_bytes,
+            state_rows=None if state is None else state.rows,
         )
 
     def onQueryIdle(self, event: QueryIdleEvent) -> None:
