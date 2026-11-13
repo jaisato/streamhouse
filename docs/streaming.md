@@ -1174,9 +1174,9 @@ Antes de cada operación, el sensor `wait_for_driver` espera a que `GET /health`
 de una en una por el pool `control_plane`, así que un 409 solo llega de fuera (un `make optimize` a mano) o de una
 operación que sigue en el driver cuando su tarea ya agotó el plazo HTTP
 ([Un backfill que no termina](runbook.md#un-backfill-que-no-termina)): la tarea falla ese intento y lo repite a los 10
-minutos. Un 5xx o un 503 son un fallo. Las operaciones son síncronas, así que
-cada tarea tiene un plazo HTTP largo (5 minutos por debajo de su `execution_timeout`). Sin el perfil, o con los DAG en
-pausa (como nacen en local), los objetivos de `make` siguen igual: [runbook](runbook.md#mantenimiento).
+minutos. Un 5xx o un 503 son un fallo. Las operaciones son síncronas, así que cada tarea tiene un plazo HTTP largo
+(5 minutos por debajo de su `execution_timeout`). Sin el perfil, o con los DAG en pausa (como nacen en local), los
+objetivos de `make` siguen igual: [runbook](runbook.md#mantenimiento).
 
 ## Levantarlo en local
 
