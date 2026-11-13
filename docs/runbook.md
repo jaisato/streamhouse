@@ -36,9 +36,10 @@ make down-volumes                          # para todo y lo borra: Kafka, el alm
 | Las tablas | `make lakehouse-show` | Las once tablas con sus filas, su versión y su protocolo |
 | El cuadro de mando | <http://localhost:8501/salud> (perfil `serving`) | Lo mismo que `GET /health`, de hace 10 s como mucho y con el token de solo lectura, y la antigüedad de Gold ([dashboard.md](dashboard.md)) |
 
-Un `heartbeat_withheld` suelto durante el primer lote tras arrancar, una ráfaga del productor o un `OPTIMIZE` es
-normal y no tumba el healthcheck ([Salud: el latido](streaming.md#salud-el-latido)). Cómo saber si Silver va al día,
-en [Lo que tienes que saber como operador](streaming.md#lo-que-tienes-que-saber-como-operador).
+Un `heartbeat_withheld` suelto durante el primer lote tras arrancar, una ráfaga del productor, un `OPTIMIZE` o una
+compactación horaria es normal y no tumba el healthcheck ([Salud: el latido](streaming.md#salud-el-latido)). Cómo
+saber si Silver va al día, en
+[Lo que tienes que saber como operador](streaming.md#lo-que-tienes-que-saber-como-operador).
 
 ## Recuperación
 
@@ -237,6 +238,13 @@ y `control_request` del driver):
   única pasada limpia con el streaming en marcha tardó 81 s; mientras duró, el lote de Silver pasó a 33 s de mediana y
   el p95 por minuto de extremo a extremo a 84 s, y al minuto siguiente de acabar volvió a su nivel. Otra, que perdió un
   ejecutor por un OOM a los 14 s, tardó 100 s, y la latencia tardó dos minutos en volver.
+- Una pasada puede retener el latido del driver: en la de 81 s, 4 `heartbeat_withheld` (como mucho 3 seguidos); en la
+  de 100 s, 7 seguidos, con lo que el latido llegó a tener unos 80 s. Con una sonda cada 15 s, una o dos lo vieron
+  pasar de 60 s; el healthcheck da el contenedor por `unhealthy` a la tercera sonda fallida seguida.
+- Si las pasadas pesan demasiado para el clúster, pausar el DAG `lakehouse_compaction_hourly` deja solo el `OPTIMIZE`
+  de cada noche (`lakehouse_maintenance_daily`), como antes de la compactación horaria; y con el escritor de ahora la
+  partición del día crece cuatro veces más despacio que entonces: Silver y los agregados escriben un fichero por
+  partición y commit, no cuatro.
 - Lo normal es que tarde más la primera tras una parada de Airflow o un stack sin él: junta todo lo que se acumuló de
   ayer y de hoy. Las siguientes juntan sobre todo lo escrito en la última hora.
 - Mientras corre, cualquier otra operación responde 409 (en Airflow, espera su turno en `control_plane`), y la pasada
@@ -329,7 +337,8 @@ make perf-day                     # el día simulado de la compactación horaria
 
 `make perf-day` levanta su propio proyecto aislado (`streamhouse-perf-day`, con la API) y no construye nada: usa las
 imágenes de `IMAGE_TAG`, así que constrúyelas antes. Tiene que empezar antes de las 19:50 UTC (si no, sale con 2 sin
-medir) y pide la máquina sin otra suite ni otro stack. Qué mide y lo medido, en
+medir) y pide la máquina sin otra suite ni otro stack. Hoy sale con 1: el backfill de 4 horas del final muere por falta
+de memoria en el ejecutor ([El resultado: salida 1](performance.md#el-resultado-salida-1)). Qué mide y lo medido, en
 [performance.md](performance.md#la-compactación-horaria-un-día-simulado).
 
 Cada tasa escribe `perf/perf-<tasa>.json` (fuera de git) e imprime una fila Markdown; los informes de las cifras

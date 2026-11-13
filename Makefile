@@ -199,9 +199,9 @@ chaos: docker-build docker-build-spark ## Caos reproducible: tumba worker, drive
 perf: docker-build docker-build-spark ## Rendimiento a PERF_RATES ev/s durante MINUTES (unos 12 min por tasa); SOAK=<min> añade la de resistencia
 	$(UV) run python scripts/perf.py $(PERF_ARGS)
 
-# Proyecto aislado (streamhouse-perf-day) con las imágenes ya construidas: no construye nada. Unas 3 h 40 min,
+# Proyecto aislado (streamhouse-perf-day) con las imágenes ya construidas: no construye nada. Unas 3 h 30 min,
 # empezando antes de las 19:50 UTC (si no, sale con 2), y la máquina sin otra suite ni otro stack.
-perf-day: ## Un día simulado: 500 ev/s durante 190 min, una compactación por hora desde el minuto 60, la API medida cada 5 min, la memoria de cada contenedor y dos pasadas nocturnas al final (IMAGE_TAG del entorno; informe en perf/perf-day.json)
+perf-day: ## Un día simulado: 500 ev/s durante 190 min, una compactación por hora desde el minuto 60, la API medida cada 5 min, la memoria de cada contenedor y dos pasadas nocturnas al final (IMAGE_TAG del entorno; informe en perf/perf-day.json). Hoy sale con 1: el backfill de 4 h del final muere por memoria del ejecutor (docs/performance.md, «El resultado: salida 1»)
 	$(UV) run python scripts/perf.py --day --env-file $(ENV_FILE)
 
 chaos-plan: ## Imprime el guion de `make chaos` (instantes de cada caída y comandos) sin ejecutar nada

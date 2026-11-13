@@ -75,7 +75,7 @@ OK     postgres       6 ms  postgres localhost:5432/streamhouse: PostgreSQL 17.1
 | `make chaos` | Caos reproducible ([runbook](runbook.md#caos-reproducible)): en un proyecto de compose aislado (`streamhouse-chaos`, volúmenes nuevos y sin puertos en el host) produce 6 minutos a 200 eventos/s, tumba con `SIGKILL` el worker, el driver y el broker, espera a que vuelvan, rellena y reconcilia en modo estricto. Unos 12 minutos; reconstruye antes las dos imágenes. `SEED=` y `MINUTES=` lo cambian; informe en `chaos-report.json`. Usa `.env` (`ENV_FILE=` para otro). |
 | `make chaos-plan` | Imprime los instantes de cada caída y los comandos de `make chaos`, sin ejecutar nada. |
 | `make perf` | Rendimiento del pipeline ([performance.md](performance.md)): en un proyecto de compose aislado (`streamhouse-perf`, volúmenes nuevos por tasa y sin puertos en el host) produce `MINUTES` (6) minutos a cada tasa de `PERF_RATES` (`500,1000,2000`), descarta los 2 primeros y mide con DuckDB filas por minuto, latencias p50/p95/p99 y retraso de Kafka, más memoria y CPU con `docker stats`. Unos 12 minutos por tasa; reconstruye antes las dos imágenes. `SOAK=45` añade una prueba de resistencia de 45 minutos a 500 ev/s. Informes JSON en `perf/` (fuera de git) y una tabla Markdown en la salida. Usa `.env` (`ENV_FILE=` para otro). |
-| `make perf-day` | El día simulado de la compactación horaria ([performance.md](performance.md#la-compactación-horaria-un-día-simulado)): en un proyecto aislado (`streamhouse-perf-day`, con la API), 190 minutos a 500 ev/s, una compactación en los minutos 60, 120 y 180, la API y los ficheros de las particiones recientes cada 5 minutos, la memoria de cada contenedor cada minuto, y al final el backfill, la reconciliación estricta y dos `OPTIMIZE` nocturnos. Unas 3 h 30 min, empezando antes de las 19:50 UTC (si no, sale con 2). No construye imágenes: usa las de `IMAGE_TAG`. Informe en `perf/perf-day.json`, con lo medido en bruto al lado. Usa `.env` (`ENV_FILE=` para otro). |
+| `make perf-day` | El día simulado de la compactación horaria ([performance.md](performance.md#la-compactación-horaria-un-día-simulado)): en un proyecto aislado (`streamhouse-perf-day`, con la API), 190 minutos a 500 ev/s, una compactación en los minutos 60, 120 y 180, la API y los ficheros de las particiones recientes cada 5 minutos, la memoria de cada contenedor cada minuto, y al final el backfill, la reconciliación estricta y dos `OPTIMIZE` nocturnos. Unas 3 h 30 min, empezando antes de las 19:50 UTC (si no, sale con 2). Hoy sale con 1: el backfill de 4 horas del final muere por falta de memoria en el ejecutor ([performance.md](performance.md#el-resultado-salida-1)). No construye imágenes: usa las de `IMAGE_TAG`. Informe en `perf/perf-day.json`, con lo medido en bruto al lado. Usa `.env` (`ENV_FILE=` para otro). |
 | `make bench` | Micro-benchmarks con pytest-benchmark (`tests/perf`): el decodificador, `typed_payload` y `write_silver_batch` sobre 20 000 filas en Spark local (unos 2 minutos). El CI los ejecuta y compara con `tests/perf/baseline.json` (falla por encima de 3 veces la media). |
 | `make bench-save` | Lo mismo, guardando el resultado en `tests/perf/baseline.json`. La referencia que vale es la del runner del CI: ver [CONTRIBUTING](../CONTRIBUTING.md#micro-benchmarks-y-su-referencia). |
 | `make ps` | Estado de todos los servicios, también los parados. |
@@ -425,10 +425,13 @@ curl -s -H "Authorization: Bearer $HOLDER" "http://127.0.0.1:8000/me/data?type=m
   `grant.expired` ni ancla. Suple el DAG con `make api-sweep` a mano o desde un cron cada hora
   ([El barrido](api.md#el-barrido)). Al revés, el DAG necesita la base de la API migrada (`api-migrate`, del perfil
   `serving`, o `make api-migrate`).
-- **Las páginas tardan más a medida que se acumulan ficheros.** Una consulta lee los ficheros sin compactar de la
-  partición del día: unos 0,7 ms por fichero. Silver escribe uno por commit (unos 3 por minuto con el tráfico del
-  simulador), y los junta la [compactación horaria](streaming.md#compactación-horaria) o, con los DAG en pausa como en
-  local, un `make compact`.
+- **Una consulta lee los ficheros sin compactar de la partición del día.** El 11-11-2026, sin la compactación horaria
+  y con cuatro ficheros por commit, eran unos 0,7 ms por fichero
+  ([api.md](api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)); en el día simulado del 13-11-2026, con hasta
+  483, la mediana ya no siguió a los ficheros (50 ms con 483 y 52 con 29;
+  [performance.md](performance.md#los-ficheros-y-la-api-muestra-a-muestra)). Silver escribe uno por commit (unos 3 por
+  minuto con el tráfico del simulador), y los junta la [compactación horaria](streaming.md#compactación-horaria) o, con
+  los DAG en pausa como en local, un `make compact`.
 
 ## Cuadro de mando (perfil `serving`)
 
