@@ -173,6 +173,8 @@ make backfill HOURS=2    # lo que Bronze ingirió en las últimas 2 horas; HOURS
 | `note` | Silver aún no ha confirmado un lote, o sigue leyendo la instantánea inicial de Bronze | Repetirlo más tarde |
 | `skipped_by_txn` no vacío | Delta no añadió filas porque su `txnVersion` no superaba la última: un reloj atrasado entre dos arranques (también el error `backfill_skipped_by_txn`) | Revisar el reloj y repetirlo |
 | 500 `BackfillPositionError` | Silver va por detrás más que el log de Bronze o que el `VACUUM` de 7 días | Reiniciar Silver ([Reinicios](#reinicios)) |
+| 500 con un `Py4JJavaError` en un `count`, y en el log del driver `OutOfMemoryError: Java heap space` y `Lost executor` con el código 52 | El ejecutor se quedó sin heap. El backfill cachea en el disco local, no en el heap, así que lo que pide no depende de `HOURS` sino de lo que lee cada tarea a la vez: un grupo de filas de Bronze, de hasta 128 MiB en los ficheros compactados ([La memoria](streaming.md#el-backfill)) | Mirar qué más ocupaba el ejecutor (las queries, una compactación), repetirlo y, si vuelve a morir, darle más heap (`STREAMHOUSE_STREAMING_EXECUTOR_MEMORY`, con el límite de `spark-worker`) |
+| 500 con `No space left on device` | En el disco local del ejecutor (el `/tmp` de `spark-worker`) no cabe la caché del backfill: unos 350 bytes por registro de la ventana (1,9 GB para 5,7 millones) | Hacerle sitio (recrear `spark-worker` lo vacía; el estado de RocksDB se reconstruye desde el checkpoint) o repetirlo con menos `HOURS` |
 | 409 `busy` | Otra operación del plano de control en curso | Repetirlo cuando acabe |
 
 Lo que el backfill mete en Silver no llega a `cp_metrics_1m` ni a `site_power_15m` (su marca de agua ya pasó), ni por
@@ -338,8 +340,9 @@ make perf-day                     # el día simulado de la compactación horaria
 
 `make perf-day` levanta su propio proyecto aislado (`streamhouse-perf-day`, con la API) y no construye nada: usa las
 imágenes de `IMAGE_TAG`, así que constrúyelas antes. Tiene que empezar antes de las 19:50 UTC (si no, sale con 2 sin
-medir) y pide la máquina sin otra suite ni otro stack. Hoy sale con 1: el backfill de 4 horas del final muere por falta
-de memoria en el ejecutor ([El resultado: salida 1](performance.md#el-resultado-salida-1)). Qué mide y lo medido, en
+medir) y pide la máquina sin otra suite ni otro stack. La medición del 13-11 salió con 1: el backfill de 4 horas del
+final murió por falta de memoria en el ejecutor ([El resultado: salida 1](performance.md#el-resultado-salida-1)); desde
+la PR 17 el backfill cachea en disco y no en el heap, y la medición está por repetir. Qué mide y lo medido, en
 [performance.md](performance.md#la-compactación-horaria-un-día-simulado).
 
 Cada tasa escribe `perf/perf-<tasa>.json` (fuera de git) e imprime una fila Markdown; los informes de las cifras

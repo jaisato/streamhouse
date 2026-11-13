@@ -810,6 +810,13 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Corregido
 
+- **El backfill ya no se queda sin memoria con una ventana de millones de registros.** Cacheaba la lectura decodificada
+  de Bronze en el heap del ejecutor (la caché por defecto de `persist()`), y en el día simulado un backfill de 4 horas a
+  500 ev/s (5,7 millones de registros) murió por `OutOfMemoryError`. Ahora cachea esa lectura y cada `append` en el
+  disco local de los ejecutores (`DISK_ONLY`), en lotes de 1 000 filas mientras corre, sin cambiar su resultado
+  (idempotencia, cuarentena, `skipped_by_txn`). Reproducido en local con el mismo Spark y una Bronze sintética de la
+  misma forma: con 1 500 MB de heap moría con Bronze compactada o sin compactar y con una ventana de 1 hora; ahora
+  termina con 768 MB, y lo que pide ya no crece con la ventana ([El backfill](docs/streaming.md#el-backfill)).
 - **`streamhouse gold build` ya no falla de forma intermitente cuando el reloj del sistema retrocede** mientras dbt
   analiza el proyecto. dbt enlaza los nodos comparando marcas del reloj de pared; si el reloj iba hacia atrás, algunos
   nodos se quedaban sin sus dependencias y sus tests se ejecutaban antes que su modelo («dbt was unable to infer all

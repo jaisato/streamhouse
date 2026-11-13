@@ -268,6 +268,12 @@ al empezar la primera, sin matar nada, y dos de sus cuatro OOM fueron al empezar
 **Queda pendiente**: el backfill de una ventana larga tiene que partirse por horas o acotar su memoria. Hasta entonces,
 un backfill de una ventana con millones de registros puede acabar igual.
 
+**Diagnóstico y arreglo (PR 17).** Reproducido en local con una Bronze sintética de la misma forma (5,7 millones de
+registros, ficheros compactados de un grupo de filas de hasta 128 MiB): la causa era la caché en el heap de la lectura
+decodificada (`persist()`), que moría también sin compactar y con una ventana de 1 hora. La compactación no lo causa,
+aunque sus ficheros de un solo grupo de filas suben lo que pide la lectura. El backfill cachea ahora en el disco local
+y termina con 768 MB de heap ([El backfill](streaming.md#el-backfill), «La memoria»); falta repetir esta medición.
+
 Lo que mide la compactación (los ficheros, la API, las pasadas, las esperas del candado y los conflictos) sí quedó
 medido, y es lo que sigue. La memoria tampoco salió limpia
 ([La memoria en el día simulado](#la-memoria-en-el-día-simulado)).

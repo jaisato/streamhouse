@@ -25,6 +25,7 @@ import pyarrow as pa
 import pytest
 from delta.exceptions import ConcurrentAppendException, ConcurrentDeleteReadException
 from delta.tables import DeltaTable
+from pyspark import StorageLevel
 from pyspark.sql import DataFrame, DataFrameWriter, SparkSession
 from pyspark.sql.types import DateType, StructType
 
@@ -73,6 +74,8 @@ from tests.unit.contracts.factories import ALL_EVENTS, EVENT_TIME
 NOW = datetime.now(UTC).replace(microsecond=0)
 TODAY = NOW.date()
 BY_TYPE: dict[EventType, Event] = {event.event_type: event for event in ALL_EVENTS}
+#: Spark's rows per batch of a cached DataFrame, which the backfill lowers while it runs.
+CACHE_BATCH_SIZE_CONF = "spark.sql.inMemoryColumnarStorage.batchSize"
 
 
 @dataclass(frozen=True)
@@ -610,17 +613,23 @@ def test_a_bronze_version_no_longer_kept_fails_naming_it(
 
 
 class PersistCounter:
-    """Counts ``DataFrame.persist`` and ``unpersist`` calls: the backfill must release its cache."""
+    """Counts ``DataFrame.persist`` and ``unpersist`` calls: the backfill must release its cache.
+
+    ``levels`` keeps the storage level each persisted frame got, as Spark reports it.
+    """
 
     def __init__(self, spark: SparkSession, monkeypatch: pytest.MonkeyPatch) -> None:
         self.persisted = 0
         self.released = 0
+        self.levels: list[StorageLevel] = []
         frames = type(spark.range(1))  # the classic DataFrame, which defines both
         persist, unpersist = frames.persist, frames.unpersist
 
-        def counted_persist(frame: DataFrame, *args: Any) -> DataFrame:
+        def counted_persist(frame: DataFrame, *args: Any, **kwargs: Any) -> DataFrame:
             self.persisted += 1
-            return persist(frame, *args)
+            persisted = persist(frame, *args, **kwargs)
+            self.levels.append(persisted.storageLevel)
+            return persisted
 
         def counted_unpersist(frame: DataFrame, *args: Any) -> DataFrame:
             self.released += 1
@@ -648,6 +657,69 @@ def test_a_bronze_version_whose_files_were_vacuumed_fails_naming_it_and_releases
     assert "is no longer readable: its data files were deleted (VACUUM)" in str(e.value)
     assert "An error occurred" not in str(e.value)
     assert counter.persisted == counter.released == 1
+
+
+def test_backfill_caches_on_local_disk_only_and_releases_every_cache(
+    spark: SparkSession, ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ensure_table(spark, ctx.uri(BRONZE_EVENTS), BRONZE_EVENTS)
+    hour_ago = NOW - timedelta(hours=1)
+    rows = [
+        bronze_row(encode_event(event(EventType.Heartbeat)), hour_ago),  # late: inserted
+        bronze_row(b'{"event_id": "truncated', hour_ago),  # rejected: quarantined
+    ]
+    append(spark, ctx, BRONZE_EVENTS, bronze_frame(spark, rows))  # version 1
+    write_position(ctx, 0, 2, watermark=NOW - timedelta(minutes=30))  # version 1 consumed
+    counter = PersistCounter(spark, monkeypatch)
+
+    result = ops_for(spark, ctx).backfill(24)
+
+    assert (result.scanned, result.inserted_by_type, result.quarantined) == (2, {"Heartbeat": 1}, 1)
+    # The decoded read, the heartbeat's append and the quarantine's: none of them in the heap.
+    assert counter.levels == [StorageLevel.DISK_ONLY] * 3
+    assert counter.persisted == counter.released == 3
+
+
+class ConfSeenFiles:
+    """A Silver checkpoint that records the session's cache batch size when it is listed.
+
+    Then it is empty (Silver has committed nothing: nothing to backfill) or it fails with
+    ``error``.
+    """
+
+    def __init__(self, spark: SparkSession, error: Exception | None = None) -> None:
+        self.spark = spark
+        self.error = error
+        self.seen: list[str | None] = []
+
+    def names(self, directory: str) -> list[str]:
+        self.seen.append(self.spark.conf.get(CACHE_BATCH_SIZE_CONF, None))
+        if self.error is not None:
+            raise self.error
+        return []
+
+    def text(self, path: str) -> str:
+        raise AssertionError(f"an empty checkpoint has no {path} to read")
+
+
+def test_backfill_sets_its_cache_batch_size_only_while_it_runs(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    succeeds = ConfSeenFiles(spark)
+    fails = ConfSeenFiles(spark, RuntimeError("the object store is gone"))
+    spark.conf.set(CACHE_BATCH_SIZE_CONF, "777")  # set before the first run, not the second
+    try:
+        assert ops_for(spark, ctx, files=succeeds).backfill(1).note is not None
+        after_success = spark.conf.get(CACHE_BATCH_SIZE_CONF, None)
+        spark.conf.unset(CACHE_BATCH_SIZE_CONF)
+        with pytest.raises(RuntimeError, match="object store"):
+            ops_for(spark, ctx, files=fails).backfill(1)
+        after_failure = spark.conf.get(CACHE_BATCH_SIZE_CONF, None)
+    finally:
+        spark.conf.unset(CACHE_BATCH_SIZE_CONF)
+
+    assert succeeds.seen == fails.seen == ["1000"]  # rows per cached batch; Spark's default 10 000
+    assert (after_success, after_failure) == ("777", None)
 
 
 def test_any_other_error_reading_bronze_is_raised_as_it_is(

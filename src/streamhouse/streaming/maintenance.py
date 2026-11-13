@@ -62,7 +62,9 @@ monotonic clock, which the wall clock's steps do not move.
   error and counted in ``skipped_by_txn``. It never publishes to Kafka (a backfilled reject
   reaches the quarantine only, not the dead-letter topic), never writes an aggregate table and
   never writes a checkpoint: the aggregation streams read the new Silver rows as late input like
-  any other.
+  any other. Its caches (the decoded read and each append) go to the executors' local disk, in
+  batches of :data:`BACKFILL_CACHE_BATCH_ROWS` rows (:data:`BACKFILL_STORAGE_LEVEL`,
+  :data:`BACKFILL_CONFS`): what it holds in the heap does not grow with the window.
 """
 
 from __future__ import annotations
@@ -79,6 +81,7 @@ from typing import Any, Protocol, TypeVar
 
 from delta.tables import DeltaTable
 from py4j.protocol import Py4JJavaError  # type: ignore[import-untyped]  # no stubs
+from pyspark import StorageLevel
 from pyspark.errors import AnalysisException
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
@@ -132,6 +135,20 @@ COMPACT_CONFS: Mapping[str, str] = MappingProxyType(
         MIN_FILE_SIZE_CONF: str(COMPACT_MIN_FILE_BYTES),
         MAX_FILE_SIZE_CONF: str(COMPACT_MAX_FILE_BYTES),
     }
+)
+#: How the backfill caches its decoded read of Bronze and each of its appends: on the executors'
+#: local disk only. ``persist()``'s default (``MEMORY_AND_DISK_DESER``) kept the decoded window in
+#: the executor's heap, as much of it as the storage memory took, and a window of millions of rows
+#: died of ``OutOfMemoryError`` building that cache, whatever the layout of Bronze or the hours.
+BACKFILL_STORAGE_LEVEL = StorageLevel.DISK_ONLY
+#: Spark's rows per batch of a cached DataFrame (10 000 by default), which the backfill lowers while
+#: it runs (:func:`session_confs`). A cached partition reaches the disk, and comes back from it,
+#: through a Java serialization stream that keeps every batch it handled until its reset, one in
+#: every 100 batches: up to a million decoded rows per task with the default, a tenth with this.
+CACHE_BATCH_SIZE_CONF = "spark.sql.inMemoryColumnarStorage.batchSize"
+BACKFILL_CACHE_BATCH_ROWS = 1000
+BACKFILL_CONFS: Mapping[str, str] = MappingProxyType(
+    {CACHE_BATCH_SIZE_CONF: str(BACKFILL_CACHE_BATCH_ROWS)}
 )
 #: Seconds before the one retry of a table whose commit lost a conflict.
 _CONFLICT_WAIT_S = 1.0
@@ -296,8 +313,9 @@ def session_confs(spark: SparkSession, confs: Mapping[str, str]) -> Iterator[Non
     """Set ``confs`` on ``spark`` for the block, then put back what each one was, also on error.
 
     A conf that was not set before is unset again. Two blocks over the same keys must not
-    overlap: each puts back what it saw, so they restore out of order. ``compact``, the only user,
-    runs one at a time under the operations' lock.
+    overlap: each puts back what it saw, so they restore out of order. ``compact`` and
+    ``backfill``, its users, run one at a time under the operations' lock. The streaming queries
+    do not see these confs: each runs on a copy of the session taken when it started.
     """
     before = {key: spark.conf.get(key, None) for key in confs}
     try:
@@ -425,10 +443,19 @@ class MaintenanceOps:
         return self._run("retention", lambda: self._each(targets, delete))
 
     def backfill(self, hours: int) -> BackfillResult:
-        """Insert into Silver the events of the last ``hours`` of Bronze that it lacks."""
+        """Insert into Silver the events of the last ``hours`` of Bronze that it lacks.
+
+        Its caches go to the executors' local disk (:data:`BACKFILL_STORAGE_LEVEL`) in batches of
+        :data:`BACKFILL_CACHE_BATCH_ROWS` rows (:data:`BACKFILL_CONFS`, set only while it runs).
+        """
         if hours < 1:
             raise ValueError(f"hours must be at least 1, not {hours}")
-        return self._run("backfill", lambda: self._backfill(hours))
+
+        def backfill() -> BackfillResult:
+            with session_confs(self.spark, BACKFILL_CONFS):
+                return self._backfill(hours)
+
+        return self._run("backfill", backfill)
 
     # --- plumbing --------------------------------------------------------------------------
 
@@ -558,7 +585,7 @@ class MaintenanceOps:
                 .filter(F.col("ingest_date") >= F.lit(since.date()))  # partition pruning
                 .filter(F.col("ingested_at") >= F.lit(since))
                 .mapInArrow(decode_arrow_batches, decoded_schema())
-                .persist()
+                .persist(BACKFILL_STORAGE_LEVEL)
             )
         except (AnalysisException, Py4JJavaError) as error:  # the log lacks the version
             raise _unreadable(error, position) from None
@@ -640,9 +667,11 @@ class MaintenanceOps:
         ``userMetadata`` ``backfill:<txnVersion>``, so it is told apart from any other commit made
         meanwhile (a Silver stream's): no commit with that tag after the version read before the
         write means the append was skipped, which is logged as an error and counted in
-        ``skipped[key]``.
+        ``skipped[key]``. ``rows`` are cached like the decoded read
+        (:data:`BACKFILL_STORAGE_LEVEL`): they are every event of the window that Silver lacks,
+        which can be most of it.
         """
-        rows = rows.persist()
+        rows = rows.persist(BACKFILL_STORAGE_LEVEL)
         try:
             count = rows.count()
             if not count:

@@ -1112,6 +1112,24 @@ Bronze en 14,5 s y no insertó ninguna (nada llevaba aún una hora de retraso); 
   versión V − 1 ya no se puede leer: 500 con `BackfillPositionError`, que nombra la versión.
 - **`skipped_by_txn`.** Filas que Delta no añadió porque su `txnVersion` no superaba la última (un reloj atrasado entre
   dos arranques). También se registran como error `backfill_skipped_by_txn`.
+- **La memoria.** La lectura decodificada y cada `append` se cachean en el disco local de los ejecutores
+  (`StorageLevel.DISK_ONLY`), en lotes de 1 000 filas (`spark.sql.inMemoryColumnarStorage.batchSize`, puesto solo
+  mientras corre; las queries de streaming no lo ven, porque cada una corre sobre la copia de la sesión que tomó al
+  arrancar). Con la caché por defecto de `persist()` (`MEMORY_AND_DISK_DESER`), la ventana decodificada llenaba el heap
+  del ejecutor: en el [día simulado](performance.md#el-resultado-salida-1) un backfill de 4 horas (5,7 millones de
+  registros) murió por `OutOfMemoryError` al construir esa caché. Reproducido en local, con el mismo Spark en
+  `local[2]` y una Bronze del simulador de 190 minutos a 500 ev/s: con 1 500 MB de heap moría con Bronze compactada o
+  sin compactar, con una ventana de 1 hora y con particiones de lectura de 16 MiB; con 3 GB pasaba, con 2,9 GB vivos
+  en el pico. En disco, pero con los lotes de 10 000 filas por defecto, aún moría con 1 GB sobre la Bronze compactada:
+  el flujo de serialización de Java que lleva cada partición al disco, y la trae de vuelta, retiene los lotes que maneja
+  hasta reiniciarse, cada 100. Con lotes de 1 000 termina con 768 MB, también entero sobre una Silver vacía (5,6
+  millones de inserciones, en 6 minutos y muy justo: 158 GC completos). Lo que queda en el heap ya no crece con la
+  ventana: depende de lo que lee cada tarea a la vez, un grupo de filas de Parquet. Los ficheros compactados de Bronze
+  tienen grupos de filas de unos 126 MiB, el tamaño por defecto de Parquet: uno por fichero los de la
+  [compactación horaria](#compactación-horaria), varios por fichero los del [`OPTIMIZE`](#optimize) nocturno. Leerlos
+  con dos tareas a la vez pide unos 500 MB más de heap que los ficheros pequeños de los micro-lotes (medido sin caché:
+  708 MiB frente a 197). El precio es disco: unos 350 bytes por registro leído (1,9 GB para los 5,7 millones) en el
+  directorio local del ejecutor, que se libera al terminar.
 - **Lo que no hace.** Nunca lee Kafka ni publica en él (un rechazado recuperado va a la cuarentena, no a `ev.dlq`),
   nunca escribe en los checkpoints y nunca toca los agregados. `charging_sessions` funde las sesiones recuperadas como
   cualquier evento tardío (solo rellena), pero `cp_metrics_1m` y `site_power_15m` descartan lo que llega más tarde que
