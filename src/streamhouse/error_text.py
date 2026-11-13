@@ -1,10 +1,16 @@
 """One line about an error: its type and the first line of its text, bounded, no URL's login.
 
-Every line about an error that the platform writes (a log, an answer of the control plane, a
-check of ``streamhouse ops smoke``, the failed export a holder reads) comes from here. The first
-line of some errors is a whole query or a JVM's stack trace, so the line is cut at
+The lines about an error that the services write in their logs or give in their answers (an
+answer of the control plane, the failed export a holder reads) come from here, as do those of
+``streamhouse ops`` and ``streamhouse api``. Some lines keep the error's own text: an error the
+platform words itself (a parameter out of range), the DEBUG line of a DuckDB connection that
+could not be set up, and what ``streamhouse lakehouse``, ``streamhouse quality`` and
+``streamhouse produce`` (also the command of the ``producer`` service) print when they fail.
+
+The first line of some errors is a whole query or a JVM's stack trace, so the line is cut at
 :data:`MAX_ERROR_TEXT`, or at :data:`MAX_OPERATOR_ERROR_TEXT` where only the operator reads it.
-Before anything else the login of every URL in it (``user:password@``) goes
+That of an error raised in the JVM through py4j names only the call, so the line kept is the next
+one: the JVM's error. Before anything else the login of every URL in it (``user:password@``) goes
 (:func:`strip_url_credentials`), so a cut never keeps half of one. That is all it knows of
 secrets: one in a query string (``?password=``, the signature of a signed URL) stays in what
 :func:`describe` keeps, and goes only with the whole URL from the lines without places.
@@ -32,6 +38,11 @@ MAX_ERROR_TEXT = 300
 #: answer of a failed operation): Spark spends most of :data:`MAX_ERROR_TEXT` on the first line of
 #: a ``StreamingQueryException`` before the class of its root cause.
 MAX_OPERATOR_ERROR_TEXT = 1_000
+
+#: How py4j begins the text of an error raised in the JVM (a ``Py4JJavaError``): a line that names
+#: only the call (``An error occurred while calling o42.count.``), the same for any failure of it;
+#: the JVM's error, with its cause, follows on the next line after ``: ``.
+_PY4J_CALL = "An error occurred while calling"
 
 #: The services of ``compose.yaml``. Inside the stack each one is the name of a host, which an
 #: error may give bare (``host objectstore refused``) as well as with its port.
@@ -126,7 +137,8 @@ def describe(error: BaseException | str, *, limit: int = MAX_ERROR_TEXT) -> str:
     """``<type>: <first line of its text>`` without credentials, bounded; the places stay.
 
     For the operator. A ``str`` (Spark's text of a failed query) gives its first line alone; an
-    error without text, its type alone.
+    error without text, its type alone. Of an error raised in the JVM through py4j, the first line
+    is that of the JVM's error, under py4j's own.
     """
     return _line(error, _first_line(strip_url_credentials(str(error))), limit)
 
@@ -164,5 +176,13 @@ def _line(error: BaseException | str, text: str, limit: int) -> str:
 
 
 def _first_line(text: str) -> str:
+    """The first line of ``text``; of py4j's, the next one that is not empty, without its ``:``."""
     lines = text.strip().splitlines()
-    return lines[0] if lines else ""
+    if not lines:
+        return ""
+    if lines[0].startswith(_PY4J_CALL):
+        for line in lines[1:]:
+            cause = line.strip().removeprefix(":").strip()
+            if cause:
+                return cause
+    return lines[0]

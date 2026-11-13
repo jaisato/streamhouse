@@ -11,7 +11,7 @@ from streamhouse.api.error_text import (
     without_locations,
 )
 from streamhouse.lakehouse.duck import DuckDBSetupError
-from tests.unit.test_error_text import SCHEMES_INSIDE_WORDS
+from tests.unit.test_error_text import PY4J_LINE, PY4J_TEXT, SCHEMES_INSIDE_WORDS, Py4JJavaError
 
 
 def test_describe_gives_the_type_and_the_first_line_keeping_the_places() -> None:
@@ -27,6 +27,18 @@ def test_describe_gives_the_type_alone_for_an_error_without_text() -> None:
 
 def test_describe_is_bounded() -> None:
     assert len(describe(RuntimeError("x" * 1_000))) == MAX_ERROR_TEXT
+
+
+def test_every_line_of_the_api_gives_the_jvm_error_under_a_py4j_call() -> None:
+    error = Py4JJavaError(PY4J_TEXT)
+    without_places = PY4J_LINE.replace("172.30.0.7", "<location>")
+
+    assert describe(error) == PY4J_LINE
+    assert describe_without_locations(error) == without_places
+    assert log_fields(error) == {
+        "error": "Py4JJavaError",
+        "message": without_places.removeprefix("Py4JJavaError: "),
+    }
 
 
 @pytest.mark.parametrize(

@@ -10,6 +10,7 @@ import yaml
 from streamhouse.error_text import (
     KNOWN_HOSTS,
     MAX_ERROR_TEXT,
+    MAX_OPERATOR_ERROR_TEXT,
     describe,
     describe_without_locations,
     log_fields,
@@ -54,6 +55,73 @@ def test_describe_takes_the_credentials_out_before_the_cut() -> None:
     line = describe(OSError(f"GET https://ana:{password}@objectstore:8333/x failed"))
 
     assert line == "OSError: GET https://objectstore:8333/x failed"
+
+
+# --- an error raised in the JVM, through py4j ------------------------------------------------
+
+
+class Py4JJavaError(Exception):
+    """Named as py4j's error for one raised in the JVM; its text, in :data:`PY4J_TEXT`'s form."""
+
+
+#: The text of a ``Py4JJavaError`` as py4j writes it: a line that names only the call, then ``: ``
+#: and the JVM's error, then the JVM's stack trace.
+PY4J_TEXT = (
+    "An error occurred while calling o2297451.count.\n"
+    ": org.apache.spark.SparkException: Job aborted due to stage failure: Task 2 in stage 153407.0"
+    " failed 4 times, most recent failure: Lost task 2.1 in stage 153407.0 (TID 286553)"
+    " (172.30.0.7 executor 5): java.lang.OutOfMemoryError: Java heap space\n"
+    "\tat org.apache.spark.scheduler.DAGScheduler.abortStage(DAGScheduler.scala:2871)\n"
+    "\tat org.apache.spark.rdd.RDD.count(RDD.scala:1295)\n"
+)
+#: What the operator reads of it: the type, and the JVM's error without py4j's ``: ``.
+PY4J_LINE = (
+    "Py4JJavaError: org.apache.spark.SparkException: Job aborted due to stage failure: Task 2 in"
+    " stage 153407.0 failed 4 times, most recent failure: Lost task 2.1 in stage 153407.0"
+    " (TID 286553) (172.30.0.7 executor 5): java.lang.OutOfMemoryError: Java heap space"
+)
+
+
+@pytest.mark.parametrize("limit", [MAX_OPERATOR_ERROR_TEXT, MAX_ERROR_TEXT])
+def test_a_py4j_error_gives_its_type_and_the_jvm_error_under_its_call(limit: int) -> None:
+    """py4j's own line names only the call (``oN.count``), the same for any failure of it."""
+    assert describe(Py4JJavaError(PY4J_TEXT), limit=limit) == PY4J_LINE[:limit]
+
+
+def test_an_error_of_another_kind_keeps_its_first_line() -> None:
+    """Only a text that begins with py4j's line gives the next one."""
+    later = RuntimeError("retry: An error occurred while calling o1.count.\n: the cause")
+
+    assert describe(ValueError("first\n: second")) == "ValueError: first"
+    assert describe(later) == "RuntimeError: retry: An error occurred while calling o1.count."
+
+
+def test_the_jvm_error_of_a_py4j_error_loses_its_credentials_and_its_places() -> None:
+    error = Py4JJavaError(
+        "An error occurred while calling o7.save.\n"
+        ": java.io.IOException: cannot write s3a://ana:s3cr3t@lakehouse/silver/part-0.parquet\n"
+        "\tat org.apache.hadoop.fs.s3a.S3AFileSystem.create(S3AFileSystem.java:1)\n"
+    )
+    without_places = "java.io.IOException: cannot write <location>"
+
+    assert describe(error) == (
+        "Py4JJavaError: java.io.IOException: cannot write s3a://lakehouse/silver/part-0.parquet"
+    )
+    assert describe_without_locations(error) == f"Py4JJavaError: {without_places}"
+    assert log_fields(error) == {"error": "Py4JJavaError", "message": without_places}
+
+
+PY4J_CALL_ALONE = "An error occurred while calling o1.count."
+
+
+@pytest.mark.parametrize(
+    "text",
+    [PY4J_CALL_ALONE, f"{PY4J_CALL_ALONE}\n:\n\n"],
+    ids=["one-line", "empty-error-under-it"],
+)
+def test_a_py4j_text_without_an_error_under_its_call_keeps_its_line(text: str) -> None:
+    assert describe(text) == PY4J_CALL_ALONE
+    assert describe(Py4JJavaError(text)) == f"Py4JJavaError: {PY4J_CALL_ALONE}"
 
 
 # --- strip_url_credentials -------------------------------------------------------------------
