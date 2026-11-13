@@ -29,7 +29,7 @@ PERF_RATES ?= 500,1000,2000
 SOAK ?= 0
 PERF_ARGS = --rates=$(PERF_RATES) --minutes $(MINUTES) --soak $(SOAK) --env-file $(ENV_FILE)
 
-.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf audit repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize vacuum retention backfill streaming-health chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
+.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf audit repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -175,6 +175,9 @@ art10-report: ## Informe del Art. 10 de DATE=<AAAA-MM-DD> frente a los 7 días a
 # Plano de control del driver (perfil streaming): una operación a la vez; responde 409 si ya hay otra en curso.
 optimize: ## OPTIMIZE de las tablas (Z-order donde toca; charging_sessions solo antes de hoy) en el driver de streaming
 	$(UV) run streamhouse streaming control optimize
+
+compact: ## Compacta sin Z-order los ficheros pequeños de las particiones de ayer y hoy (y la NULL de sesiones) en el driver de streaming
+	$(UV) run streamhouse streaming control compact
 
 vacuum: ## VACUUM de las tablas conservando 7 días de historia, en el driver de streaming
 	$(UV) run streamhouse streaming control vacuum

@@ -18,7 +18,7 @@ from streamhouse.orchestration.control_client import (
 )
 from streamhouse.orchestration.schedules import OPERATION_HTTP_TIMEOUTS
 
-Operation = Literal["optimize", "vacuum", "retention", "backfill"]
+Operation = Literal["optimize", "vacuum", "retention", "backfill", "compact"]
 
 _log = logging.getLogger(__name__)
 
@@ -36,6 +36,7 @@ def run_operation(client: ControlClient, op: Operation, **params: int) -> dict[s
         "vacuum": client.vacuum,
         "retention": client.retention,
         "backfill": client.backfill,
+        "compact": client.compact,
     }
     if op not in calls:
         raise ValueError(f"unknown control plane operation {op!r}; expected one of {sorted(calls)}")

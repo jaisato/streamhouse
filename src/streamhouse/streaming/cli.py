@@ -120,6 +120,7 @@ class ControlAction(StrEnum):
     """What ``streamhouse streaming control`` asks the driver for."""
 
     optimize = "optimize"
+    compact = "compact"
     vacuum = "vacuum"
     retention = "retention"
     backfill = "backfill"
@@ -130,6 +131,7 @@ class ControlAction(StrEnum):
 #: The client call behind each action, given the ``--hours`` and ``--retain-hours`` options.
 _CALLS: dict[ControlAction, Callable[[ControlClient, int, int], ControlResponse]] = {
     ControlAction.optimize: lambda client, _hours, _retain: client.optimize(),
+    ControlAction.compact: lambda client, _hours, _retain: client.compact(),
     ControlAction.vacuum: lambda client, _hours, retain: client.vacuum(retain_hours=retain),
     ControlAction.retention: lambda client, _hours, _retain: client.retention(),
     ControlAction.backfill: lambda client, hours, _retain: client.backfill(hours),
@@ -143,7 +145,10 @@ def control(
     action: Annotated[
         ControlAction,
         typer.Argument(
-            help="optimize, vacuum, retention or backfill run maintenance; health, queries read.",
+            help=(
+                "optimize, compact, vacuum, retention or backfill run maintenance; "
+                "health, queries read."
+            ),
             show_default=False,
         ),
     ],

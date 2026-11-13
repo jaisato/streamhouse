@@ -29,6 +29,7 @@ def client_for(stub: Stub, **kwargs: float) -> ControlClient:
         (lambda c: c.health(), "GET", "/health"),
         (lambda c: c.queries(), "GET", "/queries"),
         (lambda c: c.optimize(), "POST", "/maintenance/optimize"),
+        (lambda c: c.compact(), "POST", "/maintenance/compact"),
         (lambda c: c.vacuum(), "POST", "/maintenance/vacuum?retain_hours=168"),
         (lambda c: c.vacuum(retain_hours=240), "POST", "/maintenance/vacuum?retain_hours=240"),
         (lambda c: c.retention(), "POST", "/maintenance/retention"),
@@ -174,11 +175,15 @@ def test_a_read_timeout_raises_without_a_status(stub: Stub) -> None:
     assert TOKEN not in str(caught.value)
 
 
-def test_operations_use_the_operation_timeout(stub: Stub) -> None:
+@pytest.mark.parametrize(
+    "call", [lambda c: c.optimize(), lambda c: c.compact()], ids=["optimize", "compact"]
+)
+def test_operations_use_the_operation_timeout(stub: Stub, call: object) -> None:
     stub.delay_s = 1.0
+    client = client_for(stub, read_timeout_s=30.0, operation_timeout_s=0.1)
 
     with pytest.raises(ControlPlaneError) as caught:
-        client_for(stub, read_timeout_s=30.0, operation_timeout_s=0.1).optimize()
+        call(client)  # type: ignore[operator]
 
     assert caught.value.status is None
 

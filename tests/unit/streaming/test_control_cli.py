@@ -89,6 +89,7 @@ def control(*args: str) -> Any:
     ("args", "method", "path"),
     [
         (["optimize"], "POST", "/maintenance/optimize"),
+        (["compact"], "POST", "/maintenance/compact"),
         (["vacuum"], "POST", "/maintenance/vacuum?retain_hours=168"),
         (["vacuum", "--retain-hours", "240"], "POST", "/maintenance/vacuum?retain_hours=240"),
         (["retention"], "POST", "/maintenance/retention"),
@@ -240,12 +241,16 @@ def test_every_option_and_the_action_have_help() -> None:
         assert getattr(params[name], "help", None), name
     assert set(getattr(params["action"].type, "choices", ())) == {
         "optimize",
+        "compact",
         "vacuum",
         "retention",
         "backfill",
         "health",
         "queries",
     }
+    assert getattr(params["action"], "help", None) == (
+        "optimize, compact, vacuum, retention or backfill run maintenance; health, queries read."
+    )
 
 
 def test_the_control_command_imports_neither_pyspark_nor_delta() -> None:

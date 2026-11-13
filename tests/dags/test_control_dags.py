@@ -42,6 +42,9 @@ class FakeClient:
     def optimize(self, **kwargs: Any) -> ControlResponse:
         return self._answer("optimize", **kwargs)
 
+    def compact(self, **kwargs: Any) -> ControlResponse:
+        return self._answer("compact", **kwargs)
+
     def vacuum(self, **kwargs: Any) -> ControlResponse:
         return self._answer("vacuum", **kwargs)
 
@@ -78,12 +81,14 @@ def _callable(dagbag: Any, dag_id: str, task_id: str) -> Any:
 
 OPERATIONS = [
     ("streaming_backfill", "backfill_late_events", "backfill", {"hours": 2}),
+    ("lakehouse_compaction_hourly", "compact_recent_partitions", "compact", {}),
     ("lakehouse_maintenance_daily", "apply_retention", "retention", {}),
     ("lakehouse_maintenance_daily", "optimize_tables", "optimize", {}),
     ("lakehouse_vacuum_weekly", "vacuum_tables", "vacuum", {"retain_hours": 168}),
 ]
 SENSORS = [
     ("streaming_backfill", "wait_for_driver"),
+    ("lakehouse_compaction_hourly", "wait_for_driver"),
     ("lakehouse_maintenance_daily", "wait_for_driver"),
     ("lakehouse_vacuum_weekly", "wait_for_driver"),
 ]

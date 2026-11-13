@@ -26,6 +26,9 @@ DAG_SCHEDULES: Mapping[str, str | None] = MappingProxyType(
     {
         "streaming_health": "*/15 * * * *",
         "streaming_backfill": "10 * * * *",
+        # Half an hour after the backfill, whose appends of today and yesterday it gathers, and
+        # away from the portability sweep at :15.
+        "lakehouse_compaction_hourly": "40 * * * *",
         "lakehouse_maintenance_daily": "30 2 * * *",
         "lakehouse_vacuum_weekly": "30 3 * * 0",
         "orchestration_smoke": None,
@@ -68,6 +71,7 @@ OPERATION_TIMEOUTS: Mapping[str, timedelta] = MappingProxyType(
         "vacuum": timedelta(minutes=60),
         "retention": timedelta(minutes=30),
         "backfill": timedelta(minutes=30),
+        "compact": timedelta(minutes=30),
     }
 )
 
