@@ -34,6 +34,7 @@ COMMON_FILES = sorted(COMMON.glob("*.py"))
 #: The tasks that POST to the control plane, by ``(dag_id, task_id)``, and their operation.
 CONTROL_TASKS = {
     ("streaming_backfill", "backfill_late_events"): "backfill",
+    ("lakehouse_compaction_hourly", "compact_recent_partitions"): "compact",
     ("lakehouse_maintenance_daily", "apply_retention"): "retention",
     ("lakehouse_maintenance_daily", "optimize_tables"): "optimize",
     ("lakehouse_vacuum_weekly", "vacuum_tables"): "vacuum",
@@ -41,6 +42,7 @@ CONTROL_TASKS = {
 #: The tasks that only read the control plane (``GET /health``).
 READ_ONLY_TASKS = {
     ("streaming_backfill", "wait_for_driver"),
+    ("lakehouse_compaction_hourly", "wait_for_driver"),
     ("lakehouse_maintenance_daily", "wait_for_driver"),
     ("lakehouse_vacuum_weekly", "wait_for_driver"),
     ("streaming_health", "check_health"),
@@ -59,6 +61,7 @@ DOCKER_TASKS = {
 LAYERS = {
     "streaming_health": "streaming",
     "streaming_backfill": "silver",
+    "lakehouse_compaction_hourly": "lakehouse",
     "lakehouse_maintenance_daily": "lakehouse",
     "lakehouse_vacuum_weekly": "lakehouse",
     "orchestration_smoke": "orchestration",
@@ -73,6 +76,7 @@ LAYERS = {
 EDGES = {
     "streaming_health": set(),
     "streaming_backfill": {("wait_for_driver", "backfill_late_events")},
+    "lakehouse_compaction_hourly": {("wait_for_driver", "compact_recent_partitions")},
     "lakehouse_maintenance_daily": {
         ("wait_for_driver", "apply_retention"),
         ("apply_retention", "optimize_tables"),

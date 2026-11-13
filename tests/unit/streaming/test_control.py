@@ -95,6 +95,10 @@ class FakeOps:
             self._run("optimize", {"bronze_events": {"files_added": 1, "files_removed": 9}}),
         )
 
+    def compact(self) -> dict[str, Any]:
+        counts = {"files_added": 1, "files_removed": 12, "files_considered": 13}
+        return cast(dict[str, Any], self._run("compact", {"silver_meter_values": counts}))
+
     def vacuum(self, *, retain_hours: int) -> dict[str, Any]:
         result = {"bronze_events": {"vacuumed": True}}
         return cast(dict[str, Any], self._run("vacuum", result, retain_hours=retain_hours))
@@ -230,6 +234,7 @@ READ_TOKEN = secrets.token_hex(16)  # runtime-generated, as TOKEN
 #: Every route of an operation, and one of them asked with GET: none is open to the read token.
 OPERATION_REQUESTS = [
     ("POST", "/maintenance/optimize"),
+    ("POST", "/maintenance/compact"),
     ("POST", "/maintenance/vacuum"),
     ("POST", "/maintenance/retention"),
     ("POST", "/backfill"),
@@ -355,6 +360,7 @@ METHODS = ("GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS")
 READ_ROUTES = ("/health", "/queries")
 OPERATION_ROUTES = (
     "/maintenance/optimize",
+    "/maintenance/compact",
     "/maintenance/vacuum",
     "/maintenance/retention",
     "/backfill",
@@ -422,6 +428,7 @@ def test_an_unknown_path_is_404_json(plane: Plane) -> None:
         ("POST", "/health", "GET"),
         ("DELETE", "/queries", "GET"),
         ("GET", "/maintenance/optimize", "POST"),
+        ("GET", "/maintenance/compact", "POST"),
         ("PUT", "/backfill", "POST"),
         ("PATCH", "/maintenance/vacuum", "POST"),
     ],
@@ -623,6 +630,18 @@ def test_optimize_runs_the_operation_and_returns_its_counts_and_duration(plane: 
     assert plane.ops.calls == [("optimize", {})]
 
 
+def test_compact_runs_the_operation_and_returns_its_counts_and_duration(plane: Plane) -> None:
+    status, body, _ = call(plane, "POST", "/maintenance/compact")
+
+    assert status == 200
+    assert body["op"] == "compact"
+    assert body["result"] == {
+        "silver_meter_values": {"files_added": 1, "files_removed": 12, "files_considered": 13}
+    }
+    assert isinstance(body["duration_ms"], int)
+    assert plane.ops.calls == [("compact", {})]
+
+
 def test_vacuum_keeps_seven_days_unless_told_otherwise(plane: Plane) -> None:
     assert call(plane, "POST", "/maintenance/vacuum")[0] == 200
     assert call(plane, "POST", "/maintenance/vacuum?retain_hours=200")[0] == 200
@@ -670,6 +689,7 @@ def test_backfill_takes_the_hours_and_returns_the_result_as_json(plane: Plane) -
         "/maintenance/vacuum?retain_hours=167",
         "/maintenance/vacuum?retain_hours=1e3",
         "/maintenance/optimize?table=bronze_events",
+        "/maintenance/compact?hours=1",
         "/maintenance/retention?days=1",
     ],
 )
@@ -682,26 +702,38 @@ def test_bad_parameters_are_400_and_run_nothing(plane: Plane, path: str) -> None
     assert plane.ops.calls == []
 
 
-def test_a_second_operation_while_one_runs_is_409_with_the_running_one(plane: Plane) -> None:
+@pytest.mark.parametrize(
+    ("running", "second"),
+    [
+        ("optimize", "/backfill?hours=1"),
+        ("optimize", "/maintenance/compact"),
+        ("compact", "/maintenance/optimize"),
+    ],
+)
+def test_a_second_operation_while_one_runs_is_409_with_the_running_one(
+    plane: Plane, running: str, second: str
+) -> None:
     plane.ops.hold = threading.Event()
     first: list[int] = []
     worker = threading.Thread(
-        target=lambda: first.append(call(plane, "POST", "/maintenance/optimize")[0])
+        target=lambda: first.append(call(plane, "POST", f"/maintenance/{running}")[0]),
+        daemon=True,
     )
     worker.start()
     try:
         assert plane.ops.entered.wait(5)
-        status, body, _ = call(plane, "POST", "/backfill?hours=1")
+        status, body, _ = call(plane, "POST", second)
         # health is a read: it never waits for the operation
         assert call(plane, "GET", "/health")[0] == 200
     finally:
         plane.ops.hold.set()
         worker.join(10)
 
+    assert not worker.is_alive()
     assert status == 409
-    assert body == {"error": "busy", "running": "optimize"}
+    assert body == {"error": "busy", "running": running}
     assert first == [200]
-    assert [op for op, _ in plane.ops.calls] == ["optimize"]
+    assert [op for op, _ in plane.ops.calls] == [running]
 
 
 def test_a_failing_operation_is_500_with_its_error_class_only(plane: Plane) -> None:

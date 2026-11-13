@@ -15,7 +15,6 @@ contract enums.
 from __future__ import annotations
 
 import json
-import os
 import shutil
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -35,6 +34,7 @@ from streamhouse.contracts.enums import PaymentMethod, PaymentStatus, StopReason
 from streamhouse.lakehouse.specs import CP_METRICS_1M
 from streamhouse.lakehouse.tables import ensure_table
 from streamhouse.producer.network import Region
+from tests.conftest import hide_streamhouse_variables
 
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURES = ROOT / "tests" / "fixtures" / "lakehouse"
@@ -124,9 +124,7 @@ class Build:
 def _gold_build(root: Path, *options: str) -> Build:
     """A real ``gold build --target ci`` in ``root``: marts in ``root/target/gold``."""
     with pytest.MonkeyPatch.context() as patch:
-        for name in list(os.environ):
-            if name.startswith("STREAMHOUSE_"):
-                patch.delenv(name)
+        hide_streamhouse_variables(patch)
         patch.chdir(root)
         patch.setenv("DBT_TARGET_PATH", str(root / "dbt-target"))
         patch.setenv("DBT_LOG_PATH", str(root / "dbt-logs"))
@@ -213,6 +211,7 @@ def test_the_marts_have_generic_tests_on_every_key_and_relationship(built: Build
             assert has(fact, column, "not_null"), (fact, column)
             assert has(fact, column, "relationships"), (fact, column)
     for column in (
+        "duration_min",
         "energy_kwh",
         "meter_energy_kwh",
         "price_energy",

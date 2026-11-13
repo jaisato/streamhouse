@@ -8,6 +8,15 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Cambiado
 
+- **Silver y los agregados escriben un fichero por partición y commit.** `append_idempotent`, el `append` de cada
+  tabla tipada de Silver, de la cuarentena, de `cp_metrics_1m` y de `site_power_15m`, escribe con la opción de escritor
+  `optimizeWrite`: Delta reparte las filas por partición de la tabla antes de escribir, y cada commit deja un fichero
+  por partición en vez de uno por cada una de las cuatro particiones de Spark (`shuffle_partitions`). Cuesta un barajado
+  más por `append`. La opción no se guarda en la tabla, no escribe `metaData` ni cambia el protocolo (1, 2), y un lote
+  repetido se sigue saltando (`txnAppId`/`txnVersion`). Bronze, el `MERGE` de sesiones y el backfill escriben como
+  antes ([streaming.md](docs/streaming.md#una-sola-rama-de-bronze-a-las-tablas),
+  [ADR-0015](docs/adr/0015-compactacion-horaria-de-las-particiones-recientes.md)). El driver va en la imagen de Spark:
+  hay que reconstruirla (`make docker-build-spark`).
 - **Un token mal formado del plano de control para el arranque.** `STREAMHOUSE_STREAMING_CONTROL_TOKEN` y el nuevo
   `STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN` tienen que ser ASCII imprimible, sin espacios ni saltos de línea
   alrededor, y se validan al cargar los ajustes: un token así (por ejemplo, con el salto de línea final de un fichero)
@@ -86,9 +95,40 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   con `pepper_version`, `id_tag_type` y `meter_start_wh` aún nulos, y un cliente que sincroniza no la volvía a leer.
   Ahora también exige `meter_start_wh`, que solo trae el inicio. Una sesión sin el inicio pasa a `is_complete` falso
   hasta que llegue.
+- **`duration_min` de Gold lleva el test `non_negative`**, como las energías y los importes de `fact_charging_session`:
+  una sesión que acabe antes de empezar ya no llega sin aviso a Gold, sino que hace fallar `dbt build` (en Airflow, la
+  tarea `dbt_build` del DAG `silver_to_gold_dbt`, que dispara cada hora el asset `silver`); el hecho se escribe igual.
+  El simulador no produce ninguna.
 
 ### Añadido
 
+- **Compactación horaria de las particiones recientes** ([streaming.md](docs/streaming.md#compactación-horaria),
+  [ADR-0015](docs/adr/0015-compactacion-horaria-de-las-particiones-recientes.md)). La operación `compact` del plano de
+  control (`POST /maintenance/compact`; con el token de solo lectura, 403) junta sin Z-order los ficheros de menos de
+  32 MiB de las particiones de ayer y de hoy de las once tablas, y de la `start_date` NULL de `charging_sessions`, en
+  ficheros de hasta 128 MiB, y responde por tabla `files_added`, `files_removed` y `files_considered`. El Z-order y el
+  tamaño final siguen siendo del `OPTIMIZE` de las 02:30. La compactación de `charging_sessions` y cada `MERGE` de la
+  query de sesiones toman el mismo candado, así que nunca se cruzan; un lote que espera un segundo o más lo registra
+  (`merge_waited_for_compaction`). La lanza el DAG `lakehouse_compaction_hourly` a los :40 de cada hora (pool
+  `control_plane`, 30 minutos de plazo) y, a mano, `streamhouse streaming control compact` o `make compact`; qué mirar
+  si una pasada sale `skipped` o tarda, en el [runbook](docs/runbook.md#mantenimiento). Hay que reconstruir las
+  imágenes de Spark (el driver) y de Airflow (el DAG va horneado): `make docker-build-spark docker-build-airflow`.
+- **El día simulado** (`scripts/perf.py --day`, `make perf-day`;
+  [performance.md](docs/performance.md#la-compactación-horaria-un-día-simulado)): en un proyecto de compose aislado
+  (`streamhouse-perf-day`, con la API y sin puertos en el host), el productor a 500 ev/s durante 190 minutos, una
+  compactación en los minutos 60, 120 y 180 y, cada 5 minutos, los ficheros vivos de las particiones de ayer y de hoy
+  (DuckDB), 100 lecturas de `/me/data` y 100 de `/me/sessions` a 10 por segundo con la clave de un titular (en un
+  fichero; nunca en la línea de órdenes, en el log ni en el informe) y los sockets de `api` hacia el almacén. Cada
+  minuto, `docker stats` y el cgroup v2 de cada contenedor; cada segundo, el reloj de pared frente al monótono. Al
+  final, el backfill, la reconciliación estricta y dos `OPTIMIZE` nocturnos. Mide con el worker a 4,5 GB y sin swap
+  (solo en ese proyecto) y juzga la memoria con una regla escrita en el guion que no cambia el código de salida; sale
+  con 2 si la ejecución cruzaría las 00:00 UTC. No construye imágenes: usa las de `IMAGE_TAG`. El driver añade a
+  `query_progress` el estado de sus operadores (`state_memory_bytes` y `state_rows`). Informe en `perf/perf-day.json`,
+  con lo medido en bruto al lado; el de las cifras publicadas, en `docs/perf/`. Medido el 13-11-2026: **salió con 1**,
+  porque el backfill de 4 horas murió por memoria del ejecutor y quedaron 6 433 eventos muy tardíos sin restaurar, y el
+  worker tuvo cuatro OOM de ejecutores (veredicto de memoria `invalid`); la compactación cumplió: `silver_meter_values`
+  bajó de 483, 433 y 394 ficheros a 29, 26 y 6, ninguna de 7 600 lecturas recibió `busy` y la única pasada limpia con
+  el streaming en marcha tardó 81 s (otra, que perdió un ejecutor por un OOM, 100 s, y la tercera, sin productor, 65 s).
 - **El cuadro de mando** ([docs/dashboard.md](docs/dashboard.md),
   [ADR-0014](docs/adr/0014-cuadro-de-mando-streamlit-sobre-gold.md)): Streamlit 1.67 con seis páginas y rutas en
   castellano (Red en `/`, `/punto-de-carga`, `/sesiones`, `/calidad`, `/salud` y `/portabilidad`). Lee Gold y los
@@ -110,7 +150,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   (`checkip.amazonaws.com`) para conocer su IP, y eso lo cerrará el proxy de producción. El menú de Streamlit es el de
   quien mira (`client.toolbarMode=viewer`), sin «Clear cache». Los histogramas de Sesiones reparten la duración y la
   energía de las filas de su tabla en diez intervalos iguales, nombrados con los decimales que pide su ancho (uno con
-  rangos de decenas, hasta cinco con los estrechos): dos intervalos nunca se llaman igual ni se juntan en una barra.
+  rangos de decenas, hasta cinco con los estrechos): dos intervalos nunca se llaman igual ni se juntan en una barra;
+  si los valores son iguales o están demasiado juntos para nombrar diez distintos, sale uno solo.
   Salud enseña del estado de cada query solo la frase con que Spark lo empieza, nunca la ubicación ni el error que pone
   detrás, y los nombres solo si son simples. «Sin resultados de calidad» no se guarda en la caché: los primeros salen al
   recargar la página. Un fallo de lectura de Gold o de calidad deja en el log el tipo del error y su primera línea sin
@@ -335,8 +376,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     fechas `yyyymmdd` y horas `hhmm` en UTC, y las diferencias de dialecto en macros `duckdb__`/`databricks__`.
   - `fact_charging_session.region` (la de la sesión) llega a Gold y los puntos sin referencia la toman de sus sesiones.
   - `gold build` lee los agregados del bucket de streaming y staging es una instantánea de la ejecución (tablas).
-  - 85 tests de datos (con el genérico propio `non_negative` y los enumerados del contrato), tres singulares y cuatro
-    unitarios, que corren sobre los modelos `external`.
+  - 86 tests de datos (83 genéricos, con el propio `non_negative` y los enumerados del contrato, y tres singulares) y
+    cinco unitarios, que corren sobre los modelos `external`.
   - `streamhouse gold build --target prod|ci [--select …]`: dbt en el mismo proceso, con el entorno derivado de los
     ajustes (las credenciales en `DBT_ENV_SECRET_*`, que dbt borra de sus registros) solo mientras corre. `ci` lee
     las tablas pequeñas de `tests/fixtures/lakehouse` (`make lakehouse-fixtures`, con el Spark del proyecto) sin S3;

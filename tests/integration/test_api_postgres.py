@@ -49,6 +49,7 @@ from streamhouse.cli import app
 from streamhouse.clock import SystemClock
 from streamhouse.config import ApiSettings, DatabaseSettings, S3Settings
 from streamhouse.lakehouse import duck
+from tests.conftest import isolated_settings
 
 pytestmark = pytest.mark.integration
 
@@ -56,10 +57,10 @@ CLOCK = SystemClock()
 LAKEHOUSE_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "lakehouse"
 HOLDERS = json.loads((LAKEHOUSE_FIXTURES / "holders.json").read_text(encoding="utf-8"))
 #: The object store of a context that reads the local fixtures and signs no link: never reached.
-STORE = S3Settings(
+STORE = isolated_settings(
+    S3Settings,
     access_key=SecretStr(secrets.token_hex(8)),
     secret_key=SecretStr(secrets.token_hex(16)),
-    _env_file=None,
 )
 
 

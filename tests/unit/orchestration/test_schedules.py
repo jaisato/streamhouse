@@ -19,6 +19,7 @@ def test_the_dag_schedules() -> None:
     assert dict(schedules.DAG_SCHEDULES) == {
         "streaming_health": "*/15 * * * *",
         "streaming_backfill": "10 * * * *",
+        "lakehouse_compaction_hourly": "40 * * * *",
         "lakehouse_maintenance_daily": "30 2 * * *",
         "lakehouse_vacuum_weekly": "30 3 * * 0",
         "orchestration_smoke": None,
@@ -56,6 +57,7 @@ def test_the_operation_timeouts() -> None:
         "vacuum": timedelta(minutes=60),
         "retention": timedelta(minutes=30),
         "backfill": timedelta(minutes=30),
+        "compact": timedelta(minutes=30),
     }
 
 
@@ -65,7 +67,9 @@ def test_the_http_timeout_is_five_minutes_under_the_task_timeout() -> None:
         "vacuum": 55 * 60.0,
         "retention": 25 * 60.0,
         "backfill": 25 * 60.0,
+        "compact": 25 * 60.0,
     }
+    assert schedules.OPERATION_HTTP_TIMEOUTS["compact"] == 1500.0
     for op, limit in schedules.OPERATION_TIMEOUTS.items():
         assert (
             schedules.OPERATION_HTTP_TIMEOUTS[op] == (limit - timedelta(minutes=5)).total_seconds()

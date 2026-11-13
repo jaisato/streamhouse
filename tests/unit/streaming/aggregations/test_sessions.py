@@ -3,10 +3,14 @@
 The merges run on local Delta tables. A sequence of four micro-batches runs once per module and
 the tests read the snapshots it took; the stream runs once per module too, over one-file commits
 read with ``availableNow``. The retry and the session confs are checked with a fake ``DeltaTable``.
+The lock shared with the compaction is checked with a stand-in merge, and then with a real merge
+that asks for it while a real compaction holds it.
 """
 
 from __future__ import annotations
 
+import threading
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -14,6 +18,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import MagicMock
+from urllib.parse import urlparse
 
 import pytest
 from delta.exceptions import (
@@ -49,6 +54,8 @@ from streamhouse.streaming.aggregations.sessions import (
     CONFLICTS,
     MERGE_ATTEMPTS,
     MERGE_RETRY_WAITS_S,
+    MERGE_WAIT_LOG_S,
+    SESSIONS_MERGE_LOCK,
     TXN_APP_ID_CONF,
     TXN_VERSION_CONF,
     merge_sessions,
@@ -59,7 +66,9 @@ from streamhouse.streaming.aggregations.sessions import (
 )
 from streamhouse.streaming.aggregations.site_power_15m import MissingReferenceError
 from streamhouse.streaming.context import StreamingContext
+from streamhouse.streaming.maintenance import MaintenanceOps
 from streamhouse.streaming.writes import txn_app_id
+from tests.unit.streaming.test_writes import files_added
 
 T0 = datetime(2026, 11, 6, 10, 0, tzinfo=UTC)
 DAY = date(2026, 11, 6)
@@ -508,6 +517,27 @@ def test_the_session_confs_are_unset_after_a_merge(spark: SparkSession, merged: 
     assert spark.conf.get(TXN_VERSION_CONF, None) is None
 
 
+def test_a_merge_still_adds_one_file_per_partition(
+    spark: SparkSession, tmp_path: Path, streaming_settings: StreamingSettings
+) -> None:
+    # The appends' writer option does not reach the MERGE, which already writes one file per
+    # partition it inserts into.
+    ctx = FakeContext(tmp_path, streaming_settings)
+    uri = ctx.uri(CHARGING_SESSIONS)
+    ensure_table(spark, uri, CHARGING_SESSIONS)
+    next_day = at(24 * 60)
+    batch = batch_of(
+        spark,
+        starts=[started(S1, CP1, at(0)), started(S2, CP2, at(5)), started(S3, CP1, next_day)],
+    )
+
+    merge_sessions(batch, 0, as_context(ctx), reference_frame(spark))
+
+    metrics = DeltaTable.forPath(spark, uri).history(1).first()["operationMetrics"]
+    assert int(metrics["numTargetFilesAdded"]) == 2
+    assert files_added(uri) == {str(DAY): 1, str(next_day.date()): 1}
+
+
 # --- the pure transform ----------------------------------------------------------------------
 
 
@@ -731,6 +761,305 @@ def test_without_a_reference_frame_the_batch_reads_the_current_reference(
     merge_sessions(one_session, 0, as_context(ctx))
 
     assert len(fake.seen) == 1
+
+
+# --- the lock shared with the compaction -----------------------------------------------------
+
+
+class SignallingLock:
+    """A lock that tells, through ``waiting``, that a thread has asked for it.
+
+    The test takes it first with :meth:`hold`, which does not tell.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.waiting = threading.Event()
+
+    def hold(self) -> None:
+        self._lock.acquire()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        self.waiting.set()
+        return self._lock.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
+
+
+class SteppingClock:
+    """A monotonic clock, in seconds, that moves only when the test advances it."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def waits_logged(logs: list[dict[str, Any]]) -> list[tuple[str, str, int, int]]:
+    return [
+        (log["log_level"], log["query"], log["batch_id"], log["waited_ms"])
+        for log in logs
+        if log["event"] == "merge_waited_for_compaction"
+    ]
+
+
+# A wait is logged from MERGE_WAIT_LOG_S (one second) on.
+@pytest.mark.parametrize(("held_s", "logged_ms"), [(1.1, [1100]), (0.9, [])])
+def test_a_merge_waits_while_the_sessions_lock_is_held(
+    spark: SparkSession,
+    tmp_path: Path,
+    streaming_settings: StreamingSettings,
+    monkeypatch: pytest.MonkeyPatch,
+    one_session: DataFrame,
+    held_s: float,
+    logged_ms: list[int],
+) -> None:
+    ctx = as_context(FakeContext(tmp_path, streaming_settings))
+    merged = threading.Event()
+    monkeypatch.setattr(sessions, "_merge", lambda *_args: merged.set())
+    lock, clock = SignallingLock(), SteppingClock()
+    reference = reference_frame(spark)
+    lock.hold()  # a compaction of the table is running
+    worker = threading.Thread(
+        target=merge_sessions,
+        args=(one_session, 5, ctx, reference),
+        kwargs={"lock": lock, "clock": clock},
+        daemon=True,
+    )
+    with capture_logs() as logs:
+        worker.start()
+        try:
+            assert lock.waiting.wait(30)  # the merge has asked for the lock...
+            assert not merged.is_set()  # ...and waits for it without merging
+            clock.advance(held_s)  # while the compaction goes on for held_s seconds
+        finally:
+            lock.release()
+        worker.join(30)
+        assert not worker.is_alive()
+        assert merged.is_set()  # the lock free, it merged
+
+        merged.clear()
+        merge_sessions(one_session, 6, ctx, reference, lock=lock, clock=clock)  # with no wait
+        assert merged.is_set()
+
+    assert MERGE_WAIT_LOG_S == 1.0
+    assert waits_logged(logs) == [("info", "charging_sessions", 5, ms) for ms in logged_ms]
+
+
+def test_the_sessions_lock_is_released_when_the_merge_fails(
+    spark: SparkSession,
+    tmp_path: Path,
+    streaming_settings: StreamingSettings,
+    monkeypatch: pytest.MonkeyPatch,
+    one_session: DataFrame,
+) -> None:
+    ctx = as_context(FakeContext(tmp_path, streaming_settings))
+    held: list[bool] = []
+
+    def merge_that_loses(*_args: Any) -> None:
+        held.append(SESSIONS_MERGE_LOCK.locked())
+        raise conflict()
+
+    monkeypatch.setattr(sessions, "_merge", merge_that_loses)
+    waits: list[tuple[float, bool]] = []
+
+    with pytest.raises(ConcurrentDeleteReadException):
+        merge_sessions(
+            one_session,
+            0,
+            ctx,
+            reference_frame(spark),
+            sleep=lambda s: waits.append((s, SESSIONS_MERGE_LOCK.locked())),
+        )
+
+    # The default lock, held across the three attempts and the waits between them; then free.
+    assert held == [True] * MERGE_ATTEMPTS
+    assert waits == [(1, True), (2, True)]
+    assert not SESSIONS_MERGE_LOCK.locked()
+
+
+class StillClock:
+    """The operations' clock: it stands at ``T0`` (their "today" is ``DAY``), recording sleeps."""
+
+    def __init__(self) -> None:
+        self.slept: list[float] = []
+
+    def now(self) -> datetime:
+        return T0
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+
+
+#: The longest the test waits for a step of the other thread: a bound, never what decides.
+STEP_CAP_S = 60
+
+
+class SequencedLock:
+    """The sessions lock of one compaction and one merge, made to overlap them.
+
+    The compaction runs in the thread ``compactor``. Once it holds the lock, it keeps it until
+    the merge has asked for it (``STEP_CAP_S`` at the most), so the merge asks while the
+    compaction holds it. ``asked`` records, in order, who asked for it and who held it then.
+    """
+
+    def __init__(self, compactor: int) -> None:
+        self._lock = threading.Lock()
+        self._compactor = compactor
+        self.holder: str | None = None
+        self.asked: list[tuple[str, str | None]] = []
+        self.compaction_holds = threading.Event()
+        self.merge_asked = threading.Event()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        who = "compaction" if threading.get_ident() == self._compactor else "merge"
+        self.asked.append((who, self.holder))
+        if who == "merge":
+            self.merge_asked.set()
+        acquired = self._lock.acquire(blocking, timeout)
+        if acquired:
+            self.holder = who
+            if who == "compaction":
+                self.compaction_holds.set()
+                self.merge_asked.wait(STEP_CAP_S)
+        return acquired
+
+    def release(self) -> None:
+        self.holder = None
+        self._lock.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
+
+
+def opened_row(session: str, when: datetime) -> tuple[Any, ...]:
+    """The row of a session started at ``CP1`` at ``when``, before anything else is known."""
+    values = {
+        "session_id": session,
+        "charge_point_id": CP1,
+        "started_at": when,
+        "updated_at": when,
+        "start_date": when.date(),
+    }
+    return tuple(values.get(n) for n in schema_of(CHARGING_SESSIONS).fieldNames())
+
+
+def receipt_first_row(session: str, when: datetime) -> tuple[Any, ...]:
+    """The row of a session known only by its receipt at ``when``: its ``start_date`` is NULL."""
+    values = {
+        "session_id": session,
+        "charge_point_id": CP1,
+        "receipt_id": f"receipt-{session}",
+        "updated_at": when,
+    }
+    return tuple(values.get(n) for n in schema_of(CHARGING_SESSIONS).fieldNames())
+
+
+#: The partition directory of the sessions whose start is not known yet.
+NULL_START_DATE = "start_date=__HIVE_DEFAULT_PARTITION__"
+
+
+def files_by_partition(spark: SparkSession, uri: str, version: int) -> Counter[str]:
+    """The data files of the table at ``version``, counted by their partition directory."""
+    files = spark.read.format("delta").option("versionAsOf", version).load(uri).inputFiles()
+    return Counter(Path(urlparse(file).path).parent.name for file in files)
+
+
+def test_merges_and_compactions_together_never_conflict(
+    spark: SparkSession, tmp_path: Path, streaming_settings: StreamingSettings
+) -> None:
+    ctx = FakeContext(tmp_path, streaming_settings)
+    uri = ctx.uri(CHARGING_SESSIONS)
+    ensure_table(spark, uri, CHARGING_SESSIONS)
+    # 50 sessions started today and 3 known only by their receipt (NULL start_date), each in one
+    # append of a file per row: what the compaction gathers. From a single partition, the round
+    # robin puts exactly one row in each partition of the repartition.
+    seeds = [f"seed-{i:02d}" for i in range(50)]
+    rows = [opened_row(seed, at(minute)) for minute, seed in enumerate(seeds)]
+    seeded = spark.createDataFrame(rows, schema_of(CHARGING_SESSIONS))
+    seeded.coalesce(1).repartition(50).write.format("delta").mode("append").save(uri)
+    pending = [f"pending-{i}" for i in range(3)]
+    rows = [receipt_first_row(session, at(minute)) for minute, session in enumerate(pending)]
+    receipts = spark.createDataFrame(rows, schema_of(CHARGING_SESSIONS))
+    receipts.coalesce(1).repartition(3).write.format("delta").mode("append").save(uri)
+    assert files_by_partition(spark, uri, version(spark, uri)) == {
+        f"start_date={DAY}": 50,
+        NULL_START_DATE: 3,
+    }
+    # The merge starts a session and ends a seeded one: it rewrites a file the compaction gathers.
+    opened = "opened-by-the-merge"
+    batch = batch_of(
+        spark, starts=[started(opened, CP2, at(60))], ends=[ended(seeds[0], CP1, at(90), at(0))]
+    )
+    reference = reference_frame(spark)
+    lock = SequencedLock(threading.get_ident())
+    slept: list[float] = []
+    errors: list[BaseException] = []
+
+    def merge() -> None:
+        try:
+            lock.compaction_holds.wait(STEP_CAP_S)  # it asks once the compaction holds the lock
+            merge_sessions(batch, 0, as_context(ctx), reference, sleep=slept.append, lock=lock)
+        except BaseException as error:  # reported by the test's thread
+            errors.append(error)
+
+    clock = StillClock()
+    ops = MaintenanceOps(spark, as_context(ctx), clock=clock, sessions_lock=lock)
+    worker = threading.Thread(target=merge, daemon=True)
+    worker.start()
+    try:
+        result = ops.compact((CHARGING_SESSIONS,))
+    finally:
+        lock.compaction_holds.set()  # a compaction that never took the lock leaves no one waiting
+        worker.join(2 * STEP_CAP_S)
+
+    assert not worker.is_alive()
+    assert errors == []
+    # The merge asked for the lock while the compaction held it, so it read the table only after
+    # the OPTIMIZE had committed; neither lost a conflict, and nobody retried.
+    assert lock.asked == [("compaction", None), ("merge", "compaction")]
+    history = {h["operation"]: h for h in DeltaTable.forPath(spark, uri).history().collect()}
+    assert history["MERGE"]["readVersion"] >= history["OPTIMIZE"]["version"]
+    # One file for today's sessions and one for the NULL start_date: the pass took both.
+    assert result == {
+        "charging_sessions": {"files_added": 2, "files_removed": 53, "files_considered": 53}
+    }
+    assert files_by_partition(spark, uri, history["OPTIMIZE"]["version"]) == {
+        f"start_date={DAY}": 1,
+        NULL_START_DATE: 1,
+    }
+    assert slept == []
+    assert clock.slept == []
+    table = table_rows(spark, uri)
+    assert sorted(table) == sorted([*seeds, *pending, opened])
+    assert {s: table[s]["ended_at"] for s in seeds} == {
+        s: at(90) if s == seeds[0] else None for s in seeds
+    }
+    assert {s: (table[s]["start_date"], table[s]["receipt_id"]) for s in pending} == {
+        s: (None, f"receipt-{s}") for s in pending
+    }
+    assert table[opened]["started_at"] == at(60)
+    assert_compatible(spark, uri)
 
 
 # --- the stream ------------------------------------------------------------------------------

@@ -28,6 +28,15 @@ make ci                      # lo mismo que el CI: lint, tipos, tests (también 
    `airflow/dags/`, `make test-dags` (parte de `make ci`) comprueba que los DAG se cargan y sus horarios, pools y
    plazos; para verlos en marcha, `make docker-build-airflow` y el perfil `orchestration`
    ([docs/orchestration.md](docs/orchestration.md)).
+   Los tests no leen ni tu `.env` ni las variables `STREAMHOUSE_*` de tu shell. Dentro de cada test,
+   `_isolated_environment` (`tests/conftest.py`) esconde esas variables y lo ejecuta en su propio directorio temporal,
+   donde no hay `.env`. Lo que corre fuera de un test no lo cubre: los ajustes que se construyen así (fixtures de
+   sesión o de módulo, constantes de módulo) pasan por `isolated_settings`, del mismo fichero, que no lee ningún `.env`
+   y esconde las variables mientras los construye, y las compilaciones de Gold de sesión y de módulo, que además
+   cambian de directorio en su propio `MonkeyPatch.context()`, las esconden con `hide_streamhouse_variables`. Las dos
+   esconden también los nombres en minúsculas, que pydantic-settings lee igual. Y la suite fija
+   `PYTHON_DOTENV_DISABLED=1` para que dbt no vuelque en el entorno del proceso el `.env` que encuentra subiendo desde
+   el directorio de trabajo.
 5. PR contra `main` con la plantilla completa. Se fusiona con squash cuando el CI está en verde y la revisión está
    aprobada; el título de la PR pasa a ser el mensaje del commit en `main`.
 6. Cada decisión con alternativas reales queda en un ADR en `docs/adr/`, y cada cambio visible en `CHANGELOG.md`
@@ -86,7 +95,7 @@ rendimiento a propósito (o la referencia se queda vieja tras cambiar de tipo de
 
    Las muestras no hacen falta: `scripts/bench_compare.py` solo lee `stats.mean`. Con ellas, el artefacto pasa de 1 MB
    (los benchmarks de la auditoría guardan unas 17 000 muestras cada uno), y el gancho `check-added-large-files` de
-   pre-commit corta en 512 KB.
+   pre-commit corta en 512 KiB.
 3. Explica el cambio de números en la descripción de la PR.
 
 `make bench-save` genera el mismo fichero en local; sirve para mirar los números, no para hacer commit de ellos

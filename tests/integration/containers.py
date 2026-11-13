@@ -20,6 +20,7 @@ from testcontainers.core.wait_strategies import (
 
 from streamhouse.config import S3Settings
 from streamhouse.storage.s3 import make_s3_client
+from tests.conftest import isolated_settings
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -168,7 +169,8 @@ class SeaweedFSContainer(DockerContainer):
         field is given and the ``.env`` file is not read.
         """
         lakehouse, exports, quality = self.BUCKETS
-        return S3Settings(
+        return isolated_settings(
+            S3Settings,
             endpoint=self.get_endpoint(),
             access_key=self.ACCESS_KEY,
             secret_key=self.SECRET_KEY,
@@ -176,7 +178,6 @@ class SeaweedFSContainer(DockerContainer):
             lakehouse_bucket=lakehouse,
             exports_bucket=exports,
             quality_bucket=quality,
-            _env_file=None,
         )
 
     def create_buckets(self, names: Sequence[str]) -> None:

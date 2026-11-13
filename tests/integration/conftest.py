@@ -20,6 +20,7 @@ from testcontainers.community.postgres import PostgresContainer
 from streamhouse.config import DatabaseSettings, KafkaSettings, S3Settings, StreamingSettings
 from streamhouse.streaming.session import build_spark_session
 from streamhouse.streaming.versions import SPARK_PACKAGES
+from tests.conftest import isolated_settings
 from tests.integration.containers import POSTGRES_IMAGE, ApacheKafkaContainer, SeaweedFSContainer
 
 DB_NAME = "streamhouse"
@@ -76,7 +77,7 @@ def pg_dsn(postgres_container: PostgresContainer) -> str:
 
 @pytest.fixture(scope="session")
 def kafka_settings(kafka_bootstrap: str) -> KafkaSettings:
-    return KafkaSettings(bootstrap_servers=kafka_bootstrap, _env_file=None)
+    return isolated_settings(KafkaSettings, bootstrap_servers=kafka_bootstrap)
 
 
 @pytest.fixture(scope="session")
@@ -86,13 +87,13 @@ def s3_settings(seaweedfs_container: SeaweedFSContainer) -> S3Settings:
 
 @pytest.fixture(scope="session")
 def db_settings(postgres_container: PostgresContainer) -> DatabaseSettings:
-    return DatabaseSettings(
+    return isolated_settings(
+        DatabaseSettings,
         host=postgres_container.get_container_host_ip(),
         port=int(postgres_container.get_exposed_port(postgres_container.port)),
         name=DB_NAME,
         user=DB_USER,
         password=DB_PASSWORD,
-        _env_file=None,
     )
 
 
@@ -102,11 +103,11 @@ def spark_s3(seaweedfs_container: SeaweedFSContainer) -> Iterator[SparkSession]:
     previous_ip = os.environ.get("SPARK_LOCAL_IP")
     # Loopback: a hostname that resolves to 127.0.1.1 (the Debian default) makes Spark warn.
     os.environ["SPARK_LOCAL_IP"] = "127.0.0.1"
-    settings = StreamingSettings(
+    settings = isolated_settings(
+        StreamingSettings,
         bucket=f"spark-{uuid.uuid4().hex[:8]}",
         control_token=SecretStr(secrets.token_hex(10)),  # runtime secret, not a literal
         master="local[2]",
-        _env_file=None,
     )
     session = build_spark_session(
         settings,

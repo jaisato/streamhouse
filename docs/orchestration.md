@@ -74,12 +74,13 @@ Todos en UTC, con `catchup=False`, `max_active_runs=1`, `start_date` 2026-11-01 
 |---|---|---|---|---|---|---|
 | `streaming_health` | `*/15 * * * *` | `check_health` | `default_pool` | 1 min | 2, a 2 min | `GET /health`; falla si alguna query no está sana y nombra cuál |
 | `streaming_backfill` | `10 * * * *` | `wait_for_driver` → `backfill_late_events` | `control_plane` (la segunda) | 30 min | 4, a 10 min | `POST /backfill?hours=2`; emite el asset `silver` |
+| `lakehouse_compaction_hourly` | `40 * * * *` | `wait_for_driver` → `compact_recent_partitions` | `control_plane` (la segunda) | 30 min | 4, a 10 min | `POST /maintenance/compact`: junta sin Z-order los ficheros pequeños de las particiones de ayer y de hoy de las once tablas ([streaming.md](streaming.md#compactación-horaria)) |
 | `lakehouse_maintenance_daily` | `30 2 * * *` | `wait_for_driver` → `apply_retention` → `optimize_tables` | `control_plane` | 30 y 60 min | 4, a 10 min | `POST /maintenance/retention` y después `POST /maintenance/optimize` |
 | `lakehouse_vacuum_weekly` | `30 3 * * 0` | `wait_for_driver` → `vacuum_tables` | `control_plane` | 60 min | 4, a 10 min | `POST /maintenance/vacuum?retain_hours=168` |
 | `orchestration_smoke` | manual | `app_image_version` | `docker_tasks` | 5 min | 0 | contenedor de la imagen de la aplicación con `--version`; el XCom es `streamhouse <versión>` |
 | `streaming_backfill` sobre una historia entera | Falló: una ventana de 2 horas con millones de registros (los 7,87 M de la historia de 8 días, ingerida de golpe) mató al ejecutor de Spark de 1,5 GB (`POST /backfill` 500 a los 126 s, código de salida 52). Con el volumen horario normal (unos 180 000 registros por hora a 50 ev/s) no ocurre ([local-dev.md](local-dev.md#backfill)). |
 | `lakehouse_reconcile` | manual | `reconcile_run` | `docker_tasks` | 15 min | 0 | contenedor con `lakehouse reconcile --run-id … --producer-id … [--manifest …] --json` (DuckDB, del extra `lakehouse` de la imagen); el XCom es el informe JSON |
-| `silver_to_gold_dbt` | asset `silver` (tras cada `streaming_backfill`) | `dbt_build` | `docker_tasks` | 45 min | 2, a 10 min | contenedor con `gold build --target prod`: `dbt build` de los ocho marts de Gold y sus 89 tests (85 de datos y 4 unitarios); actualiza el asset `gold` |
+| `silver_to_gold_dbt` | asset `silver` (tras cada `streaming_backfill`) | `dbt_build` | `docker_tasks` | 45 min | 2, a 10 min | contenedor con `gold build --target prod`: `dbt build` de los ocho marts de Gold y sus 91 tests (86 de datos y 5 unitarios); actualiza el asset `gold` |
 | `quality_gx` | `0 4 * * *` | `validate_layers` | `docker_tasks` | 45 min | 2, a 10 min | contenedor con `quality validate --layer all --date <ayer>`: las ocho suites de Great Expectations sobre las cuatro capas, resultados y Data Docs en `s3://quality/`; falla si falla una expectativa `critical` ([quality.md](quality.md)) |
 | `art10_bias_report` | `30 4 * * *` | `art10_report` | `docker_tasks` | 30 min | 0 | contenedor con `quality art10-report --date <ayer> --fail-on-breach`: el informe del Art. 10 en `s3://quality/art10/`; falla con 3 si alguna métrica está en `breach`, no reintenta ([ai-act-art10-audit.md](ai-act-art10-audit.md)) |
 | `portability_sweep` | `15 * * * *` | `sweep` | `docker_tasks` | 10 min | 2, a 10 min | contenedor con `api sweep --json`: caduca concesiones y exportaciones, recupera las exportaciones abandonadas, borra los ficheros de las caducadas y fallidas y escribe el ancla diaria de la cadena de auditoría ([api.md](api.md#el-barrido)) |
@@ -87,8 +88,8 @@ Todos en UTC, con `catchup=False`, `max_active_runs=1`, `start_date` 2026-11-01 
 - **`wait_for_driver`**, el sensor antes de cada operación: `GET /health` cada 60 s, en modo `reschedule` (libera el
   hueco entre comprobaciones), hasta 15 minutos. Un 503 o un driver que no contesta es «todavía no»; un 401 (token
   incorrecto) o un 500 es un fallo inmediato, para no esperar 15 minutos en silencio.
-- **Plazo HTTP 5 minutos por debajo del de Airflow** (25 min para backfill y retención, 55 para OPTIMIZE y VACUUM): si
-  el driver tarda demasiado, la tarea falla con el error del cliente y no con un corte de Airflow a medias.
+- **Plazo HTTP 5 minutos por debajo del de Airflow** (25 min para backfill, compactación y retención, 55 para OPTIMIZE y
+  VACUUM): si el driver tarda demasiado, la tarea falla con el error del cliente y no con un corte de Airflow a medias.
 - **El backfill pide 2 horas** aunque corra cada hora: la marca de agua de Silver es 1 hora y el backfill es
   idempotente, así que el solape no duplica nada.
 - **Primero la retención y después el OPTIMIZE**, para no compactar particiones que se van a borrar.
@@ -162,10 +163,17 @@ directorio del manifiesto en `s3://lakehouse/manifests/`.
 
 ## Pools, reintentos y el 409
 
-- **`control_plane`, 1 hueco.** Las cuatro tareas que llaman al plano de control (backfill, retención, OPTIMIZE,
-  VACUUM) pasan de una en una, aunque varios DAG coincidan: Airflow nunca solapa dos operaciones, y una tarea que
-  espera hueco queda `scheduled` sin gastar intentos. Medido: al despausar a la vez el backfill y el mantenimiento,
+- **`control_plane`, 1 hueco.** Las cinco tareas que llaman al plano de control (backfill, compactación, retención,
+  OPTIMIZE, VACUUM) pasan de una en una, aunque varios DAG coincidan: Airflow nunca solapa dos operaciones, y una tarea
+  que espera hueco queda `scheduled` sin gastar intentos. Medido: al despausar a la vez el backfill y el mantenimiento,
   el backfill terminó (5,3 s) antes de que empezara la retención.
+- **La compactación de las 02:40 y la del domingo a las 03:40 pueden esperar.** Coinciden con el mantenimiento diario
+  (02:30: retención y `OPTIMIZE`) y con el `VACUUM` del domingo (03:30). Si siguen en marcha, el sensor de la
+  compactación pasa igual (no usa el pool), pero `compact_recent_partitions` queda `scheduled` mientras dure el intento
+  del `OPTIMIZE` o del `VACUUM` (60 minutos como mucho, su `execution_timeout`), sin gastar intentos; su propio plazo
+  de 30 minutos solo cuenta desde que arranca. Si ese intento agota su plazo HTTP (55 minutos), falla y suelta el
+  hueco, pero el driver sigue con la operación ([Un DAG atascado](#un-dag-atascado)): la compactación recibe entonces
+  409 y reintenta a los 10 minutos.
 - **`docker_tasks`, 1 hueco.** Un contenedor de tarea a la vez.
 - **Un 409 solo llega de fuera**, por ejemplo un `make optimize` lanzado a mano mientras el DAG corre. La tarea falla
   con `ControlPlaneBusy` («another operation (optimize) is running»), queda `up_for_retry` y lo intenta otra vez a los
@@ -290,6 +298,7 @@ En el stack local del 08-11-2026, como un proyecto de compose aparte y con la im
 | `art10_bias_report` (PR 12) | En un stack sin marts: verde, las nueve métricas `insufficient_data`, informe en `s3://quality/art10/date=<ayer>/`. Con 8 días de historia generada (`--backfill-from/--backfill-to`): PSI y cuotas reales, y en rojo por `breach` cuando procede ([ai-act-art10-audit.md](ai-act-art10-audit.md#el-informe-sobre-datos-simulados)). |
 | Matar `validate_layers` (PR 12) | Marcada como fallida con el contenedor en marcha: `Server indicated the task shouldn't be running anymore`, `Stopping docker container`, y el contenedor desaparece 3 s después; `docker ps -a --filter label=org.streamhouse.task` vacío. |
 | `portability_sweep` (PR 15) | En el stack de verificación de la PR 15 (12-11-2026), con el contenedor de tarea apuntado a la red de ese proyecto: al despausarlo, Airflow lanzó al momento la ejecución del último intervalo, y una manual después; las dos verdes (5,0 y 2,1 s). La primera auditó `grant.expired` de una concesión vencida a propósito y la segunda escribió el ancla del día; el log de la tarea trae la línea JSON del barrido. |
+| `lakehouse_compaction_hourly` | En un stack de verificación aislado (13-11-2026), con cinco minutos de datos y los `MERGE` de sesiones en marcha, y solo este DAG despausado: Airflow lanzó al momento la ejecución del último intervalo, y una manual después; las dos verdes. El driver registró `control_request` `POST /maintenance/compact` 200 en 10,6 y 10,8 s, y ningún `merge_conflict_retry`. |
 | La UI desde el host | Con `core`, `orchestration` y `compose.override.yaml`: `GET http://127.0.0.1:8088/auth/login` 200, `POST /auth/token` de `admin` 201, `GET /api/v2/dags` 200 (entonces seis DAG, los de la PR 10) con el token en la cabecera y también en la cookie `_token` que usa la UI, `GET /` y `GET /dags` 200; sin token 401 y con una contraseña errónea 401. |
 
 ## Runbook

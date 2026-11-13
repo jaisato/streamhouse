@@ -9,7 +9,8 @@ puts ``scripts/`` first on ``sys.path``), and the tests load it the same way. It
 - the effects behind small protocols (a runner, a background process, a clock), so the tests
   replace them with fakes;
 - the parsers of what docker and the driver answer (``compose ps``, ``docker stats``,
-  ``/queries``, the producer's log);
+  ``/queries``, the producer's log, a container's own cgroup);
+- :class:`ClockSampler`, which pairs the wall clock with the monotonic one while a run lasts;
 - :class:`StackRun`, the steps every run shares: start the infrastructure, wait until it is
   healthy, poll, drain, tear down.
 
@@ -23,6 +24,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -79,6 +81,19 @@ class StackTarget(Protocol):
     def network_file(self) -> str: ...
 
 
+class RunTarget(StackTarget, Protocol):
+    """A target whose producer run can be reconciled: its id, its bucket and its producer."""
+
+    @property
+    def run_id(self) -> str: ...
+
+    @property
+    def bucket(self) -> str: ...
+
+    @property
+    def producer_id(self) -> str: ...
+
+
 def network_override(project: str) -> str:
     """The extra compose file: the default network named after the project, not ``streamhouse``."""
     return f"networks:\n  default:\n    name: {project}\n"
@@ -88,13 +103,18 @@ def network_override(project: str) -> str:
 # The commands: argv lists, never a shell.
 
 
-def compose(target: StackTarget) -> list[str]:
-    """``docker compose`` for the isolated project: no override with host ports."""
+def compose(target: StackTarget, *profiles: str) -> list[str]:
+    """``docker compose`` for the isolated project: no override with host ports.
+
+    Always with the ``core`` and ``streaming`` profiles; ``profiles`` adds others (``serving``,
+    for the API).
+    """
     return [
         "docker", "compose", "-p", target.project,
         "-f", "compose.yaml", "-f", target.network_file,
         "--env-file", target.env_file,
         "--profile", "core", "--profile", "streaming",
+        *(argument for profile in profiles for argument in ("--profile", profile)),
     ]  # fmt: skip
 
 
@@ -106,6 +126,11 @@ def up_infra_command(target: StackTarget) -> list[str]:
 def up_streaming_command(target: StackTarget) -> list[str]:
     """The driver; its dependencies are already up."""
     return [*compose(target), "up", "-d", "--no-deps", "streaming"]
+
+
+def up_api_command(target: StackTarget) -> list[str]:
+    """The API (``serving`` profile) and the migration it waits for; the rest is already up."""
+    return [*compose(target, "serving"), "up", "-d", "api"]
 
 
 def producer_command(
@@ -132,9 +157,9 @@ def producer_command(
     ]  # fmt: skip
 
 
-def ps_command(target: StackTarget) -> list[str]:
+def ps_command(target: StackTarget, *profiles: str) -> list[str]:
     """State and health of every container of the project, one JSON object per line."""
-    return [*compose(target), "ps", "--all", "--format", "json"]
+    return [*compose(target, *profiles), "ps", "--all", "--format", "json"]
 
 
 def container_id_command(target: StackTarget, service: str) -> list[str]:
@@ -156,6 +181,23 @@ def control_command(target: StackTarget, *action: str) -> list[str]:
     ]
 
 
+def reconcile_command(target: RunTarget) -> list[str]:
+    """The strict reconciler in a one-off container of the Spark image, which has DuckDB.
+
+    No ``--late-cutoff``: after the drain and the backfill every expected event absent from
+    Silver is missing, none is merely pending. ``HOME=/tmp``: DuckDB keeps its extensions under
+    the home directory, and the image's root file system is read-only.
+    """
+    return [
+        *compose(target), "run", "--rm", "-T", "--no-deps", "-e", "HOME=/tmp", "streaming",
+        "driver", "lakehouse", "reconcile",
+        "--run-id", target.run_id,
+        "--manifest", f"s3://{target.bucket}/manifests",
+        "--producer-id", target.producer_id,
+        "--json",
+    ]  # fmt: skip
+
+
 def logs_command(target: StackTarget, service: str) -> list[str]:
     """The whole log of a service, without colours or the ``service |`` prefix."""
     return [*compose(target), "logs", "--no-color", "--no-log-prefix", service]
@@ -175,9 +217,37 @@ def stats_command(*containers: str) -> list[str]:
     return ["docker", "stats", "--no-stream", "--format", "{{json .}}", *containers]
 
 
-def down_command(target: StackTarget) -> list[str]:
-    """Removes the project, its one-off containers and its volumes."""
-    return [*compose(target), "down", "-v", "--remove-orphans"]
+def down_command(target: StackTarget, *profiles: str) -> list[str]:
+    """Removes the project, its one-off containers and its volumes.
+
+    ``profiles``: those of the services the run started besides ``core`` and ``streaming``.
+    """
+    return [*compose(target, *profiles), "down", "-v", "--remove-orphans"]
+
+
+#: Where a container sees its own cgroup (v2, with a cgroup namespace).
+CGROUP_DIR = "/sys/fs/cgroup"
+#: What :data:`CGROUP_SCRIPT` reads of the cgroup, in order.
+CGROUP_FILES: tuple[str, ...] = (
+    "memory.stat",
+    "memory.peak",
+    "memory.events",
+    "memory.swap.current",
+    "memory.max",
+)
+#: Prints ``== <file>`` and the file's content, for each of :data:`CGROUP_FILES`. A file that
+#: does not exist (no swap accounting, say) leaves its header empty and the rest is read: the
+#: script always ends with 0.
+CGROUP_SCRIPT = (
+    f"for f in {' '.join(CGROUP_FILES)}; do "
+    f'echo "== $f"; cat "{CGROUP_DIR}/$f" 2>/dev/null; '
+    "done; true"
+)
+
+
+def cgroup_command(container: str) -> list[str]:
+    """The memory files of ``container``'s own cgroup, read from inside it."""
+    return ["docker", "exec", container, "sh", "-c", CGROUP_SCRIPT]
 
 
 # --------------------------------------------------------------------------------------------
@@ -284,6 +354,50 @@ class BackgroundProcess:
 def popen_spawner(argv: Sequence[str], log: Path) -> Background:
     """Starts ``argv`` in the background."""
     return BackgroundProcess(argv, log)
+
+
+class ClockSampler:
+    """Pairs the wall clock with the monotonic one, every ``every_s`` seconds, from a daemon thread.
+
+    The wall clock of a WSL machine steps back and forth when it resyncs with Windows; the
+    monotonic one never does. The pairs say when the wall clock stepped, and by how much, so a
+    figure measured as the difference of two wall times can be read with that in mind. One pair is
+    taken as it starts and one as it stops, so even a run shorter than ``every_s`` has two.
+    """
+
+    def __init__(
+        self,
+        every_s: float = 1.0,
+        *,
+        wall: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.every_s = every_s
+        self._wall = wall
+        self._monotonic = monotonic
+        self._samples: list[tuple[float, float]] = []
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def _take(self) -> None:
+        self._samples.append((self._wall(), self._monotonic()))
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.every_s):
+            self._take()
+
+    def start(self) -> None:
+        self._take()
+        self._thread = threading.Thread(target=self._loop, name="clock-sampler", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> list[tuple[float, float]]:
+        """Stops the thread and returns every ``(wall, monotonic)`` pair, in order."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join()
+        self._take()
+        return list(self._samples)
 
 
 # --------------------------------------------------------------------------------------------
@@ -423,6 +537,80 @@ def parse_stats(output: str, project: str) -> dict[str, Usage]:
             parse_cpu_percent(str(row.get("CPUPerc", ""))),
         )
     return usage
+
+
+@dataclass(frozen=True)
+class CgroupSample:
+    """What a container's cgroup says of its memory, in MiB.
+
+    ``peak_mib`` is the highest charge since the container started (``memory.peak``), also the one
+    that falls between two samples; ``limit_mib`` is ``None`` without a limit (``max``), and
+    ``swap_mib`` without swap accounting. ``max_events`` (the limit was hit) and ``oom_kills``
+    are the counters of ``memory.events`` since the container started.
+    """
+
+    anon_mib: float
+    file_mib: float
+    peak_mib: float
+    limit_mib: float | None
+    max_events: int
+    oom_kills: int
+    swap_mib: float | None
+
+
+def _cgroup_sections(text: str) -> dict[str, list[str]]:
+    sections: dict[str, list[str]] = {}
+    current: list[str] | None = None
+    for line in text.splitlines():
+        if line.startswith("== "):
+            current = sections.setdefault(line[3:].strip(), [])
+        elif current is not None and line.strip():
+            current.append(line.strip())
+    return sections
+
+
+def _cgroup_pairs(lines: Sequence[str]) -> dict[str, str]:
+    """``<key> <value>`` lines (``memory.stat``, ``memory.events``) as a map."""
+    pairs: dict[str, str] = {}
+    for line in lines:
+        key, _, value = line.partition(" ")
+        if value.strip():
+            pairs[key] = value.strip()
+    return pairs
+
+
+def parse_cgroup(text: str) -> CgroupSample:
+    """What :data:`CGROUP_SCRIPT` prints, read; ``ValueError`` naming the file that is missing.
+
+    ``memory.stat``, ``memory.peak`` and ``memory.events`` must be there; the swap and the limit
+    may not.
+    """
+    sections = _cgroup_sections(text)
+    try:
+        stat = _cgroup_pairs(sections["memory.stat"])
+        anon, file = int(stat["anon"]), int(stat["file"])
+    except (KeyError, ValueError):
+        raise ValueError("memory.stat has no anon and file") from None
+    try:
+        peak = int(sections["memory.peak"][0])
+    except (KeyError, IndexError, ValueError):
+        raise ValueError("memory.peak has no value") from None
+    try:
+        events = _cgroup_pairs(sections["memory.events"])
+        max_events, oom_kills = int(events["max"]), int(events["oom_kill"])
+    except (KeyError, ValueError):
+        raise ValueError("memory.events has no max and oom_kill") from None
+    swap = sections.get("memory.swap.current") or []
+    limit = sections.get("memory.max") or []
+    return CgroupSample(
+        anon_mib=anon / 1024**2,
+        file_mib=file / 1024**2,
+        peak_mib=peak / 1024**2,
+        limit_mib=int(limit[0]) / 1024**2 if limit and limit[0].isdigit() else None,
+        max_events=max_events,
+        oom_kills=oom_kills,
+        swap_mib=int(swap[0]) / 1024**2 if swap and swap[0].isdigit() else None,
+    )
 
 
 def find_key(document: Any, key: str) -> Any:
@@ -565,6 +753,9 @@ class StackRun:
 
     #: Prefix of every log line.
     name = "stack"
+    #: Profiles of the services the run starts besides ``core`` and ``streaming``: the teardown
+    #: removes them too.
+    profiles: tuple[str, ...] = ()
 
     def __init__(
         self,
@@ -721,12 +912,12 @@ class StackRun:
         if keep:
             self.log(
                 f"keeping project {self.target.project}: "
-                f"talk to it with {shlex.join(compose(self.target))}"
+                f"talk to it with {shlex.join(compose(self.target, *self.profiles))}"
                 f" after writing {self.target.network_file} again as: "
                 f"{network_override(self.target.project)!r} (the temporary copy is removed)"
             )
             return
         self.log("removing the project and its volumes")
-        done = self.run(down_command(self.target), self.timeouts.startup)
+        done = self.run(down_command(self.target, *self.profiles), self.timeouts.startup)
         if done.code != 0:
             self.log(f"compose down failed: {tail(done.stderr)}")

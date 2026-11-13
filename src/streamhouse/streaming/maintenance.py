@@ -18,6 +18,17 @@ not exist yet is skipped as ``"missing"``. Any other error fails the operation.
   is only compacted before today (``start_date`` before the clock's UTC date): today's sessions
   are the ones the MERGE keeps rewriting, and an OPTIMIZE that loses a conflict to it is skipped,
   not retried in a loop (the MERGE itself retries three times).
+- ``compact``: compaction without Z-order of the partitions of yesterday and today, by the first
+  partition column, and of the NULL ``start_date`` of ``charging_sessions``
+  (:func:`recent_partitions`), where the streams keep adding small files. Only the files under
+  :data:`COMPACT_MIN_FILE_BYTES` are rewritten, into files of up to
+  :data:`COMPACT_MAX_FILE_BYTES` (:data:`COMPACT_CONFS`, set on the session only while it runs):
+  each pass gathers what was written since the one before, and what a pass gathered past the
+  threshold is not rewritten again. The Z-order and the final file size stay with ``optimize``.
+  ``charging_sessions`` is compacted holding
+  :data:`~streamhouse.streaming.aggregations.sessions.SESSIONS_MERGE_LOCK`, the lock every merge
+  of the sessions query holds, so the two never commit at once. Per table ``files_added``,
+  ``files_removed`` and ``files_considered`` (the files of those partitions before the pass).
 - ``vacuum``: deletes the files no version within ``retain_hours`` (7 days by default) needs. Delta
   refuses less than the table's retention (7 days) unless its check is turned off, which only the
   tests do, on their own session: time travel and a lagging stream need those files.
@@ -55,7 +66,8 @@ from __future__ import annotations
 import json
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from types import MappingProxyType
@@ -80,6 +92,7 @@ from streamhouse.lakehouse.specs import (
 from streamhouse.lakehouse.tables import ensure_table
 from streamhouse.logging import get_logger
 from streamhouse.streaming.aggregations.sessions import CONFLICTS as CONFLICTS
+from streamhouse.streaming.aggregations.sessions import SESSIONS_MERGE_LOCK
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.silver.decode import decode_arrow_batches, decoded_schema
 from streamhouse.streaming.silver.query import checkpoint_location as silver_checkpoint
@@ -98,6 +111,22 @@ DEFAULT_RETAIN_HOURS = 168
 #: table name because specs are not hashable.
 OPTIMIZE_WHERE: Mapping[str, str] = MappingProxyType(
     {CHARGING_SESSIONS.name: "start_date < DATE'{today}'"}
+)
+#: Delta's session confs of ``OPTIMIZE`` compaction (1 GiB both by default): the files smaller than
+#: the minimum are rewritten, binned into files of up to the maximum. There is no option per
+#: command, so ``compact`` sets them on the session only while it runs (:func:`session_confs`).
+MIN_FILE_SIZE_CONF = "spark.databricks.delta.optimize.minFileSize"
+MAX_FILE_SIZE_CONF = "spark.databricks.delta.optimize.maxFileSize"
+#: What ``compact`` rewrites (files under 32 MiB) and into what (files of up to 128 MiB). An hour of
+#: the busiest table compacts to more than the minimum and is not rewritten again an hour later;
+#: the small tables are rewritten each hour with what is new, at most what they hold of two days.
+COMPACT_MIN_FILE_BYTES = 32 * 1024 * 1024
+COMPACT_MAX_FILE_BYTES = 128 * 1024 * 1024
+COMPACT_CONFS: Mapping[str, str] = MappingProxyType(
+    {
+        MIN_FILE_SIZE_CONF: str(COMPACT_MIN_FILE_BYTES),
+        MAX_FILE_SIZE_CONF: str(COMPACT_MAX_FILE_BYTES),
+    }
 )
 #: Seconds before the one retry of a table whose commit lost a conflict.
 _CONFLICT_WAIT_S = 1.0
@@ -247,6 +276,41 @@ def short_error(error: BaseException) -> str:
     return f"{type(error).__name__}: {first}"[:_MAX_ERROR_CHARS]
 
 
+def recent_partitions(spec: TableSpec, today: date) -> str:
+    """The ``OPTIMIZE`` predicate of ``compact``: the partitions of yesterday and later.
+
+    On the first partition column of ``spec`` (a date in every known table); for
+    ``charging_sessions`` also the NULL ``start_date`` partition, the sessions whose start is not
+    known yet, which grows like today's.
+    """
+    column = spec.partition_by[0]
+    since = f"{column} >= DATE'{today - timedelta(days=1)}'"
+    if spec.name == CHARGING_SESSIONS.name:
+        return f"({since} OR {column} IS NULL)"
+    return since
+
+
+@contextmanager
+def session_confs(spark: SparkSession, confs: Mapping[str, str]) -> Iterator[None]:
+    """Set ``confs`` on ``spark`` for the block, then put back what each one was, also on error.
+
+    A conf that was not set before is unset again. Two blocks over the same keys must not
+    overlap: each puts back what it saw, so they restore out of order. ``compact``, the only user,
+    runs one at a time under the operations' lock.
+    """
+    before = {key: spark.conf.get(key, None) for key in confs}
+    try:
+        for key, value in confs.items():
+            spark.conf.set(key, value)
+        yield
+    finally:
+        for key, previous in before.items():
+            if previous is None:
+                spark.conf.unset(key)
+            else:
+                spark.conf.set(key, previous)
+
+
 def _jsonable(result: object) -> object:
     return asdict(result) if isinstance(result, BackfillResult) else result
 
@@ -254,8 +318,10 @@ def _jsonable(result: object) -> object:
 class MaintenanceOps:
     """The maintenance operations of the lakehouse on the driver's session, one at a time.
 
-    ``specs`` are the tables ``optimize`` and ``vacuum`` work on when given none. ``delta_table``
-    stands in for :class:`delta.tables.DeltaTable` in tests.
+    ``specs`` are the tables ``optimize``, ``compact`` and ``vacuum`` work on when given none.
+    ``delta_table`` stands in for :class:`delta.tables.DeltaTable` in tests. ``sessions_lock`` is
+    the lock ``compact`` holds while it compacts ``charging_sessions``: the one every merge of the
+    sessions query holds.
     """
 
     def __init__(
@@ -267,6 +333,7 @@ class MaintenanceOps:
         clock: Clock = SystemClock(),  # noqa: B008 - stateless
         delta_table: Any = DeltaTable,
         files: CheckpointFiles | None = None,
+        sessions_lock: threading.Lock = SESSIONS_MERGE_LOCK,
     ) -> None:
         self.spark = spark
         self.ctx = ctx
@@ -274,6 +341,7 @@ class MaintenanceOps:
         self._clock = clock
         self._delta = delta_table
         self._files = files
+        self._sessions_lock = sessions_lock
         self._lock = threading.Lock()
         self._running: str | None = None
         self._last: dict[str, Any] | None = None
@@ -299,6 +367,19 @@ class MaintenanceOps:
         """Compact (or Z-order) each table; per table ``files_added``/``files_removed``."""
         targets = self.specs if specs is None else tuple(specs)
         return self._run("optimize", lambda: self._each(targets, self._optimize))
+
+    def compact(self, specs: Sequence[TableSpec] | None = None) -> dict[str, TableResult]:
+        """Gather the small files of each table's recent partitions, without Z-order.
+
+        Per table ``files_added``, ``files_removed`` and ``files_considered``.
+        """
+        targets = self.specs if specs is None else tuple(specs)
+
+        def compact() -> dict[str, TableResult]:
+            with session_confs(self.spark, COMPACT_CONFS):
+                return self._each(targets, self._compact)
+
+        return self._run("compact", compact)
 
     def vacuum(
         self, specs: Sequence[TableSpec] | None = None, *, retain_hours: int = DEFAULT_RETAIN_HOURS
@@ -403,8 +484,22 @@ class MaintenanceOps:
             "files_removed": int(metrics["numFilesRemoved"]),
         }
 
+    def _compact(self, spec: TableSpec, uri: str) -> TableResult:
+        builder = self._delta.forPath(self.spark, uri).optimize()
+        builder = builder.where(recent_partitions(spec, self._today()))
+        # The sessions MERGE rewrites the same files: never both at once. The lock is taken here,
+        # in the action, so that the wait before a retry (``_table``) does not hold it.
+        guard = self._sessions_lock if spec.name == CHARGING_SESSIONS.name else nullcontext()
+        with guard:
+            metrics = builder.executeCompaction().first()["metrics"]
+        return {
+            "files_added": int(metrics["numFilesAdded"]),
+            "files_removed": int(metrics["numFilesRemoved"]),
+            "files_considered": int(metrics["totalConsideredFiles"]),
+        }
+
     def _today(self) -> date:
-        """The clock's UTC date: "today" for the retention and the ``OPTIMIZE`` restriction."""
+        """The clock's UTC date: "today" for the retention and the ``OPTIMIZE`` predicates."""
         return self._clock.now().astimezone(UTC).date()
 
     def _next_version(self, now: datetime) -> int:

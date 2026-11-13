@@ -20,6 +20,7 @@ from streamhouse.cli import app
 from streamhouse.config import S3Settings, StreamingSettings
 from streamhouse.streaming.session import build_spark_session
 from streamhouse.streaming.versions import SPARK_PACKAGES
+from tests.conftest import hide_streamhouse_variables, isolated_settings
 
 # Runtime-generated, so no credential-shaped literal lives in the repository.
 FAKE_ACCESS_KEY = secrets.token_hex(10)
@@ -29,7 +30,8 @@ FAKE_TOKEN = secrets.token_hex(10)
 
 @pytest.fixture(scope="session")
 def s3_settings() -> S3Settings:
-    return S3Settings(
+    return isolated_settings(
+        S3Settings,
         endpoint="http://127.0.0.1:1",  # nothing listens: the session tests never reach S3
         access_key=SecretStr(FAKE_ACCESS_KEY),
         secret_key=SecretStr(FAKE_SECRET_KEY),
@@ -38,7 +40,7 @@ def s3_settings() -> S3Settings:
 
 @pytest.fixture(scope="session")
 def streaming_settings() -> StreamingSettings:
-    return StreamingSettings(control_token=SecretStr(FAKE_TOKEN))
+    return isolated_settings(StreamingSettings, control_token=SecretStr(FAKE_TOKEN))
 
 
 @pytest.fixture(scope="session")
@@ -87,9 +89,7 @@ def gold(tmp_path_factory: pytest.TempPathFactory) -> Gold:
     """
     root = tmp_path_factory.mktemp("gold")
     with pytest.MonkeyPatch.context() as patch:
-        for name in list(os.environ):
-            if name.startswith("STREAMHOUSE_"):
-                patch.delenv(name)
+        hide_streamhouse_variables(patch)
         patch.chdir(root)
         patch.setenv("DBT_TARGET_PATH", str(root / "dbt-target"))
         patch.setenv("DBT_LOG_PATH", str(root / "dbt-logs"))

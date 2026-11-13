@@ -36,7 +36,7 @@ make produce                              # el simulador desde el host (RATE=<ev
 make streaming-logs                       # sigue el driver de streaming (progreso de cada micro-lote)
 make lakehouse-show                       # las once tablas del lakehouse con sus filas y su versión (DuckDB)
 make streaming-health                     # salud de las cinco queries del driver (plano de control, 127.0.0.1:8090)
-make optimize                             # mantenimiento dentro del driver; también make vacuum, retention y backfill HOURS=2
+make optimize                             # mantenimiento dentro del driver; también make compact, vacuum, retention y backfill HOURS=2
 
 make docker-build-airflow   # imagen de Airflow con los DAG horneados (streamhouse-airflow:local)
 COMPOSE_PROFILES=core,streaming,orchestration WAIT_TIMEOUT=600 make up   # además, Airflow en 127.0.0.1:8088
@@ -60,7 +60,7 @@ final de esta README las pondrá al día. Método y condiciones: [docs/performan
 | Latencia de Kafka a Silver (`make perf`) | p50 ≈ 17 s y p95 ≈ 24 s, plana entre 500 y unos 2 400 ev/s (el techo del simulador) |
 | Lote de Silver a 1 000 ev/s | 7,2 s de mediana (42,7 s antes de las optimizaciones de la fase 2) |
 | Caos (`make chaos`, 200 ev/s) | Worker, driver y broker tumbados con `SIGKILL`: 68 220 eventos, 0 perdidos y 0 duplicados; de vuelta en 6,0, 41,9 y 24,0 s |
-| Resistencia (45 minutos a 500 ev/s) | Latencia plana; el driver se queda en 2,1–2,65 GiB y el worker llega a 3,45 de 3,5 GB (pendiente) |
+| Resistencia (45 minutos a 500 ev/s) | Latencia plana; el driver se queda en 2,1–2,65 GiB y el worker llega a 3,45 de 3,5 GB. En el día simulado (190 minutos a 500 ev/s, con 4,5 GB solo para medir) el worker pasó de 3,5 GB y tuvo cuatro OOM de ejecutores; queda para la PR 17 ([detalle](docs/performance.md#la-memoria-en-el-día-simulado)) |
 | API base, 50 clientes a la vez sobre `/me` | 435–520 peticiones/s con p95 ≈ 136–155 ms y 131–143 MiB de memoria ([método](docs/api.md#memoria-y-rendimiento)) |
 | Datos del titular, 40 clientes × 5 páginas de 4 000 filas y exportaciones a la vez | 1 174–1 203 MiB de pico sobre 1 536 MiB con el contenedor ya usado, el peor caso (789 MiB recién creado); en la PR 14, con páginas de 10 000 y solo recién creado, 623–684 MiB sobre 1 024 ([detalle](docs/api.md#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)); `live` con 15–28 s de retraso en una ronda y 1,5–17 s en otra, sin contar el corte de emisión del simulador (PR 14); 200 consultas a 10/s sin ningún 503 del lakehouse, aunque 33 y 73 de 200, según la tanda, recibieron 503 `busy`: el semáforo, no el almacén (PR 14); una consulta cuesta ≈ 0,7 ms por fichero sin compactar del día (PR 14) ([detalle](docs/api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)) |
 | Cuadro de mando, seis sesiones a la vez con un mes de Gold | Ninguna página fallida; 465 MiB de pico sobre 768 con el contenedor ya usado (586 la carga de DuckDB sola); Salud, repintada cada medio segundo (no se refresca sola), enseñó la parada del driver en 11,2 s como mucho ([detalle](docs/dashboard.md#memoria)) |
@@ -79,7 +79,7 @@ Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md
   Data Docs, cómo leer un fallo y cómo añadir una expectativa.
 - [Auditoría del Art. 10](docs/ai-act-art10-audit.md): qué mira el informe de representatividad y sesgos, su
   metodología y sus límites (sin valor de asesoramiento legal).
-- [Orquestación](docs/orchestration.md): Airflow, sus diez DAG, los pools y el 409, el proxy del socket de Docker,
+- [Orquestación](docs/orchestration.md): Airflow, sus once DAG, los pools y el 409, el proxy del socket de Docker,
   los usuarios `admin` y `demo`, la memoria medida y qué hacer cuando un DAG se atasca.
 - [API de portabilidad](docs/api.md): claves con roles, errores, límite de peticiones, auditoría encadenada con su
   verificación, su ancla diaria y sus límites, el acceso del titular a sus datos (formatos, frescura, cursor), las

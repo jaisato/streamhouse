@@ -23,9 +23,17 @@ id tied to the query's checkpoint (:func:`~streamhouse.streaming.writes.txn_app_
 id as the version, and unsets them afterwards, also on failure, so no other write of that session
 inherits them. A micro-batch replayed after a failure is merged at most once.
 
-Concurrent maintenance. ``OPTIMIZE`` of this table runs from another thread of the same driver while
-the query merges; when it rewrites files a merge read, Delta rejects the merge's commit with one of
-its conflict exceptions (:data:`CONFLICTS`). The merge is then retried, up to
+Concurrent maintenance. The maintenance operations run from another thread of the same driver while
+the query merges. The compaction of the recent partitions
+(:meth:`~streamhouse.streaming.maintenance.MaintenanceOps.compact`) rewrites the files the merges
+read and rewrite: left to Delta's conflict checks, it would lose, and be skipped, whenever it took
+longer than the time between two merges, and each time it won, a merge would lose and retry. So the
+two exclude each other: every merge holds :data:`SESSIONS_MERGE_LOCK`, taken once the confs are set
+and held across the retries, and so does the compaction of this table; they never commit at once.
+A merge that waited :data:`MERGE_WAIT_LOG_S` or longer for the lock logs
+``merge_waited_for_compaction``. The ``optimize`` operation takes no lock: it only rewrites the
+partitions before today. When it rewrites files a merge read, Delta rejects the merge's commit with
+one of its conflict exceptions (:data:`CONFLICTS`). The merge is then retried, up to
 :data:`MERGE_ATTEMPTS` times with the waits of :data:`MERGE_RETRY_WAITS_S`, the confs still set
 (nothing was committed, so the retry is as safe as a replay); any other error fails at once. A
 ``ConcurrentTransactionException`` (another writer with the same ``txnAppId``) is logged as an
@@ -38,6 +46,7 @@ micro-batch (the producer re-exports it when it starts); a charge point it lacks
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
 from typing import cast
@@ -90,6 +99,13 @@ CONFLICTS: tuple[type[Exception], ...] = (
 #: Seconds to wait before each retry of a merge that hit a conflict: three attempts, two waits.
 MERGE_RETRY_WAITS_S: tuple[float, ...] = (1, 2)
 MERGE_ATTEMPTS = len(MERGE_RETRY_WAITS_S) + 1
+#: Held by every merge of the query, and by the compaction of this table, so that the two never
+#: commit at once (see the module). A lock of the process is enough: ``foreachBatch`` calls the
+#: merges back from the JVM into the driver's Python process, where the control plane's request
+#: threads run the compaction.
+SESSIONS_MERGE_LOCK = threading.Lock()
+#: A merge that waited at least this many seconds for :data:`SESSIONS_MERGE_LOCK` logs it.
+MERGE_WAIT_LOG_S = 1.0
 
 STARTED, ENDED, RECEIPT = "started", "ended", "receipt"
 #: Columns an update does not fill: the key, and ``updated_at``, which every update sets. The
@@ -205,13 +221,17 @@ def merge_sessions(
     charge_points: DataFrame | None = None,
     *,
     sleep: Callable[[float], None] = time.sleep,
+    lock: threading.Lock = SESSIONS_MERGE_LOCK,
+    clock: Callable[[], float] = time.monotonic,
 ) -> None:
     """Merge the sessions of ``batch`` into ``charging_sessions``, at most once per ``batch_id``.
 
     An empty batch merges nothing and adds no commit. ``charge_points`` defaults to the reference
     as it is now (read only for a non-empty batch). The idempotency confs (see the module) are set
     on the batch's session for the merge and its retries and unset afterwards, also on failure;
-    ``sleep`` waits between the retries of a commit conflict.
+    ``sleep`` waits between the retries of a commit conflict. ``lock`` is held across the merge
+    and its retries, and released also on failure; ``clock`` (monotonic, in seconds) measures how
+    long the merge waited for it.
     """
     batch.persist()
     try:
@@ -224,7 +244,17 @@ def merge_sessions(
         try:
             spark.conf.set(TXN_APP_ID_CONF, txn_app_id(ctx, QUERY_NAME))
             spark.conf.set(TXN_VERSION_CONF, str(batch_id))
-            _merge_with_retries(spark, ctx, source, batch_id, sleep)
+            asked = clock()
+            with lock:
+                waited = clock() - asked
+                if waited >= MERGE_WAIT_LOG_S:
+                    _log.info(
+                        "merge_waited_for_compaction",
+                        query=QUERY_NAME,
+                        batch_id=batch_id,
+                        waited_ms=round(waited * 1000),
+                    )
+                _merge_with_retries(spark, ctx, source, batch_id, sleep)
         finally:
             spark.conf.unset(TXN_APP_ID_CONF)
             spark.conf.unset(TXN_VERSION_CONF)

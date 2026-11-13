@@ -1,8 +1,8 @@
 """HTTP client of the streaming driver's control plane, with the standard library only.
 
 The control plane (:mod:`streamhouse.streaming.control`) answers JSON on ``GET /health``,
-``GET /queries``, ``POST /maintenance/{optimize,vacuum,retention}`` and ``POST /backfill``, each
-behind ``Authorization: Bearer <token>``. :class:`ControlClient` makes one call per method and
+``GET /queries``, ``POST /maintenance/{optimize,compact,vacuum,retention}`` and ``POST /backfill``,
+each behind ``Authorization: Bearer <token>``. :class:`ControlClient` makes one call per method and
 returns the answer as a :class:`ControlResponse`; anything but a 2xx raises
 :class:`ControlPlaneError` (:class:`ControlPlaneBusy` for a 409 while another operation runs),
 except the 503 of ``/health``, which is an answer: the driver is up and says which query is not.
@@ -162,6 +162,10 @@ class ControlClient:
     def optimize(self, *, timeout_s: float | None = None) -> ControlResponse:
         """``POST /maintenance/optimize``."""
         return self._call("POST", "/maintenance/optimize", None, timeout_s)
+
+    def compact(self, *, timeout_s: float | None = None) -> ControlResponse:
+        """``POST /maintenance/compact``."""
+        return self._call("POST", "/maintenance/compact", None, timeout_s)
 
     def vacuum(
         self, retain_hours: int = DEFAULT_RETAIN_HOURS, *, timeout_s: float | None = None

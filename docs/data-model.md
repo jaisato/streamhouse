@@ -183,17 +183,25 @@ llaman a las macros.
 `dbt build` ejecuta los modelos y sus tests en orden; con un test fallido, los modelos que dependen de ese nodo no se
 construyen y su Parquet anterior se queda.
 
-- **Tests de datos** (85, en `_staging.yml` y `_marts.yml`): `unique` y `not_null` de cada clave, `relationships` de
-  cada clave de hecho a su dimensión, `accepted_values` con los enumerados del contrato (motivo de parada, método y
-  estado del pago) y `non_negative` (test genérico propio) en energías, importes, IVA, contadores y potencias.
+- **Tests de datos** (86 en `dbt build`: 83 en `_staging.yml` y `_marts.yml` y los tres singulares): `unique` y
+  `not_null` de cada clave, `relationships` de cada clave de hecho a su dimensión, `accepted_values` con los
+  enumerados del contrato (motivo de parada, método y estado del pago) y `non_negative` (test genérico propio) en la
+  duración de la sesión, energías, importes, IVA, contadores y potencias.
 - **Tres tests singulares** (`dbt/tests/`): `assert_every_session_in_fact` (ninguna sesión de staging falta en el
   hecho), `assert_session_energy_matches_meter` (la energía del recibo y la del contador difieren como mucho 0,01 kWh)
   y `assert_meter_minutes_unique_per_connector` (un solo minuto por conector, el grano del hecho de lecturas).
-- **Cuatro tests unitarios** (`_unit_tests.yml`), sobre los modelos `external` mismos: una sesión sin final, una que
-  cruza la medianoche, una tarifa desconocida y el calendario ISO de `dim_date`.
+- **Cinco tests unitarios** (`_unit_tests.yml`), sobre los modelos `external` mismos: una sesión sin final, una con el
+  fin y el recibo pero sin el evento de inicio, una que cruza la medianoche, una tarifa desconocida y el calendario ISO
+  de `dim_date`.
 - **`indirect_selection: buildable`** (`dbt_project.yml`): con `--select`, un test entra si cada uno de sus padres
   está seleccionado o es antepasado de un nodo seleccionado. `--select staging` no ejecuta
   `assert_every_session_in_fact`, que también lee el hecho.
+
+Una sesión con el fin anterior al inicio, si llegara, haría fallar el `non_negative` de `duration_min` en cada
+ejecución y dejaría en rojo cada hora el DAG `silver_to_gold_dbt`, aunque Gold se siga escribiendo (ningún modelo
+depende del hecho). No tiene remedio soportado: el `MERGE` de `charging_sessions` solo rellena lo que está a NULL, la
+tabla no tiene retención y el plano de control no tiene ninguna ruta para corregir una fila. El simulador no la produce:
+sus sesiones duran 5 minutos como mínimo.
 
 El resultado de cada nodo queda en `run_results.json` del directorio de destino de dbt (`dbt/target/` en un clon,
 `/tmp/dbt/target/` en el contenedor de tarea): `status` (`success`, `pass`, `fail`, `error`, `skipped`) y, para un

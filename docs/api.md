@@ -981,7 +981,8 @@ y cada ejecución tarda 8–14 ms sobre la conexión compartida, frente a 60–7
   recibieron 503 `busy`: el semáforo repartiendo la carga, no el almacén (abajo).
 
 **El límite: los ficheros sin compactar de la partición del día.** Una consulta lee todos los ficheros del día que no
-puede podar, y Silver escribe uno por micro-lote:
+puede podar. Medido el 11-11-2026, cuando Silver escribía cuatro ficheros por commit (uno por partición de Spark) y la
+partición del día solo se compactaba de noche:
 
 | Ficheros del día (commits) | Conexiones, con caché | Mediana, con caché | Mediana, sin caché |
 |---:|---:|---:|---:|
@@ -989,13 +990,29 @@ puede podar, y Silver escribe uno por micro-lote:
 | 836 (210) | 7 | 371 ms | 721 ms |
 | 1 020 (256) | 7 | 516 ms | 855 ms |
 
-- Son unos **0,7 ms por fichero**.
-- La partición crece unos **12 ficheros por minuto** con el tráfico del simulador.
-- `OPTIMIZE` solo corre a las 02:30 ([orchestration.md](orchestration.md)).
-- Con 1 020 ficheros, 4 huecos sirven unas 8 consultas por segundo: de 200 a 10 por segundo, 73 recibieron `busy`.
+- Eran unos **0,7 ms por fichero**, y la partición crecía unos 12 ficheros por minuto con el tráfico del simulador.
+- Con 1 020 ficheros, 4 huecos servían unas 8 consultas por segundo: de 200 a 10 por segundo, 73 recibieron `busy`.
   En otra tanda, sobre una partición cuyos ficheros no se contaron, las 200 dieron 200.
-- Al final de un día, unos 17 000 ficheros: extrapolando, varios segundos por consulta. **Compactar cada hora la
-  partición del día queda para la fase siguiente.**
+- Al final de un día habrían sido unos 17 000 ficheros: extrapolando, varios segundos por consulta.
+
+**Con la compactación horaria y un fichero por partición y commit**, medido el 13-11-2026 en el día simulado
+([performance.md](performance.md#la-compactación-horaria-un-día-simulado)): 500 ev/s durante tres horas, una pasada en
+los minutos 60, 120 y 180 y, cada 5 minutos, 100 lecturas de `/me/data` y 100 de `/me/sessions` a 10 por segundo con la
+clave de un titular:
+
+- **Antes de compactar**, en la primera hora, la partición del día de `silver_meter_values` llegó a 483 ficheros. Las
+  pasadas la dejaron en 29 y 26 cinco minutos después (6 tras la tercera, ya sin productor), y entre una y otra volvió
+  a subir hasta 433 y 394. La de `charging_sessions` no pasó de 62.
+- **Ninguna de las 7 600 lecturas recibió `busy` ni `lakehouse_unavailable`.** En los 10 minutos anteriores a cada
+  pasada, el p95 no pasó de 225 ms en `/me/data` ni de 97 ms en `/me/sessions`.
+- **El límite ya no son los ficheros.** La mediana de `/me/data` fue de 46–60 ms hasta el minuto 110, con 29 a 483
+  ficheros; en el 115 dio un escalón a 91 ms, a la vez que la memoria de `api` saltaba de 434 a 575 MiB, y siguió en
+  91–176 ms con 26 a 433. El informe no dice qué cambió. Extrapolada en línea recta, pasaría de 1 s al final del día
+  (de 1 a 1,5 s según el tramo; solo orientativo, porque la recta cruza ese escalón:
+  [extrapolación](performance.md#extrapolación-a-24-horas)). La de `/me/sessions`, 48–72 ms todo el día.
+- Las dos medidas no se comparan cifra a cifra (la API del día ya lleva los cambios de la PR 15), pero con 483
+  ficheros la mediana de `/me/data` fue de 50 ms, frente a 280 ms con 688.
+- Sin Airflow, o con los DAG en pausa como en local, la partición vuelve a crecer hasta un `make compact`.
 
 **Almacén caído.**
 
@@ -1534,12 +1551,15 @@ no cuenta cuántas lleva de ventaja la base, pero nadie ha comprobado que funcio
 ### Las lecturas de datos fallan o tardan
 
 - **503 `busy` en `/me/data`, `/me/sessions` o las rutas del tercero** (`/grants/{grant_id}/data` y `/sessions`): los
-  4 huecos de DuckDB siguieron ocupados 2 s. Con poca carga y muchos `busy`, mira cuánto tarda una página. La causa
-  habitual es el número de ficheros sin compactar de la partición del día
-  ([el límite](#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)). `make optimize` compacta en el driver; el DAG de
-  mantenimiento lo hace a las 02:30. Ese remedio vale para `/me/data` (Silver), no para `/me/sessions`: en
-  `charging_sessions`, `OPTIMIZE` no toca la partición de hoy, que el `MERGE` reescribe en cada micro-lote, ni la de
-  las sesiones con `started_at` nulo (`start_date` nulo).
+  4 huecos de DuckDB siguieron ocupados 2 s. Con poca carga y muchos `busy`, mira cuánto tarda una página. Una causa
+  habitual son los ficheros sin compactar de la partición del día
+  ([el límite](#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)). Los junta la
+  [compactación horaria](streaming.md#compactación-horaria), en Airflow a los :40 de cada hora, en las tablas de
+  Silver y en `charging_sessions`, también su partición de hoy y la de `start_date` nulo, que el `OPTIMIZE` nocturno
+  no toca: vale para `/me/data` y para `/me/sessions`. Sin Airflow, o con sus DAG en pausa, lánzala con
+  `make compact` y mira en su resultado cuántos ficheros quitó cada tabla (`files_removed`). Si la partición ya estaba
+  compactada y siguen los `busy`, la causa no son los ficheros: mira cuántas consultas llegan a la vez y cuánto tarda
+  cada página.
 - **503 `lakehouse_unavailable`**: la línea `api_lakehouse_unavailable` dice el tipo del error.
   - `Could not resolve hostname` o `Could not connect`: el almacén no responde (`make ps`, `make logs
     SERVICE=objectstore`). La API se recupera sola cuando vuelve: no hace falta reiniciarla.

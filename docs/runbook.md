@@ -36,9 +36,10 @@ make down-volumes                          # para todo y lo borra: Kafka, el alm
 | Las tablas | `make lakehouse-show` | Las once tablas con sus filas, su versión y su protocolo |
 | El cuadro de mando | <http://localhost:8501/salud> (perfil `serving`) | Lo mismo que `GET /health`, de hace 10 s como mucho y con el token de solo lectura, y la antigüedad de Gold ([dashboard.md](dashboard.md)) |
 
-Un `heartbeat_withheld` suelto durante el primer lote tras arrancar, una ráfaga del productor o un `OPTIMIZE` es
-normal y no tumba el healthcheck ([Salud: el latido](streaming.md#salud-el-latido)). Cómo saber si Silver va al día,
-en [Lo que tienes que saber como operador](streaming.md#lo-que-tienes-que-saber-como-operador).
+Un `heartbeat_withheld` suelto durante el primer lote tras arrancar, una ráfaga del productor, un `OPTIMIZE` o una
+compactación horaria es normal y no tumba el healthcheck ([Salud: el latido](streaming.md#salud-el-latido)). Cómo
+saber si Silver va al día, en
+[Lo que tienes que saber como operador](streaming.md#lo-que-tienes-que-saber-como-operador).
 
 ## Recuperación
 
@@ -202,6 +203,7 @@ Sin el perfil, o con los DAG en pausa (como nacen en local), se lanza a mano:
 | Cada | A mano | En Airflow |
 |---|---|---|
 | hora | `make backfill HOURS=2` | `streaming_backfill` (`POST /backfill?hours=2`, a las :10) |
+| hora | `make compact` | `lakehouse_compaction_hourly` (`POST /maintenance/compact`, a las :40) |
 | día | `make retention` y después `make optimize` | `lakehouse_maintenance_daily` (02:30 UTC) |
 | semana | `make vacuum` | `lakehouse_vacuum_weekly` (domingo, 03:30 UTC) |
 
@@ -211,11 +213,44 @@ reintenta a los 10 minutos; el objetivo de `make` sale con 1 y hay que repetirlo
 - **Una operación a la vez.** Una segunda responde 409 `busy` al momento: es «reintenta más tarde». Un 5xx o un 503
   son un fallo. Las operaciones son síncronas: la CLI espera hasta una hora.
 - **Primero la retención** y después el `OPTIMIZE`, para no compactar particiones que se van a borrar.
-- **El `OPTIMIZE`, una vez al día como mucho.** `charging_sessions` solo se compacta antes de hoy; si aun así se cruza
-  con su `MERGE`, los avisos `merge_conflict_retry` son normales ([OPTIMIZE](streaming.md#optimize)).
+- **El `OPTIMIZE`, una vez al día como mucho.** El `OPTIMIZE` solo compacta `charging_sessions` antes de hoy; si aun
+  así se cruza con su `MERGE`, los avisos `merge_conflict_retry` son normales ([OPTIMIZE](streaming.md#optimize)).
 - **El `VACUUM` acota el viaje en el tiempo a 7 días** y es la operación más lenta ([VACUUM](streaming.md#vacuum)).
-- Sin el `OPTIMIZE`, Bronze acumula unos 5 ficheros por lote en local
+- Sin la compactación horaria ni el `OPTIMIZE`, Bronze acumula unos 5 ficheros por lote en local
   ([Ficheros pequeños y compactación](streaming.md#ficheros-pequeños-y-compactación)).
+
+**La compactación horaria** junta cada hora los ficheros pequeños de las particiones de ayer y de hoy
+([Compactación horaria](streaming.md#compactación-horaria)). Su resultado, por tabla, está en la respuesta (el XCom de
+la tarea en Airflow) y en `maintenance.last` de `make streaming-health` hasta la operación siguiente; las líneas del
+driver, en `make streaming-logs`:
+
+| Si ves | Qué significa | Qué haces |
+|---|---|---|
+| `{"skipped": "missing"}` | La tabla aún no existe: el driver corre sin la query que la escribe | Nada |
+| `{"skipped": "<clase>"}` | La tabla perdió un conflicto de commit dos veces seguidas (con 1 s entre ellas); el driver registra `maintenance_conflict_retry` y `maintenance_table_skipped` con la tabla y la clase. Ni el `MERGE` de sesiones, que se excluye con la compactación por un candado, ni los `append` de las demás tablas chocan con ella, así que no se espera | Mirar qué más escribía en la tabla en ese momento. La pasada siguiente la vuelve a intentar |
+| `merge_conflict_retry` mientras corre una pasada | No debería pasar: algo que no es la compactación reescribió `charging_sessions` (la compactación nunca se cruza con el `MERGE`) | Lo mismo que arriba |
+| `merge_waited_for_compaction` | Un lote de sesiones esperó al candado un segundo o más (`waited_ms`) mientras se compactaba su tabla | Nada, si son segundos. Una espera que se acerque a la ventana de salud de la query (15 s como mínimo: tres disparadores) puede dejar `/health` en 503 un momento |
+
+**Si una pasada tarda** (su `duration_ms`: en la respuesta, en `maintenance.last` y en las líneas `maintenance_finished`
+y `control_request` del driver):
+
+- Lo medido a 500 ev/s, en un worker de 2 núcleos ([el día simulado](performance.md#lo-que-cuesta-una-pasada)): la
+  única pasada limpia con el streaming en marcha tardó 81 s; mientras duró, el lote de Silver pasó a 33 s de mediana y
+  el p95 por minuto de extremo a extremo a 84 s, y al minuto siguiente de acabar volvió a su nivel. Otra, que perdió un
+  ejecutor por un OOM a los 14 s, tardó 100 s, y la latencia tardó dos minutos en volver.
+- Una pasada puede retener el latido del driver: en la de 81 s, 4 `heartbeat_withheld` (como mucho 3 seguidos); en la
+  de 100 s, 7 seguidos, con lo que el latido llegó a tener unos 80 s. Con una sonda cada 15 s, una o dos lo vieron
+  pasar de 60 s; el healthcheck da el contenedor por `unhealthy` a la tercera sonda fallida seguida.
+- Si las pasadas pesan demasiado para el clúster, pausar el DAG `lakehouse_compaction_hourly` deja solo el `OPTIMIZE`
+  de cada noche (`lakehouse_maintenance_daily`), como antes de la compactación horaria; y con el escritor de ahora la
+  partición del día crece cuatro veces más despacio que entonces: Silver y los agregados escriben un fichero por
+  partición y commit, no cuatro.
+- Lo normal es que tarde más la primera tras una parada de Airflow o un stack sin él: junta todo lo que se acumuló de
+  ayer y de hoy. Las siguientes juntan sobre todo lo escrito en la última hora.
+- Mientras corre, cualquier otra operación responde 409 (en Airflow, espera su turno en `control_plane`), y la pasada
+  comparte el clúster con las queries en el pool FAIR `maintenance`.
+- Si pasa de 25 minutos, el plazo HTTP de la tarea de Airflow, la tarea falla aunque el driver siga y termine la
+  pasada; su reintento, 10 minutos después, recibe 409 mientras siga en marcha.
 
 ## Caos reproducible
 
@@ -297,7 +332,14 @@ make perf PERF_RATES=2450         # otra tasa (o varias, separadas por comas)
 make perf PERF_RATES= SOAK=45     # solo la prueba de resistencia: 45 minutos a 500 ev/s
 make perf ENV_FILE=../../.env     # desde un worktree: el .env del clon principal
 make bench                        # micro-benchmarks de Silver en Spark local (unos 2 minutos)
+make perf-day                     # el día simulado de la compactación horaria: unas 3 h 30 min
 ```
+
+`make perf-day` levanta su propio proyecto aislado (`streamhouse-perf-day`, con la API) y no construye nada: usa las
+imágenes de `IMAGE_TAG`, así que constrúyelas antes. Tiene que empezar antes de las 19:50 UTC (si no, sale con 2 sin
+medir) y pide la máquina sin otra suite ni otro stack. Hoy sale con 1: el backfill de 4 horas del final muere por falta
+de memoria en el ejecutor ([El resultado: salida 1](performance.md#el-resultado-salida-1)). Qué mide y lo medido, en
+[performance.md](performance.md#la-compactación-horaria-un-día-simulado).
 
 Cada tasa escribe `perf/perf-<tasa>.json` (fuera de git) e imprime una fila Markdown; los informes de las cifras
 publicadas están versionados en [`docs/perf/`](perf/README.md). El análisis con DuckDB corre en un contenedor puntual

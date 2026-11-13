@@ -31,6 +31,7 @@ from streamhouse.api.security import ApiKey
 from streamhouse.api.sharing.grants import Grant, GrantStore
 from streamhouse.config import ApiSettings, S3Settings
 from streamhouse.lakehouse import duck
+from tests.conftest import isolated_settings
 
 #: Where a :class:`FakeClock` stands unless told otherwise: after every row of the fixtures of the
 #: lakehouse, and more than their settling time after it.
@@ -50,10 +51,10 @@ ORGANISATION = "acme-fleet"
 LARGEST_PAGE = 4_000
 #: The object store of a test context, with credentials made now: the export links are signed
 #: for it, and nothing here reaches it.
-STORE = S3Settings(
+STORE = isolated_settings(
+    S3Settings,
     access_key=SecretStr(secrets.token_hex(8)),
     secret_key=SecretStr(secrets.token_hex(16)),
-    _env_file=None,
 )
 
 
@@ -136,7 +137,9 @@ def api_context(
         )
         if size is not None
     }
-    settings = ApiSettings(
+    # Also made by module fixtures, before the test's own isolation.
+    settings = isolated_settings(
+        ApiSettings,
         key_pepper=SecretStr(secrets.token_hex(24)),
         rate_limit_per_minute=per_minute,
         rate_limit_burst=burst,

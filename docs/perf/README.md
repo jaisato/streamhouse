@@ -1,11 +1,13 @@
 # Informes de rendimiento
 
-Los informes JSON de `make perf` (`scripts/perf.py`) de los que salen las cifras de
-[performance.md](../performance.md), copiados tal cual desde `perf/`, que no va a git. Todos son de la máquina de la
-tabla de [condiciones](../performance.md#condiciones), con semilla 42, `config/faults-steady.yaml`, 6 minutos de
-productor (salvo la prueba de resistencia) y los 2 primeros descartados. Las claves de cada informe (`latency_ms`,
-`per_minute`, `batches`, `resources`, `kafka_lag`, `soak`, etc.) se describen en
-[Cómo se mide](../performance.md#cómo-se-mide).
+Los informes JSON de `make perf` y `make perf-day` (`scripts/perf.py`) de los que salen las cifras de
+[performance.md](../performance.md), copiados desde `perf/`, que no va a git. Todos son de la máquina de la tabla de
+[condiciones](../performance.md#condiciones), con semilla 42 y `config/faults-steady.yaml`; los de `make perf`, con 6
+minutos de productor (salvo la prueba de resistencia) y los 2 primeros descartados. Las claves de cada informe
+(`latency_ms`, `per_minute`, `batches`, `resources`, `kafka_lag`, `soak`, etc.) se describen en
+[Cómo se mide](../performance.md#cómo-se-mide), y las del día simulado (`compactions`, `samples`, `memory`, `clock`,
+`nightly_optimize`…), en
+[La compactación horaria: un día simulado](../performance.md#la-compactación-horaria-un-día-simulado).
 
 | Fichero | Qué es | Cómo se regenera |
 |---|---|---|
@@ -14,8 +16,12 @@ productor (salvo la prueba de resistencia) y los 2 primeros descartados. Las cla
 | `perf-500.json`, `perf-2000.json` | El resto de la matriz: 500 y 2 000 ev/s | `make perf PERF_RATES=500,2000` |
 | `perf-2450.json` | 2 450 ev/s, el techo del simulador | `make perf PERF_RATES=2450` |
 | `perf-soak.json` | La prueba de resistencia: 45 minutos a 500 ev/s | `make perf PERF_RATES= SOAK=45` |
+| `perf-day.json` | El día simulado de la compactación horaria (13-11-2026): 190 minutos a 500 ev/s, tres pasadas, la API cada 5 minutos, la memoria cada minuto y dos `OPTIMIZE` nocturnos. Salió con 1 (`ok: false`): [por qué](../performance.md#el-resultado-salida-1) | `make perf-day` con las imágenes ya construidas (`IMAGE_TAG`), y después `uv run python -m json.tool --compact --no-ensure-ascii perf/perf-day.json docs/perf/perf-day.json` |
 
-`make perf` escribe `perf/perf-<tasa>.json` (y `perf/perf-soak.json`). Para sustituir un informe de aquí, mide en la
-misma máquina y con la misma semilla, copia el JSON con el nombre de la tabla y actualiza las cifras de
-[performance.md](../performance.md) en el mismo commit. Los logs del driver y del productor de cada ejecución no se
-guardan: pesan cientos de KB y los informes ya traen lo que se publica.
+`make perf` escribe `perf/perf-<tasa>.json` (y `perf/perf-soak.json`), y `make perf-day`, `perf/perf-day.json`. Para
+sustituir un informe de aquí, mide en la misma máquina y con la misma semilla, copia el JSON con el nombre de la tabla
+y actualiza las cifras de [performance.md](../performance.md) en el mismo commit. Los de `make perf` se copian tal
+cual; el del día simulado, sin sangría y con el mismo contenido (con ella pesa 684 KiB, sobre todo por la lista de
+los perdidos de la reconciliación, y el gancho `check-added-large-files` corta en 512 KiB). Los logs del driver y del
+productor de cada ejecución no se guardan, ni los ficheros en bruto del día simulado (`perf-day.load.jsonl`,
+`perf-day.clock.json` y sus dos logs, 4,2 MiB): pesan demasiado y los informes ya traen lo que se publica.

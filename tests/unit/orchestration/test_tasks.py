@@ -23,6 +23,7 @@ def client_for(stub: Stub) -> ControlClient:
     ("op", "params", "path"),
     [
         ("optimize", {}, "/maintenance/optimize"),
+        ("compact", {}, "/maintenance/compact"),
         ("vacuum", {"retain_hours": 168}, "/maintenance/vacuum?retain_hours=168"),
         ("retention", {}, "/maintenance/retention"),
         ("backfill", {"hours": 2}, "/backfill?hours=2"),
@@ -35,20 +36,37 @@ def test_run_operation_posts_to_its_endpoint_and_returns_the_body(
     assert stub.requests == [{"method": "POST", "path": path, "authorization": f"Bearer {TOKEN}"}]
 
 
-@pytest.mark.parametrize("op", ["optimize", "vacuum", "retention", "backfill"])
+class Recorder:
+    """A client whose every method records its name and keyword arguments and answers 200."""
+
+    def __init__(self) -> None:
+        self.seen: dict[str, object] = {}
+
+    def __getattr__(self, name: str) -> object:
+        def call(**kwargs: object) -> object:
+            self.seen["method"], self.seen["kwargs"] = name, kwargs
+            return type("R", (), {"status": 200, "body": {"ok": True}})()
+
+        return call
+
+
+@pytest.mark.parametrize("op", ["optimize", "compact", "vacuum", "retention", "backfill"])
 def test_run_operation_passes_the_http_timeout_of_the_operation(op: tasks.Operation) -> None:
-    seen: dict[str, object] = {}
+    client = Recorder()
 
-    class Recorder:
-        def __getattr__(self, name: str) -> object:
-            def call(**kwargs: object) -> object:
-                seen["method"], seen["kwargs"] = name, kwargs
-                return type("R", (), {"status": 200, "body": {"ok": True}})()
+    assert tasks.run_operation(client, op) == {"ok": True}  # type: ignore[arg-type]
+    assert client.seen == {
+        "method": op,
+        "kwargs": {"timeout_s": schedules.OPERATION_HTTP_TIMEOUTS[op]},
+    }
 
-            return call
 
-    assert tasks.run_operation(Recorder(), op) == {"ok": True}  # type: ignore[arg-type]
-    assert seen == {"method": op, "kwargs": {"timeout_s": schedules.OPERATION_HTTP_TIMEOUTS[op]}}
+def test_run_operation_waits_twenty_five_minutes_for_a_compaction() -> None:
+    client = Recorder()
+
+    tasks.run_operation(client, "compact")  # type: ignore[arg-type]
+
+    assert client.seen == {"method": "compact", "kwargs": {"timeout_s": 1500.0}}
 
 
 def test_run_operation_lets_busy_through(stub: Stub) -> None:
@@ -66,8 +84,8 @@ def test_run_operation_lets_other_errors_through(stub: Stub) -> None:
 
 
 def test_run_operation_refuses_an_unknown_operation(stub: Stub) -> None:
-    with pytest.raises(ValueError, match="compact"):
-        tasks.run_operation(client_for(stub), "compact")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="reindex"):
+        tasks.run_operation(client_for(stub), "reindex")  # type: ignore[arg-type]
     assert stub.requests == []
 
 

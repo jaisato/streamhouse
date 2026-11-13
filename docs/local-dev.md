@@ -70,11 +70,12 @@ OK     postgres       6 ms  postgres localhost:5432/streamhouse: PostgreSQL 17.1
 | `make lakehouse-fixtures` | Regenera `tests/fixtures/lakehouse` con Spark local (Java 17 o 21): las tablas Delta y de referencia que lee `--target ci`. Los tests comparan una regeneración con lo versionado. |
 | `make lakehouse-show` | Lista las once tablas del lakehouse con sus filas, versión y protocolo (`streamhouse lakehouse show`, con DuckDB y el `.env`). Necesita `make up`. |
 | `make streaming-health` | Salud de cada query del driver de streaming y el último mantenimiento (`GET /health` del plano de control); sale con 1 si alguna no está sana. Necesita el perfil `streaming`. |
-| `make optimize`, `make vacuum`, `make retention` | Mantenimiento de las tablas en el driver de streaming: compactación, borrado de ficheros de más de 7 días y retención de Bronze y de la cuarentena ([streaming.md](streaming.md#plano-de-control)). Una operación a la vez. |
+| `make optimize`, `make compact`, `make vacuum`, `make retention` | Mantenimiento de las tablas en el driver de streaming: compactación (con Z-order donde toca), compactación sin Z-order de los ficheros pequeños de ayer y de hoy, borrado de ficheros de más de 7 días y retención de Bronze y de la cuarentena ([streaming.md](streaming.md#plano-de-control)). Una operación a la vez. |
 | `make backfill HOURS=2` | Inserta en Silver los eventos tardíos de las últimas `HOURS` (24 por defecto) de Bronze que Silver descartó, de forma idempotente. |
 | `make chaos` | Caos reproducible ([runbook](runbook.md#caos-reproducible)): en un proyecto de compose aislado (`streamhouse-chaos`, volúmenes nuevos y sin puertos en el host) produce 6 minutos a 200 eventos/s, tumba con `SIGKILL` el worker, el driver y el broker, espera a que vuelvan, rellena y reconcilia en modo estricto. Unos 12 minutos; reconstruye antes las dos imágenes. `SEED=` y `MINUTES=` lo cambian; informe en `chaos-report.json`. Usa `.env` (`ENV_FILE=` para otro). |
 | `make chaos-plan` | Imprime los instantes de cada caída y los comandos de `make chaos`, sin ejecutar nada. |
 | `make perf` | Rendimiento del pipeline ([performance.md](performance.md)): en un proyecto de compose aislado (`streamhouse-perf`, volúmenes nuevos por tasa y sin puertos en el host) produce `MINUTES` (6) minutos a cada tasa de `PERF_RATES` (`500,1000,2000`), descarta los 2 primeros y mide con DuckDB filas por minuto, latencias p50/p95/p99 y retraso de Kafka, más memoria y CPU con `docker stats`. Unos 12 minutos por tasa; reconstruye antes las dos imágenes. `SOAK=45` añade una prueba de resistencia de 45 minutos a 500 ev/s. Informes JSON en `perf/` (fuera de git) y una tabla Markdown en la salida. Usa `.env` (`ENV_FILE=` para otro). |
+| `make perf-day` | El día simulado de la compactación horaria ([performance.md](performance.md#la-compactación-horaria-un-día-simulado)): en un proyecto aislado (`streamhouse-perf-day`, con la API), 190 minutos a 500 ev/s, una compactación en los minutos 60, 120 y 180, la API y los ficheros de las particiones recientes cada 5 minutos, la memoria de cada contenedor cada minuto, y al final el backfill, la reconciliación estricta y dos `OPTIMIZE` nocturnos. Unas 3 h 30 min, empezando antes de las 19:50 UTC (si no, sale con 2). Hoy sale con 1: el backfill de 4 horas del final muere por falta de memoria en el ejecutor ([performance.md](performance.md#el-resultado-salida-1)). No construye imágenes: usa las de `IMAGE_TAG`. Informe en `perf/perf-day.json`, con lo medido en bruto al lado. Usa `.env` (`ENV_FILE=` para otro). |
 | `make bench` | Micro-benchmarks con pytest-benchmark (`tests/perf`): el decodificador, `typed_payload` y `write_silver_batch` sobre 20 000 filas en Spark local (unos 2 minutos). El CI los ejecuta y compara con `tests/perf/baseline.json` (falla por encima de 3 veces la media). |
 | `make bench-save` | Lo mismo, guardando el resultado en `tests/perf/baseline.json`. La referencia que vale es la del runner del CI: ver [CONTRIBUTING](../CONTRIBUTING.md#micro-benchmarks-y-su-referencia). |
 | `make ps` | Estado de todos los servicios, también los parados. |
@@ -282,7 +283,7 @@ más; las sesiones, segundos (medido en un stack vacío: los primeros cubos, a l
 las primeras ventanas de sitio, a los 18; las primeras sesiones, en el primer minuto).
 
 El driver sirve su plano de control en `127.0.0.1:8090` (`compose.override.yaml`), con el token
-`STREAMHOUSE_STREAMING_CONTROL_TOKEN` de `.env`. `make optimize`, `make vacuum`, `make retention` y
+`STREAMHOUSE_STREAMING_CONTROL_TOKEN` de `.env`. `make optimize`, `make compact`, `make vacuum`, `make retention` y
 `make backfill HOURS=2` lanzan el mantenimiento y el backfill dentro del driver, el único escritor Delta, y esperan su
 resultado en JSON; una segunda operación mientras corre otra responde 409. Con el perfil `orchestration`, los DAG de
 Airflow los programan ([orchestration.md](orchestration.md)); qué hace cada uno y con qué frecuencia lanzarlo, en
@@ -424,8 +425,13 @@ curl -s -H "Authorization: Bearer $HOLDER" "http://127.0.0.1:8000/me/data?type=m
   `grant.expired` ni ancla. Suple el DAG con `make api-sweep` a mano o desde un cron cada hora
   ([El barrido](api.md#el-barrido)). Al revés, el DAG necesita la base de la API migrada (`api-migrate`, del perfil
   `serving`, o `make api-migrate`).
-- **Las páginas tardan más a lo largo del día.** Una consulta lee los ficheros sin compactar de la partición del día:
-  unos 0,7 ms por fichero, y Silver escribe unos 12 por minuto hasta el `OPTIMIZE` de las 02:30 (o un `make optimize`).
+- **Una consulta lee los ficheros sin compactar de la partición del día.** El 11-11-2026, sin la compactación horaria
+  y con cuatro ficheros por commit, eran unos 0,7 ms por fichero
+  ([api.md](api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)); en el día simulado del 13-11-2026, con hasta
+  483, la mediana ya no siguió a los ficheros (50 ms con 483 y 52 con 29;
+  [performance.md](performance.md#los-ficheros-y-la-api-muestra-a-muestra)). Silver escribe uno por commit (unos 3 por
+  minuto con el tráfico del simulador), y los junta la [compactación horaria](streaming.md#compactación-horaria) o, con
+  los DAG en pausa como en local, un `make compact`.
 
 ## Cuadro de mando (perfil `serving`)
 

@@ -106,6 +106,7 @@ def progress_event(
     batch_ms: int = 120,
     rows: int = 7,
     sources: list[Any] | None = None,
+    state_operators: list[Any] | None = None,
 ) -> Any:
     return SimpleNamespace(
         progress=SimpleNamespace(
@@ -117,8 +118,14 @@ def progress_event(
             batchDuration=batch_ms,
             sink=SimpleNamespace(numOutputRows=sink_rows),
             sources=[] if sources is None else sources,
+            stateOperators=[] if state_operators is None else state_operators,
         )
     )
+
+
+def state_operator(memory_bytes: int, rows: int) -> Any:
+    """A ``StateOperatorProgress``: what the listener reads of it."""
+    return SimpleNamespace(memoryUsedBytes=memory_bytes, numRowsTotal=rows)
 
 
 def kafka_source(behind: Any) -> Any:
@@ -787,8 +794,35 @@ def test_the_listener_logs_one_info_line_per_progress_event() -> None:
         "batch_duration_ms": 120,
         "sink_rows": 7,
         "max_offsets_behind_latest": None,
+        "state_memory_bytes": None,
+        "state_rows": None,
     }
     assert logs[1]["sink_rows"] is None  # Spark reports -1 when the sink does not count
+
+
+def test_query_progress_logs_the_state_of_its_operators() -> None:
+    query = FakeQuery("silver")
+    listener = ProgressListener(FakeClock())
+    listener.register("silver", str(query.id))
+    operators = [state_operator(100 * 1024**2, 1000), state_operator(50 * 1024**2, 500)]
+    without = progress_event(query)
+    del without.progress.stateOperators  # a progress object without the attribute at all
+
+    with capture_logs() as logs:
+        listener.onQueryProgress(progress_event(query, state_operators=operators))
+        listener.onQueryProgress(progress_event(query))
+        listener.onQueryProgress(without)
+
+    assert (logs[0]["state_memory_bytes"], logs[0]["state_rows"]) == (157286400, 1500)
+    assert (logs[1]["state_memory_bytes"], logs[1]["state_rows"]) == (None, None)
+    assert (logs[2]["state_memory_bytes"], logs[2]["state_rows"]) == (None, None)
+    assert driver.state_totals(progress_event(query, state_operators=operators).progress) == (
+        driver.StateTotals(memory_bytes=157286400, rows=1500)
+    )
+    # Nothing else changes in what the control plane shows.
+    assert set(listener.last_progress("silver") or {}) == {
+        "at", "batch_id", "input_rows", "batch_duration_ms", "max_offsets_behind_latest", "healthy",
+    }  # fmt: skip
 
 
 def test_the_listener_logs_an_error_only_for_a_query_that_ended_with_an_exception() -> None:
