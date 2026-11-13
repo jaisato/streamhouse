@@ -81,6 +81,7 @@ from pyspark.sql import functions as F
 
 from streamhouse.clock import Clock, SystemClock
 from streamhouse.contracts.enums import EventType
+from streamhouse.error_text import describe
 from streamhouse.lakehouse.specs import (
     BRONZE_EVENTS,
     CHARGING_SESSIONS,
@@ -142,8 +143,6 @@ _VERSION_GONE_CONDITIONS = {
 #: The error condition of a scan whose files were deleted (VACUUM), inside a ``Py4JJavaError``.
 _FILE_GONE_CONDITION = "FAILED_READ_FILE.FILE_NOT_EXIST"
 _FILE_GONE_MESSAGE = "its data files were deleted (VACUUM)"
-#: Longest piece of an exception message that is recorded.
-_MAX_ERROR_CHARS = 500
 
 _log = get_logger(__name__)
 
@@ -262,18 +261,11 @@ def read_silver_position(files: CheckpointFiles, checkpoint: str) -> SilverPosit
     except (IndexError, KeyError, TypeError, ValueError) as error:
         raise BackfillPositionError(
             f"Silver's checkpoint {checkpoint}/offsets/{batch} is not a Delta source offset: "
-            f"{short_error(error)}"
+            f"{describe(error)}"
         ) from None
     consumed = None if starting and index != -1 else version - 1
     watermark = datetime.fromtimestamp(watermark_ms / 1000, tz=UTC)
     return SilverPosition(batch, consumed, watermark)
-
-
-def short_error(error: BaseException) -> str:
-    """``<class>: <first line of the message>``, bounded: JVM errors carry whole stack traces."""
-    lines = str(error).strip().splitlines()
-    first = lines[0] if lines else ""
-    return f"{type(error).__name__}: {first}"[:_MAX_ERROR_CHARS]
 
 
 def recent_partitions(spec: TableSpec, today: date) -> str:
@@ -435,7 +427,7 @@ class MaintenanceOps:
         try:
             result = work()
         except Exception as error:
-            record |= {"duration_ms": _ms_since(start), "error": short_error(error)}
+            record |= {"duration_ms": _ms_since(start), "error": describe(error)}
             _log.error("maintenance_failed", **record)
             raise
         else:

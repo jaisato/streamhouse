@@ -32,6 +32,7 @@ from streamhouse.config import StreamingSettings
 from streamhouse.contracts.enums import EventType
 from streamhouse.contracts.events import Event
 from streamhouse.contracts.serde import encode_event
+from streamhouse.error_text import MAX_ERROR_TEXT
 from streamhouse.lakehouse.specs import (
     AGGREGATE_TABLES,
     BRONZE_DDL,
@@ -941,6 +942,22 @@ def test_an_error_that_is_not_a_conflict_fails_the_operation_and_is_recorded(
     assert ops.last["error"] == "RuntimeError: the object store is gone"
     assert "result" not in ops.last
     assert ops.running is None
+
+
+def test_the_recorded_error_is_bounded_and_leaves_out_the_credentials_of_a_url(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    error = RuntimeError("cannot list s3a://ana:s3cr3t@lakehouse/silver/x " + "y" * 600)
+    ops = ops_for(spark, ctx, delta_table=FakeDeltaTable(ConflictingOptimize([error])))
+
+    with pytest.raises(RuntimeError):
+        ops.optimize((SILVER_HEARTBEATS,))
+
+    assert ops.last is not None
+    recorded = ops.last["error"]
+    assert recorded.startswith("RuntimeError: cannot list s3a://lakehouse/silver/x yyy")
+    assert len(recorded) == MAX_ERROR_TEXT
+    assert "s3cr3t" not in recorded
 
 
 def test_every_operation_runs_in_the_maintenance_pool_of_its_own_thread(

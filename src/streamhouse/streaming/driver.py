@@ -42,6 +42,7 @@ from pyspark.sql.streaming.listener import (
 from pyspark.sql.streaming.query import StreamingQuery
 
 from streamhouse.clock import Clock, SystemClock
+from streamhouse.error_text import describe
 from streamhouse.lakehouse.specs import (
     CHARGING_SESSIONS,
     CP_METRICS_1M,
@@ -150,8 +151,6 @@ _HEALTH_WINDOW_CAP = timedelta(minutes=10)
 #: Pause of the supervision loop and slice of the start-up waits: how long a ``stop`` or a failure
 #: can go unnoticed.
 _TICK_S = 1.0
-#: Longest piece of an exception message that reaches the log.
-_MAX_ERROR_CHARS = 500
 
 _log = get_logger(__name__)
 
@@ -161,13 +160,7 @@ class UnknownQueryError(ValueError):
 
 
 class StartupError(RuntimeError):
-    """The driver gave up starting: the message names the service that never answered."""
-
-
-def _short(error: object) -> str:
-    """The first line of an error message, bounded: JVM errors carry whole stack traces."""
-    lines = str(error).strip().splitlines()
-    return (lines[0] if lines else type(error).__name__)[:_MAX_ERROR_CHARS]
+    """The driver gave up starting: the message names the dependency that never answered."""
 
 
 def offsets_behind_latest(progress: Any) -> int | None:
@@ -363,7 +356,7 @@ class ProgressListener(StreamingQueryListener):
         if event.exception:
             with self._lock:
                 name = self._names.get(str(event.id))
-            _log.error("query_terminated", query=name, error=_short(event.exception))
+            _log.error("query_terminated", query=name, error=describe(event.exception))
 
 
 @dataclass
@@ -449,7 +442,7 @@ def _start_up(
     """Create the session and check the tables, retrying; raise :class:`StartupError` at the end.
 
     The session is created once; only the table checks and then ``checks`` are repeated once it
-    exists. The service in the message is ``Spark`` for the session, ``S3`` for the tables (Delta
+    exists. The dependency in the message is ``Spark`` for the session, ``S3`` for the tables (Delta
     over the object store) and ``Reference data`` for ``checks`` (a missing reference table is an
     outage that ends when the producer starts). The traceback is logged at DEBUG only. A
     ``ValueError`` (a :class:`ProtocolError` from :func:`assert_compatible`, a bad setting) is not
@@ -458,7 +451,7 @@ def _start_up(
     """
     spark: SparkSession | None = None
     for attempt in range(1, STARTUP_ATTEMPTS + 1):
-        service = "Spark" if spark is None else "S3"
+        dependency = "Spark" if spark is None else "S3"
         what = "Spark cannot start"
         try:
             if spark is None:
@@ -468,29 +461,33 @@ def _start_up(
                 )
                 if after_session is not None:
                     after_session(spark)
-            service = "S3"
+            dependency = "S3"
             for spec in specs:
                 what = f"table {spec.name} cannot be used"
                 uri = ctx.uri(spec)
                 ensure_table(spark, uri, spec)
                 assert_compatible(spark, uri)
-            service = "Reference data"
+            dependency = "Reference data"
             for check in checks:
                 what = "reference data cannot be used"
                 check(spark, ctx)
             return spark
         except (ProtocolError, ValueError) as error:
-            _log.debug("startup_failure_detail", service=service, exc_info=True)
-            raise StartupError(f"{what}: {_short(error)}") from None
+            _log.debug("startup_failure_detail", dependency=dependency, exc_info=True)
+            raise StartupError(f"{what}: {describe(error)}") from None
         except Exception as error:
-            _log.debug("startup_failure_detail", service=service, exc_info=True)
+            _log.debug("startup_failure_detail", dependency=dependency, exc_info=True)
             if attempt == STARTUP_ATTEMPTS:
                 raise StartupError(
-                    f"{service} is not available after {attempt} attempts: {_short(error)}"
+                    f"{dependency} is not available after {attempt} attempts: {describe(error)}"
                 ) from None
             wait = STARTUP_WAITS_S[attempt - 1]
             _log.warning(
-                "startup_retry", service=service, attempt=attempt, wait_s=wait, error=_short(error)
+                "startup_retry",
+                dependency=dependency,
+                attempt=attempt,
+                wait_s=wait,
+                error=describe(error),
             )
             if _wait(clock, wait, stop):
                 return None
@@ -590,7 +587,7 @@ def _shutdown(running: _Running, listener: ProgressListener) -> None:
         try:
             query.stop()
         except Exception as error:
-            _log.warning("query_stop_failed", query=name, error=_short(error))
+            _log.warning("query_stop_failed", query=name, error=describe(error))
     for thread in running.threads:
         thread.join()
     for name in handles:
@@ -624,7 +621,7 @@ def _run_query(
         query.awaitTermination()
     except Exception as error:
         with running.lock:
-            running.failures[name] = _short(error)
+            running.failures[name] = describe(error)
     finally:
         with running.lock:
             running.finished.add(name)

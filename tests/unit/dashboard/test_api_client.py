@@ -142,6 +142,17 @@ def test_only_http_urls_are_accepted_and_the_url_is_not_echoed(url: str) -> None
     assert not url or url not in str(excinfo.value)
 
 
+def test_a_url_or_a_path_that_is_not_ascii_is_refused_without_repeating_it(stub: Stub) -> None:
+    with pytest.raises(ValueError, match="ASCII") as excinfo:
+        DemoApiClient("http://ápi:8000", SecretStr("k"))
+    assert "ápi" not in str(excinfo.value)
+
+    with pytest.raises(ValueError, match="ASCII") as excinfo:
+        client_for(stub).get_json("/me/dató")
+    assert "dató" not in str(excinfo.value)
+    assert stub.requests == []
+
+
 @pytest.mark.parametrize("key", ["", "   "])
 def test_a_blank_key_is_refused(key: str) -> None:
     with pytest.raises(ValueError, match="key"):

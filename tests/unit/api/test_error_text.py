@@ -105,6 +105,14 @@ def test_a_line_without_places_gives_the_type_alone_without_text_and_the_cause_w
     assert describe_without_locations(error) == "DuckDBSetupError: IOException"
 
 
+def test_no_line_of_the_api_carries_the_credentials_of_a_url() -> None:
+    error = OSError("GET http://ana:s3cr3t@store.internal:8333/bucket/key failed")
+
+    assert describe(error) == "OSError: GET http://store.internal:8333/bucket/key failed"
+    assert describe_without_locations(error) == "OSError: GET <location> failed"
+    assert log_fields(error) == {"error": "OSError", "message": "GET <location> failed"}
+
+
 def test_a_line_without_places_is_bounded_once_the_places_are_out() -> None:
     path = "/" + "p" * 400
     long = RuntimeError("x" * 1_000)

@@ -25,6 +25,7 @@ from typer.testing import CliRunner
 
 from streamhouse.cli import app
 from streamhouse.config import DatabaseSettings, KafkaSettings, S3Settings
+from streamhouse.error_text import MAX_ERROR_TEXT
 from streamhouse.ops import smoke
 from streamhouse.ops.smoke import (
     CheckResult,
@@ -651,6 +652,20 @@ def test_check_postgres_failure_hides_password() -> None:
     assert dsn not in result.detail
 
 
+def test_check_postgres_failure_hides_a_password_that_the_cut_would_split() -> None:
+    # "OperationalError: " and the text: the password starts four characters before the bound.
+    prefix = "x" * (MAX_ERROR_TEXT - len("OperationalError: ") - 5)
+
+    def connect(conninfo: str, **kwargs: Any) -> FakeConnection:
+        raise psycopg.OperationalError(f"{prefix} {PASSWORD} rejected")
+
+    result = check_postgres(_dsn(), connect=connect)
+
+    assert result.ok is False
+    assert PASSWORD[:4] not in result.detail
+    assert f"{prefix} ***" in result.detail
+
+
 def test_check_postgres_failure_with_an_empty_password_keeps_the_message_readable() -> None:
     def connect(conninfo: str, **kwargs: Any) -> FakeConnection:
         raise psycopg.OperationalError("Connection refused")
@@ -786,6 +801,32 @@ def test_run_smoke_reports_a_client_that_cannot_be_built_and_runs_the_other_chec
     assert results[1].duration_ms >= 0
     # Nothing is probed with a client that does not exist, and the other services still run.
     assert calls == ["kafka", "make_s3_client", "postgres"]
+
+
+def test_a_check_reports_the_first_line_of_the_error_without_the_credentials_of_a_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    s3 = S3Settings(
+        access_key=SecretStr("a"), secret_key=SecretStr("b"), endpoint="http://almacen_1:9000"
+    )
+
+    def broken_client(settings: S3Settings) -> object:
+        raise ValueError("Invalid endpoint: http://ana:s3cr3t@almacen_1:9000\n\tsecond line")
+
+    monkeypatch.setattr(smoke, "make_s3_client", broken_client)
+    monkeypatch.setattr(
+        smoke, "check_kafka", lambda bootstrap: CheckResult("kafka", True, "k", 1.0)
+    )
+    monkeypatch.setattr(
+        smoke, "check_postgres", lambda dsn: CheckResult("postgres", True, "p", 3.0)
+    )
+
+    results = run_smoke(KafkaSettings(), s3, DatabaseSettings(password=SecretStr("c")))
+
+    assert results[1].detail == (
+        "s3 http://almacen_1:9000: crear el cliente: "
+        "ValueError: Invalid endpoint: http://almacen_1:9000"
+    )
 
 
 def test_run_smoke_reports_boto3_rejecting_the_client_configuration(

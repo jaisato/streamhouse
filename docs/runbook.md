@@ -97,7 +97,7 @@ El caos no lo ensaya (tumba el worker, el driver y el broker): esto es lo que se
 
 **Qué pasa.** Sin almacén no hay commits de Delta ni checkpoints. Agotados los reintentos de S3A, el lote que no puede
 escribir falla, y con él la query y el driver, que sale con 1; compose lo reinicia. Al arrancar, el driver comprueba
-las tablas: mientras el almacén no responde registra `startup_retry` con `service="S3"` (seis intentos, con esperas de
+las tablas: mientras el almacén no responde registra `startup_retry` con `dependency="S3"` (seis intentos, con esperas de
 5 a 60 s) y después sale con `StartupError: S3 is not available after 6 attempts`, y compose vuelve a empezar. Kafka
 guarda mientras tanto lo que se produce.
 

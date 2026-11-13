@@ -49,6 +49,7 @@ from urllib.parse import parse_qs, urlsplit
 from pyspark.sql import SparkSession
 from pyspark.sql.streaming.query import StreamingQuery
 
+from streamhouse.error_text import describe
 from streamhouse.logging import get_logger
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.maintenance import (
@@ -56,7 +57,6 @@ from streamhouse.streaming.maintenance import (
     BackfillResult,
     MaintenanceBusyError,
     MaintenanceOps,
-    short_error,
 )
 
 #: Largest ``retain_hours`` accepted: a year.
@@ -327,7 +327,7 @@ def _operation(op: str, call: Callable[[], object]) -> Answer:
     except MaintenanceBusyError as busy:
         return 409, {"error": "busy", "running": busy.running}, {}
     except Exception as error:
-        detail = short_error(error)
+        detail = describe(error)
         _log.error("control_operation_failed", op=op, error=detail)
         return 500, {"error": "operation_failed", "detail": detail}, {}
     if is_dataclass(result) and not isinstance(result, type):
@@ -376,7 +376,7 @@ def _handler_for(plane: ControlServer) -> type[BaseHTTPRequestHandler]:
                     self.command, self.path, self.headers.get("Authorization")
                 )
             except Exception as error:  # the listener, the ops' state: still a JSON answer
-                _log.error("control_request_failed", error=short_error(error))
+                _log.error("control_request_failed", error=describe(error))
                 status, body, headers = 500, {"error": "internal_error"}, {}
             # Logged before the answer is written, not after: once a client has the response, the
             # request's log record already exists (a test, or an operator tailing the log, never

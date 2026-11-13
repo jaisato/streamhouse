@@ -51,14 +51,16 @@ class ApiUnreachable(Exception):
 class DemoApiClient:
     """``GET`` calls to the API at ``base_url`` with the demo ``key``, ``timeout_s`` each.
 
-    The key must be printable ASCII without spaces or line breaks around it
-    (:func:`streamhouse.http.header_safe`); otherwise the client is refused at once, with an error
-    that does not repeat it.
+    The URL must be ASCII (urllib would encode the host of any other for the DNS), and the key
+    printable ASCII without spaces or line breaks around it (:func:`streamhouse.http.header_safe`);
+    otherwise the client is refused at once, with an error that repeats neither.
     """
 
     def __init__(self, base_url: str, key: SecretStr, timeout_s: float = 5.0) -> None:
         if not base_url.startswith(("http://", "https://")):
             raise ValueError("the API URL must be an http:// or https:// URL")
+        if not base_url.isascii():
+            raise ValueError("the API URL must be ASCII")
         if not key.get_secret_value().strip():
             raise ValueError("the demo API key must not be empty")
         if not header_safe(key.get_secret_value()):
@@ -75,11 +77,13 @@ class DemoApiClient:
     def get_json(self, path: str, params: Mapping[str, str] | None = None) -> tuple[int, Any]:
         """``GET <path>?<params>``: the status and the JSON body (``None`` if it is not JSON).
 
-        ``path`` starts with ``/``. Any status is an answer; no answer is an
-        :class:`ApiUnreachable`.
+        ``path`` starts with ``/`` and is ASCII (what is not must be percent-encoded). Any status
+        is an answer; no answer is an :class:`ApiUnreachable`.
         """
         if not path.startswith("/"):
             raise ValueError("the path must start with /")
+        if not path.isascii():
+            raise ValueError("the path must be ASCII")
         request = urllib.request.Request(  # noqa: S310 - the scheme is checked in __init__
             _url(self._base_url, path, params),
             headers={

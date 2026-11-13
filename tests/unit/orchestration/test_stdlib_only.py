@@ -7,7 +7,7 @@ import sys
 
 MODULES = ("versions", "control_client", "schedules", "tasks")
 #: Modules outside orchestration that it imports: they are stdlib only too.
-SHARED = ("streamhouse.http",)
+SHARED = ("streamhouse.http", "streamhouse.error_text")
 THIRD_PARTY = ("pydantic", "pydantic_settings", "typer", "structlog", "pyspark", "duckdb")
 
 

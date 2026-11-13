@@ -13,7 +13,8 @@ sent them, ``null`` included.
 
 The token never leaves the ``Authorization`` header: redirects are not followed
 (:func:`streamhouse.http.send`; a ``Location`` could point anywhere, so a 3xx is an error like any
-other non-2xx), and neither the errors nor :func:`repr` mention it. Both the Airflow tasks
+other non-2xx), and neither the errors nor :func:`repr` mention it, nor the credentials a URL might
+carry (:mod:`streamhouse.error_text`). Both the Airflow tasks
 (:mod:`.tasks`) and ``streamhouse streaming control`` use this client with the full token
 (:meth:`ControlClient.from_env`); the dashboard, with the read-only one
 (:meth:`ControlClient.read_only_from_env`), which the control plane takes on its ``GET`` routes
@@ -32,6 +33,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode
 
+from streamhouse.error_text import describe, strip_url_credentials
 from streamhouse.http import header_safe, send, without_credentials
 
 #: Variable with the control plane's URL, as the scheduler reaches it.
@@ -83,9 +85,10 @@ class ControlClient:
 
     Reads (``health``, ``queries``) wait ``read_timeout_s`` for the answer; operations wait
     ``operation_timeout_s`` (an OPTIMIZE or a backfill takes minutes). Every method takes a
-    ``timeout_s`` that overrides the default for that call. The token must be printable ASCII
-    without spaces or line breaks around it (:func:`streamhouse.http.header_safe`); otherwise the
-    client is refused at once, with an error that does not repeat it.
+    ``timeout_s`` that overrides the default for that call. The URL must be ASCII (urllib would
+    encode the host of any other for the DNS), and the token printable ASCII without spaces or line
+    breaks around it (:func:`streamhouse.http.header_safe`); otherwise the client is refused at
+    once, with an error that repeats neither.
     """
 
     def __init__(
@@ -97,9 +100,9 @@ class ControlClient:
         operation_timeout_s: float = 3600.0,
     ) -> None:
         if not base_url.startswith(("http://", "https://")):
-            raise ValueError(
-                f"the control plane URL must be an http:// or https:// URL, not {base_url!r}"
-            )
+            raise ValueError("the control plane URL must be an http:// or https:// URL")
+        if not base_url.isascii():
+            raise ValueError("the control plane URL must be ASCII")
         if not token.strip():
             raise ValueError("the control plane token must not be empty")
         if not header_safe(token):
@@ -204,7 +207,8 @@ class ControlClient:
         except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
             reason = getattr(error, "reason", None) or error
             raise ControlPlaneError(
-                f"cannot reach the control plane at {self._base_url} ({method} {where}): {reason}"
+                f"cannot reach the control plane at {strip_url_credentials(self._base_url)} "
+                f"({method} {where}): {describe(reason)}"
             ) from None
         body = _json_object(raw)
         if 200 <= status < 300 or status in accept:

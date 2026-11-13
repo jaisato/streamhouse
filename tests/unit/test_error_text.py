@@ -1,0 +1,203 @@
+"""``streamhouse.error_text``: one line about an error, with or without places, never a password."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import yaml
+
+from streamhouse.error_text import (
+    KNOWN_HOSTS,
+    MAX_ERROR_TEXT,
+    describe,
+    describe_without_locations,
+    log_fields,
+    strip_url_credentials,
+    without_locations,
+)
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+# --- describe: for the operator, places included ---------------------------------------------
+
+
+def test_describe_keeps_the_place_and_drops_the_credentials_of_a_url() -> None:
+    error = OSError("cannot connect to http://ana:s3cr3t@objectstore:8333/lakehouse")
+
+    assert describe(error) == "OSError: cannot connect to http://objectstore:8333/lakehouse"
+
+
+def test_describe_gives_the_first_line_of_a_text_without_a_type() -> None:
+    """Spark hands the text of a terminated query over as a string, stack trace included."""
+    text = "boom at s3a://u:p@lake/bronze\n\tat org.apache.spark.Something(Foo.java:1)"
+
+    assert describe(text) == "boom at s3a://lake/bronze"
+
+
+def test_describe_gives_the_type_alone_for_an_error_without_text() -> None:
+    assert describe(TimeoutError()) == "TimeoutError"
+    assert describe(RuntimeError(" \n ")) == "RuntimeError"
+
+
+def test_describe_is_bounded_and_takes_a_bound_of_its_own() -> None:
+    assert len(describe(RuntimeError("x" * 1_000))) == MAX_ERROR_TEXT
+    assert describe(RuntimeError("abcdef"), limit=16) == "RuntimeError: ab"
+    assert describe("abcdef", limit=3) == "abc"
+
+
+def test_describe_takes_the_credentials_out_before_the_cut() -> None:
+    """A cut first could keep the beginning of a long password."""
+    password = "s" * 400
+
+    line = describe(OSError(f"GET https://ana:{password}@objectstore:8333/x failed"))
+
+    assert line == "OSError: GET https://objectstore:8333/x failed"
+
+
+# --- strip_url_credentials -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("http://ana:s3cr3t@objectstore:8333/x", "http://objectstore:8333/x"),
+        ("postgresql://ana@postgres:5432/db", "postgresql://postgres:5432/db"),
+        ("redis://:s3cr3t@cache", "redis://cache"),
+        ("HTTPS://ana:p@ss@host/x", "HTTPS://host/x"),
+        ("a http://u:p@one/ and s3a://v:q@two/b", "a http://one/ and s3a://two/b"),
+        ("s3://lake/key@v1 and mail@example.org", "s3://lake/key@v1 and mail@example.org"),
+        ("http://objectstore:8333/x?user=a@b", "http://objectstore:8333/x?user=a@b"),
+    ],
+    ids=["user-password", "user", "password", "upper-at-in-password", "two", "no-url-at", "query"],
+)
+def test_strip_url_credentials_takes_out_only_the_user_and_password_of_each_url(
+    text: str, expected: str
+) -> None:
+    assert strip_url_credentials(text) == expected
+
+
+# --- without places --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("read 's3://lake/silver/x' failed", "OSError: read <location> failed"),
+        ("can't open 'x.parquet'", "OSError: can't open <location>"),
+        ("bad value at line:12", "OSError: bad value at line:12"),
+        ("at 2026-11-12T08:03:12Z", "OSError: at 2026-11-12T08:03:12Z"),
+        ("host objectstore refused", "OSError: host <location> refused"),
+        ("[::1]:5432 down", "OSError: <location> down"),
+        ("/var/lib/data/part-1.parquet missing", "OSError: <location> missing"),
+        ("silver/meter_values/part-1.parquet missing", "OSError: <location> missing"),
+    ],
+    ids=[
+        "quoted-url",
+        "apostrophe-and-quoted-file",
+        "line-number",
+        "timestamp",
+        "bare-service",
+        "ipv6",
+        "absolute-path",
+        "relative-path",
+    ],
+)
+def test_without_locations_replaces_every_place(text: str, expected: str) -> None:
+    assert describe_without_locations(OSError(text)) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("connect to kafka:19092 failed", "connect to <location> failed"),
+        ("spark-master:7077 and spark-worker down.", "<location> and <location> down."),
+        ("api-migrate exited, ask kafka.", "<location> exited, ask <location>."),
+        ("Kafka is not ready", "Kafka is not ready"),
+        ("localhost:5432 and localhost", "<location> and <location>"),
+        ("broker minio:9000 gone", "broker <location> gone"),
+        ("db.internal:5432 or 172.18.0.3:19092", "<location> or <location>"),
+        ("GET /health of _delta_log/0001.json", "GET <location> of <location>"),
+        ("HTTP/1.1 and/or application/json at 3/4", "HTTP/1.1 and/or application/json at 3/4"),
+    ],
+    ids=[
+        "service-port",
+        "hyphenated-services",
+        "longer-service-name",
+        "product-name",
+        "localhost",
+        "unknown-host-service-port",
+        "dotted-host-and-ipv4-ports",
+        "route-and-log-file",
+        "slashes-that-are-not-paths",
+    ],
+)
+def test_without_locations_tells_places_from_words(text: str, expected: str) -> None:
+    assert without_locations(text) == expected
+
+
+def test_a_known_place_is_replaced_before_the_first_line_is_kept() -> None:
+    known = "s3://lake/ro\not"
+
+    line = describe_without_locations(ValueError(f"cannot read {known}/gold"), known)
+
+    assert line == "ValueError: cannot read <source>/gold"
+
+
+def test_an_empty_known_place_replaces_nothing() -> None:
+    assert without_locations("cannot read it", "") == "cannot read it"
+
+
+def test_a_known_place_with_credentials_is_still_the_source() -> None:
+    known = "http://ana:s3cr3t@objectstore:8333/lake"
+
+    line = describe_without_locations(OSError(f"cannot read {known}: gone"), known)
+
+    assert line == "OSError: cannot read <source>: gone"
+
+
+def test_the_text_is_cut_after_the_places_are_out() -> None:
+    url = "s3://lake/" + "x" * 300
+    error = OSError(f"{url} cannot be read " + "y" * 80)
+
+    line = describe_without_locations(error)
+
+    assert len(str(error)) >= 400
+    assert len(line) <= MAX_ERROR_TEXT
+    assert "://" not in line
+    assert line.startswith("OSError: <location> cannot be read y")
+
+
+def test_a_line_without_places_of_a_text_has_no_type_and_takes_a_bound() -> None:
+    assert describe_without_locations("refused by 'x'") == "refused by <location>"
+    assert describe_without_locations(OSError("abcdef"), limit=10) == "OSError: a"
+    assert describe_without_locations(OSError()) == "OSError"
+
+
+def test_a_log_has_the_type_and_the_first_line_without_places_or_credentials() -> None:
+    error = OSError("GET 'http://ana:s3cr3t@store:8333/bucket/key' at /srv/lake\nmore")
+
+    assert log_fields(error, "/srv/lake") == {
+        "error": "OSError",
+        "message": "GET <location> at <source>",
+    }
+
+
+def test_a_log_is_bounded_once_the_places_are_out() -> None:
+    path = "/" + "p" * 400
+    error = RuntimeError("x" * (MAX_ERROR_TEXT - 10) + f" '{path}' tail")
+
+    message = log_fields(error)["message"]
+
+    assert len(message) == MAX_ERROR_TEXT
+    assert "ppp" not in message
+
+
+# --- the hosts of the stack ------------------------------------------------------------------
+
+
+def test_every_compose_service_is_a_known_host() -> None:
+    compose = yaml.safe_load((ROOT / "compose.yaml").read_text(encoding="utf-8"))
+
+    assert set(compose["services"]) <= KNOWN_HOSTS

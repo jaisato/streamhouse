@@ -592,9 +592,9 @@ es un DataFrame estático dentro del plan del stream a propósito: Spark guardar
 tamaño) del arranque, y un fichero reexportado más grande con el mismo nombre dejaría de unir nada, en silencio.
 
 Si la referencia aún no existe (el productor no ha arrancado nunca contra este bucket), el driver lo trata como una
-dependencia caída al arrancar: registra `startup_retry` con `service="Reference data"` y el error
-`the reference table s3a://lakehouse/reference/charge_points does not exist: the producer writes it when it starts
-(streamhouse produce)` durante unos 2 minutos (seis intentos), y después sale con `StartupError: Reference data is not
+dependencia caída al arrancar: registra `startup_retry` con `dependency="Reference data"` y el error
+`MissingReferenceError: the reference table s3a://lakehouse/reference/charge_points does not exist: the producer writes
+it when it starts (streamhouse produce)` durante unos 2 minutos (seis intentos), y después sale con `StartupError: Reference data is not
 available after 6 attempts`, con código 1. Compose lo vuelve a arrancar (`restart: unless-stopped`): en cuanto el
 productor exporte la referencia, el siguiente arranque la encuentra. Una referencia a la que le
 falta una de las columnas del join (`charge_point_id`, `site_id`, `region`) falla al primer intento: esperar no la
