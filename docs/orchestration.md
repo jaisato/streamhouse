@@ -74,6 +74,7 @@ Todos en UTC, con `catchup=False`, `max_active_runs=1`, `start_date` 2026-11-01 
 |---|---|---|---|---|---|---|
 | `streaming_health` | `*/15 * * * *` | `check_health` | `default_pool` | 1 min | 2, a 2 min | `GET /health`; falla si alguna query no está sana y nombra cuál |
 | `streaming_backfill` | `10 * * * *` | `wait_for_driver` → `backfill_late_events` | `control_plane` (la segunda) | 30 min | 4, a 10 min | `POST /backfill?hours=2`; emite el asset `silver` |
+| `lakehouse_compaction_hourly` | `40 * * * *` | `wait_for_driver` → `compact_recent_partitions` | `control_plane` (la segunda) | 30 min | 4, a 10 min | `POST /maintenance/compact`: junta sin Z-order los ficheros pequeños de las particiones de ayer y de hoy de las once tablas ([streaming.md](streaming.md#compactación-horaria)) |
 | `lakehouse_maintenance_daily` | `30 2 * * *` | `wait_for_driver` → `apply_retention` → `optimize_tables` | `control_plane` | 30 y 60 min | 4, a 10 min | `POST /maintenance/retention` y después `POST /maintenance/optimize` |
 | `lakehouse_vacuum_weekly` | `30 3 * * 0` | `wait_for_driver` → `vacuum_tables` | `control_plane` | 60 min | 4, a 10 min | `POST /maintenance/vacuum?retain_hours=168` |
 | `orchestration_smoke` | manual | `app_image_version` | `docker_tasks` | 5 min | 0 | contenedor de la imagen de la aplicación con `--version`; el XCom es `streamhouse <versión>` |
@@ -87,8 +88,8 @@ Todos en UTC, con `catchup=False`, `max_active_runs=1`, `start_date` 2026-11-01 
 - **`wait_for_driver`**, el sensor antes de cada operación: `GET /health` cada 60 s, en modo `reschedule` (libera el
   hueco entre comprobaciones), hasta 15 minutos. Un 503 o un driver que no contesta es «todavía no»; un 401 (token
   incorrecto) o un 500 es un fallo inmediato, para no esperar 15 minutos en silencio.
-- **Plazo HTTP 5 minutos por debajo del de Airflow** (25 min para backfill y retención, 55 para OPTIMIZE y VACUUM): si
-  el driver tarda demasiado, la tarea falla con el error del cliente y no con un corte de Airflow a medias.
+- **Plazo HTTP 5 minutos por debajo del de Airflow** (25 min para backfill, compactación y retención, 55 para OPTIMIZE y
+  VACUUM): si el driver tarda demasiado, la tarea falla con el error del cliente y no con un corte de Airflow a medias.
 - **El backfill pide 2 horas** aunque corra cada hora: la marca de agua de Silver es 1 hora y el backfill es
   idempotente, así que el solape no duplica nada.
 - **Primero la retención y después el OPTIMIZE**, para no compactar particiones que se van a borrar.
@@ -162,10 +163,14 @@ directorio del manifiesto en `s3://lakehouse/manifests/`.
 
 ## Pools, reintentos y el 409
 
-- **`control_plane`, 1 hueco.** Las cuatro tareas que llaman al plano de control (backfill, retención, OPTIMIZE,
-  VACUUM) pasan de una en una, aunque varios DAG coincidan: Airflow nunca solapa dos operaciones, y una tarea que
-  espera hueco queda `scheduled` sin gastar intentos. Medido: al despausar a la vez el backfill y el mantenimiento,
+- **`control_plane`, 1 hueco.** Las cinco tareas que llaman al plano de control (backfill, compactación, retención,
+  OPTIMIZE, VACUUM) pasan de una en una, aunque varios DAG coincidan: Airflow nunca solapa dos operaciones, y una tarea
+  que espera hueco queda `scheduled` sin gastar intentos. Medido: al despausar a la vez el backfill y el mantenimiento,
   el backfill terminó (5,3 s) antes de que empezara la retención.
+- **La compactación de las 02:40 y la del domingo a las 03:40 pueden esperar.** Coinciden con el mantenimiento diario
+  (02:30: retención y `OPTIMIZE`) y con el `VACUUM` del domingo (03:30). Si siguen en marcha, el sensor de la
+  compactación pasa igual (no usa el pool), pero `compact_recent_partitions` queda `scheduled` hasta que el hueco se
+  libera: sin 409 y sin gastar intentos, y su plazo de 30 minutos solo cuenta desde que arranca.
 - **`docker_tasks`, 1 hueco.** Un contenedor de tarea a la vez.
 - **Un 409 solo llega de fuera**, por ejemplo un `make optimize` lanzado a mano mientras el DAG corre. La tarea falla
   con `ControlPlaneBusy` («another operation (optimize) is running»), queda `up_for_retry` y lo intenta otra vez a los

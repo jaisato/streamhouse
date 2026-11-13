@@ -296,8 +296,8 @@ Delta (cada 10 commits) crece con el número de ficheros vivos. Para evitarlo:
   tiempo (`VERSION AS OF`); los datos siguen 30 días.
 - **Sin compactación automática** (`delta.autoOptimize.autoCompact`): probada en local, se disparaba tras casi cada
   lote y reescribía entera la partición del día de cada topic, una reescritura que crece durante todo el día y ya
-  llevaba los lotes a 7–13 s con un disparador de 5 s. La compactación es el `OPTIMIZE` del
-  [plano de control](#optimize) (una vez al día, Bronze incluida).
+  llevaba los lotes a 7–13 s con un disparador de 5 s. La compactación es la del plano de control, Bronze incluida: la
+  [horaria](#compactación-horaria) de las particiones recientes y el [`OPTIMIZE`](#optimize) de cada noche.
 
 Ninguna de las dos propiedades es una *table feature*: el protocolo sigue en (1, 2), también después de un `OPTIMIZE`
 (un test lo comprueba). En `DESCRIBE HISTORY` cada lote aparece como `STREAMING UPDATE`, y cada compactación como un
@@ -305,9 +305,10 @@ Ninguna de las dos propiedades es una *table feature*: el protocolo sigue en (1,
 `VACUUM`.
 
 Sin el perfil `orchestration` (o con sus DAG en pausa, como nacen en local), nada compacta Bronze si no lanzas
-`make optimize`: cada lote añade unos 5 ficheros (uno por topic), unos 3 600 por hora a un lote cada 5 s. No afecta a
-lo que se lee, pero un stack local que lleve días en marcha acumula ficheros y un log más pesado. `make optimize` los
-compacta (medido: los 272 ficheros de Bronze tras 19 minutos de stack quedaron en 5, uno por topic).
+`make compact` o `make optimize`: cada lote añade unos 5 ficheros (uno por topic), unos 3 600 por hora a un lote cada
+5 s. No afecta a lo que se lee, pero un stack local que lleve días en marcha acumula ficheros y un log más pesado.
+`make optimize` los compacta (medido: los 272 ficheros de Bronze tras 19 minutos de stack quedaron en 5, uno por
+topic).
 
 Medido en local (compose, unos 50 eventos por segundo): antes de este cambio cada lote añadía unos 20 ficheros vivos
 (≈ 200 por minuto); ahora añade unos 5 y no hay ningún `OPTIMIZE` entre lotes. Los lotes con datos tardan unos 6 s
@@ -366,7 +367,11 @@ qué valida con el decodificador del contrato y no con `from_json`, en el
    ejecutores, con su copia en el checkpoint, y guarda cada clave más o menos una marca de agua (1 hora).
 4. **Escritura.** `foreachBatch` reparte cada micro-lote: un `append` por tipo de evento presente en su tabla, los
    rechazados a `silver_quarantine` y, después, a `ev.dlq`. Un tipo ausente o un lote sin rechazados no añaden un
-   commit vacío.
+   commit vacío. Cada `append` deja **un fichero por partición de la tabla**: es una escritura optimizada (la opción
+   de escritor `optimizeWrite`), en la que Delta reparte las filas por partición antes de escribir, en vez de dejar un
+   fichero por cada partición de Spark (cuatro, `STREAMHOUSE_STREAMING_SHUFFLE_PARTITIONS`) y de la tabla. Cuesta un
+   barajado más por `append`, que relee el micro-lote en caché. A diferencia de la propiedad
+   `delta.autoOptimize.optimizeWrite` de Bronze, la opción no se guarda en la tabla ni cambia su protocolo.
 
 Las seis tablas tipadas, en `s3a://lakehouse/silver/<tipo>`: `silver_meter_values`, `silver_status_notifications`,
 `silver_heartbeats`, `silver_session_started`, `silver_session_ended` y `silver_payment_receipts`. Todas empiezan por el
@@ -563,7 +568,9 @@ silver_payment_receipts ┘
 
 Las tres tablas conservan el protocolo Delta (1, 2), como Bronze y Silver, y DuckDB las lee. Cada query tiene su
 checkpoint (`_checkpoints/cp_metrics_1m`, `_checkpoints/site_power_15m` y `_checkpoints/charging_sessions`) y su pool
-del planificador.
+del planificador. `cp_metrics_1m` y `site_power_15m` añaden las ventanas que cierra cada lote con el mismo `append` que
+Silver, que deja un fichero por partición y commit ([`optimizeWrite`](#una-sola-rama-de-bronze-a-las-tablas));
+`charging_sessions` hace un `MERGE`, que ya escribe por su cuenta un fichero por partición que toca.
 
 ### Las tablas de referencia
 
@@ -762,8 +769,9 @@ escritura de la sesión las herede: un lote repetido tras una caída se funde un
 
 **Conflictos.** Un `OPTIMIZE` concurrente puede reescribir ficheros que el `MERGE` leyó. Delta rechaza entonces el
 commit con un conflicto, y la query lo reintenta hasta tres veces (esperas de 1 y 2 s), con un aviso
-`merge_conflict_retry` (query, lote, intento, clase del error); cualquier otro error falla al momento. La excepción es
-`ConcurrentTransactionException`: otro escritor con el mismo `txnAppId` (una segunda instancia de la query, o una
+`merge_conflict_retry` (query, lote, intento, clase del error); cualquier otro error falla al momento. La
+[compactación horaria](#compactación-horaria) no llega a cruzarse con él: los dos toman el mismo candado. La excepción
+es `ConcurrentTransactionException`: otro escritor con el mismo `txnAppId` (una segunda instancia de la query, o una
 escritura que heredó las confs). Se registra como `merge_duplicate_writer` (error) y la query falla sin reintentar,
 porque el reintento encontraría ese lote ya confirmado, se lo saltaría en silencio y sus filas se perderían. Para el
 duplicado y vuelve a arrancar.
@@ -805,6 +813,7 @@ registra una línea `control_request` por petición (método, ruta, estado y dur
 | `GET /health` | Salud de cada query pedida en `--queries` y el mantenimiento en curso y el último | 200 si todas han arrancado y están sanas; 503 si no |
 | `GET /queries` | El último progreso de cada query arrancada, con su `status` | 200 |
 | `POST /maintenance/optimize` | Compacta las once tablas (Z-order donde la tabla lo declara) | 200, 409, 500 |
+| `POST /maintenance/compact` | Junta sin Z-order los ficheros pequeños de las particiones de ayer y de hoy de las once tablas, y de la `start_date` NULL de `charging_sessions` ([Compactación horaria](#compactación-horaria)) | 200, 409, 500 |
 | `POST /maintenance/vacuum[?retain_hours=168]` | Borra los ficheros que ninguna versión de los últimos `retain_hours` necesita | 200, 400, 409, 500 |
 | `POST /maintenance/retention` | Borra las particiones caducadas de Bronze y de la cuarentena | 200, 409, 500 |
 | `POST /backfill[?hours=24]` | Inserta en Silver los tardíos de las últimas `hours` de Bronze | 200, 400, 409, 500 |
@@ -829,6 +838,7 @@ Desde el host, con el `.env` (la CLI toma el token de `STREAMHOUSE_STREAMING_CON
 | `make streaming-health` | `streamhouse streaming control health` | `GET /health` |
 | — | `streamhouse streaming control queries` | `GET /queries` |
 | `make optimize` | `streamhouse streaming control optimize` | `POST /maintenance/optimize` |
+| `make compact` | `streamhouse streaming control compact` | `POST /maintenance/compact` |
 | `make vacuum` | `streamhouse streaming control vacuum [--retain-hours 168]` | `POST /maintenance/vacuum` |
 | `make retention` | `streamhouse streaming control retention` | `POST /maintenance/retention` |
 | `make backfill HOURS=2` | `streamhouse streaming control backfill --hours 2` | `POST /backfill?hours=2` |
@@ -846,7 +856,7 @@ mantenimiento. Airflow (el scheduler) conserva el completo; el driver recibe los
 | Petición | Con el token de solo lectura |
 |---|---|
 | `GET /health`, `GET /queries` | Como con el completo: 200 (o 503 en `/health` si alguna query no está sana) |
-| Cualquier método en `/maintenance/optimize`, `/maintenance/vacuum`, `/maintenance/retention` o `/backfill` | 403 `{"error": "forbidden", "detail": "read-only token"}`, sin ejecutar nada |
+| Cualquier método en `/maintenance/optimize`, `/maintenance/compact`, `/maintenance/vacuum`, `/maintenance/retention` o `/backfill` | 403 `{"error": "forbidden", "detail": "read-only token"}`, sin ejecutar nada |
 | Otro método en `/health` o `/queries` | 405, como con el completo |
 | Una ruta desconocida | 404 |
 
@@ -953,13 +963,70 @@ tabla, `files_added` y `files_removed`. Sus commits llevan `dataChange=false`: l
 releen. Los ficheros sustituidos dejan de estar vivos, pero siguen en el almacén hasta un `VACUUM`.
 
 **`OPTIMIZE` frente al `MERGE`.** `charging_sessions` solo se compacta antes de hoy (`start_date < current_date()`): las
-sesiones de hoy son las que el `MERGE` reescribe en cada lote. Si aun así se cruzan, el `MERGE` reintenta (avisos
-`merge_conflict_retry`, normales durante un `OPTIMIZE`) y el `OPTIMIZE` de esa tabla, tras un reintento, queda
-`skipped`. Lánzalo como mucho una vez al día, nunca en bucle.
+sesiones de hoy son las que el `MERGE` reescribe en cada lote, y sus ficheros pequeños los junta la
+[compactación horaria](#compactación-horaria), que se excluye con el `MERGE` con un candado. El `OPTIMIZE` no lo toma:
+si aun así se cruzan, el `MERGE` reintenta (avisos `merge_conflict_retry`, normales durante un `OPTIMIZE`) y el
+`OPTIMIZE` de esa tabla, tras un reintento, queda `skipped`. Lánzalo como mucho una vez al día, nunca en bucle.
 
 Medido en compose, sobre un stack recién creado: 55 s para las once tablas. Bronze pasó de 272 ficheros a 5, cada
 tabla de Silver y la cuarentena de 54–68 a 1, `cp_metrics_1m` de 20 a 1 y `site_power_15m` de 4 a 1;
 `charging_sessions` no tocó nada (0 y 0), porque todas sus sesiones eran de hoy.
+
+### Compactación horaria
+
+Junta, sin Z-order, los ficheros pequeños de las particiones que los streams siguen llenando durante el día, en las once
+tablas. La lanza Airflow cada hora a los :40 (`lakehouse_compaction_hourly`, [Cadencia y Airflow](#cadencia-y-airflow))
+y, a mano, `make compact`. El resultado da, por tabla, `files_added`, `files_removed` y `files_considered`: los
+ficheros que tenían las particiones elegidas antes de la pasada (después tienen `files_considered − files_removed +
+files_added`). Una partición con un solo fichero pequeño no se reescribe, y una tabla sin nada que juntar sale con
+`files_added` y `files_removed` a 0 y no añade commit. Como los del `OPTIMIZE`, sus commits llevan `dataChange=false`:
+las queries que leen estas tablas como flujo no releen nada.
+
+- **Qué particiones.** Las de ayer en adelante, por la primera columna de partición de cada tabla: un
+  `OPTIMIZE … WHERE <columna> >= DATE'<ayer>'` con `executeCompaction`, donde ayer es la fecha UTC del reloj del driver
+  menos un día. La columna es `ingest_date` en Bronze y en la cuarentena, `event_date` en las tablas tipadas de Silver,
+  `cp_metrics_1m` y `site_power_15m`, y `start_date` en `charging_sessions`, que suma su partición NULL (las sesiones
+  de las que aún no se conoce el inicio, que el `OPTIMIZE` no compacta nunca):
+  `(start_date >= DATE'<ayer>' OR start_date IS NULL)`.
+- **Por qué también ayer.** Tras la medianoche le siguen llegando los tardíos dentro de la marca de agua (1 hora), las
+  ventanas de los agregados, que se escriben más de 10 minutos después de su final, y los finales y recibos de las
+  sesiones empezadas ayer: la pasada de las 00:40 junta la última hora de ayer antes de que la ordene el `OPTIMIZE` de
+  las 02:30. Las particiones más viejas solo reciben los pocos ficheros del [backfill](#el-backfill) y siguen siendo del
+  `OPTIMIZE`.
+- **Por qué las once.** La API lee todo el día cuatro tablas tipadas de Silver y `charging_sessions`; dbt lee
+  `charging_sessions` y `cp_metrics_1m` tras cada backfill; el backfill relee las últimas horas de Bronze. Y en todas,
+  cada checkpoint del log Delta (cada 10 commits) lista los ficheros vivos de la tabla.
+- **Los umbrales.** Mientras dura la pasada, y solo entonces, la sesión del driver lleva
+  `spark.databricks.delta.optimize.minFileSize` = 32 MiB y `spark.databricks.delta.optimize.maxFileSize` = 128 MiB
+  (1 GiB las dos por defecto; Delta no tiene una opción por comando), y al acabar, también si falla, vuelven a lo que
+  eran. Delta solo reescribe los ficheros de menos de 32 MiB, agrupados en ficheros de hasta 128 MiB: cada pasada junta
+  lo escrito desde la anterior y lo que las anteriores dejaron por debajo del umbral, y no vuelve a tocar lo que ya lo
+  pasó. Con los valores por defecto, cada pasada reescribiría todo lo que lleva el día. Con estos, una hora de
+  `silver_meter_values`, la tabla más grande, a 500 ev/s (unos 55 MB compactados, estimados en local con filas como las
+  del simulador) pasa el umbral y no se vuelve a escribir, y las tablas pequeñas se juntan cada hora con lo nuevo
+  mientras no lleguen a 32 MiB. El Z-order y el tamaño final siguen siendo del `OPTIMIZE` de las 02:30.
+- **Cuántos ficheros quedan.** Con un fichero por partición y commit
+  ([Silver](#una-sola-rama-de-bronze-a-las-tablas) y los agregados), la partición del día de una tabla tiene lo escrito
+  desde la última pasada, un fichero por cada hora ya compactada que pasó el umbral y uno más. En una tabla de Silver
+  se escriben de 180 a 450 ficheros por hora (unos 3 commits por minuto con el tráfico del simulador, 7,5 a 500 ev/s):
+  como mucho unos 205–475 justo antes de una pasada y unos h + 1 justo después, a la hora h del día, frente a los
+  4 300–10 800 de las 23:59 sin compactar (y 17 000–43 000 con los cuatro ficheros por commit de antes). Son cotas
+  estimadas, no medidas. `cp_metrics_1m` deja un fichero por minuto, `site_power_15m` unos 12 por hora y Bronze uno por
+  topic y lote; la partición de hoy de `charging_sessions` se queda en uno o pocos, porque cada `MERGE` que actualiza
+  una sesión de hoy reescribe el fichero que la tiene (al empezar el día, mientras solo llegan altas, deja uno por
+  lote).
+- **El candado con el `MERGE`.** `charging_sessions` se compacta con `SESSIONS_MERGE_LOCK` tomado, el mismo candado
+  que toma cada `MERGE` de la query de sesiones mientras se funde y se reintenta: nunca se solapan, así que ni el
+  `MERGE` reintenta (`merge_conflict_retry`) ni la compactación de la tabla queda `skipped` por él. Solo lo toma para
+  esa tabla y dentro de cada intento, así que la espera de 1 s antes de un reintento no lo retiene. Un lote de sesiones
+  que llega mientras se compacta su tabla espera, y si espera un segundo o más el driver lo registra:
+  `merge_waited_for_compaction` (INFO, con `query`, `batch_id` y `waited_ms`). Las otras diez tablas solo reciben
+  `append` de las queries, que no chocan con un `OPTIMIZE`, y no necesitan candado. Por qué así y no con reintentos o
+  dentro del escritor, en el [ADR-0015](adr/0015-compactacion-horaria-de-las-particiones-recientes.md).
+
+Como las demás operaciones, una pasada lanzada mientras corre otra operación responde 409, y en Airflow espera su turno
+en el pool `control_plane`: a las 02:40, si aún corre el mantenimiento diario, y el domingo a las 03:40, si aún corre el
+`VACUUM`.
 
 ### VACUUM
 
@@ -1036,6 +1103,7 @@ compose y con el token en el entorno del scheduler, nunca en una Variable ni en 
 |---|---|---|
 | 15 minutos | `streaming_health` | `GET /health` |
 | hora, a las :10 | `streaming_backfill` | `POST /backfill?hours=2` |
+| hora, a las :40 | `lakehouse_compaction_hourly` | `POST /maintenance/compact` |
 | día, a las 02:30 | `lakehouse_maintenance_daily` | `POST /maintenance/retention` y después `POST /maintenance/optimize` |
 | domingo, a las 03:30 | `lakehouse_vacuum_weekly` | `POST /maintenance/vacuum?retain_hours=168` |
 

@@ -19,6 +19,7 @@ decisión cambia, se escribe uno nuevo que lo sustituye y el antiguo pasa a «su
 | [0012](0012-acceso-del-titular-fuentes-frescura-y-formatos.md) | Acceso del titular: fuentes, frescura y formatos | Aceptado |
 | [0013](0013-concesiones-exportaciones-y-barrido.md) | Concesiones, exportaciones, barrido y memoria de la API | Aceptado |
 | [0014](0014-cuadro-de-mando-streamlit-sobre-gold.md) | Cuadro de mando en Streamlit sobre Gold | Aceptado |
+| [0015](0015-compactacion-horaria-de-las-particiones-recientes.md) | Compactación horaria de las particiones recientes | Aceptado |
 
 Las decisiones de método de las pruebas de caos y de rendimiento (proyecto de compose aislado, carga sostenida,
 reconciliación estricta y referencia de los micro-benchmarks medida en el runner) no tienen un ADR propio: están en

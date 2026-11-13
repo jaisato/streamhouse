@@ -8,6 +8,15 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Cambiado
 
+- **Silver y los agregados escriben un fichero por partición y commit.** `append_idempotent`, el `append` de cada
+  tabla tipada de Silver, de la cuarentena, de `cp_metrics_1m` y de `site_power_15m`, escribe con la opción de escritor
+  `optimizeWrite`: Delta reparte las filas por partición de la tabla antes de escribir, y cada commit deja un fichero
+  por partición en vez de uno por cada una de las cuatro particiones de Spark (`shuffle_partitions`). Cuesta un barajado
+  más por `append`. La opción no se guarda en la tabla, no escribe `metaData` ni cambia el protocolo (1, 2), y un lote
+  repetido se sigue saltando (`txnAppId`/`txnVersion`). Bronze, el `MERGE` de sesiones y el backfill escriben como
+  antes ([streaming.md](docs/streaming.md#una-sola-rama-de-bronze-a-las-tablas),
+  [ADR-0015](docs/adr/0015-compactacion-horaria-de-las-particiones-recientes.md)). El driver va en la imagen de Spark:
+  hay que reconstruirla (`make docker-build-spark`).
 - **Un token mal formado del plano de control para el arranque.** `STREAMHOUSE_STREAMING_CONTROL_TOKEN` y el nuevo
   `STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN` tienen que ser ASCII imprimible, sin espacios ni saltos de línea
   alrededor, y se validan al cargar los ajustes: un token así (por ejemplo, con el salto de línea final de un fichero)
@@ -93,6 +102,17 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
+- **Compactación horaria de las particiones recientes** ([streaming.md](docs/streaming.md#compactación-horaria),
+  [ADR-0015](docs/adr/0015-compactacion-horaria-de-las-particiones-recientes.md)). La operación `compact` del plano de
+  control (`POST /maintenance/compact`; con el token de solo lectura, 403) junta sin Z-order los ficheros de menos de
+  32 MiB de las particiones de ayer y de hoy de las once tablas, y de la `start_date` NULL de `charging_sessions`, en
+  ficheros de hasta 128 MiB, y responde por tabla `files_added`, `files_removed` y `files_considered`. El Z-order y el
+  tamaño final siguen siendo del `OPTIMIZE` de las 02:30. La compactación de `charging_sessions` y cada `MERGE` de la
+  query de sesiones toman el mismo candado, así que nunca se cruzan; un lote que espera un segundo o más lo registra
+  (`merge_waited_for_compaction`). La lanza el DAG `lakehouse_compaction_hourly` a los :40 de cada hora (pool
+  `control_plane`, 30 minutos de plazo) y, a mano, `streamhouse streaming control compact` o `make compact`; qué mirar
+  si una pasada sale `skipped` o tarda, en el [runbook](docs/runbook.md#mantenimiento). Hay que reconstruir las
+  imágenes de Spark (el driver) y de Airflow (el DAG va horneado): `make docker-build-spark docker-build-airflow`.
 - **El cuadro de mando** ([docs/dashboard.md](docs/dashboard.md),
   [ADR-0014](docs/adr/0014-cuadro-de-mando-streamlit-sobre-gold.md)): Streamlit 1.67 con seis páginas y rutas en
   castellano (Red en `/`, `/punto-de-carga`, `/sesiones`, `/calidad`, `/salud` y `/portabilidad`). Lee Gold y los
