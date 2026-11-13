@@ -54,10 +54,12 @@ def txn_app_id(ctx: StreamingContext, name: str, *, checkpoint_name: str | None 
 def append_idempotent(
     rows: DataFrame, ctx: StreamingContext, spec: TableSpec, *, app_id: str, batch_id: int
 ) -> None:
-    """Append ``rows`` to ``spec`` as one file per partition; Delta skips it if ``app_id``
-    already wrote ``batch_id``.
+    """Append ``rows`` to ``spec``: one file per partition value and commit.
 
-    The caller makes sure ``rows`` is not empty: an empty append would still add a commit.
+    The optimized write (:data:`OPTIMIZE_WRITE_OPTION`) shuffles the rows by the table's partition
+    values before writing them. Delta skips the append if ``app_id`` already wrote ``batch_id``
+    (``txnAppId`` and ``txnVersion``). The caller makes sure ``rows`` is not empty: an empty append
+    would still add a commit.
     """
     (
         rows.write.format("delta")
