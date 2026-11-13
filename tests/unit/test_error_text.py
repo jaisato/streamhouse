@@ -69,8 +69,18 @@ def test_describe_takes_the_credentials_out_before_the_cut() -> None:
         ("a http://u:p@one/ and s3a://v:q@two/b", "a http://one/ and s3a://two/b"),
         ("s3://lake/key@v1 and mail@example.org", "s3://lake/key@v1 and mail@example.org"),
         ("http://objectstore:8333/x?user=a@b", "http://objectstore:8333/x?user=a@b"),
+        ("x -http://ana:s3cr3t@h/x and 9s3a://u:p@lake", "x -http://h/x and 9s3a://lake"),
     ],
-    ids=["user-password", "user", "password", "upper-at-in-password", "two", "no-url-at", "query"],
+    ids=[
+        "user-password",
+        "user",
+        "password",
+        "upper-at-in-password",
+        "two",
+        "no-url-at",
+        "query",
+        "signs-and-digits-before-the-scheme-stay",
+    ],
 )
 def test_strip_url_credentials_takes_out_only_the_user_and_password_of_each_url(
     text: str, expected: str
@@ -78,21 +88,36 @@ def test_strip_url_credentials_takes_out_only_the_user_and_password_of_each_url(
     assert strip_url_credentials(text) == expected
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        "cannot open url_http://ana:s3cr3t@objectstore:8333/x",
-        "sasl_ssl://ana:s3cr3t@kafka:19092 is down",
-        "éhttp://ana:s3cr3t@objectstore:8333/x",
-    ],
-    ids=["underscore", "kafka-protocol", "accented-letter"],
-)
-def test_a_scheme_glued_to_a_word_still_loses_its_credentials(text: str) -> None:
-    error = OSError(text)
+#: URLs whose scheme does not begin a word: after an underscore or a letter outside ASCII (in upper
+#: case too), or after signs and digits, which a scheme may hold but not begin with.
+SCHEMES_INSIDE_WORDS = {
+    "underscore": "cannot open url_http://ana:s3cr3t@objectstore:8333/x",
+    "kafka-protocol": "sasl_ssl://ana:s3cr3t@kafka:19092 is down",
+    "kafka-protocol-upper": "SASL_SSL://ana:s3cr3t@kafka:19092 is down",
+    "accented-letter": "éhttp://ana:s3cr3t@objectstore:8333/x",
+    "accented-letter-upper": "ÉHTTP://ana:s3cr3t@objectstore:8333/x",
+    "letter-outside-ascii": "ñs3a://ana:s3cr3t@lakehouse/x",
+    "after-a-dash": "x -http://ana:s3cr3t@h/x",
+    "after-dots": "x ...http://ana:s3cr3t@h/x",
+    "after-a-plus": "(+http://ana:s3cr3t@h/x",
+    "after-dashes-at-the-start": "--http://ana:s3cr3t@h",
+    "after-an-equals-and-a-dash": "x=-s3a://ana:s3cr3t@h/x",
+    "after-a-digit-and-a-dot": "1.http://ana:s3cr3t@h",
+    "after-many-dashes": "-----http://ana:s3cr3t@h/x",
+    "after-a-digit": "9http://ana:s3cr3t@h/x",
+}
 
-    for line in (describe(error), describe_without_locations(error), log_fields(error)["message"]):
+
+@pytest.mark.parametrize("text", SCHEMES_INSIDE_WORDS.values(), ids=SCHEMES_INSIDE_WORDS.keys())
+def test_a_scheme_inside_a_word_still_loses_its_login_and_its_place(text: str) -> None:
+    error = OSError(text)
+    without_places = (describe_without_locations(error), log_fields(error)["message"])
+
+    for line in (describe(error), *without_places):
         assert "s3cr3t" not in line
         assert "ana" not in line
+    for line in without_places:
+        assert "://" not in line
 
 
 # --- without places --------------------------------------------------------------------------

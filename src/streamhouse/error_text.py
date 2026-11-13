@@ -58,12 +58,14 @@ KNOWN_HOSTS: frozenset[str] = frozenset(
     }
 )
 
-#: Where the scheme of a URL may start: after anything that cannot be part of one, so also right
-#: after a letter outside ASCII or an underscore (``sasl_ssl://``), where ``\b`` would not match.
-_SCHEME_START = r"(?<![a-z0-9+.-])"
+#: The scheme of a URL and its ``://``: the whole run of the characters a scheme may hold that ends
+#: there, if the run has a letter. Whatever stands before the run (the underscore of
+#: ``sasl_ssl://``, a letter outside ASCII) and whatever the run begins with (``-http://``,
+#: ``9s3a://``) do not matter. A match is tried only where a run starts, so each run is read once.
+_SCHEME = r"(?<![a-z0-9+.-])[0-9+.-]*[a-z][a-z0-9+.-]*://"
 #: The ``user:password@`` (or ``user@``) of a URL: from its ``://`` to the last ``@`` before its
 #: path, query or fragment, as :func:`urllib.parse.urlsplit` splits it.
-_URL_CREDENTIALS = re.compile(_SCHEME_START + r"([a-z][a-z0-9+.-]*://)[^/?#\s]*@", re.IGNORECASE)
+_URL_CREDENTIALS = re.compile("(" + _SCHEME + r")[^/?#\s]*@", re.IGNORECASE)
 
 #: Where a path may start: at the start of the text or after a space, ``(``, ``[``, ``=`` or
 #: ``,``; never inside a word, a fraction or a ``<source>``.
@@ -88,7 +90,7 @@ _LOCATION = re.compile(
             r"\"[^\"]*\"",  # double-quoted: DuckDB quotes the files and tables it cannot open
             # single-quoted, also as the repr of bytes (b'/x'), but not the apostrophe of "can't"
             r"(?<!\w)[bru]?'[^']*'(?!\w)",
-            _SCHEME_START + r"[a-z][a-z0-9+.-]*://\S+",  # a URL
+            _SCHEME + r"\S+",  # a URL
             r"\[[0-9a-f:.]+\](?::\d{1,5})?",  # an IPv6 address in brackets, with its port
             r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?\b",  # an IPv4 address, with its port
             _HOST_START + r"[a-z0-9-]+(?:\.[a-z0-9-]+)+:\d{1,5}\b",  # a dotted host and its port

@@ -11,6 +11,7 @@ from streamhouse.api.error_text import (
     without_locations,
 )
 from streamhouse.lakehouse.duck import DuckDBSetupError
+from tests.unit.test_error_text import SCHEMES_INSIDE_WORDS
 
 
 def test_describe_gives_the_type_and_the_first_line_keeping_the_places() -> None:
@@ -111,6 +112,15 @@ def test_no_line_of_the_api_carries_the_credentials_of_a_url() -> None:
     assert describe(error) == "OSError: GET http://store.internal:8333/bucket/key failed"
     assert describe_without_locations(error) == "OSError: GET <location> failed"
     assert log_fields(error) == {"error": "OSError", "message": "GET <location> failed"}
+
+
+@pytest.mark.parametrize("text", SCHEMES_INSIDE_WORDS.values(), ids=SCHEMES_INSIDE_WORDS.keys())
+def test_no_line_of_the_api_carries_the_login_of_a_scheme_inside_a_word(text: str) -> None:
+    error = OSError(text)
+
+    for line in (describe(error), describe_without_locations(error), log_fields(error)["message"]):
+        assert "s3cr3t" not in line
+        assert "ana" not in line
 
 
 def test_a_line_without_places_is_bounded_once_the_places_are_out() -> None:
