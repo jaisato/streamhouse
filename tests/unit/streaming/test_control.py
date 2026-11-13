@@ -73,6 +73,11 @@ class FakeOps:
     def last(self) -> dict[str, Any] | None:
         return {"op": "vacuum", "started_at": "2026-11-07T03:00:00+00:00", "duration_ms": 9}
 
+    @property
+    def last_by_op(self) -> dict[str, dict[str, Any]]:
+        failed = {"op": "backfill", "started_at": "2026-11-07T02:10:00+00:00", "error": "OSError"}
+        return {"backfill": failed | {"duration_ms": 4}, "vacuum": cast(dict[str, Any], self.last)}
+
     def _run(self, op: str, result: Any, **kwargs: Any) -> Any:
         if not self._lock.acquire(blocking=False):
             raise MaintenanceBusyError(cast(str, self._running))
@@ -471,7 +476,11 @@ def test_health_is_200_with_each_query_and_the_maintenance_state(plane: Plane) -
                 "status": None,
             },
         },
-        "maintenance": {"running": None, "last": plane.ops.last},
+        "maintenance": {
+            "running": None,
+            "last": plane.ops.last,
+            "last_by_op": plane.ops.last_by_op,
+        },
     }
     assert set(plane.listener.windows) == {WITHIN}
 

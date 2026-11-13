@@ -5,13 +5,17 @@ and the backfill run in its process, from the control plane's request threads, w
 keep running. :class:`MaintenanceOps` runs one operation at a time: a second one while another
 runs raises :class:`MaintenanceBusyError` at once (the control plane answers 409). Each runs in
 the FAIR pool :data:`MAINTENANCE_POOL` of its own thread, so its jobs share the cluster with the
-queries' pools instead of queueing behind them, and records ``last`` (operation, start, duration,
-result or error) for ``/health``.
+queries' pools instead of queueing behind them. For ``/health`` it records ``last`` (operation,
+start, duration, result or error), and the same for the last run of each operation in
+``last_by_op``: the compaction of every hour does not hide a backfill that failed before it.
 
 Per table, a Delta commit conflict (:data:`CONFLICTS`, the same seven classes the sessions MERGE
 retries) is retried once after :data:`_CONFLICT_WAIT_S`; a second one skips that table
 (``{"skipped": "<exception class>"}``) and the operation goes on with the next. A table that does
-not exist yet is skipped as ``"missing"``. Any other error fails the operation.
+not exist yet is skipped as ``"missing"``. Any other error fails the operation. Each table's
+result also carries its ``duration_ms``, the retry and its wait included, and the record of an
+operation on tables counts in ``tables_skipped`` the ones it skipped. Durations are read from the
+monotonic clock, which the wall clock's steps do not move.
 
 - ``optimize``: compaction, or Z-order by ``spec.z_order`` where the spec has one. Its commits are
   ``dataChange=false``, so the Delta streams that read the tables ignore them. ``charging_sessions``
@@ -313,7 +317,7 @@ class MaintenanceOps:
     ``specs`` are the tables ``optimize``, ``compact`` and ``vacuum`` work on when given none.
     ``delta_table`` stands in for :class:`delta.tables.DeltaTable` in tests. ``sessions_lock`` is
     the lock ``compact`` holds while it compacts ``charging_sessions``: the one every merge of the
-    sessions query holds.
+    sessions query holds. ``monotonic`` is the clock of the durations, seconds from any origin.
     """
 
     def __init__(
@@ -326,6 +330,7 @@ class MaintenanceOps:
         delta_table: Any = DeltaTable,
         files: CheckpointFiles | None = None,
         sessions_lock: threading.Lock = SESSIONS_MERGE_LOCK,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.spark = spark
         self.ctx = ctx
@@ -334,9 +339,12 @@ class MaintenanceOps:
         self._delta = delta_table
         self._files = files
         self._sessions_lock = sessions_lock
+        self._monotonic = monotonic
         self._lock = threading.Lock()
         self._running: str | None = None
         self._last: dict[str, Any] | None = None
+        # Replaced, never changed in place: ``/health`` reads it from another thread.
+        self._last_by_op: dict[str, dict[str, Any]] = {}
         self._last_version = 0
 
     @property
@@ -348,10 +356,16 @@ class MaintenanceOps:
     def last(self) -> dict[str, Any] | None:
         """A JSON-ready copy of the last finished operation.
 
-        ``op``, ``started_at``, ``duration_ms`` and either ``result`` or ``error``.
+        ``op``, ``started_at``, ``duration_ms`` and either ``result`` or ``error``; one on tables
+        that finished also has ``tables_skipped``.
         """
         last = self._last
         return None if last is None else dict(last)
+
+    @property
+    def last_by_op(self) -> dict[str, dict[str, Any]]:
+        """A JSON-ready copy of the last run of each operation that has run, as :attr:`last`."""
+        return {op: dict(record) for op, record in self._last_by_op.items()}
 
     # --- operations ------------------------------------------------------------------------
 
@@ -420,22 +434,25 @@ class MaintenanceOps:
         self._running = op
         context = self.spark.sparkContext
         started_at = self._clock.now()
-        start = time.monotonic()
+        start = self._monotonic()
         record: dict[str, Any] = {"op": op, "started_at": started_at.isoformat()}
         context.setLocalProperty(_POOL_PROPERTY, MAINTENANCE_POOL)
         _log.info("maintenance_started", op=op)
         try:
             result = work()
         except Exception as error:
-            record |= {"duration_ms": _ms_since(start), "error": describe(error)}
+            record |= {"duration_ms": self._ms_since(start), "error": describe(error)}
             _log.error("maintenance_failed", **record)
             raise
         else:
-            record |= {"duration_ms": _ms_since(start), "result": _jsonable(result)}
+            record |= {"duration_ms": self._ms_since(start), "result": _jsonable(result)}
+            if isinstance(result, Mapping):  # one result per table
+                record["tables_skipped"] = sum("skipped" in table for table in result.values())
             _log.info("maintenance_finished", op=op, duration_ms=record["duration_ms"])
             return result
         finally:
             self._last = record
+            self._last_by_op = {**self._last_by_op, op: record}
             context.setLocalProperty(_POOL_PROPERTY, None)  # type: ignore[arg-type]
             self._running = None
             self._lock.release()
@@ -446,6 +463,14 @@ class MaintenanceOps:
         return {spec.name: self._table(spec, action) for spec in specs}
 
     def _table(
+        self, spec: TableSpec, action: Callable[[TableSpec, str], TableResult]
+    ) -> TableResult:
+        """:meth:`_attempt` on one table, with how long it took as ``duration_ms``."""
+        start = self._monotonic()
+        result = self._attempt(spec, action)
+        return result | {"duration_ms": self._ms_since(start)}
+
+    def _attempt(
         self, spec: TableSpec, action: Callable[[TableSpec, str], TableResult]
     ) -> TableResult:
         """``action`` on one table: skipped if missing, retried once on a commit conflict."""
@@ -490,6 +515,10 @@ class MaintenanceOps:
             "files_considered": int(metrics["totalConsideredFiles"]),
         }
 
+    def _ms_since(self, start: float) -> int:
+        """Whole milliseconds of the monotonic clock since ``start``."""
+        return int((self._monotonic() - start) * 1000)
+
     def _today(self) -> date:
         """The clock's UTC date: "today" for the retention and the ``OPTIMIZE`` predicates."""
         return self._clock.now().astimezone(UTC).date()
@@ -500,7 +529,7 @@ class MaintenanceOps:
         return self._last_version
 
     def _backfill(self, hours: int) -> BackfillResult:
-        start = time.monotonic()
+        start = self._monotonic()
         now = self._clock.now()
         checkpoint = silver_checkpoint(self.ctx)
         position = read_silver_position(self._files or HadoopFiles(self.spark), checkpoint)
@@ -512,7 +541,7 @@ class MaintenanceOps:
             else:
                 note = "Silver has consumed no Bronze version yet: nothing to backfill"
             _log.info("backfill_nothing_to_do", note=note)
-            return BackfillResult(0, {}, 0, _ms_since(start), note=note)
+            return BackfillResult(0, {}, 0, self._ms_since(start), note=note)
         since = now - timedelta(hours=hours)
         snapshot = position.consumed
         try:
@@ -552,7 +581,7 @@ class MaintenanceOps:
             scanned,
             inserted,
             quarantined,
-            _ms_since(start),
+            self._ms_since(start),
             skipped,
             silver_watermark_ms=round(position.watermark.timestamp() * 1000),
         )
@@ -688,7 +717,3 @@ def _gone_condition(error: Exception) -> str | None:
     if isinstance(error, AnalysisException):
         return _VERSION_GONE_CONDITIONS.get(error.getCondition() or "")
     return _FILE_GONE_MESSAGE if _FILE_GONE_CONDITION in str(error) else None
-
-
-def _ms_since(start: float) -> int:
-    return int((time.monotonic() - start) * 1000)

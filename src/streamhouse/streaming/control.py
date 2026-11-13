@@ -9,9 +9,10 @@ token is taken too, but only on the ``GET`` routes: on the routes of an operatio
 the health with it and never holds the token that runs the maintenance.
 
 - ``GET /health``: per requested query ``healthy`` (started, active and progressing within the
-  heartbeat's window), ``active``, ``last_progress`` and ``status``, plus ``maintenance.running``
-  and ``maintenance.last``. 200 when every requested query has started and is healthy, 503 otherwise
-  (so also during start-up, until the last one is up).
+  heartbeat's window), ``active``, ``last_progress`` and ``status``, plus ``maintenance.running``,
+  ``maintenance.last`` and ``maintenance.last_by_op`` (the last run of each operation). 200 when
+  every requested query has started and is healthy, 503 otherwise (so also during start-up, until
+  the last one is up).
 - ``GET /queries``: the ``last_progress`` of each started query, with its ``status``.
 
 ``status`` is :attr:`StreamingQuery.status` read at request time: ``is_trigger_active``,
@@ -87,6 +88,10 @@ class Operations(Protocol):
     @property
     def last(self) -> dict[str, Any] | None:
         """The last finished operation, JSON-ready."""
+
+    @property
+    def last_by_op(self) -> dict[str, dict[str, Any]]:
+        """The last finished run of each operation, by its name, JSON-ready."""
 
     def optimize(self) -> Mapping[str, Any]:
         """Compact the tables."""
@@ -272,7 +277,11 @@ class ControlServer:
         body = {
             "status": "ok" if ok else "unhealthy",
             "queries": queries,
-            "maintenance": {"running": self.ops.running, "last": self.ops.last},
+            "maintenance": {
+                "running": self.ops.running,
+                "last": self.ops.last,
+                "last_by_op": self.ops.last_by_op,
+            },
         }
         return (200 if ok else 503), body, {}
 

@@ -220,9 +220,10 @@ reintenta a los 10 minutos; el objetivo de `make` sale con 1 y hay que repetirlo
   ([Ficheros pequeños y compactación](streaming.md#ficheros-pequeños-y-compactación)).
 
 **La compactación horaria** junta cada hora los ficheros pequeños de las particiones de ayer y de hoy
-([Compactación horaria](streaming.md#compactación-horaria)). Su resultado, por tabla, está en la respuesta (el XCom de
-la tarea en Airflow) y en `maintenance.last` de `make streaming-health` hasta la operación siguiente; las líneas del
-driver, en `make streaming-logs`:
+([Compactación horaria](streaming.md#compactación-horaria)). Su resultado, por tabla y con la duración de cada una
+(`duration_ms`), está en la respuesta (el XCom de la tarea en Airflow) y en `maintenance.last_by_op.compact` de
+`make streaming-health` hasta la pasada siguiente, con las tablas saltadas en `tables_skipped`; las líneas del driver,
+en `make streaming-logs`:
 
 | Si ves | Qué significa | Qué haces |
 |---|---|---|
@@ -231,8 +232,8 @@ driver, en `make streaming-logs`:
 | `merge_conflict_retry` mientras corre una pasada | No debería pasar: algo que no es la compactación reescribió `charging_sessions` (la compactación nunca se cruza con el `MERGE`) | Lo mismo que arriba |
 | `merge_waited_for_compaction` | Un lote de sesiones esperó al candado un segundo o más (`waited_ms`) mientras se compactaba su tabla | Nada, si son segundos. Una espera que se acerque a la ventana de salud de la query (15 s como mínimo: tres disparadores) puede dejar `/health` en 503 un momento |
 
-**Si una pasada tarda** (su `duration_ms`: en la respuesta, en `maintenance.last` y en las líneas `maintenance_finished`
-y `control_request` del driver):
+**Si una pasada tarda** (su `duration_ms`: en la respuesta, en `maintenance.last_by_op.compact` y en las líneas
+`maintenance_finished` y `control_request` del driver; el de cada tabla, en su resultado):
 
 - Lo medido a 500 ev/s, en un worker de 2 núcleos ([el día simulado](performance.md#lo-que-cuesta-una-pasada)): la
   única pasada limpia con el streaming en marcha tardó 81 s; mientras duró, el lote de Silver pasó a 33 s de mediana y

@@ -831,6 +831,8 @@ registra una línea `control_request` por petición (método, ruta, estado y dur
 - **Conflictos.** Un conflicto de commit de Delta en una tabla se reintenta una vez, pasado 1 s; si se repite, esa tabla
   sale como `{"skipped": "<clase>"}` y la operación sigue con la siguiente. Una tabla que aún no existe sale como
   `"missing"`.
+- **Duración por tabla.** El resultado de cada tabla lleva su `duration_ms`, medido con el reloj monótono (los saltos
+  del reloj de pared no lo mueven), con el reintento y su espera dentro.
 
 Desde el host, con el `.env` (la CLI toma el token de `STREAMHOUSE_STREAMING_CONTROL_TOKEN` y la URL de
 `STREAMHOUSE_STREAMING_CONTROL_PORT`; `--url` la cambia):
@@ -940,7 +942,10 @@ son `null` hasta el primer lote. `last_progress` lleva también `max_offsets_beh
 Kafka iba por detrás del final de los topics en ese lote (el máximo por partición, según Spark), solo en `bronze`; las
 queries que leen tablas Delta lo dejan en `null` (el ejemplo es anterior a ese campo). `maintenance.last` guarda la
 última operación (`op`, `started_at`, `duration_ms` y `result` o `error`), y vuelve a `null` al reiniciar el driver,
-como en el ejemplo (tomado tras un reinicio y recortado a dos de las cinco queries). Durante una operación, `running`
+como en el ejemplo (tomado tras un reinicio y recortado a dos de las cinco queries). `maintenance.last_by_op` guarda lo
+mismo para la última vez que corrió cada operación, por su nombre (`{}` tras un reinicio; el ejemplo es anterior a este
+campo): un relleno fallido a las :10 sigue ahí aunque la compactación corra a las :40. Una operación sobre tablas que
+termina cuenta además en `tables_skipped` las que se saltó. Durante una operación, `running`
 la nombra: en la verificación, `"vacuum"` mientras corría el `VACUUM`, y un `make optimize` lanzado entonces respondió
 `409 busy {"running": "vacuum"}`.
 
