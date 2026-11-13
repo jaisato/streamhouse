@@ -42,7 +42,7 @@ from pyspark.sql.streaming.listener import (
 from pyspark.sql.streaming.query import StreamingQuery
 
 from streamhouse.clock import Clock, SystemClock
-from streamhouse.error_text import describe
+from streamhouse.error_text import MAX_OPERATOR_ERROR_TEXT, describe
 from streamhouse.lakehouse.specs import (
     CHARGING_SESSIONS,
     CP_METRICS_1M,
@@ -356,7 +356,8 @@ class ProgressListener(StreamingQueryListener):
         if event.exception:
             with self._lock:
                 name = self._names.get(str(event.id))
-            _log.error("query_terminated", query=name, error=describe(event.exception))
+            text = describe(event.exception, limit=MAX_OPERATOR_ERROR_TEXT)
+            _log.error("query_terminated", query=name, error=text)
 
 
 @dataclass
@@ -474,20 +475,18 @@ def _start_up(
             return spark
         except (ProtocolError, ValueError) as error:
             _log.debug("startup_failure_detail", dependency=dependency, exc_info=True)
-            raise StartupError(f"{what}: {describe(error)}") from None
+            text = describe(error, limit=MAX_OPERATOR_ERROR_TEXT)
+            raise StartupError(f"{what}: {text}") from None
         except Exception as error:
             _log.debug("startup_failure_detail", dependency=dependency, exc_info=True)
+            text = describe(error, limit=MAX_OPERATOR_ERROR_TEXT)
             if attempt == STARTUP_ATTEMPTS:
                 raise StartupError(
-                    f"{dependency} is not available after {attempt} attempts: {describe(error)}"
+                    f"{dependency} is not available after {attempt} attempts: {text}"
                 ) from None
             wait = STARTUP_WAITS_S[attempt - 1]
             _log.warning(
-                "startup_retry",
-                dependency=dependency,
-                attempt=attempt,
-                wait_s=wait,
-                error=describe(error),
+                "startup_retry", dependency=dependency, attempt=attempt, wait_s=wait, error=text
             )
             if _wait(clock, wait, stop):
                 return None
@@ -587,7 +586,8 @@ def _shutdown(running: _Running, listener: ProgressListener) -> None:
         try:
             query.stop()
         except Exception as error:
-            _log.warning("query_stop_failed", query=name, error=describe(error))
+            text = describe(error, limit=MAX_OPERATOR_ERROR_TEXT)
+            _log.warning("query_stop_failed", query=name, error=text)
     for thread in running.threads:
         thread.join()
     for name in handles:
@@ -621,7 +621,7 @@ def _run_query(
         query.awaitTermination()
     except Exception as error:
         with running.lock:
-            running.failures[name] = describe(error)
+            running.failures[name] = describe(error, limit=MAX_OPERATOR_ERROR_TEXT)
     finally:
         with running.lock:
             running.finished.add(name)

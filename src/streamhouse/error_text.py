@@ -1,17 +1,21 @@
-"""One line about an error: its type and the first line of its text, bounded, never a credential.
+"""One line about an error: its type and the first line of its text, bounded, no URL's login.
 
 Every line about an error that the platform writes (a log, an answer of the control plane, a
 check of ``streamhouse ops smoke``, the failed export a holder reads) comes from here. The first
 line of some errors is a whole query or a JVM's stack trace, so the line is cut at
-:data:`MAX_ERROR_TEXT`. Before anything else the credentials of every URL in it
-(``user:password@``) go (:func:`strip_url_credentials`), so a cut never keeps half of one.
+:data:`MAX_ERROR_TEXT`, or at :data:`MAX_OPERATOR_ERROR_TEXT` where only the operator reads it.
+Before anything else the login of every URL in it (``user:password@``) goes
+(:func:`strip_url_credentials`), so a cut never keeps half of one. That is all it knows of
+secrets: one in a query string (``?password=``, the signature of a signed URL) stays in what
+:func:`describe` keeps, and goes only with the whole URL from the lines without places.
 
 What it keeps may still say where the error happened, naming a server, a bucket or a file.
 :func:`describe` keeps those places, for the operator, who reads the logs and the terminal of
-their own stack. :func:`describe_without_locations` and :func:`log_fields` take them out too, for
-whoever must not learn where it happened: each place the caller knows (the URI being read) as
-``<source>``, any other as ``<location>`` (:func:`without_locations`), over the whole text before
-its first line is taken and cut, so a place across a line break or across the bound goes whole.
+their own stack. :func:`describe_without_locations` and :func:`log_fields` take out what looks like
+one too, for whoever must not learn where it happened: each place the caller knows (the URI being
+read) as ``<source>``, any other as ``<location>`` (:func:`without_locations`), over the whole
+text before its first line is taken and cut, so a place across a line break or across the bound
+goes whole. Patterns cannot tell every place from a word, so a place in some other form stays.
 
 Standard library only: the Airflow image imports it, through the control plane's client, without
 the package's dependencies (``tests/unit/orchestration/test_stdlib_only.py``).
@@ -24,6 +28,10 @@ from collections.abc import Iterable
 
 #: The longest error text a line about an error carries.
 MAX_ERROR_TEXT = 300
+#: The longest one a line only the operator reads carries (the driver's logs and its record and
+#: answer of a failed operation): Spark spends most of :data:`MAX_ERROR_TEXT` on the first line of
+#: a ``StreamingQueryException`` before the class of its root cause.
+MAX_OPERATOR_ERROR_TEXT = 1_000
 
 #: The services of ``compose.yaml``. Inside the stack each one is the name of a host, which an
 #: error may give bare (``host objectstore refused``) as well as with its port.
@@ -50,13 +58,21 @@ KNOWN_HOSTS: frozenset[str] = frozenset(
     }
 )
 
+#: Where the scheme of a URL may start: after anything that cannot be part of one, so also right
+#: after a letter outside ASCII or an underscore (``sasl_ssl://``), where ``\b`` would not match.
+_SCHEME_START = r"(?<![a-z0-9+.-])"
 #: The ``user:password@`` (or ``user@``) of a URL: from its ``://`` to the last ``@`` before its
 #: path, query or fragment, as :func:`urllib.parse.urlsplit` splits it.
-_URL_CREDENTIALS = re.compile(r"\b([a-z][a-z0-9+.-]*://)[^/?#\s]*@", re.IGNORECASE)
+_URL_CREDENTIALS = re.compile(_SCHEME_START + r"([a-z][a-z0-9+.-]*://)[^/?#\s]*@", re.IGNORECASE)
 
 #: Where a path may start: at the start of the text or after a space, ``(``, ``[``, ``=`` or
 #: ``,``; never inside a word, a fraction or a ``<source>``.
 _PATH_START = r"(?<![^\s(\[=,])"
+#: Where a host name may start: not inside a word or a dotted or hyphenated name. Each name is then
+#: tried once, from its start, and not again from each of its parts.
+_HOST_START = r"(?<![\w.-])"
+#: The words before a colon and a number that count something in a text instead of naming a host.
+_COUNTERS = r"(?!(?:line|col|column|row|pos|position|offset|char|byte|index):)"
 #: A known host, longest first: as a whole name (``spark-worker``, not the ``api`` of
 #: ``api-key``), with its port if it has one, in the case compose gives it (``Kafka`` is a product).
 _KNOWN_HOST = (
@@ -64,20 +80,19 @@ _KNOWN_HOST = (
     + "|".join(re.escape(host) for host in sorted(KNOWN_HOSTS, key=len, reverse=True))
     + r"|localhost)(?::\d{1,5})?(?![\w-]|\.\w)"
 )
-#: What in an error's text may say where it happened. A word followed by a short number is more
-#: often a line or a column (``line:12``) than a host and its port, so a name counts as a host
-#: with its port when it is dotted, known, or followed by the four or five digits a service
-#: listens on.
+#: What in an error's text may say where it happened. A name followed by a colon and a number is
+#: a host and its port, unless the name is one of :data:`_COUNTERS` (``line:12``).
 _LOCATION = re.compile(
     "|".join(
         (
             r"\"[^\"]*\"",  # double-quoted: DuckDB quotes the files and tables it cannot open
-            r"(?<!\w)'[^']*'(?!\w)",  # single-quoted, but not the apostrophe of "can't"
-            r"\b[a-z][a-z0-9+.-]*://\S+",  # a URL
+            # single-quoted, also as the repr of bytes (b'/x'), but not the apostrophe of "can't"
+            r"(?<!\w)[bru]?'[^']*'(?!\w)",
+            _SCHEME_START + r"[a-z][a-z0-9+.-]*://\S+",  # a URL
             r"\[[0-9a-f:.]+\](?::\d{1,5})?",  # an IPv6 address in brackets, with its port
             r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?\b",  # an IPv4 address, with its port
-            r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)+:\d{1,5}\b",  # a dotted host with its port
-            r"\b[a-z][a-z0-9-]*:\d{4,5}\b",  # any name with the port of a service
+            _HOST_START + r"[a-z0-9-]+(?:\.[a-z0-9-]+)+:\d{1,5}\b",  # a dotted host and its port
+            _HOST_START + _COUNTERS + r"[a-z][a-z0-9-]*:\d{1,5}\b",  # any other name and its port
             _KNOWN_HOST,
             _PATH_START + r"/[\w.=*-]+(?:/[\w.=*-]*)*",  # an absolute path
             _PATH_START + r"[a-z_][\w.=*-]*(?:/[\w.=*-]+){2,}",  # a relative one, 3 parts or more

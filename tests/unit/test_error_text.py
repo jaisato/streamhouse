@@ -1,4 +1,4 @@
-"""``streamhouse.error_text``: one line about an error, with or without places, never a password."""
+"""``streamhouse.error_text``: one line about an error, with or without places, and no URL login."""
 
 from __future__ import annotations
 
@@ -78,6 +78,23 @@ def test_strip_url_credentials_takes_out_only_the_user_and_password_of_each_url(
     assert strip_url_credentials(text) == expected
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "cannot open url_http://ana:s3cr3t@objectstore:8333/x",
+        "sasl_ssl://ana:s3cr3t@kafka:19092 is down",
+        "éhttp://ana:s3cr3t@objectstore:8333/x",
+    ],
+    ids=["underscore", "kafka-protocol", "accented-letter"],
+)
+def test_a_scheme_glued_to_a_word_still_loses_its_credentials(text: str) -> None:
+    error = OSError(text)
+
+    for line in (describe(error), describe_without_locations(error), log_fields(error)["message"]):
+        assert "s3cr3t" not in line
+        assert "ana" not in line
+
+
 # --- without places --------------------------------------------------------------------------
 
 
@@ -120,6 +137,10 @@ def test_without_locations_replaces_every_place(text: str, expected: str) -> Non
         ("db.internal:5432 or 172.18.0.3:19092", "<location> or <location>"),
         ("GET /health of _delta_log/0001.json", "GET <location> of <location>"),
         ("HTTP/1.1 and/or application/json at 3/4", "HTTP/1.1 and/or application/json at 3/4"),
+        ("proxy web:80 refused, then web:443", "proxy <location> refused, then <location>"),
+        ("column:3, Line:7, offset:12 and index:0", "column:3, Line:7, offset:12 and index:0"),
+        ("No such file: b'/data/lake/x'", "No such file: <location>"),
+        ("read r'raw' and u'text'", "read <location> and <location>"),
     ],
     ids=[
         "service-port",
@@ -131,10 +152,22 @@ def test_without_locations_replaces_every_place(text: str, expected: str) -> Non
         "dotted-host-and-ipv4-ports",
         "route-and-log-file",
         "slashes-that-are-not-paths",
+        "short-ports",
+        "counters",
+        "bytes-repr",
+        "raw-and-unicode-repr",
     ],
 )
 def test_without_locations_tells_places_from_words(text: str, expected: str) -> None:
     assert without_locations(text) == expected
+
+
+def test_the_path_of_an_os_error_given_as_bytes_is_a_place() -> None:
+    error = OSError(2, "No such file", b"/data/lake/x")
+
+    line = describe_without_locations(error)
+
+    assert line == "FileNotFoundError: [Errno 2] No such file: <location>"
 
 
 def test_a_known_place_is_replaced_before_the_first_line_is_kept() -> None:

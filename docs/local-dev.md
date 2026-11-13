@@ -654,7 +654,7 @@ docker compose exec postgres psql -U streamhouse -d streamhouse
 - **`/ready` de la API da 503.** En un stack nuevo es lo esperado (`lakehouse: no Delta table`); el resto de causas,
   en el [runbook de la API](api.md#la-api-no-arranca-o-no-está-lista).
 - **`streaming` no llega a `healthy`.** `make streaming-logs` dice por qué: sin topics o sin buckets el driver reintenta
-  y sale con 1 (compose lo reinicia); sin la referencia del productor, lo mismo con `service="Reference data"`
+  y sale con 1 (compose lo reinicia); sin la referencia del productor, lo mismo con `dependency="Reference data"`
   ([streaming.md](streaming.md#las-tablas-de-referencia)); `heartbeat_withheld` repetido es una query que no progresa.
   `make streaming-health` dice cuál, y el [runbook](runbook.md#recuperación) qué hacer. En la UI del master
   (`127.0.0.1:8080`) la aplicación `streamhouse-streaming` tiene que figurar como `RUNNING` con 2 núcleos; si se queda

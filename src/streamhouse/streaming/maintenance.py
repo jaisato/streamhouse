@@ -85,7 +85,7 @@ from pyspark.sql import functions as F
 
 from streamhouse.clock import Clock, SystemClock
 from streamhouse.contracts.enums import EventType
-from streamhouse.error_text import describe
+from streamhouse.error_text import MAX_OPERATOR_ERROR_TEXT, describe
 from streamhouse.lakehouse.specs import (
     BRONZE_EVENTS,
     CHARGING_SESSIONS,
@@ -272,6 +272,11 @@ def read_silver_position(files: CheckpointFiles, checkpoint: str) -> SilverPosit
     return SilverPosition(batch, consumed, watermark)
 
 
+def tables_skipped(result: Mapping[str, TableResult]) -> int:
+    """How many tables an operation on tables skipped (missing, or lost a conflict twice)."""
+    return sum("skipped" in table for table in result.values())
+
+
 def recent_partitions(spec: TableSpec, today: date) -> str:
     """The ``OPTIMIZE`` predicate of ``compact``: the partitions of yesterday and later.
 
@@ -441,13 +446,14 @@ class MaintenanceOps:
         try:
             result = work()
         except Exception as error:
-            record |= {"duration_ms": self._ms_since(start), "error": describe(error)}
+            text = describe(error, limit=MAX_OPERATOR_ERROR_TEXT)
+            record |= {"duration_ms": self._ms_since(start), "error": text}
             _log.error("maintenance_failed", **record)
             raise
         else:
             record |= {"duration_ms": self._ms_since(start), "result": _jsonable(result)}
             if isinstance(result, Mapping):  # one result per table
-                record["tables_skipped"] = sum("skipped" in table for table in result.values())
+                record["tables_skipped"] = tables_skipped(result)
             _log.info("maintenance_finished", op=op, duration_ms=record["duration_ms"])
             return result
         finally:

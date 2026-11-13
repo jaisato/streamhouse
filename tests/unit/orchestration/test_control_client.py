@@ -230,8 +230,8 @@ def test_errors_never_carry_the_credentials_of_the_url(monkeypatch: pytest.Monke
     def refused(_request: urllib.request.Request, _timeout_s: float) -> tuple[int, bytes]:
         raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
 
-    # A double for the connection: urllib leaves the credentials in the host it resolves, so a
-    # real call would ask the DNS for "u:p@127.0.0.1".
+    # A double for the connection: urllib leaves the credentials in the host it resolves, and the
+    # resolver refuses "u:p@127.0.0.1" (a gaierror), so a real call would never be refused.
     monkeypatch.setattr(control_client, "send", refused)
     client = ControlClient("http://u:p@127.0.0.1:9", "t")
 

@@ -822,12 +822,13 @@ registra una línea `control_request` por petición (método, ruta, estado y dur
 
 - **Una operación a la vez.** Una segunda operación mientras corre otra responde al momento 409
   `{"error": "busy", "running": "<operación>"}`. Una lectura de salud nunca espera.
-- **Síncronas.** La respuesta llega al terminar la operación, con `op`, `result` y `duration_ms`; la CLI espera hasta
-  una hora. Cada operación corre en el pool FAIR `maintenance`, que comparte el clúster con las queries sin hacer cola
-  detrás de ellas.
+- **Síncronas.** La respuesta llega al terminar la operación, con `op`, `result` y `duration_ms`, y en las que trabajan
+  sobre tablas también `tables_skipped`, las que se saltaron; la CLI espera hasta una hora. Cada operación corre en el
+  pool FAIR `maintenance`, que comparte el clúster con las queries sin hacer cola detrás de ellas.
 - **Errores.** 400 con un parámetro desconocido o fuera de rango (`retain_hours` de 168 a 8 760; `hours` de 1 a 24 ×
   `BRONZE_RETENTION_DAYS`, 720), 404 con una ruta desconocida, 405 con otro método (también HEAD y OPTIONS) y 500 con
-  la clase y la primera línea del error si la operación falla.
+  la clase y la primera línea del error si la operación falla, hasta 1 000 caracteres (la causa raíz de un error de
+  Spark suele quedar más allá de los 300 de los textos públicos).
 - **Conflictos.** Un conflicto de commit de Delta en una tabla se reintenta una vez, pasado 1 s; si se repite, esa tabla
   sale como `{"skipped": "<clase>"}` y la operación sigue con la siguiente. Una tabla que aún no existe sale como
   `"missing"`.

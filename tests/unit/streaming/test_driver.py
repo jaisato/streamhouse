@@ -832,6 +832,45 @@ def test_query_progress_logs_the_state_of_its_operators() -> None:
     }  # fmt: skip
 
 
+#: A failure as Spark words it: most of a public line goes before the root cause.
+LONG_FAILURE = (
+    "[STREAM_FAILED] Query [id = 3f1c, runId = 9a2b] terminated with exception: "
+    + "x" * 260
+    + " Caused by: java.io.FileNotFoundException: gone"
+)
+
+
+def test_the_driver_keeps_the_root_cause_of_a_failure_past_a_public_line(
+    ctx: StreamingContext,
+) -> None:
+    query = FakeQuery("bronze")
+    listener = ProgressListener(FakeClock())
+    listener.register("bronze", str(query.id))
+
+    def broken(_spark: Any, _ctx: Any) -> Any:
+        raise RuntimeError(LONG_FAILURE)
+
+    with capture_logs() as logs:
+        listener.onQueryTerminated(cast(Any, SimpleNamespace(id=query.id, exception=LONG_FAILURE)))
+        run_with(ctx, ["broken"], {"broken": broken}, FakeClock(), threading.Event())
+    factory = MagicMock(side_effect=RuntimeError(LONG_FAILURE))
+    with capture_logs() as starting, pytest.raises(StartupError) as raised:
+        run_streaming(
+            ctx, ["bronze"], threading.Event(), session_factory=factory, clock=FakeClock()
+        )
+
+    errors = {log["event"]: log["error"] for log in logs if log["log_level"] == "error"}
+    assert errors == {
+        "query_terminated": LONG_FAILURE,
+        "query_failed": f"RuntimeError: {LONG_FAILURE}",
+    }
+    retries = [log["error"] for log in starting if log["event"] == "startup_retry"]
+    assert retries == [f"RuntimeError: {LONG_FAILURE}"] * 5
+    assert str(raised.value) == (
+        f"Spark is not available after 6 attempts: RuntimeError: {LONG_FAILURE}"
+    )
+
+
 def test_the_listener_logs_an_error_only_for_a_query_that_ended_with_an_exception() -> None:
     query = FakeQuery("bronze")
     listener = ProgressListener(FakeClock())
