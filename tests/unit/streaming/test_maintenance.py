@@ -1189,6 +1189,90 @@ def test_compact_targets_each_table_by_its_partition_and_locks_only_the_sessions
     assert not SESSIONS_MERGE_LOCK.locked()
 
 
+class RefusingLock:
+    """A sessions lock that never waits: asking for it while it is held fails at once.
+
+    So a hold that leaks fails the test that leaked it instead of hanging the next one.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if not self._lock.acquire(blocking=False):
+            raise AssertionError("the sessions lock is still held")
+        return True
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
+
+
+class LockWatchingClock(FakeClock):
+    """A :class:`FakeClock` that also records, at each sleep, whether ``lock`` was held."""
+
+    def __init__(self, lock: RefusingLock) -> None:
+        super().__init__()
+        self.lock = lock
+        self.watched: list[tuple[float, bool]] = []
+
+    def sleep(self, seconds: float) -> None:
+        super().sleep(seconds)
+        self.watched.append((seconds, self.lock.locked()))
+
+
+class LockRecordingOptimize(ConflictingOptimize):
+    """An OPTIMIZE that records, on each attempt, whether ``lock`` was held."""
+
+    def __init__(self, errors: list[Exception], lock: RefusingLock) -> None:
+        super().__init__(errors)
+        self.lock = lock
+        self.held: list[bool] = []
+
+    def executeCompaction(self) -> Metrics:
+        self.held.append(self.lock.locked())
+        return super().executeCompaction()
+
+
+def test_compact_lets_go_of_the_sessions_lock_before_waiting_to_retry(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    lock = RefusingLock()
+    clock = LockWatchingClock(lock)
+    table = LockRecordingOptimize([conflict()], lock)
+    ops = ops_for(spark, ctx, clock, delta_table=FakeDeltaTable(table), sessions_lock=lock)
+
+    result = ops.compact((CHARGING_SESSIONS,))
+
+    counts = {"files_added": 1, "files_removed": 2, "files_considered": 3}
+    assert result == {"charging_sessions": counts}
+    assert table.held == [True, True]  # each attempt holds it...
+    assert clock.watched == [(1.0, False)]  # ...and the wait between them does not
+    assert not lock.locked()
+
+
+def test_compact_lets_go_of_the_sessions_lock_when_the_optimize_fails(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    lock = RefusingLock()
+    table = LockRecordingOptimize([RuntimeError("the object store is gone")], lock)
+    ops = ops_for(spark, ctx, delta_table=FakeDeltaTable(table), sessions_lock=lock)
+
+    with pytest.raises(RuntimeError, match="object store"):
+        ops.compact((CHARGING_SESSIONS,))
+
+    assert table.held == [True]
+    assert not lock.locked()
+
+
 def test_compact_defaults_to_every_known_table(spark: SparkSession, ctx: FakeContext) -> None:
     fake = FakeDeltaTable(ConflictingOptimize([]))
 

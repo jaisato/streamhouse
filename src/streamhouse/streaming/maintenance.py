@@ -294,7 +294,9 @@ def recent_partitions(spec: TableSpec, today: date) -> str:
 def session_confs(spark: SparkSession, confs: Mapping[str, str]) -> Iterator[None]:
     """Set ``confs`` on ``spark`` for the block, then put back what each one was, also on error.
 
-    A conf that was not set before is unset again.
+    A conf that was not set before is unset again. Two blocks over the same keys must not
+    overlap: each puts back what it saw, so they restore out of order. ``compact``, the only user,
+    runs one at a time under the operations' lock.
     """
     before = {key: spark.conf.get(key, None) for key in confs}
     try:

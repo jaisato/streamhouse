@@ -716,7 +716,8 @@ def test_a_second_operation_while_one_runs_is_409_with_the_running_one(
     plane.ops.hold = threading.Event()
     first: list[int] = []
     worker = threading.Thread(
-        target=lambda: first.append(call(plane, "POST", f"/maintenance/{running}")[0])
+        target=lambda: first.append(call(plane, "POST", f"/maintenance/{running}")[0]),
+        daemon=True,
     )
     worker.start()
     try:
@@ -728,6 +729,7 @@ def test_a_second_operation_while_one_runs_is_409_with_the_running_one(
         plane.ops.hold.set()
         worker.join(10)
 
+    assert not worker.is_alive()
     assert status == 409
     assert body == {"error": "busy", "running": running}
     assert first == [200]
