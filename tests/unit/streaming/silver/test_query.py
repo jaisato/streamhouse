@@ -50,6 +50,7 @@ from streamhouse.streaming.silver.query import (
     write_silver_batch,
 )
 from tests.unit.contracts.factories import ALL_EVENTS, EVENT_TIME
+from tests.unit.streaming.test_writes import files_added
 
 INGESTED = datetime(2026, 11, 3, 10, 15, 31, tzinfo=UTC)
 BY_TYPE: dict[EventType, Event] = {event.event_type: event for event in ALL_EVENTS}
@@ -370,6 +371,22 @@ def test_the_batch_is_unpersisted_even_when_a_write_fails(
         write_silver_batch(batch, 0, as_context(ctx), publish_dlq=broken)
 
     assert not batch.is_cached
+
+
+def test_each_table_of_a_batch_gets_one_file_per_partition(
+    spark: SparkSession, lake: FakeContext
+) -> None:
+    # The deduplication leaves the batch in several Spark partitions: each append still adds one
+    # file per value of its table's partition column.
+    records, _ = mixed_records()
+    batch = decode(spark, records).repartition(4)
+
+    write_silver_batch(batch, 0, as_context(lake), publish_dlq=CapturedDlq())
+
+    expected = {spec.name: {str(EVENT_TIME.date()): 1} for spec in SILVER_TABLES} | {
+        SILVER_QUARANTINE.name: {str(INGESTED.date()): 1}
+    }
+    assert {spec.name: files_added(lake.uri(spec)) for spec in SILVER_SEVEN} == expected
 
 
 # --- concurrent writes ----------------------------------------------------------------------

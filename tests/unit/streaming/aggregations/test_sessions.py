@@ -66,6 +66,7 @@ from streamhouse.streaming.aggregations.site_power_15m import MissingReferenceEr
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.maintenance import MaintenanceOps
 from streamhouse.streaming.writes import txn_app_id
+from tests.unit.streaming.test_writes import files_added
 
 T0 = datetime(2026, 11, 6, 10, 0, tzinfo=UTC)
 DAY = date(2026, 11, 6)
@@ -512,6 +513,27 @@ def test_the_merged_table_has_the_schema_of_the_spec(spark: SparkSession, merged
 def test_the_session_confs_are_unset_after_a_merge(spark: SparkSession, merged: Merged) -> None:
     assert spark.conf.get(TXN_APP_ID_CONF, None) is None
     assert spark.conf.get(TXN_VERSION_CONF, None) is None
+
+
+def test_a_merge_still_adds_one_file_per_partition(
+    spark: SparkSession, tmp_path: Path, streaming_settings: StreamingSettings
+) -> None:
+    # The appends' writer option does not reach the MERGE, which already writes one file per
+    # partition it inserts into.
+    ctx = FakeContext(tmp_path, streaming_settings)
+    uri = ctx.uri(CHARGING_SESSIONS)
+    ensure_table(spark, uri, CHARGING_SESSIONS)
+    next_day = at(24 * 60)
+    batch = batch_of(
+        spark,
+        starts=[started(S1, CP1, at(0)), started(S2, CP2, at(5)), started(S3, CP1, next_day)],
+    )
+
+    merge_sessions(batch, 0, as_context(ctx), reference_frame(spark))
+
+    metrics = DeltaTable.forPath(spark, uri).history(1).first()["operationMetrics"]
+    assert int(metrics["numTargetFilesAdded"]) == 2
+    assert files_added(uri) == {str(DAY): 1, str(next_day.date()): 1}
 
 
 # --- the pure transform ----------------------------------------------------------------------
