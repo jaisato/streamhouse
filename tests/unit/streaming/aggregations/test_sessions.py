@@ -10,6 +10,7 @@ that asks for it while a real compaction holds it.
 from __future__ import annotations
 
 import threading
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -17,6 +18,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import MagicMock
+from urllib.parse import urlparse
 
 import pytest
 from delta.exceptions import (
@@ -962,19 +964,48 @@ def opened_row(session: str, when: datetime) -> tuple[Any, ...]:
     return tuple(values.get(n) for n in schema_of(CHARGING_SESSIONS).fieldNames())
 
 
+def receipt_first_row(session: str, when: datetime) -> tuple[Any, ...]:
+    """The row of a session known only by its receipt at ``when``: its ``start_date`` is NULL."""
+    values = {
+        "session_id": session,
+        "charge_point_id": CP1,
+        "receipt_id": f"receipt-{session}",
+        "updated_at": when,
+    }
+    return tuple(values.get(n) for n in schema_of(CHARGING_SESSIONS).fieldNames())
+
+
+#: The partition directory of the sessions whose start is not known yet.
+NULL_START_DATE = "start_date=__HIVE_DEFAULT_PARTITION__"
+
+
+def files_by_partition(spark: SparkSession, uri: str, version: int) -> Counter[str]:
+    """The data files of the table at ``version``, counted by their partition directory."""
+    files = spark.read.format("delta").option("versionAsOf", version).load(uri).inputFiles()
+    return Counter(Path(urlparse(file).path).parent.name for file in files)
+
+
 def test_merges_and_compactions_together_never_conflict(
     spark: SparkSession, tmp_path: Path, streaming_settings: StreamingSettings
 ) -> None:
     ctx = FakeContext(tmp_path, streaming_settings)
     uri = ctx.uri(CHARGING_SESSIONS)
     ensure_table(spark, uri, CHARGING_SESSIONS)
-    # 50 sessions started today, in one append of a file each: what the compaction gathers. From a
-    # single partition, the round robin puts exactly one row in each of the 50.
+    # 50 sessions started today and 3 known only by their receipt (NULL start_date), each in one
+    # append of a file per row: what the compaction gathers. From a single partition, the round
+    # robin puts exactly one row in each partition of the repartition.
     seeds = [f"seed-{i:02d}" for i in range(50)]
     rows = [opened_row(seed, at(minute)) for minute, seed in enumerate(seeds)]
     seeded = spark.createDataFrame(rows, schema_of(CHARGING_SESSIONS))
     seeded.coalesce(1).repartition(50).write.format("delta").mode("append").save(uri)
-    assert len(spark.read.format("delta").load(uri).inputFiles()) == 50
+    pending = [f"pending-{i}" for i in range(3)]
+    rows = [receipt_first_row(session, at(minute)) for minute, session in enumerate(pending)]
+    receipts = spark.createDataFrame(rows, schema_of(CHARGING_SESSIONS))
+    receipts.coalesce(1).repartition(3).write.format("delta").mode("append").save(uri)
+    assert files_by_partition(spark, uri, version(spark, uri)) == {
+        f"start_date={DAY}": 50,
+        NULL_START_DATE: 3,
+    }
     # The merge starts a session and ends a seeded one: it rewrites a file the compaction gathers.
     opened = "opened-by-the-merge"
     batch = batch_of(
@@ -1009,15 +1040,23 @@ def test_merges_and_compactions_together_never_conflict(
     assert lock.asked == [("compaction", None), ("merge", "compaction")]
     history = {h["operation"]: h for h in DeltaTable.forPath(spark, uri).history().collect()}
     assert history["MERGE"]["readVersion"] >= history["OPTIMIZE"]["version"]
+    # One file for today's sessions and one for the NULL start_date: the pass took both.
     assert result == {
-        "charging_sessions": {"files_added": 1, "files_removed": 50, "files_considered": 50}
+        "charging_sessions": {"files_added": 2, "files_removed": 53, "files_considered": 53}
+    }
+    assert files_by_partition(spark, uri, history["OPTIMIZE"]["version"]) == {
+        f"start_date={DAY}": 1,
+        NULL_START_DATE: 1,
     }
     assert slept == []
     assert clock.slept == []
     table = table_rows(spark, uri)
-    assert sorted(table) == sorted([*seeds, opened])
+    assert sorted(table) == sorted([*seeds, *pending, opened])
     assert {s: table[s]["ended_at"] for s in seeds} == {
         s: at(90) if s == seeds[0] else None for s in seeds
+    }
+    assert {s: (table[s]["start_date"], table[s]["receipt_id"]) for s in pending} == {
+        s: (None, f"receipt-{s}") for s in pending
     }
     assert table[opened]["started_at"] == at(60)
     assert_compatible(spark, uri)

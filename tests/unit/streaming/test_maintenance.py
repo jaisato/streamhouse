@@ -26,7 +26,7 @@ import pytest
 from delta.exceptions import ConcurrentAppendException, ConcurrentDeleteReadException
 from delta.tables import DeltaTable
 from pyspark.sql import DataFrame, DataFrameWriter, SparkSession
-from pyspark.sql.types import StructType
+from pyspark.sql.types import DateType, StructType
 
 from streamhouse.config import StreamingSettings
 from streamhouse.contracts.enums import EventType
@@ -1187,6 +1187,19 @@ def test_compact_targets_each_table_by_its_partition_and_locks_only_the_sessions
         (f"(start_date >= DATE'{y}' OR start_date IS NULL)", True),
     ]
     assert not SESSIONS_MERGE_LOCK.locked()
+
+
+def test_every_known_table_is_partitioned_first_by_a_date(spark: SparkSession) -> None:
+    # compact restricts each table to yesterday and later by its first partition column: a new
+    # table whose first one is not a date has to fail here, not in the driver's first pass.
+    first = {
+        spec.name: cast(StructType, StructType.fromDDL(spec.schema_ddl))[spec.partition_by[0]]
+        for spec in KNOWN_TABLES
+    }
+
+    assert {name: field.dataType for name, field in first.items()} == dict.fromkeys(
+        first, DateType()
+    )
 
 
 class RefusingLock:
