@@ -2404,12 +2404,21 @@ class DayRun(PerfRun):
 
     def mark_minutes(self) -> None:
         """Marks the minutes of the end-to-end series with a pass (:func:`minutes_with_pass`) and
-        with a clock step."""
+        with a clock step.
+
+        The series counts wall minutes from the producer's start (its events'
+        ``kafka_timestamp``), so each pass goes in by its wall ``started_at``, as in
+        :meth:`pass_windows`, and never by its monotonic ``started_s``: the two drift apart
+        whenever the wall clock steps. A pass without a duration counts as an instant.
+        """
+        t0 = self._t0_wall
         windows: list[tuple[float, float]] = []
         for record in self.day_report.compactions:
-            started = record.get("started_s")
-            if isinstance(started, int | float):
-                windows.append((started, started + (record.get("duration_ms") or 0) / 1000))
+            started = _timestamp(record.get("started_at"))
+            if t0 is None or started is None:
+                continue
+            start = (started - t0).total_seconds()
+            windows.append((start, start + (_number(record.get("duration_ms")) or 0) / 1000))
         passes = minutes_with_pass(self.report.per_minute, windows)
         steps = set(self.day_report.clock.get("minutes_with_step") or [])
         for row in self.report.per_minute:
@@ -2662,13 +2671,18 @@ def day_plan(args: argparse.Namespace, clock: Clock, network_file: str) -> DayPl
 def interrupted_by(*signums: int) -> Iterator[None]:
     """While the block runs, each signal of ``signums`` raises ``KeyboardInterrupt``, as Ctrl-C
     does: the ``finally`` clauses then write the report and remove the project. In the
-    background, SIGTERM (``kill``) and SIGHUP (the terminal closing) are the usual ends. The
-    handlers before the block are put back after it."""
+    background, SIGTERM (``kill``) and SIGHUP (the terminal closing) are the usual ends. A signal
+    ignored before the block stays ignored (``nohup`` ignores SIGHUP), and the handlers before
+    the block are put back after it."""
 
     def interrupt(signum: int, _frame: FrameType | None) -> None:
         raise KeyboardInterrupt(f"stopped by {signal.Signals(signum).name}")
 
-    previous = {signum: signal.signal(signum, interrupt) for signum in signums}
+    previous = {
+        signum: signal.signal(signum, interrupt)
+        for signum in signums
+        if signal.getsignal(signum) is not signal.SIG_IGN
+    }
     try:
         yield
     finally:

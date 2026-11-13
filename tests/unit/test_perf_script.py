@@ -2032,6 +2032,28 @@ def test_a_short_day_runs_every_step_and_writes_its_report(
     assert "silver_meter_values 40 → 1" in printed
 
 
+def test_the_minutes_with_a_pass_follow_the_wall_clock_of_each_pass(
+    perf: ModuleType, day_world: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The wall clock jumps a minute ahead of the monotonic one at 100 s, before the first pass.
+    clock = day_world["clock"]
+    wall = clock.now
+    monkeypatch.setattr(
+        clock, "now", lambda: wall() + timedelta(seconds=60 if clock.t >= 100 else 0)
+    )
+
+    assert run_day(perf, day_world) == 0
+
+    report = day_report(day_world)
+    passes = [(p["started_s"], p["started_at"]) for p in report["compactions"]]
+    assert passes == [(180.0, "2026-11-08T10:04:00Z"), (360.0, "2026-11-08T10:07:00Z")]
+    # The series counts wall minutes (its events' kafka_timestamp), so the passes, of 45 s, go in
+    # at 240 s and 420 s of wall time: minutes 3-4 and 6-7 (each with its 20 s of p95), and not
+    # 2-3 and 5-6, where their monotonic start would put them.
+    marked = [row["minute"] for row in report["per_minute"] if row["in_pass"]]
+    assert marked == [3, 4, 6, 7]
+
+
 def test_the_holder_key_never_leaves_its_file(perf: ModuleType, day_world: dict[str, Any]) -> None:
     code = run_day(perf, day_world)
 
@@ -2273,6 +2295,25 @@ def test_sigterm_and_sighup_tear_the_day_down_and_write_its_report(
     assert report["ok"] is False
     assert set(report["memory"]) == {"series", "summary", "verdict"}
     assert report["clock"]["minutes_with_step"] == [2]
+
+
+def test_a_signal_ignored_before_the_day_stays_ignored(
+    perf: ModuleType, day_world: dict[str, Any]
+) -> None:
+    # As under nohup, which ignores SIGHUP: closing the terminal must not stop the day.
+    previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        day_world["docker"].signal_at = ("keys", signal.SIGHUP)
+        try:
+            code = run_day(perf, day_world)
+        except KeyboardInterrupt:
+            pytest.fail("the ignored SIGHUP stopped the day")
+        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGHUP, previous)
+
+    assert code == 0
+    assert day_report(day_world)["ok"] is True
 
 
 def test_the_report_is_written_before_the_teardown(
