@@ -243,9 +243,11 @@ que tocan al streaming, cada uno con su comando, su resultado medido y dónde es
 Queda abierto:
 
 - **La memoria del worker en ejecuciones largas.** 3,45 GiB de pico de 3,5 GB en la prueba de 45 minutos, todavía
-  subiendo despacio, probablemente por el estado de deduplicación de RocksDB, que crece durante la primera hora. La
-  PR 17/18 lo mide con una prueba de más de una hora registrando `stateOperators[].memoryUsedBytes` y las métricas
-  `rocksdb*` del progreso de Silver ([Memoria](#memoria)).
+  subiendo despacio, probablemente por el estado de deduplicación de RocksDB, que crece durante la primera hora. El
+  día simulado (190 minutos a 500 ev/s) lo midió registrando el estado de cada query: con 4,5 GB solo para medir, el
+  worker llegó a ese límite y tuvo cuatro OOM de ejecutores, y el estado que declara Spark no pasó de 130 MiB. Sigue
+  abierto: la PR 17 dimensiona los límites con esas cifras
+  ([La memoria en el día simulado](performance.md#la-memoria-en-el-día-simulado), [Memoria](#memoria)).
 - **El retraso de Kafka en offsets.** `max_offsets_behind_latest` sale en `query_progress`, `/queries` y `/health`
   solo en `bronze` y solo cuando Spark lo informa; si no, es `null`. Las cifras publicadas usan el retraso en tiempo
   (`ingested_at − kafka_timestamp`), y en esos informes `kafka_lag_offsets` es `null`.
@@ -1005,17 +1007,26 @@ las queries que leen estas tablas como flujo no releen nada.
   pasó. Con los valores por defecto, cada pasada reescribiría todo lo que lleva el día. Con estos, una hora de
   `silver_meter_values`, la tabla de Silver más grande, a 500 ev/s (unos 55 MB compactados, estimados en local con filas
   como las del simulador) pasa el umbral y no se vuelve a escribir, y las tablas pequeñas se juntan cada hora con lo
-  nuevo mientras no lleguen a 32 MiB. El Z-order y el tamaño final siguen siendo del `OPTIMIZE` de las 02:30.
+  nuevo mientras no lleguen a 32 MiB. En el [día simulado](performance.md#lo-que-cuesta-una-pasada), lo que cada pasada
+  juntó de `silver_meter_values` no se volvió a reescribir; el informe no da tamaños, así que los 55 MB siguen siendo
+  una estimación. El Z-order y el tamaño final siguen siendo del `OPTIMIZE` de las 02:30.
 - **Cuántos ficheros quedan.** Con un fichero por partición y commit
   ([Silver](#una-sola-rama-de-bronze-a-las-tablas) y los agregados), la partición del día de una tabla tiene lo escrito
   desde la última pasada, un fichero por cada hora ya compactada que pasó el umbral y uno más. En una tabla de Silver
   se escriben de 180 a 450 ficheros por hora (unos 3 commits por minuto con el tráfico del simulador, 7,5 a 500 ev/s):
   como mucho unos 205–475 justo antes de una pasada y unos h + 1 justo después, a la hora h del día, frente a los
   4 300–10 800 de las 23:59 sin compactar (y 17 000–43 000 con los cuatro ficheros por commit de antes). Son cotas
-  estimadas, no medidas. `cp_metrics_1m` deja un fichero por minuto, `site_power_15m` unos 12 por hora y Bronze uno por
-  topic y lote; la partición de hoy de `charging_sessions` se queda en uno o pocos, porque cada `MERGE` que actualiza
-  una sesión de hoy reescribe el fichero que la tiene (al empezar el día, mientras solo llegan altas, deja uno por
-  lote).
+  estimadas. `cp_metrics_1m` deja un fichero por minuto, `site_power_15m` unos 12 por hora y Bronze uno por topic y
+  lote; la partición de hoy de `charging_sessions` se queda en uno o pocos, porque cada `MERGE` que actualiza una
+  sesión de hoy reescribe el fichero que la tiene (al empezar el día, mientras solo llegan altas, deja uno por lote).
+  Medido en el [día simulado](performance.md#los-ficheros-y-la-api-muestra-a-muestra), a 500 ev/s:
+  `silver_meter_values` llegó a 483, 433 y 394 ficheros justo antes de las pasadas (en la primera hora, algo más que la
+  cota) y tenía 29, 26 y 6 cinco minutos después; cada pasada le dejó 2, y 1 a las otras tablas de Silver.
+  `charging_sessions` no pasó de 62.
+- **Cuánto tarda.** En el [día simulado](performance.md#lo-que-cuesta-una-pasada) (500 ev/s, un worker de 2 núcleos),
+  81,0 y 99,8 s con el streaming en marcha y 65,4 s sin él, juntando de 2 300 a 2 650 ficheros de Bronze y de 390 a
+  490 por tabla de Silver. Mientras dura comparte el worker con las queries: el lote de Silver pasó de 7,7 a 31 s de
+  mediana, y ningún `MERGE` esperó al candado un segundo o más.
 - **Más disco hasta el `VACUUM`.** Cada pasada reescribe lo nuevo del día (y en las tablas pequeñas, todo lo que llevan
   de ayer y de hoy), y lo que sustituye sigue en el almacén hasta el [`VACUUM`](#vacuum) semanal, que lo borra de 7 a
   14 días después: es más disco que con solo el `OPTIMIZE` nocturno.
@@ -1242,8 +1253,11 @@ volvió a 1,6 GiB. La prueba de resistencia de la PR 9 (`make perf`, 45 minutos 
 [performance.md](performance.md#prueba-de-resistencia-45-minutos-a-500-evs)) lo acota: el driver sube a unos 2,3 GiB
 en los primeros minutos y se queda entre 2,1 y 2,65 GiB sin tendencia (86 % del límite en el pico). El que se acerca a
 su límite es el worker: 3,45 GiB de pico de 3,5 GB, todavía subiendo despacio a los 40 minutos, probablemente por el
-estado de deduplicación de RocksDB, que crece durante la primera hora (la marca de agua). Una ejecución de más de
-una hora queda pendiente (PR 17/18); vigílalo con `docker stats`.
+estado de deduplicación de RocksDB, que crece durante la primera hora (la marca de agua). En el día simulado (190
+minutos a 500 ev/s, con 4,5 GB solo para medir) el worker pasó de 3,5 GB hacia el minuto 43 y tuvo cuatro OOM que
+mataron ejecutores, mientras el estado que declara Spark no pasó de 130 MiB
+([La memoria en el día simulado](performance.md#la-memoria-en-el-día-simulado)); la PR 17 toma de ahí el
+dimensionamiento. Vigílalo con `docker stats`.
 
 El driver es de solo lectura salvo `/tmp`, que es un volumen con nombre (`streaming-tmp`) y no un `tmpfs`: ahí van el
 latido, los directorios locales del driver y, solo con un master `local[*]`, el estado de RocksDB, y un `tmpfs` contaría

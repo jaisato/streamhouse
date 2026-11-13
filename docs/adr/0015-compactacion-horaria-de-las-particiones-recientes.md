@@ -81,8 +81,10 @@ cuenta, y el backfill deja sus ficheros a la compactación (los de hoy y ayer) o
 
 - La partición del día de cada tabla tiene lo escrito desde la última pasada, más un fichero por hora ya compactada que
   pasó el umbral y uno más, en vez de crecer todo el día. Con un fichero por commit, una tabla de Silver recibe de 180
-  a 450 ficheros por hora (3 commits por minuto con el tráfico del simulador, 7,5 a 500 ev/s): son estimaciones, no
-  medidas.
+  a 450 ficheros por hora (3 commits por minuto con el tráfico del simulador, 7,5 a 500 ev/s): son estimaciones. En
+  el día simulado a 500 ev/s, `silver_meter_values` llegó a 483, 433 y 394 ficheros antes de cada pasada y a 29, 26 y
+  6 después, y ninguna de 7 600 lecturas de la API recibió `busy`
+  ([performance.md](../performance.md#la-compactación-horaria-un-día-simulado)).
 - Cada `append` de Silver y de los agregados cuesta un barajado más, que relee el micro-lote en caché, y escribe con una
   tarea por partición de la tabla en vez de cuatro.
 - Más disco: cada pasada reescribe lo nuevo del día (y en las tablas pequeñas, todo lo que llevan de ayer y de hoy), y

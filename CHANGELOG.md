@@ -113,6 +113,22 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   `control_plane`, 30 minutos de plazo) y, a mano, `streamhouse streaming control compact` o `make compact`; qué mirar
   si una pasada sale `skipped` o tarda, en el [runbook](docs/runbook.md#mantenimiento). Hay que reconstruir las
   imágenes de Spark (el driver) y de Airflow (el DAG va horneado): `make docker-build-spark docker-build-airflow`.
+- **El día simulado** (`scripts/perf.py --day`, `make perf-day`;
+  [performance.md](docs/performance.md#la-compactación-horaria-un-día-simulado)): en un proyecto de compose aislado
+  (`streamhouse-perf-day`, con la API y sin puertos en el host), el productor a 500 ev/s durante 190 minutos, una
+  compactación en los minutos 60, 120 y 180 y, cada 5 minutos, los ficheros vivos de las particiones de ayer y de hoy
+  (DuckDB), 100 lecturas de `/me/data` y 100 de `/me/sessions` a 10 por segundo con la clave de un titular (en un
+  fichero; nunca en la línea de órdenes, en el log ni en el informe) y los sockets de `api` hacia el almacén. Cada
+  minuto, `docker stats` y el cgroup v2 de cada contenedor; cada segundo, el reloj de pared frente al monótono. Al
+  final, el backfill, la reconciliación estricta y dos `OPTIMIZE` nocturnos. Mide con el worker a 4,5 GB y sin swap
+  (solo en ese proyecto) y juzga la memoria con una regla escrita en el guion que no cambia el código de salida; sale
+  con 2 si la ejecución cruzaría las 00:00 UTC. No construye imágenes: usa las de `IMAGE_TAG`. El driver añade a
+  `query_progress` el estado de sus operadores (`state_memory_bytes` y `state_rows`). Informe en `perf/perf-day.json`,
+  con lo medido en bruto al lado; el de las cifras publicadas, en `docs/perf/`. Medido el 13-11-2026: **salió con 1**,
+  porque el backfill de 4 horas murió por memoria del ejecutor y quedaron 6 433 eventos muy tardíos sin restaurar, y el
+  worker tuvo cuatro OOM de ejecutores (veredicto de memoria `invalid`); la compactación cumplió: `silver_meter_values`
+  bajó de 483, 433 y 394 ficheros a 29, 26 y 6, ninguna de 7 600 lecturas recibió `busy` y cada pasada tardó de 65 a
+  100 s.
 - **El cuadro de mando** ([docs/dashboard.md](docs/dashboard.md),
   [ADR-0014](docs/adr/0014-cuadro-de-mando-streamlit-sobre-gold.md)): Streamlit 1.67 con seis páginas y rutas en
   castellano (Red en `/`, `/punto-de-carga`, `/sesiones`, `/calidad`, `/salud` y `/portabilidad`). Lee Gold y los

@@ -1,7 +1,8 @@
 # Rendimiento
 
-Cuánto aguanta el pipeline de streaming en la máquina de desarrollo, medido con `make perf` (`scripts/perf.py`), y
-qué cambiaría con diez veces más carga. Los micro-benchmarks (`make bench`) y su umbral en el CI están al final. Cómo
+Cuánto aguanta el pipeline de streaming en la máquina de desarrollo, medido con `make perf` (`scripts/perf.py`), qué
+consigue y qué cuesta la compactación horaria en un día simulado (`make perf-day`), y qué cambiaría con diez veces más
+carga. Los micro-benchmarks (`make bench`) y su umbral en el CI están al final. Cómo
 lanzarlo y por qué las pruebas de caos y de rendimiento se hacen así, en el
 [runbook](runbook.md#método-de-las-pruebas); qué garantiza el pipeline, en
 [Garantías y límites](streaming.md#garantías-y-límites).
@@ -36,8 +37,8 @@ vacíen (el mismo criterio que `make chaos`) y entonces:
 
 Cada tasa escribe `perf/perf-<tasa>.json` (claves fijas; `perf/` no va a git) e imprime una fila Markdown como las de
 abajo. El guion sale con 1 si el productor no lo entregó todo o el pipeline no se vació. Los informes de las cifras
-de esta página están en [`docs/perf/`](perf/README.md): antes y después a 1 000 ev/s, la matriz, el techo de 2 450 ev/s
-y la prueba de resistencia.
+de esta página están en [`docs/perf/`](perf/README.md): antes y después a 1 000 ev/s, la matriz, el techo de 2 450 ev/s,
+la prueba de resistencia y el día simulado.
 
 ## Condiciones
 
@@ -196,6 +197,365 @@ marca de agua), a 2 000 ev/s, registrando `stateOperators[].memoryUsedBytes` y l
 Silver; si RocksDB explica el crecimiento, activar `spark.sql.streaming.stateStore.rocksdb.boundedMemoryUsage` con un
 `maxMemoryUsageMB` medido, o dar más memoria al worker (hoy 3,5 GB con un ejecutor de 1 500 MB).
 
+## La compactación horaria: un día simulado
+
+`make perf-day` (`scripts/perf.py --day`) mide lo que cambia la
+[compactación horaria](streaming.md#compactación-horaria): cuántos ficheros tiene la partición del día a lo largo del
+día, qué paga la API por leerla y cuánto le cuesta cada pasada al streaming. Hacen falta horas reales: los ficheros
+salen de los commits y no de los eventos, así que subir la tasa no los multiplica, y sembrarlos antes de arrancar el
+driver no sirve, porque `cp_metrics_1m` lee `silver_meter_values` como flujo desde su primera versión y procesaría la
+siembra.
+
+Medido el 13-11-2026, de 05:23 a 08:52 UTC, en la máquina de las [condiciones](#condiciones), con el código de la
+compactación horaria y el escritor de un fichero por partición y commit
+([Silver](streaming.md#una-sola-rama-de-bronze-a-las-tablas) y los agregados):
+
+- **El stack.** Un proyecto de compose aislado y nuevo (`streamhouse-perf-day`, sin puertos en el host) con la
+  infraestructura, el driver de streaming y la API (perfil `serving`). En ese proyecto, y solo en él, la API admite
+  60 000 peticiones por minuto y clave (ráfaga de 1 000), para que la carga no reciba 429, y la memoria se mide con el
+  límite que se explica en [La memoria en el día simulado](#la-memoria-en-el-día-simulado).
+- **La carga.** El productor a 500 ev/s durante 190 minutos (semilla 42, `config/faults-steady.yaml`). La primera hora
+  es el «antes» de la compactación, ya con un fichero por commit; las pasadas de los minutos 60, 120 y 180
+  (`POST /maintenance/compact`, lo mismo que `make compact`) dan tres ciclos del «después».
+- **Cada 5 minutos**, los ficheros vivos de las particiones de ayer y de hoy de las once tablas (DuckDB, los ficheros
+  distintos de un `delta_scan`: no cuenta los sustituidos que siguen en el almacén hasta el `VACUUM`); 100 lecturas de
+  `/me/data?type=meter_values` y después 100 de `/me/sessions`, a 10 por segundo, con la clave del titular con más
+  sesiones (primera página y tamaño por defecto; la clave va en un fichero, nunca en la línea de órdenes, en el log ni
+  en el informe), y tras cada ráfaga, los sockets de `api` hacia el almacén. La latencia de la API se cronometra con un
+  reloj monótono.
+- **Cada minuto**, `docker stats` y el cgroup de cada contenedor; **cada segundo**, el reloj de pared frente al
+  monótono.
+- **Al final**, el vaciado, un backfill de 4 horas, la reconciliación estricta y dos `OPTIMIZE` nocturnos seguidos.
+- **Sale con 0** solo si el productor lo entregó todo, el pipeline se vació, la reconciliación da 0 perdidos y 0
+  duplicados, ningún contenedor se reinició, no hubo ningún `query_failed` y cada pasada, también las dos nocturnas,
+  respondió 200. El veredicto de la memoria no cambia el código de salida. Sale con 2, sin medir, si la ejecución
+  cruzaría las 00:00 UTC: la partición de «hoy» cambiaría a mitad de medida.
+
+El informe es [`perf/perf-day.json`](perf/perf-day.json). Los minutos de las muestras, de las pasadas y de la memoria
+son los del guion: un reloj monótono desde el arranque del productor.
+
+### El resultado: salida 1
+
+**La medición no salió limpia: `make perf-day` salió con 1** (`ok: false`), con dos fallos:
+
+1. **El backfill de 4 horas respondió 500** (un `Py4JJavaError` en un `count`): murió por
+   `java.lang.OutOfMemoryError: Java heap space` en el ejecutor. Dos ejecutores seguidos salieron con el código 52 y
+   una tarea falló cuatro veces, a los 48 s de empezar (log del driver).
+2. **La reconciliación estricta dio 6 433 eventos perdidos**, 0 duplicados y 0 `pending_late`. Sin el backfill nadie
+   restaura los muy tardíos, los más viejos que la marca de agua de Silver
+   ([Lo que se descarta y cómo se recupera](streaming.md#lo-que-se-descarta-y-cómo-se-recupera)), y los 6 433 cuadran
+   con los 6 453 `VERY_LATE` del productor. Se reparten por tipo como el tráfico: 4 864 de MeterValues, 1 386 de
+   Heartbeat, 107 de StatusNotification y 76 de inicios, finales y recibos. `pending_late` es 0 porque son anteriores
+   a la marca de agua: el backfill los habría restaurado.
+
+Todo lo demás de la salida se cumplió:
+
+- el productor entregó 5 728 471 de 5 728 471 eventos (502,5 por segundo), sin fallos, y el pipeline se vació;
+- ningún contenedor se reinició (los siete `RestartCount`, a 0) y no hubo ningún `query_failed`;
+- las tres pasadas y las dos nocturnas respondieron 200;
+- ningún duplicado, los 28 650 malformados en la cuarentena y ningún `merge_conflict_retry` ni
+  `merge_waited_for_compaction`.
+
+**No es un fallo de lo que cambia la compactación.** Ni el backfill (de Bronze a Silver, que no escribe con
+`append_idempotent`) ni la memoria del ejecutor cambian con ella, y un backfill de una ventana de 4 horas a 500 ev/s no
+se había probado nunca: aquí la ventana cubría toda la ejecución, unos 5,7 millones de mensajes en un solo trabajo
+(4 horas enteras a 500 ev/s serían 7,2 millones). Es el mismo límite que ya se vio con una historia de 8 días ingerida
+de golpe: 7,87 millones de filas en una ventana de 2 horas, también con el código 52
+([local-dev.md](local-dev.md#backfill)). Con el volumen normal de 50 ev/s, una hora son unos 180 000 registros.
+
+**Queda pendiente**: el backfill de una ventana larga tiene que partirse por horas o acotar su memoria. Hasta entonces,
+un backfill de una ventana con millones de registros puede acabar igual.
+
+Lo que mide la compactación (los ficheros, la API, las pasadas, las esperas del candado y los conflictos) sí quedó
+medido, y es lo que sigue. La memoria tampoco salió limpia
+([La memoria en el día simulado](#la-memoria-en-el-día-simulado)).
+
+### Antes del día: la pasada corta a 500 ev/s
+
+Con el escritor nuevo y antes del día, una ejecución de `make perf` a 500 ev/s (6 minutos, 13-11-2026) frente a la fila
+de 500 ev/s de [la matriz](#la-matriz-500-1-000-y-2-000-evs-y-2-450-el-techo-del-simulador) (8-11-2026). Los umbrales
+se fijaron antes de medir y son sobre medianas, que los saltos del reloj apenas mueven:
+
+| | 8-11 (cuatro ficheros por commit) | 13-11 (uno) | Umbral |
+|---|---:|---:|---:|
+| Latencia de extremo a extremo p50 | 16,5 s | 18,1 s | 19,0 s |
+| Lote de Silver, mediana | 6,8 s | 6,3 s | 8,2 s |
+| Lote de Bronze, mediana | 7,0 s | 6,8 s | 8,4 s |
+| Lote de `cp_metrics_1m`, mediana | 0,82 s | 0,75 s | 1,3 s |
+| Lote de `charging_sessions`, mediana | 2,4 s | 2,6 s | 2,9 s |
+| Latencia p95 / p99 (solo informa) | 24,1 / 26,8 s | 23,0 / 24,8 s | — |
+| CPU media del driver / del worker | 110 / 149 % | 75 / 119 % | — |
+
+Ninguna cifra pasa su umbral. Bajan las medianas de lote, las colas de latencia y la CPU, como cabe esperar si cada
+`append` escribe y confirma un fichero por partición en vez de cuatro, aunque una sola ejecución no lo prueba. La
+mediana de extremo a extremo sube 1,6 s (la de Bronze a Silver, 3,1 s), dentro del umbral; con una ejecución no se
+separa del ruido ni de los saltos del reloj, que mueven las marcas de pared con que se calcula. El `MERGE` de sesiones
+no pasa por el escritor: su subida (+12 %) es deriva o ruido.
+
+### Los ficheros y la API, muestra a muestra
+
+Las muestras de los minutos 60, 120 y 180 son de justo antes de cada pasada:
+
+| Minuto | Ficheros de `silver_meter_values` | Ficheros de `charging_sessions` | `/me/data` p50 / p95 / `busy` | `/me/sessions` p50 / p95 / `busy` | Sockets tras `/me/data` (abiertos / `TIME_WAIT`) | Sockets tras `/me/sessions` |
+|---:|---:|---:|---:|---:|---:|---:|
+| 5 | 44 | 29 | 46 / 72 ms / 0 | 50 / 73 ms / 0 | 4 / 1 002 | 4 / 1 434 |
+| 10 | 82 | 40 | 50 / 69 ms / 0 | 59 / 81 ms / 0 | 1 / 704 | 3 / 1 711 |
+| 15 | 125 | 48 | 46 / 71 ms / 0 | 58 / 82 ms / 0 | 1 / 1 264 | 3 / 2 519 |
+| 20 | 166 | 56 | 50 / 75 ms / 0 | 62 / 85 ms / 0 | 2 / 1 470 | 3 / 2 565 |
+| 25 | 207 | 49 | 53 / 73 ms / 0 | 56 / 86 ms / 0 | 1 / 1 738 | 3 / 2 418 |
+| 30 | 247 | 62 | 60 / 78 ms / 0 | 64 / 93 ms / 0 | 2 / 1 598 | 3 / 2 387 |
+| 35 | 287 | 55 | 56 / 70 ms / 0 | 63 / 88 ms / 0 | 1 / 1 722 | 3 / 2 439 |
+| 40 | 327 | 56 | 52 / 69 ms / 0 | 62 / 88 ms / 0 | 1 / 1 662 | 2 / 2 740 |
+| 45 | 366 | 52 | 52 / 70 ms / 0 | 61 / 84 ms / 0 | 1 / 1 480 | 3 / 2 278 |
+| 50 | 405 | 52 | 52 / 74 ms / 0 | 58 / 88 ms / 0 | 1 / 1 358 | 3 / 2 636 |
+| 55 | 444 | 49 | 52 / 74 ms / 0 | 66 / 94 ms / 0 | 1 / 1 156 | 3 / 1 536 |
+| 60 | 483 | 48 | 50 / 67 ms / 0 | 60 / 87 ms / 0 | 1 / 836 | 3 / 1 423 |
+| 65 | 29 | 16 | 52 / 75 ms / 0 | 60 / 86 ms / 0 | 1 / 978 | 3 / 2 518 |
+| 70 | 68 | 22 | 46 / 66 ms / 0 | 59 / 103 ms / 0 | 1 / 806 | 3 / 1 368 |
+| 75 | 106 | 21 | 50 / 68 ms / 0 | 69 / 104 ms / 0 | 1 / 365 | 3 / 665 |
+| 80 | 143 | 25 | 59 / 85 ms / 0 | 63 / 105 ms / 0 | 2 / 1 858 | 3 / 2 377 |
+| 85 | 181 | 26 | 53 / 65 ms / 0 | 63 / 86 ms / 0 | 1 / 1 402 | 3 / 1 889 |
+| 90 | 218 | 27 | 51 / 65 ms / 0 | 63 / 94 ms / 0 | 1 / 848 | 3 / 1 506 |
+| 95 | 251 | 26 | 52 / 84 ms / 0 | 62 / 89 ms / 0 | 2 / 1 269 | 3 / 2 070 |
+| 100 | 287 | 26 | 49 / 70 ms / 0 | 63 / 84 ms / 0 | 1 / 650 | 3 / 1 276 |
+| 105 | 325 | 21 | 46 / 74 ms / 0 | 66 / 106 ms / 0 | 2 / 301 | 3 / 1 197 |
+| 110 | 360 | 26 | 52 / 67 ms / 0 | 64 / 90 ms / 0 | 1 / 1 356 | 3 / 2 176 |
+| 115 | 397 | 25 | 91 / 148 ms / 0 | 62 / 97 ms / 0 | 3 / 614 | 3 / 1 112 |
+| 120 | 433 | 24 | 109 / 156 ms / 0 | 68 / 102 ms / 0 | 3 / 1 807 | 3 / 2 591 |
+| 125 | 26 | 6 | 114 / 152 ms / 0 | 60 / 100 ms / 0 | 3 / 1 010 | 4 / 2 365 |
+| 130 | 63 | 15 | 108 / 142 ms / 0 | 65 / 97 ms / 0 | 3 / 403 | 3 / 1 889 |
+| 135 | 100 | 19 | 123 / 160 ms / 0 | 62 / 86 ms / 0 | 4 / 1 700 | 4 / 2 077 |
+| 140 | 136 | 19 | 122 / 169 ms / 0 | 66 / 111 ms / 0 | 3 / 1 036 | 3 / 2 312 |
+| 145 | 173 | 19 | 118 / 163 ms / 0 | 66 / 94 ms / 0 | 3 / 416 | 3 / 1 725 |
+| 150 | 209 | 17 | 126 / 163 ms / 0 | 71 / 106 ms / 0 | 3 / 1 596 | 3 / 3 270 |
+| 155 | 244 | 21 | 120 / 169 ms / 0 | 68 / 107 ms / 0 | 3 / 742 | 3 / 1 928 |
+| 160 | 274 | 20 | 154 / 255 ms / 0 | 72 / 105 ms / 0 | 4 / 700 | 4 / 2 242 |
+| 165 | 308 | 17 | 152 / 198 ms / 0 | 63 / 90 ms / 0 | 3 / 1 506 | 3 / 2 140 |
+| 170 | 343 | 18 | 143 / 195 ms / 0 | 64 / 86 ms / 0 | 3 / 508 | 3 / 1 242 |
+| 175 | 378 | 17 | 176 / 225 ms / 0 | 62 / 88 ms / 0 | 4 / 1 556 | 4 / 2 184 |
+| 180 | 394 | 19 | 133 / 147 ms / 0 | 51 / 58 ms / 0 | 2 / 500 | 2 / 957 |
+| 185 | 6 | 2 | 138 / 180 ms / 0 | 48 / 52 ms / 0 | 4 / 700 | 4 / 1 400 |
+| 190 | 6 | 2 | 139 / 168 ms / 0 | 49 / 58 ms / 0 | 2 / 700 | 2 / 1 400 |
+
+Lo que dicen:
+
+- **La compactación cumple su objetivo.** La partición del día de `silver_meter_values` sube unos 8 ficheros por
+  minuto y llega a 483, 433 y 394 justo antes de cada pasada; cinco minutos después tiene 29, 26 y 6. La de
+  `charging_sessions` no pasa de 62. En los minutos 180, 185 y 190 el productor ya había parado ([El reloj](#el-reloj)):
+  los 6 ficheros del final son los que dejaron las tres pasadas, dos cada una.
+- **Ninguna de las 7 600 lecturas recibió `busy` ni `lakehouse_unavailable`**: todas dieron 200.
+- **La latencia de `/me/data` ya no sigue a los ficheros.** Su mediana fue de 46–60 ms hasta el minuto 110, con 29 a
+  483 ficheros (50 ms con 483 y 52 ms con 29), y de 91–176 ms desde el 115, con 26 a 433: crece con la hora del día.
+  Qué crece no queda medido, porque el informe no guarda cuántas filas lee cada petición; lo más probable son las
+  lecturas del titular en el día. `/me/sessions` se queda en 48–72 ms de mediana todo el día.
+- **Las conexiones**: de 1 a 4 sockets abiertos hacia el almacén tras cada ráfaga, y de 301 a 3 270 en `TIME_WAIT`.
+- **El 11-11-2026** (PR 14, con cuatro ficheros por commit y sin compactar hasta la noche), 688, 836 y 1 020 ficheros
+  daban medianas de 280, 371 y 516 ms, y con 1 020, 73 de 200 lecturas a 10 por segundo recibieron `busy`
+  ([api.md](api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)). Las dos medidas no se comparan cifra a cifra
+  (la API es otra versión, con los cambios de la PR 15), pero ahora la partición no llega a 688 ficheros ni justo antes
+  de una pasada.
+
+### Lo que cuesta una pasada
+
+Ficheros quitados → añadidos (`files_removed` → `files_added`) por tabla:
+
+| | Minuto 60 | Minuto 120 | Minuto 180 |
+|---|---:|---:|---:|
+| Duración (en el driver, con reloj monótono) | 81,0 s | 99,8 s | 65,4 s, sin productor |
+| `bronze_events` | 2 642 → 7 | 2 463 → 7 | 2 303 → 7 |
+| `silver_meter_values` | 486 → 2 | 434 → 2 | 390 → 2 |
+| `silver_status_notifications` | 486 → 1 | 435 → 1 | 391 → 1 |
+| `silver_heartbeats` | 487 → 1 | 434 → 1 | 390 → 1 |
+| `silver_session_started` | 485 → 1 | 434 → 1 | 391 → 1 |
+| `silver_session_ended` | 487 → 1 | 435 → 1 | 390 → 1 |
+| `silver_payment_receipts` | 484 → 1 | 435 → 1 | 390 → 1 |
+| `silver_quarantine` | 486 → 1 | 435 → 1 | 390 → 1 |
+| `cp_metrics_1m` | 55 → 1 | 65 → 1 | 61 → 1 |
+| `site_power_15m` | 11 → 1 | 14 → 1 | 13 → 1 |
+| `charging_sessions` | 49 → 2 | 26 → 2 | 19 → 2 |
+
+- **Lo que una pasada junta por encima de 32 MiB no se vuelve a reescribir.** En `silver_meter_values`, la segunda
+  pasada dejó fuera 2 de los 436 ficheros que consideró y la tercera, 4 de 394: los que habían dejado las anteriores.
+  En Bronze, 4 y 8. Las tablas pequeñas se vuelven a juntar con lo nuevo mientras no llegan al umbral.
+- **La tercera pasada no se compara con las otras dos**: empezó unos 3,5 minutos después de que parara el productor
+  ([El reloj](#el-reloj)), con el streaming ocioso. En la segunda, el núcleo mató un ejecutor a los 14 s
+  ([La memoria en el día simulado](#la-memoria-en-el-día-simulado)).
+
+**Los lotes, dentro y fuera de una pasada.** Un lote cuenta como «dentro» si su intervalo solapa una pasada, en la hora
+de pared del log del driver; ningún lote con filas solapó la tercera. Mediana / p95 / máximo, y número de lotes:
+
+| Query | Dentro | Fuera |
+|---|---:|---:|
+| `bronze` | 9,0 / 13,0 / 16,7 s (21) | 7,4 / 10,7 / 19,1 s (1 457) |
+| `silver` | 31,3 / 77,3 / 84,7 s (6) | 7,7 / 12,5 / 27,6 s (1 301) |
+| `cp_metrics_1m` | 5,0 / 7,5 / 7,8 s (3) | 0,9 / 2,4 / 14,6 s (1 297) |
+| `site_power_15m` | 8,0 s (1) | 4,1 / 9,8 / 31,2 s (178) |
+| `charging_sessions` | 12,0 / 40,1 / 46,8 s (6) | 3,1 / 5,9 / 20,8 s (1 800) |
+
+**Extremo a extremo.** En toda la ventana, p50 19,5 s, p95 27,6 s, p99 47,7 s y máximo 123,0 s (de Bronze a Silver,
+15,3 y 22,3 s de p50 y p95; de Kafka a Bronze, 3,9 y 8,5 s), con Silver sostenido (29 598 filas escritas por minuto).
+La serie por minuto del informe va en minutos de pared, los de `kafka_timestamp`, y las pasadas, en minutos del guion,
+que se separaron hasta 13 minutos ([El reloj](#el-reloj)): por eso su campo `in_pass` marca los minutos 60–61, 120–122
+y 179–181, que no son los de las pasadas. Con la hora de pared de cada pasada (su `started_at` y la línea
+`maintenance_finished` del driver), las dos primeras solaparon los minutos 64–66 y 128–130 de la serie, y la tercera
+llegó después del último evento:
+
+| Minutos de la serie | p50 por minuto | p95 por minuto |
+|---|---:|---:|
+| Los 184 sin pasada | 19,6 s de mediana (28,9 s el peor) | 25,4 s de mediana (41,2 s el peor) |
+| 64, 65 y 66 (primera pasada) | 21,1 · 41,0 · 16,5 s | 83,6 · 63,9 · 26,2 s |
+| 128, 129 y 130 (segunda) | 22,9 · 78,3 · 33,4 s | 101,4 · 105,3 · 47,0 s |
+
+Una pasada comparte el worker de dos núcleos con las cinco queries (en el pool FAIR `maintenance`): mientras dura, el
+lote de Silver pasa de 7,7 a 31 s de mediana y el p95 de los eventos en vuelo llega a 105 s. Al minuto siguiente de
+acabar, la latencia vuelve a su nivel. El driver retuvo el latido 4 veces durante la primera pasada y 7 durante la
+segunda (`heartbeat_withheld`; 34 en toda la ejecución).
+
+**El candado.** Ningún `MERGE` de sesiones esperó a la compactación un segundo o más (ninguna línea
+`merge_waited_for_compaction`) ni reintentó por un conflicto (`merge_conflict_retry`): los lotes de sesiones lentos
+durante una pasada lo son por el clúster compartido. El más largo, de 46,8 s, es el `MERGE` que Delta tuvo que repetir
+al perder el ejecutor que el núcleo mató a los 14 s de la segunda pasada.
+
+**Los lotes de sesiones, por hora** (horas de pared desde el arranque del productor; lotes con filas):
+
+| Hora | Lotes | Mediana | p95 |
+|---|---:|---:|---:|
+| 1.ª | 618 | 2,9 s | 5,1 s |
+| 2.ª | 560 | 3,1 s | 5,7 s |
+| 3.ª | 537 | 3,4 s | 6,8 s |
+| 4.ª (sus 10 primeros minutos) | 91 | 3,6 s | 6,2 s |
+
+La mediana crece unos 0,3 s por hora, como cabe esperar: cada `MERGE` reescribe los ficheros de las sesiones de hoy
+que toca, y en la partición de hoy son uno o pocos con todas las del día
+([`charging_sessions`](streaming.md#charging_sessions-una-fila-por-sesión-por-merge)).
+
+### El reloj
+
+El reloj de pared de la máquina saltó hacia delante 321 veces y hacia atrás 2 (+13,1 s y −9,1 s los mayores), con
+algún salto en 184 de los 190 minutos; hacia delante, unos 2,7 s cada 30 s (las medianas de los pares guardados en
+bruto). Cuando paró el productor, el reloj de pared iba 13,2 minutos por delante del monótono, y al acabar la
+ejecución, 14,5. Eso deja tres cosas:
+
+- **El productor contó sus 190 minutos con el reloj de pared** (su log: de las 05:23:46 a las 08:33:46) y el guion, con
+  el monótono, así que el productor paró en el minuto 176,9 del guion. La tercera pasada (minuto 180,4) y las muestras
+  de los minutos 180, 185 y 190 son de después, con el streaming ya sin datos.
+- **A qué cifras afectan los saltos**: a la latencia de extremo a extremo, que resta dos marcas de pared (un salto entre
+  la emisión y la escritura en Silver suma su tamaño a la de ese evento, y con un salto cada 30 s y unos 20 s de
+  latencia a la mayoría de los eventos les cae uno), y a las duraciones de los lotes, que Spark mide con el reloj de
+  pared (un salto dentro de un lote lo alarga). Por eso los umbrales de la pasada corta son sobre medianas.
+- **A qué cifras no afectan**: a los recuentos de ficheros, a los `busy`, a la latencia de la API (`perf_counter`) y a
+  la duración de las pasadas (el driver la mide con un reloj monótono). Con lo medido no se sabe cuál de los dos
+  relojes se apartó de la hora real: si fue el monótono, que habría ido un 7 % más despacio, esas duraciones se
+  quedarían cortas en esa proporción.
+
+### Extrapolación a 24 horas
+
+- **Los ficheros.** Antes de cada pasada, la partición del día de una tabla de Silver tiene lo escrito en la última
+  hora (unos 390–485 ficheros) más lo que dejaron las pasadas anteriores, que no se reescribe: 2 por pasada en
+  `silver_meter_values`. A las 23:40 serían unos 530 justo antes de la pasada y unos 50 después, frente a unos 10 800 a
+  las 23:59 sin compactar (y unos 17 000 con los cuatro ficheros por commit de antes).
+- **La API.** En línea recta (mínimos cuadrados sobre las 35 muestras con productor), `/me/data` llegaría al final del
+  día a una mediana de alrededor de 1 s y un p95 de 1,3 s, y `/me/sessions`, a 0,13 y 0,22 s. La serie de `/me/data`
+  no es una recta (salta entre los minutos 110 y 115) y no se sabe qué crece, así que es una cota orientativa; lo que
+  sí dice el día es que no son los ficheros.
+- **Los lotes de sesiones.** En línea recta sobre las tres horas completas, la mediana crece 0,29 s por hora: pasaría de
+  los 5 s del disparador hacia la octava hora del día y rondaría 9,5 s en la última.
+- **Las pasadas.** Cada una junta sobre todo lo de la última hora, así que su duración no debería crecer con la hora del
+  día; tres pasadas, una de ellas sin streaming, no bastan para comprobarlo.
+
+### La memoria en el día simulado
+
+**El veredicto es `invalid`, así que la regla de la memoria no se pudo aplicar**: el worker tuvo cuatro OOM del
+cgroup. Lo que sigue son las cifras medidas, sin un límite propuesto que valga.
+
+**Cómo se mide.** Solo en el proyecto del día, sin tocar `compose.yaml`:
+
+- `spark-worker` lleva un límite de 4,5 GB (en compose, 3,5), y `spark-master`, `spark-worker`, `streaming` y `api` no
+  pueden usar swap (`memswap_limit` igual a su límite);
+- cada minuto, además de `docker stats`, el cgroup v2 de cada contenedor: `anon` y `file` de `memory.stat`, el pico
+  desde que arrancó (`memory.peak`, también el que cae entre dos muestras), los eventos `max`, `oom` y `oom_kill` de
+  `memory.events` y el swap;
+- el estado de cada query, de las líneas `query_progress` del driver: `state_memory_bytes` y `state_rows`, la suma de
+  `memoryUsedBytes` y `numRowsTotal` de sus operadores de estado.
+
+El límite de medida no cambia lo medido de la API ni del streaming. Los montones de las JVM los fijan sus ajustes, no
+el contenedor (`spark.executor.memory` 1 500 MB, `SPARK_WORKER_MEMORY` 2g, `SPARK_DAEMON_MEMORY` 512m y la memoria del
+driver); DuckDB tiene su `memory_limit` explícito, y el límite de `api` no cambia. El límite solo decide cuándo el
+núcleo recupera caché o mata, con 1 GB más en el worker, y que ningún contenedor con límite tire de swap: uno que se
+apoyara en él da un OOM visible en vez de una latencia peor.
+
+Memoria de `docker stats` (MiB) en los minutos del guion; el pico de toda la ejecución, el del cgroup y el de memoria
+anónima; la pendiente entre los minutos 90 y 190; los eventos `max`; el límite de compose (— si no lo tiene) y el que
+da la fórmula de la regla:
+
+| Servicio | Min. 0 | 15 | 30 | 60 | 90 | 120 | 150 | 190 | Pico | Pico del cgroup | Pico de anónima | Pendiente 90–190 (MiB/min) | Eventos `max` | Límite de compose | Límite propuesto |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `spark-worker` | 1 522 | 2 931 | 3 331 | 4 100 | 4 530 | 4 506 | 4 479 | 2 764 | 4 584 | 4 609 | 4 471 | −4,82 | 31 889 | 3 584 | 5 760 |
+| `streaming` | 1 363 | 2 489 | 2 554 | 2 733 | 2 634 | 2 800 | 2 645 | 2 390 | 2 939 | 3 031 | 2 870 | −2,13 | 0 | 3 072 | 3 712 |
+| `spark-master` | 265 | 282 | 284 | 289 | 292 | 294 | 296 | 300 | 300 | 311 | 286 | 0,06 | 0 | 768 | 768 |
+| `api` | 106 | 204 | 294 | 373 | 414 | 576 | 748 | 964 | 966 | 1 129 | 937 | 6,05 | 0 | 1 536 | 1 536 |
+| `kafka` | 358 | 724 | 776 | 1 090 | 1 148 | 1 179 | 1 213 | 1 226 | 1 341 | 1 755 | 747 | 0,78 | 0 | — | 1 728 |
+| `objectstore` | 208 | 750 | 1 065 | 1 634 | 2 000 | 2 473 | 2 931 | 3 075 | 4 834 | 6 578 | 1 043 | 15,05 | 0 | — | 4 736 |
+| `postgres` | 48 | 56 | 69 | 73 | 76 | 75 | 74 | 74 | 79 | 132 | 19 | −0,02 | 0 | — | 128 |
+| `producer` | 158 | 172 | 179 | 205 | 205 | 212 | 212 | — | 217 | 221 | 206 | 0,08 | 0 | — | 320 |
+
+- **`spark-worker` pasó de su límite de compose (3 584 MiB) hacia el minuto 43** (el pico de su cgroup, en el 27) y
+  llegó al de medida hacia el 60: 4 584 MiB de pico en `docker stats`, 4 609 en el cgroup y 4 471 de memoria anónima,
+  con 31 889 eventos `max`. **Tuvo cuatro OOM del cgroup**, que mataron un ejecutor cada vez (código 137 en el log del
+  driver): a las 07:01:15, 07:33:08, 08:10:40 y 08:37:47 de pared, los minutos 91, 121, 155 y 181 del guion. **Dos
+  coinciden con el comienzo de una pasada**: 14 s después de empezar la del minuto 120 y 12 s después de la del 180,
+  esta con el streaming ya sin datos. Las otras dos fueron con el streaming solo. Spark relanzó el ejecutor cada vez y
+  el streaming siguió: se vació, sin `query_failed` y sin reiniciar el contenedor. En el informe,
+  `worker_over_production_limit` es `true`: el streaming del día se midió con más memoria de la que tiene en compose.
+- **`streaming` (el driver) llegó a 2 939 MiB**, el 96 % de su límite de 3 072, sin ningún evento `max`.
+- **`api` creció toda la ejecución**, de 106 a 964 MiB (6 MiB por minuto entre los minutos 90 y 190), con 200 lecturas
+  cada 5 minutos; a ese ritmo llegaría a su límite de 1 536 MiB hora y media después. El informe no dice qué crece
+  (937 MiB de pico de memoria anónima).
+- **`objectstore`**, sin límite, llegó a 4 834 MiB en `docker stats` y 6 578 en el cgroup, casi todo caché de páginas
+  (1 043 de memoria anónima).
+- Las pendientes del worker y del driver salen negativas, pero no dicen nada: los minutos 90–190 incluyen los
+  ejecutores muertos y los últimos 13 minutos sin productor. Por eso el `plateau: true` del informe no cuenta.
+
+**El estado que declara Spark es pequeño y plano**: un pico de 93 MiB en `silver` (la deduplicación), 43 en
+`cp_metrics_1m` y 33 en `site_power_15m`, 130 MiB la suma, sin pendiente entre los minutos 90 y 190 (−0,02 MiB por
+minuto la suma). Lo que crece el worker, unos 3 GiB desde el arranque, no es ese estado, al menos tal como lo cuenta
+Spark.
+
+**La regla, tal como está en el guion** (minuto 0, el arranque del productor; W y D, la memoria de `docker stats` de
+`spark-worker` y de `streaming`; R, el estado de `silver`, `cp_metrics_1m` y `site_power_15m`):
+
+- hay meseta si la pendiente de mínimos cuadrados de W entre los minutos 90 y 190 no pasa de +1 MiB por minuto, y la de
+  D tampoco;
+- con meseta, el límite propuesto es el mayor entre el actual y 1,25 veces el pico entre los minutos 60 y 190,
+  redondeado hacia arriba a un múltiplo de 64 MiB; se calcula para cada contenedor y se aplica al worker y al driver;
+- sin meseta, lo que crece es el estado (`state`) si la pendiente de R llega a la mitad de la de W, y si no, otra cosa
+  (`not_state`);
+- cualquier `oom_kill`, un reinicio o un pico del cgroup que baje entre dos muestras dejan el veredicto en `invalid`.
+
+Veredicto: **`stop: "invalid"`**, por los cuatro `oom_kill` del worker. Los límites propuestos de la tabla son los que
+da la fórmula con esos picos, solo como información.
+
+**La compactación horaria no cambia ningún límite de memoria.** La PR 17 (observabilidad) toma de aquí el
+dimensionamiento de los límites para la PR 18, y tiene que mirar también el pico de memoria al empezar una pasada: dos
+de los cuatro OOM fueron ahí. Las cifras son a 500 ev/s, diez veces el volumen normal de 50 ev/s.
+
+**Las dos pasadas nocturnas**, seguidas y tras la reconciliación: el `OPTIMIZE` de cada noche, que hace Z-order de todas
+las particiones, sobre un día con un solo «hoy». Son la línea de base con la que la PR 17 limitará ese Z-order:
+
+| Tabla | Primera (69,2 s) | Segunda (32,5 s) |
+|---|---:|---:|
+| `bronze_events` | 12 → 2 | 0 → 0 |
+| `silver_meter_values` | 6 → 1 | 1 → 1 |
+| `silver_heartbeats` | 2 → 1 | 0 → 0 |
+| `silver_session_started` | 1 → 1 | 1 → 1 |
+| `silver_session_ended` | 1 → 1 | 1 → 1 |
+| `silver_payment_receipts` | 1 → 1 | 1 → 1 |
+| `silver_status_notifications`, `silver_quarantine`, `cp_metrics_1m`, `site_power_15m` y `charging_sessions` | 0 → 0 | 0 → 0 |
+
+La segunda no tenía nada nuevo y aun así reescribió la partición de las cuatro tablas de Silver con Z-order: es lo que
+cuesta hoy ordenar todo cada noche. `charging_sessions` no hace nada en ninguna, porque todas sus sesiones son de hoy
+y el `OPTIMIZE` solo compacta las de antes.
+
 ## Proyección a ×10 (20 000 ev/s)
 
 Una estimación razonada desde lo medido, no una medición.
@@ -223,9 +583,18 @@ Una estimación razonada desde lo medido, no una medición.
 - **Commits en S3.** El coste fijo de un commit Delta (de 2 a 4 s contra SeaweedFS en local; del orden de 100 a 300 ms
   contra S3 de verdad con pocas peticiones) no crece con las filas, así que más filas por lote abaratan cada fila. Con
   más tasa conviene un trigger algo mayor (10 a 15 s) para Silver y los agregados, que hace lotes más grandes y menos
-  commits (y menos ficheros pequeños que compactar), a cambio de 5 a 10 s más de latencia. El `OPTIMIZE` diario pasa a
-  ser imprescindible: a 20 000 ev/s Bronze escribe unos 17 000 ficheros al día si cada lote deja uno por partición de
-  Kafka con datos.
+  commits (y menos ficheros pequeños que compactar), a cambio de 5 a 10 s más de latencia. El `OPTIMIZE` diario y la
+  compactación horaria pasan a ser imprescindibles: a 20 000 ev/s Bronze escribe unos 17 000 ficheros al día si cada
+  lote deja uno por partición de Kafka con datos.
+- **La compactación horaria.** Los ficheros salen de los commits, no de los eventos: a ×10 una pasada junta en Silver
+  los mismos ficheros por hora, pero diez veces más bytes. A 500 ev/s, en un worker de 2 núcleos, ya tardaba de 81 a
+  100 s y alargaba el lote de Silver de 7,7 a 31 s de mediana mientras duraba
+  ([el día simulado](#lo-que-cuesta-una-pasada)); a ×10 necesita capacidad propia en los ejecutores, o los lotes que
+  coincidan con ella tardarán todavía más.
+- **Un fichero por partición y commit.** Silver y los agregados escriben con una tarea por valor de partición de la
+  tabla (antes, cuatro). Va sobrado hasta 2 450 ev/s (hasta 16 400 filas por lote de Silver), pero a ×10 serían unas
+  150 000 filas por tarea; si escribir pasa a ser lo que más tarda de un lote, más tareas de escritura vuelven a dejar
+  más ficheros que compactar.
 - **Latencia.** Con el ciclo de lotes de hoy, la latencia de extremo a extremo seguiría en 20 a 30 s mientras ningún
   lote dure más que su trigger; el riesgo a ×10 es que Silver tarde más que su trigger y empiece a acumular, cosa que
   `make perf` detecta (la ejecución deja de ser "sostenida").

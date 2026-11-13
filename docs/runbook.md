@@ -233,6 +233,9 @@ driver, en `make streaming-logs`:
 **Si una pasada tarda** (su `duration_ms`: en la respuesta, en `maintenance.last` y en las líneas `maintenance_finished`
 y `control_request` del driver):
 
+- Lo medido a 500 ev/s, en un worker de 2 núcleos ([el día simulado](performance.md#lo-que-cuesta-una-pasada)): de
+  81 a 100 s por pasada con el streaming en marcha. Mientras dura, el lote de Silver pasa a 31 s de mediana y el p95
+  por minuto de extremo a extremo, a 84–105 s; al minuto siguiente de acabar, vuelve a su nivel.
 - Lo normal es que tarde más la primera tras una parada de Airflow o un stack sin él: junta todo lo que se acumuló de
   ayer y de hoy. Las siguientes juntan sobre todo lo escrito en la última hora.
 - Mientras corre, cualquier otra operación responde 409 (en Airflow, espera su turno en `control_plane`), y la pasada
@@ -320,7 +323,13 @@ make perf PERF_RATES=2450         # otra tasa (o varias, separadas por comas)
 make perf PERF_RATES= SOAK=45     # solo la prueba de resistencia: 45 minutos a 500 ev/s
 make perf ENV_FILE=../../.env     # desde un worktree: el .env del clon principal
 make bench                        # micro-benchmarks de Silver en Spark local (unos 2 minutos)
+make perf-day                     # el día simulado de la compactación horaria: unas 3 h 30 min
 ```
+
+`make perf-day` levanta su propio proyecto aislado (`streamhouse-perf-day`, con la API) y no construye nada: usa las
+imágenes de `IMAGE_TAG`, así que constrúyelas antes. Tiene que empezar antes de las 19:50 UTC (si no, sale con 2 sin
+medir) y pide la máquina sin otra suite ni otro stack. Qué mide y lo medido, en
+[performance.md](performance.md#la-compactación-horaria-un-día-simulado).
 
 Cada tasa escribe `perf/perf-<tasa>.json` (fuera de git) e imprime una fila Markdown; los informes de las cifras
 publicadas están versionados en [`docs/perf/`](perf/README.md). El análisis con DuckDB corre en un contenedor puntual
