@@ -315,7 +315,9 @@ def session_confs(spark: SparkSession, confs: Mapping[str, str]) -> Iterator[Non
     A conf that was not set before is unset again. Two blocks over the same keys must not
     overlap: each puts back what it saw, so they restore out of order. ``compact`` and
     ``backfill``, its users, run one at a time under the operations' lock. The streaming queries
-    do not see these confs: each runs on a copy of the session taken when it started.
+    already started do not see these confs: each runs on a copy of the session taken when it
+    started. One built meanwhile (only in the driver's first seconds, while each query starts in
+    its own thread and the control plane already answers) would copy them.
     """
     before = {key: spark.conf.get(key, None) for key in confs}
     try:

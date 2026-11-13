@@ -78,7 +78,7 @@ Todos en UTC, con `catchup=False`, `max_active_runs=1`, `start_date` 2026-11-01 
 | `lakehouse_maintenance_daily` | `30 2 * * *` | `wait_for_driver` → `apply_retention` → `optimize_tables` | `control_plane` | 30 y 60 min | 4, a 10 min | `POST /maintenance/retention` y después `POST /maintenance/optimize` |
 | `lakehouse_vacuum_weekly` | `30 3 * * 0` | `wait_for_driver` → `vacuum_tables` | `control_plane` | 60 min | 4, a 10 min | `POST /maintenance/vacuum?retain_hours=168` |
 | `orchestration_smoke` | manual | `app_image_version` | `docker_tasks` | 5 min | 0 | contenedor de la imagen de la aplicación con `--version`; el XCom es `streamhouse <versión>` |
-| `streaming_backfill` sobre una historia entera | Falló: una ventana de 2 horas con millones de registros (los 7,87 M de la historia de 8 días, ingerida de golpe) mató al ejecutor de Spark de 1,5 GB (`POST /backfill` 500 a los 126 s, código de salida 52). Con el volumen horario normal (unos 180 000 registros por hora a 50 ev/s) no ocurre ([local-dev.md](local-dev.md#backfill)). |
+| `streaming_backfill` sobre una historia entera | Falló: una ventana de 2 horas con millones de registros (los 7,87 M de la historia de 8 días, ingerida de golpe) mató al ejecutor de Spark de 1,5 GB (`POST /backfill` 500 a los 126 s, código de salida 52). Con el volumen horario normal (unos 180 000 registros por hora a 50 ev/s) no ocurre ([local-dev.md](local-dev.md#backfill)). Fue antes de la PR 17: desde entonces el backfill cachea en el disco local y el heap que pide ya no crece con la ventana ([El backfill](streaming.md#el-backfill)). |
 | `lakehouse_reconcile` | manual | `reconcile_run` | `docker_tasks` | 15 min | 0 | contenedor con `lakehouse reconcile --run-id … --producer-id … [--manifest …] --json` (DuckDB, del extra `lakehouse` de la imagen); el XCom es el informe JSON |
 | `silver_to_gold_dbt` | asset `silver` (tras cada `streaming_backfill`) | `dbt_build` | `docker_tasks` | 45 min | 2, a 10 min | contenedor con `gold build --target prod`: `dbt build` de los ocho marts de Gold y sus 91 tests (86 de datos y 5 unitarios); actualiza el asset `gold` |
 | `quality_gx` | `0 4 * * *` | `validate_layers` | `docker_tasks` | 45 min | 2, a 10 min | contenedor con `quality validate --layer all --date <ayer>`: las ocho suites de Great Expectations sobre las cuatro capas, resultados y Data Docs en `s3://quality/`; falla si falla una expectativa `critical` ([quality.md](quality.md)) |
@@ -175,7 +175,8 @@ directorio del manifiesto en `s3://lakehouse/manifests/`.
   hueco, pero el driver sigue con la operación ([Un DAG atascado](#un-dag-atascado)): la compactación recibe entonces
   409 y reintenta a los 10 minutos.
 - **`docker_tasks`, 1 hueco.** Un contenedor de tarea a la vez.
-- **Un 409 solo llega de fuera**, por ejemplo un `make optimize` lanzado a mano mientras el DAG corre. La tarea falla
+- **Un 409 llega de fuera**, por ejemplo un `make optimize` lanzado a mano mientras el DAG corre, o de una operación
+  que el driver sigue ejecutando cuando su tarea ya agotó el plazo HTTP (arriba). La tarea falla
   con `ControlPlaneBusy` («another operation (optimize) is running»), queda `up_for_retry` y lo intenta otra vez a los
   10 minutos; el plano de control responde el 409 al momento, sin esperar. Medido en el stack local: ver
   [Lo verificado](#lo-verificado).
@@ -328,7 +329,8 @@ En el stack local del 08-11-2026, como un proyecto de compose aparte y con la im
 
 Una tarea `running` que no termina: mira su log en la UI. Si es una operación del plano de control, el driver la sigue
 ejecutando aunque Airflow la mate (las operaciones son síncronas y no se cancelan): espera a que el driver registre
-`maintenance_finished` (`make streaming-logs`) antes de lanzar otra, o recibirá 409. Para marcarla como fallida:
+`maintenance_finished` (`make streaming-logs`) antes de lanzar otra, o recibirá 409; si no llega nunca, mira
+[Un backfill que no termina](runbook.md#un-backfill-que-no-termina). Para marcarla como fallida:
 UI → la tarea → *Mark as failed*, o `airflow tasks clear` para repetirla. El `execution_timeout` la corta sola (30 o
 60 minutos).
 

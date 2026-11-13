@@ -594,13 +594,13 @@ tamaño) del arranque, y un fichero reexportado más grande con el mismo nombre 
 Si la referencia aún no existe (el productor no ha arrancado nunca contra este bucket), el driver lo trata como una
 dependencia caída al arrancar: registra `startup_retry` con `dependency="Reference data"` y el error
 `MissingReferenceError: the reference table s3a://lakehouse/reference/charge_points does not exist: the producer writes
-it when it starts (streamhouse produce)` durante unos 2 minutos (seis intentos), y después sale con `StartupError: Reference data is not
-available after 6 attempts`, con código 1. Compose lo vuelve a arrancar (`restart: unless-stopped`): en cuanto el
-productor exporte la referencia, el siguiente arranque la encuentra. Una referencia a la que le
-falta una de las columnas del join (`charge_point_id`, `site_id`, `region`) falla al primer intento: esperar no la
-arreglaría. Si la referencia desaparece con el driver en marcha, falla el primer lote que la lee; con él, la query y
-el driver, que sale con código 1. Compose lo vuelve a arrancar y la comprobación del arranque espera a la referencia
-como arriba.
+it when it starts (streamhouse produce)` durante unos 2 minutos (seis intentos), y después sale con
+`StartupError: Reference data is not available after 6 attempts`, con código 1. Compose lo vuelve a arrancar
+(`restart: unless-stopped`): en cuanto el productor exporte la referencia, el siguiente arranque la encuentra. Una
+referencia a la que le falta una de las columnas del join (`charge_point_id`, `site_id`, `region`) falla al primer
+intento: esperar no la arreglaría. Si la referencia desaparece con el driver en marcha, falla el primer lote que la
+lee; con él, la query y el driver, que sale con código 1. Compose lo vuelve a arrancar y la comprobación del arranque
+espera a la referencia como arriba.
 
 ### `cp_metrics_1m`: un cubo por conector y minuto
 
@@ -827,8 +827,12 @@ registra una línea `control_request` por petición (método, ruta, estado y dur
   pool FAIR `maintenance`, que comparte el clúster con las queries sin hacer cola detrás de ellas.
 - **Errores.** 400 con un parámetro desconocido o fuera de rango (`retain_hours` de 168 a 8 760; `hours` de 1 a 24 ×
   `BRONZE_RETENTION_DAYS`, 720), 404 con una ruta desconocida, 405 con otro método (también HEAD y OPTIONS) y 500 con
-  la clase y la primera línea del error si la operación falla, hasta 1 000 caracteres (la causa raíz de un error de
-  Spark suele quedar más allá de los 300 de los textos públicos).
+  la clase y la primera línea del error si la operación falla, hasta 1 000 caracteres. De un `Py4JJavaError` (así llega
+  a Python, por ejemplo, un trabajo de Spark abortado) es la segunda línea, la del error de la JVM, porque la primera
+  solo nombra la llamada (`An error occurred while calling o2297451.count.`). Ese texto es también el `error` de la
+  operación en su registro (`maintenance.last`, `maintenance.last_by_op`) y en `maintenance_failed` y
+  `control_operation_failed` del log, y el mismo límite tienen `query_terminated` y `query_failed`: en todos ellos la
+  causa raíz de un error de Spark suele quedar más allá de los 300 caracteres de los textos públicos.
 - **Conflictos.** Un conflicto de commit de Delta en una tabla se reintenta una vez, pasado 1 s; si se repite, esa tabla
   sale como `{"skipped": "<clase>"}` y la operación sigue con la siguiente. Una tabla que aún no existe sale como
   `"missing"`.
@@ -1114,8 +1118,11 @@ Bronze en 14,5 s y no insertó ninguna (nada llevaba aún una hora de retraso); 
   dos arranques). También se registran como error `backfill_skipped_by_txn`.
 - **La memoria.** La lectura decodificada y cada `append` se cachean en el disco local de los ejecutores
   (`StorageLevel.DISK_ONLY`), en lotes de 1 000 filas (`spark.sql.inMemoryColumnarStorage.batchSize`, puesto solo
-  mientras corre; las queries de streaming no lo ven, porque cada una corre sobre la copia de la sesión que tomó al
-  arrancar). Con la caché por defecto de `persist()` (`MEMORY_AND_DISK_DESER`), la ventana decodificada llenaba el heap
+  mientras corre; las queries de streaming ya arrancadas no lo ven, porque cada una corre sobre la copia de la sesión
+  que tomó al arrancar. Una que se construyera durante un backfill lo copiaría, y solo puede pasar en los primeros
+  segundos del driver, mientras cada query arranca en su hilo y el plano de control ya responde: sus micro-lotes
+  cachearían en lotes más pequeños en su `batch.persist()`, lo que toca al rendimiento y no a los resultados). Con la
+  caché por defecto de `persist()` (`MEMORY_AND_DISK_DESER`), la ventana decodificada llenaba el heap
   del ejecutor: en el [día simulado](performance.md#el-resultado-salida-1) un backfill de 4 horas (5,7 millones de
   registros) murió por `OutOfMemoryError` al construir esa caché. Reproducido en local, con el mismo Spark en
   `local[2]` y una Bronze del simulador de 190 minutos a 500 ev/s: con 1 500 MB de heap moría con Bronze compactada o
@@ -1124,12 +1131,26 @@ Bronze en 14,5 s y no insertó ninguna (nada llevaba aún una hora de retraso); 
   el flujo de serialización de Java que lleva cada partición al disco, y la trae de vuelta, retiene los lotes que maneja
   hasta reiniciarse, cada 100. Con lotes de 1 000 termina con 768 MB, también entero sobre una Silver vacía (5,6
   millones de inserciones, en 6 minutos y muy justo: 158 GC completos). Lo que queda en el heap ya no crece con la
-  ventana: depende de lo que lee cada tarea a la vez, un grupo de filas de Parquet. Los ficheros compactados de Bronze
+  ventana: lo piden las escrituras en Silver, lo más justo de ese caso, y lo que lee cada tarea a la vez, un grupo de
+  filas de Parquet. Los ficheros compactados de Bronze
   tienen grupos de filas de unos 126 MiB, el tamaño por defecto de Parquet: uno por fichero los de la
   [compactación horaria](#compactación-horaria), varios por fichero los del [`OPTIMIZE`](#optimize) nocturno. Leerlos
   con dos tareas a la vez pide unos 500 MB más de heap que los ficheros pequeños de los micro-lotes (medido sin caché:
   708 MiB frente a 197). El precio es disco: unos 350 bytes por registro leído (1,9 GB para los 5,7 millones) en el
-  directorio local del ejecutor, que se libera al terminar.
+  directorio local del ejecutor.
+- **El disco.** El directorio local del ejecutor es el `/tmp` de `spark-worker`, que no es un volumen ni un `tmpfs`: es
+  la capa de escritura del contenedor, en el disco del anfitrión, el mismo que usan Kafka, el almacén, Postgres y el
+  estado de RocksDB. `hours` admite hasta 24 × `BRONZE_RETENTION_DAYS` (720): a 50 ev/s son unos 130 millones de
+  registros y, a unos 350 bytes cada uno, del orden de 45 GB (una estimación, no una medida). El backfill horario
+  (2 horas a 50 ev/s, unos 360 000 registros) pide unos 126 MB. Antes de un backfill largo a mano, mira el disco libre
+  del anfitrión. Al terminar, bien o con un error, el backfill libera su caché en los ejecutores vivos. Uno que muere
+  borra la suya (`blockmgr-*`, sin servicio externo de shuffle, como en compose) en un gancho de apagado de la JVM, que
+  corre si sale con el código 52 (el `OutOfMemoryError` de la JVM) y no si lo mata el límite de memoria del contenedor
+  (código 137, un `SIGKILL`: cuatro veces en el [día simulado](performance.md#la-memoria-en-el-día-simulado)). Entonces
+  queda en el directorio de la aplicación hasta que el driver termina o se recrea `spark-worker`. Si muere el
+  contenedor entero y Docker lo reinicia, la capa de escritura se conserva, y lo que hubiera ahí queda huérfano hasta
+  recrearlo. Esas escrituras pasan además por la caché de páginas, que cuenta en el límite de 3,5 GB de
+  `spark-worker`: el núcleo la recupera, pero hay que vigilarla cuando se repita la medición en el stack.
 - **Lo que no hace.** Nunca lee Kafka ni publica en él (un rechazado recuperado va a la cuarentena, no a `ev.dlq`),
   nunca escribe en los checkpoints y nunca toca los agregados. `charging_sessions` funde las sesiones recuperadas como
   cualquier evento tardío (solo rellena), pero `cp_metrics_1m` y `site_power_15m` descartan lo que llega más tarde que
@@ -1150,8 +1171,10 @@ compose y con el token en el entorno del scheduler, nunca en una Variable ni en 
 | domingo, a las 03:30 | `lakehouse_vacuum_weekly` | `POST /maintenance/vacuum?retain_hours=168` |
 
 Antes de cada operación, el sensor `wait_for_driver` espera a que `GET /health` responda 200. Las operaciones pasan
-de una en una por el pool `control_plane`, así que un 409 solo llega de fuera (un `make optimize` a mano): la tarea
-falla ese intento y lo repite a los 10 minutos. Un 5xx o un 503 son un fallo. Las operaciones son síncronas, así que
+de una en una por el pool `control_plane`, así que un 409 solo llega de fuera (un `make optimize` a mano) o de una
+operación que sigue en el driver cuando su tarea ya agotó el plazo HTTP
+([Un backfill que no termina](runbook.md#un-backfill-que-no-termina)): la tarea falla ese intento y lo repite a los 10
+minutos. Un 5xx o un 503 son un fallo. Las operaciones son síncronas, así que
 cada tarea tiene un plazo HTTP largo (5 minutos por debajo de su `execution_timeout`). Sin el perfil, o con los DAG en
 pausa (como nacen en local), los objetivos de `make` siguen igual: [runbook](runbook.md#mantenimiento).
 
