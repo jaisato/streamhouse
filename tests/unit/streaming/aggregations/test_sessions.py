@@ -3,8 +3,8 @@
 The merges run on local Delta tables. A sequence of four micro-batches runs once per module and
 the tests read the snapshots it took; the stream runs once per module too, over one-file commits
 read with ``availableNow``. The retry and the session confs are checked with a fake ``DeltaTable``.
-The lock shared with the compaction is checked with a stand-in merge, and then with real merges
-and compactions running at once.
+The lock shared with the compaction is checked with a stand-in merge, and then with a real merge
+that asks for it while a real compaction holds it.
 """
 
 from __future__ import annotations
@@ -881,9 +881,55 @@ class StillClock:
         self.slept.append(seconds)
 
 
-def opened_session(spark: SparkSession, session: str, when: datetime) -> DataFrame:
+#: The longest the test waits for a step of the other thread: a bound, never what decides.
+STEP_CAP_S = 60
+
+
+class SequencedLock:
+    """The sessions lock of one compaction and one merge, made to overlap them.
+
+    The compaction runs in the thread ``compactor``. Once it holds the lock, it keeps it until
+    the merge has asked for it (``STEP_CAP_S`` at the most), so the merge asks while the
+    compaction holds it. ``asked`` records, in order, who asked for it and who held it then.
+    """
+
+    def __init__(self, compactor: int) -> None:
+        self._lock = threading.Lock()
+        self._compactor = compactor
+        self.holder: str | None = None
+        self.asked: list[tuple[str, str | None]] = []
+        self.compaction_holds = threading.Event()
+        self.merge_asked = threading.Event()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        who = "compaction" if threading.get_ident() == self._compactor else "merge"
+        self.asked.append((who, self.holder))
+        if who == "merge":
+            self.merge_asked.set()
+        acquired = self._lock.acquire(blocking, timeout)
+        if acquired:
+            self.holder = who
+            if who == "compaction":
+                self.compaction_holds.set()
+                self.merge_asked.wait(STEP_CAP_S)
+        return acquired
+
+    def release(self) -> None:
+        self.holder = None
+        self._lock.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
+
+
+def opened_row(session: str, when: datetime) -> tuple[Any, ...]:
     """The row of a session started at ``CP1`` at ``when``, before anything else is known."""
-    schema = schema_of(CHARGING_SESSIONS)
     values = {
         "session_id": session,
         "charge_point_id": CP1,
@@ -891,7 +937,7 @@ def opened_session(spark: SparkSession, session: str, when: datetime) -> DataFra
         "updated_at": when,
         "start_date": when.date(),
     }
-    return spark.createDataFrame([tuple(values.get(n) for n in schema.fieldNames())], schema)
+    return tuple(values.get(n) for n in schema_of(CHARGING_SESSIONS).fieldNames())
 
 
 def test_merges_and_compactions_together_never_conflict(
@@ -900,53 +946,58 @@ def test_merges_and_compactions_together_never_conflict(
     ctx = FakeContext(tmp_path, streaming_settings)
     uri = ctx.uri(CHARGING_SESSIONS)
     ensure_table(spark, uri, CHARGING_SESSIONS)
-    # 50 sessions started today, a small file each: what the compaction finds to gather.
+    # 50 sessions started today, in one append of a file each: what the compaction gathers. From a
+    # single partition, the round robin puts exactly one row in each of the 50.
     seeds = [f"seed-{i:02d}" for i in range(50)]
-    for minute, session in enumerate(seeds):
-        row = opened_session(spark, session, at(minute))
-        row.coalesce(1).write.format("delta").mode("append").save(uri)
-    # Each batch starts a new session and ends a seeded one, rewriting a file the compaction reads.
-    news = [f"new-{k}" for k in range(6)]
-    batches = [
-        batch_of(
-            spark,
-            starts=[started(news[k], CP2, at(60 + k))],
-            ends=[ended(seeds[k], CP1, at(90 + k), at(k))],
-        )
-        for k in range(6)
-    ]
+    rows = [opened_row(seed, at(minute)) for minute, seed in enumerate(seeds)]
+    seeded = spark.createDataFrame(rows, schema_of(CHARGING_SESSIONS))
+    seeded.coalesce(1).repartition(50).write.format("delta").mode("append").save(uri)
+    assert len(spark.read.format("delta").load(uri).inputFiles()) == 50
+    # The merge starts a session and ends a seeded one: it rewrites a file the compaction gathers.
+    opened = "opened-by-the-merge"
+    batch = batch_of(
+        spark, starts=[started(opened, CP2, at(60))], ends=[ended(seeds[0], CP1, at(90), at(0))]
+    )
     reference = reference_frame(spark)
+    lock = SequencedLock(threading.get_ident())
     slept: list[float] = []
     errors: list[BaseException] = []
 
-    def merges() -> None:
+    def merge() -> None:
         try:
-            for batch_id, batch in enumerate(batches):
-                merge_sessions(batch, batch_id, as_context(ctx), reference, sleep=slept.append)
+            lock.compaction_holds.wait(STEP_CAP_S)  # it asks once the compaction holds the lock
+            merge_sessions(batch, 0, as_context(ctx), reference, sleep=slept.append, lock=lock)
         except BaseException as error:  # reported by the test's thread
             errors.append(error)
 
     clock = StillClock()
-    ops = MaintenanceOps(spark, as_context(ctx), clock=clock)  # the default sessions lock
-    worker = threading.Thread(target=merges, daemon=True)
+    ops = MaintenanceOps(spark, as_context(ctx), clock=clock, sessions_lock=lock)
+    worker = threading.Thread(target=merge, daemon=True)
     worker.start()
     try:
-        passes = [ops.compact((CHARGING_SESSIONS,))["charging_sessions"] for _ in range(3)]
+        result = ops.compact((CHARGING_SESSIONS,))
     finally:
-        worker.join(300)
+        lock.compaction_holds.set()  # a compaction that never took the lock leaves no one waiting
+        worker.join(2 * STEP_CAP_S)
 
     assert not worker.is_alive()
     assert errors == []
-    assert not [result for result in passes if "skipped" in result]
-    assert passes[0]["files_removed"] >= 50  # the first pass gathered the seeded files
-    assert slept == []  # no merge lost a conflict and was retried
-    assert clock.slept == []  # and no compaction either
-    table = table_rows(spark, uri)
-    assert sorted(table) == sorted(seeds + news)
-    assert {s: table[s]["ended_at"] for s in seeds} == {
-        s: at(90 + k) if k < len(news) else None for k, s in enumerate(seeds)
+    # The merge asked for the lock while the compaction held it, so it read the table only after
+    # the OPTIMIZE had committed; neither lost a conflict, and nobody retried.
+    assert lock.asked == [("compaction", None), ("merge", "compaction")]
+    history = {h["operation"]: h for h in DeltaTable.forPath(spark, uri).history().collect()}
+    assert history["MERGE"]["readVersion"] >= history["OPTIMIZE"]["version"]
+    assert result == {
+        "charging_sessions": {"files_added": 1, "files_removed": 50, "files_considered": 50}
     }
-    assert {s: table[s]["started_at"] for s in news} == {s: at(60 + k) for k, s in enumerate(news)}
+    assert slept == []
+    assert clock.slept == []
+    table = table_rows(spark, uri)
+    assert sorted(table) == sorted([*seeds, opened])
+    assert {s: table[s]["ended_at"] for s in seeds} == {
+        s: at(90) if s == seeds[0] else None for s in seeds
+    }
+    assert table[opened]["started_at"] == at(60)
     assert_compatible(spark, uri)
 
 
