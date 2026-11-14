@@ -5,6 +5,7 @@ would break silently: a base tag that drifts from ``versions.py``, a pyspark in 
 environment that shadows the distribution's, a root user, a COPY that the build context hides.
 """
 
+import json
 import os
 import re
 import subprocess
@@ -200,7 +201,45 @@ def test_the_build_context_opens_only_what_the_dockerfile_copies() -> None:
 
     assert patterns[0] == "*"
     assert opened == _copied_from_context()
-    assert {"docker/versions.env", "src", "uv.lock"} <= opened
+    assert {"docker/versions.env", "docker/spark/conf", "src", "uv.lock"} <= opened
+
+
+def test_the_runtime_copies_the_json_log_configuration_for_spark() -> None:
+    assert "COPY docker/spark/conf/ /opt/spark/conf/" in RUNTIME
+
+    template = json.loads((SPARK_DIR / "conf" / "streamhouse-log.json").read_text(encoding="utf-8"))
+    assert set(template) == {
+        "timestamp",
+        "level",
+        "logger",
+        "event",
+        "service",
+        "thread",
+        "exception",
+    }
+
+    properties_lines = [
+        line.strip()
+        for line in (SPARK_DIR / "conf" / "log4j2.properties")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    props = {
+        key.strip(): value.strip()
+        for line in properties_lines
+        if "=" in line
+        for key, value in [line.split("=", 1)]
+    }
+    assert props["rootLogger.level"] == "warn"
+    assert props["appender.console.target"] == "SYSTEM_ERR"
+    assert props["appender.console.layout.type"] == "JsonTemplateLayout"
+    assert (
+        props["appender.console.layout.eventTemplateUri"]
+        == "file:///opt/spark/conf/streamhouse-log.json"
+    )
+    assert props["logger.jetty.name"] == "org.sparkproject.jetty"
+    assert props["logger.jetty.level"] == "warn"
 
 
 # --- Scripts -----------------------------------------------------------------------------------

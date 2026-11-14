@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import logging
 import sys
-from typing import TYPE_CHECKING, TextIO
+from typing import TYPE_CHECKING, Any, TextIO
 
 import structlog
-from structlog.typing import Processor
+from structlog.typing import EventDict, Processor
 
 from streamhouse.config import LogLevel
+from streamhouse.error_text import strip_url_credentials
 
 if TYPE_CHECKING:
     _StreamHandler = logging.StreamHandler[TextIO]
@@ -49,25 +50,50 @@ class _CurrentStdoutHandler(_StreamHandler):
         super().flush()
 
 
-def configure_logging(level: LogLevel = "INFO", json_output: bool = True) -> None:
-    """Route structlog and stdlib logging through a single stdout handler.
+def _impose_service(service: str) -> Processor:
+    """Attach ``service`` to every log event, overriding any caller-supplied value."""
+
+    def processor(_logger: Any, _method_name: str, event_dict: EventDict) -> EventDict:
+        event_dict["service"] = service
+        return event_dict
+
+    return processor
+
+
+def scrub_url_credentials(_logger: Any, _method_name: str, event_dict: EventDict) -> EventDict:
+    """Remove ``user:password@`` from URLs in every string field, including formatted exceptions."""
+    for key, value in list(event_dict.items()):
+        if isinstance(value, str):
+            event_dict[key] = strip_url_credentials(value)
+    return event_dict
+
+
+def configure_logging(
+    level: LogLevel = "INFO", json_output: bool = True, service: str = "cli"
+) -> None:
+    """Route structlog, stdlib logging and Python warnings through a single stdout handler.
 
     Calling it again replaces the previous configuration; the CLI calls it once with the
     values from the settings.
     """
+    shared_processors: list[Processor] = [
+        *_SHARED_PROCESSORS,
+        _impose_service(service),
+        scrub_url_credentials,
+    ]
     renderer: Processor = (
         structlog.processors.JSONRenderer()
         if json_output
         else structlog.dev.ConsoleRenderer(colors=False)
     )
     structlog.configure(
-        processors=[*_SHARED_PROCESSORS, structlog.stdlib.ProcessorFormatter.wrap_for_formatter],
+        processors=[*shared_processors, structlog.stdlib.ProcessorFormatter.wrap_for_formatter],
         logger_factory=structlog.stdlib.LoggerFactory(),
         wrapper_class=structlog.stdlib.BoundLogger,
         cache_logger_on_first_use=False,
     )
     formatter = structlog.stdlib.ProcessorFormatter(
-        foreign_pre_chain=_SHARED_PROCESSORS,
+        foreign_pre_chain=shared_processors,
         processors=[structlog.stdlib.ProcessorFormatter.remove_processors_meta, renderer],
     )
     handler = _CurrentStdoutHandler()
@@ -77,6 +103,8 @@ def configure_logging(level: LogLevel = "INFO", json_output: bool = True) -> Non
     root.setLevel(level)
     for name in _QUIET_LOGGERS:
         logging.getLogger(name).setLevel(logging.WARNING)
+    logging.captureWarnings(False)
+    logging.captureWarnings(True)
 
 
 def get_logger(name: str) -> structlog.stdlib.BoundLogger:

@@ -70,6 +70,7 @@ COPY --from=jars /opt/streamhouse/jars/ /opt/spark/jars/
 COPY --from=jars /opt/streamhouse/jars-added.txt /opt/streamhouse/jars-skipped.txt /opt/streamhouse/
 COPY --from=python /opt/python /opt/python
 COPY --from=builder /app/.venv /app/.venv
+COPY docker/spark/conf/ /opt/spark/conf/
 COPY docker/spark/entrypoint.sh /opt/streamhouse/entrypoint.sh
 
 # El worker escribe aquí los directorios de las aplicaciones (en compose, un volumen con nombre que

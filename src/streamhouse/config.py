@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     env: Environment = "local"
     log_level: LogLevel = "INFO"
     log_json: bool = True
+    service: str = Field(default="cli", pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
 
     @field_validator("log_level", mode="before")
     @classmethod

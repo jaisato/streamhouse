@@ -2,6 +2,8 @@ import io
 import json
 import logging
 import sys
+import threading
+import warnings
 
 import pytest
 
@@ -78,3 +80,51 @@ def test_alembic_does_not_announce_its_plugins_but_still_tells_what_it_migrates(
     out = capsys.readouterr().out
     assert "setup plugin" not in out
     assert "Running upgrade" in out
+
+
+def test_every_line_carries_the_five_keys_and_the_service(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure_logging(level="INFO", json_output=True, service="api")
+
+    get_logger("streamhouse.api").info("started")
+    thread = threading.Thread(target=lambda: logging.getLogger("x").warning("from_thread"))
+    thread.start()
+    thread.join()
+    warnings.warn("careful now", UserWarning, stacklevel=1)
+
+    lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
+    assert len(lines) == 3
+    for record in lines:
+        assert {"timestamp", "level", "logger", "event", "service"} <= record.keys()
+        assert record["timestamp"].endswith("Z")
+        assert record["service"] == "api"
+    assert [record["logger"] for record in lines] == ["streamhouse.api", "x", "py.warnings"]
+
+
+def test_a_service_field_given_by_a_call_is_overwritten(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure_logging(level="INFO", json_output=True, service="api")
+
+    get_logger("streamhouse.api").info("e", service="otro")
+
+    record = json.loads(capsys.readouterr().out.strip())
+    assert record["service"] == "api"
+
+
+def test_credentials_in_urls_are_scrubbed_from_every_line(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure_logging(level="INFO", json_output=True, service="api")
+
+    try:
+        raise RuntimeError("boom at http://u:p@h:1/db")
+    except RuntimeError:
+        get_logger("streamhouse.api").exception("failed", error="cannot reach http://u:p@h:1/s3")
+
+    raw = capsys.readouterr().out.strip()
+    assert "u:p@" not in raw
+    record = json.loads(raw)
+    assert record["error"] == "cannot reach http://h:1/s3"
+    assert "http://h:1/db" in record["exception"]

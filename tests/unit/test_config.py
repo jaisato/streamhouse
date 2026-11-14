@@ -29,6 +29,23 @@ def test_settings_defaults_without_environment() -> None:
     assert settings.env == "local"
     assert settings.log_level == "INFO"
     assert settings.log_json is True
+    assert settings.service == "cli"
+
+
+def test_settings_rejects_an_invalid_service_name_naming_the_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from streamhouse.config import describe_settings_error
+
+    monkeypatch.setenv("STREAMHOUSE_SERVICE", "API!")
+
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()
+
+    lines = describe_settings_error(excinfo.value, Settings)
+    assert len(lines) == 1
+    assert "STREAMHOUSE_SERVICE" in lines[0]
+    assert "API!" not in lines[0]
 
 
 def test_settings_reads_prefixed_environment(monkeypatch: pytest.MonkeyPatch) -> None:

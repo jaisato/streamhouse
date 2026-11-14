@@ -8,6 +8,7 @@
 !src/
 !docker/versions.env
 !docker/spark/bake-jars.sh
+!docker/spark/conf/
 !docker/spark/entrypoint.sh
 !docker/spark/noop.py
 **/__pycache__/

@@ -206,12 +206,21 @@ def test_a_task_opts_in_to_push_the_last_log_line(operators: ModuleType) -> None
 
 
 def test_the_environment_sets_home_and_keeps_the_callers_keys(operators: ModuleType) -> None:
-    assert _operator(operators).environment == {"HOME": HOME}
+    assert _operator(operators).environment == {
+        "HOME": HOME,
+        "STREAMHOUSE_SERVICE": "airflow-task",
+    }
     assert _operator(operators, environment={"STREAMHOUSE_LOG_FORMAT": "json"}).environment == {
         "HOME": HOME,
+        "STREAMHOUSE_SERVICE": "airflow-task",
         "STREAMHOUSE_LOG_FORMAT": "json",
     }
-    assert _operator(operators, environment={"HOME": "/work"}).environment == {"HOME": "/work"}
+    assert _operator(
+        operators, environment={"HOME": "/work", "STREAMHOUSE_SERVICE": "other"}
+    ).environment == {
+        "HOME": "/work",
+        "STREAMHOUSE_SERVICE": "airflow-task",
+    }
 
 
 @pytest.mark.parametrize("name", FORWARDED_ENV)
@@ -316,16 +325,17 @@ def test_execute_forwards_only_the_object_store_settings_privately(
     sent = fake_api.container["environment"]
     assert sent["STREAMHOUSE_S3_SECRET_KEY"] == SECRET
     assert sent["HOME"] == HOME
+    assert sent["STREAMHOUSE_SERVICE"] == "airflow-task"
     assert op._private_environment == {
         "STREAMHOUSE_S3_ENDPOINT": "http://objectstore:8333",
         "STREAMHOUSE_S3_SECRET_KEY": SECRET,
     }
-    assert set(sent) - {"HOME"} <= set(FORWARDED_ENV)
+    assert set(sent) - {"HOME", "STREAMHOUSE_SERVICE"} <= set(FORWARDED_ENV)
     assert "STREAMHOUSE_STREAMING_CONTROL_TOKEN" not in sent
     assert "AIRFLOW__CORE__FERNET_KEY" not in sent
     # The rendered field (stored in the metadata database and shown in the UI) has no secret.
     assert SECRET not in str(op.environment)
-    assert set(op.environment) == {"HOME"}
+    assert set(op.environment) == {"HOME", "STREAMHOUSE_SERVICE"}
 
 
 @pytest.mark.usefixtures("docker_env")
@@ -344,7 +354,7 @@ def test_the_database_password_travels_privately_and_never_in_the_rendered_envir
     assert op._private_environment["STREAMHOUSE_DB_HOST"] == "postgres"
     assert fake_api.container["environment"]["STREAMHOUSE_DB_PASSWORD"] == password
     assert password not in str(op.environment)
-    assert set(op.environment) == {"HOME"}
+    assert set(op.environment) == {"HOME", "STREAMHOUSE_SERVICE"}
     with pytest.raises(ValueError, match="STREAMHOUSE_DB_PASSWORD"):
         _operator(operators, environment={"STREAMHOUSE_DB_PASSWORD": password})
 

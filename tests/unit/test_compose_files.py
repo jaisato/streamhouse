@@ -1103,6 +1103,7 @@ def test_api_migrate_gets_the_database_and_nothing_else() -> None:
         "STREAMHOUSE_DB_HOST",
         "STREAMHOUSE_DB_PASSWORD",
         "STREAMHOUSE_LOG_LEVEL",
+        "STREAMHOUSE_SERVICE",
     }
     assert environment["STREAMHOUSE_DB_HOST"] == "postgres"
     assert environment["STREAMHOUSE_DB_PASSWORD"].startswith("${STREAMHOUSE_DB_PASSWORD:?")
@@ -1357,6 +1358,7 @@ DASHBOARD_ENVIRONMENT = {
     "STREAMHOUSE_S3_LAKEHOUSE_BUCKET",
     "STREAMHOUSE_S3_QUALITY_BUCKET",
     "STREAMHOUSE_LOG_LEVEL",
+    "STREAMHOUSE_SERVICE",
     "HOME",
 }
 #: The two settings of the dashboard's DuckDB that compose forwards, with their defaults.
@@ -1509,3 +1511,26 @@ def test_env_example_documents_the_demo_key_commented_out_with_the_command_that_
     # made by the API and shown once.
     assert any("make api-keys" in line for line in comments), comments
     assert index > lines.index("# --- Opcionales ---")
+
+
+OWN_SERVICES = (
+    "topics-init",
+    "producer",
+    "spark-master",
+    "spark-worker",
+    "streaming",
+    "api-migrate",
+    "api",
+    "dashboard",
+)
+
+
+def test_every_own_service_sets_its_service_name_for_the_logs() -> None:
+    expected = {name: name for name in OWN_SERVICES}
+    actual = {
+        name: _environment(name)["STREAMHOUSE_SERVICE"]
+        for name in _services()
+        if "STREAMHOUSE_SERVICE" in _environment(name)
+    }
+
+    assert actual == expected
