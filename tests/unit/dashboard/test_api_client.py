@@ -14,6 +14,8 @@ from streamhouse.dashboard.api_client import (
     ApiUnreachable,
     DemoApiClient,
     masked_curl,
+    read_metrics,
+    ready_status,
 )
 from tests.unit.orchestration.stub_server import Stub
 
@@ -233,3 +235,91 @@ def test_the_curl_quotes_for_the_shell_and_drops_the_credentials_of_the_url() ->
 
 def test_the_curl_without_parameters_has_no_query() -> None:
     assert shlex.split(masked_curl("http://api:8000", "/me", None))[-1] == "http://api:8000/me"
+
+
+# --- X-Request-ID, ready_status and read_metrics --------------------------------------------
+
+
+def test_every_demo_call_sends_a_fresh_32_hex_request_id_and_logs_it_on_failure(
+    stub: Stub, closed_url: str
+) -> None:
+    client = client_for(stub)
+    client.get_json("/me")
+    client.get_json("/me/sessions")
+
+    ids = [hdrs["x-request-id"] for hdrs in stub.request_headers]
+    assert len(ids) == 2
+    assert ids[0] != ids[1]
+    for req_id in ids:
+        assert len(req_id) == 32
+        assert all(ch in "0123456789abcdef" for ch in req_id)
+
+    with capture_logs() as logs, pytest.raises(ApiUnreachable):
+        DemoApiClient(closed_url, SecretStr(KEY)).get_json("/me")
+    [warning] = logs
+    assert len(warning["request_id"]) == 32
+    assert all(ch in "0123456789abcdef" for ch in warning["request_id"])
+
+
+def test_ready_status_returns_the_status_or_none_when_the_api_is_down(
+    stub: Stub, closed_url: str
+) -> None:
+    stub.status = 200
+    assert ready_status(stub.url + "/") == 200
+
+    stub.status = 503
+    assert ready_status(stub.url) == 503
+
+    with capture_logs() as logs:
+        assert ready_status(closed_url) is None
+    assert logs[0]["event"] == "dashboard_api_unreachable"
+    assert logs[0]["path"] == "/ready"
+
+    with pytest.raises(ValueError, match="http"):
+        ready_status("ftp://api:8000")
+    with pytest.raises(ValueError, match="ASCII"):
+        ready_status("http://ápi:8000")
+
+
+def test_read_metrics_sends_bearer_token_and_raises_fixed_error_when_unavailable(
+    stub: Stub, closed_url: str
+) -> None:
+    metrics_tok = secrets.token_hex(16)
+    stub.status = 200
+    stub.body = "streamhouse_api_requests_total 7\n"
+
+    text = read_metrics(stub.url + "/", SecretStr(metrics_tok))
+    assert text == "streamhouse_api_requests_total 7\n"
+    assert stub.requests == [
+        {
+            "method": "GET",
+            "path": "/metrics",
+            "authorization": f"Bearer {metrics_tok}",
+        }
+    ]
+
+    stub.status = 401
+    stub.body = {"error": "unauthorized"}
+    with capture_logs() as rejected_logs, pytest.raises(ApiUnreachable) as rejected:
+        read_metrics(stub.url, SecretStr(metrics_tok))
+    _assert_fixed_error(rejected.value, metrics_tok, stub.url)
+    assert metrics_tok not in repr(rejected_logs)
+
+    stub.status = 200
+    stub.body = b"\xff\xfe"
+    with pytest.raises(ApiUnreachable):
+        read_metrics(stub.url, SecretStr(metrics_tok))
+
+    with pytest.raises(ApiUnreachable) as down:
+        read_metrics(closed_url, SecretStr(metrics_tok))
+    _assert_fixed_error(down.value, metrics_tok, closed_url)
+
+    with pytest.raises(ValueError, match="http"):
+        read_metrics("ftp://api:8000", SecretStr(metrics_tok))
+    with pytest.raises(ValueError, match="ASCII"):
+        read_metrics("http://ápi:8000", SecretStr(metrics_tok))
+    with pytest.raises(ValueError, match="empty"):
+        read_metrics(stub.url, SecretStr("  "))
+    with pytest.raises(ValueError, match="printable ASCII") as unsafe_exc:
+        read_metrics(stub.url, SecretStr(metrics_tok + "\n"))
+    assert metrics_tok not in str(unsafe_exc.value)

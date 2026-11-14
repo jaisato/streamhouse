@@ -22,6 +22,7 @@ import urllib.request
 from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlencode
+from uuid import uuid4
 
 from pydantic import SecretStr
 
@@ -57,17 +58,14 @@ class DemoApiClient:
     """
 
     def __init__(self, base_url: str, key: SecretStr, timeout_s: float = 5.0) -> None:
-        if not base_url.startswith(("http://", "https://")):
-            raise ValueError("the API URL must be an http:// or https:// URL")
-        if not base_url.isascii():
-            raise ValueError("the API URL must be ASCII")
+        clean_base = _validated_base_url(base_url)
         if not key.get_secret_value().strip():
             raise ValueError("the demo API key must not be empty")
         if not header_safe(key.get_secret_value()):
             raise ValueError(
                 "the demo API key must be printable ASCII, without spaces or line breaks around it"
             )
-        self._base_url = base_url.rstrip("/")
+        self._base_url = clean_base
         self._key = key
         self._timeout_s = timeout_s
 
@@ -84,23 +82,83 @@ class DemoApiClient:
             raise ValueError("the path must start with /")
         if not path.isascii():
             raise ValueError("the path must be ASCII")
+        request_id = uuid4().hex
         request = urllib.request.Request(  # noqa: S310 - the scheme is checked in __init__
             _url(self._base_url, path, params),
             headers={
                 "Authorization": f"Bearer {self._key.get_secret_value()}",
                 "Accept": "application/json",
+                "X-Request-ID": request_id,
             },
         )
         try:
             status, raw = send(request, self._timeout_s)
         except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
             # The type alone: the text of a URLError can quote the URL.
-            _log.warning("dashboard_api_unreachable", path=path, error=type(error).__name__)
+            _log.warning(
+                "dashboard_api_unreachable",
+                path=path,
+                request_id=request_id,
+                error=type(error).__name__,
+            )
             raise ApiUnreachable(type(error).__name__) from None
         try:
             return status, json.loads(raw)
         except (ValueError, RecursionError):
             return status, None
+
+
+def ready_status(base_url: str, timeout_s: float = 5.0) -> int | None:
+    """``GET /ready`` of ``base_url``: HTTP status code, or ``None`` if unreachable."""
+    clean_base = _validated_base_url(base_url)
+    request = urllib.request.Request(  # noqa: S310 - scheme validated in _validated_base_url
+        f"{clean_base}/ready",
+        method="GET",
+    )
+    try:
+        status, _ = send(request, timeout_s)
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
+        _log.warning("dashboard_api_unreachable", path="/ready", error=type(error).__name__)
+        return None
+    return status
+
+
+def read_metrics(base_url: str, token: SecretStr, timeout_s: float = 5.0) -> str:
+    """``GET /metrics`` with ``token`` as ``Bearer``; raise :class:`ApiUnreachable` unless 200."""
+    clean_base = _validated_base_url(base_url)
+    raw_token = token.get_secret_value()
+    if not raw_token.strip():
+        raise ValueError("the API metrics token must not be empty")
+    if not header_safe(raw_token):
+        raise ValueError(
+            "the API metrics token must be printable ASCII, without spaces or line breaks around it"
+        )
+    request = urllib.request.Request(  # noqa: S310 - scheme validated in _validated_base_url
+        f"{clean_base}/metrics",
+        method="GET",
+        headers={"Authorization": f"Bearer {raw_token}"},
+    )
+    try:
+        status, raw = send(request, timeout_s)
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
+        _log.warning("dashboard_api_unreachable", path="/metrics", error=type(error).__name__)
+        raise ApiUnreachable(type(error).__name__) from None
+    if status != 200:
+        _log.warning("dashboard_api_unreachable", path="/metrics", status=status, error="HTTPError")
+        raise ApiUnreachable(f"HTTP_{status}") from None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        _log.warning("dashboard_api_unreachable", path="/metrics", error=type(error).__name__)
+        raise ApiUnreachable(type(error).__name__) from None
+
+
+def _validated_base_url(base_url: str) -> str:
+    if not base_url.startswith(("http://", "https://")):
+        raise ValueError("the API URL must be an http:// or https:// URL")
+    if not base_url.isascii():
+        raise ValueError("the API URL must be ASCII")
+    return base_url.rstrip("/")
 
 
 def masked_curl(base_url: str, path: str, params: Mapping[str, str] | None) -> str:

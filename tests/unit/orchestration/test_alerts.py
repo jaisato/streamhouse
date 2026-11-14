@@ -231,6 +231,29 @@ def test_ingest_idle_reads_the_monotonic_age_from_the_driver() -> None:
     assert evaluate(idle, disabled) == []
 
 
+def test_bronze_lag_and_idle_are_read_from_nested_last_progress_too() -> None:
+    body = {
+        "status": "ok",
+        "queries": {
+            "bronze": {
+                "healthy": True,
+                "active": True,
+                "last_progress": {
+                    "offsets_behind_by_topic": {"ev.telemetry.meter_values": 150_000},
+                    "last_input_age_s": 1950.0,
+                },
+                "status": {"message": "Waiting for next trigger"},
+            }
+        },
+        "maintenance": {"running": None, "last_by_op": {}},
+    }
+    alerts = evaluate(_healthy_observation(health=body), AlertThresholds())
+    assert [(a.rule, dict(a.labels)) for a in alerts] == [
+        ("ingest_idle", {}),
+        ("kafka_lag_high", {"topic": "ev.telemetry.meter_values"}),
+    ]
+
+
 def test_maintenance_failed_emits_one_warning_per_failed_op_without_raw_error_text() -> None:
     body = _healthy_driver(
         last_by_op={

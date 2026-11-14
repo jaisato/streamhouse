@@ -39,10 +39,12 @@ from streamhouse.dashboard.health import NOT_CONFIGURED, UNKNOWN_NAME, UNREACHAB
 from streamhouse.dashboard.quality import QualityUnreadable, latest_run
 from streamhouse.lakehouse import duck as lakehouse_duck
 from streamhouse.lakehouse.duck import DuckDBSetupError
+from streamhouse.orchestration.alerts import API_METRICS_TOKEN_ENV
 from streamhouse.orchestration.control_client import CONTROL_READ_TOKEN_ENV, CONTROL_URL_ENV
 from tests.unit.conftest import Gold
+from tests.unit.dashboard.test_health import FIXED_API_METRICS
 from tests.unit.dashboard.test_quality import write_report, write_suite
-from tests.unit.orchestration.stub_server import Stub
+from tests.unit.orchestration.stub_server import Stub, running_stub
 
 APP = Path(cache.__file__).parent / "app.py"
 NOW = datetime(2026, 11, 3, tzinfo=UTC)
@@ -86,6 +88,12 @@ def quality_root(tmp_path: Path) -> Path:
     root = tmp_path / "quality"
     root.mkdir()
     return root
+
+
+@pytest.fixture
+def api_stub() -> Iterator[Stub]:
+    with running_stub() as state:
+        yield state
 
 
 @pytest.fixture
@@ -582,13 +590,18 @@ def test_the_health_page_shows_the_queries_that_are_not_healthy_and_the_age_of_g
 
     app = opened(started(), HEALTH)
 
-    assert app.error.values == ["Queries no sanas: silver"]
+    assert app.error.values == [
+        "Queries no sanas: silver",
+        "query_unhealthy{maintenance=optimize,query=silver}: "
+        "La consulta silver no está sana durante optimize.",
+    ]
     queries = app.dataframe[0].value
     assert list(queries["name"]) == ["bronze", "silver"]
     assert list(queries["healthy"]) == [True, False]
     assert list(queries["max_offsets_behind_latest"]) == [0, 1200]
     assert list(queries["message"]) == ["Waiting for next trigger", "Processing new data"]
     assert app.info.values == ["Mantenimiento en curso: optimize"]
+    assert "Métricas de la API sin configurar." in app.caption.values
     age = reader.gold_age(later)
     assert age is not None
     assert timedelta(hours=1) < age < timedelta(hours=2)
@@ -608,9 +621,12 @@ def test_the_health_page_shows_the_queries_that_are_not_healthy_and_the_age_of_g
     cache.control_plane_health.clear()
     app.run()
 
-    assert app.success.values == ["Todas las queries están sanas."]
+    assert app.success.values == ["Todas las queries están sanas.", "Sin alertas."]
     assert not app.error
-    assert app.caption.values == ["Sin mantenimiento en curso."]
+    assert app.caption.values == [
+        "Sin mantenimiento en curso.",
+        "Métricas de la API sin configurar.",
+    ]
     assert list(app.dataframe[0].value["name"]) == ["bronze"]
 
     # A 503 before any query has started: not healthy, and no query to show.
@@ -619,7 +635,10 @@ def test_the_health_page_shows_the_queries_that_are_not_healthy_and_the_age_of_g
     cache.control_plane_health.clear()
     app.run()
 
-    assert app.error.values == ["El plano de control dice que no está sano."]
+    assert app.error.values == [
+        "El plano de control dice que no está sano.",
+        "query_unhealthy: El driver de streaming no tiene consultas sanas.",
+    ]
     assert not app.dataframe
 
 
@@ -645,7 +664,12 @@ def test_the_health_page_shows_no_place_nor_error_of_a_status_nor_markdown_in_a_
             ),
             f"bronze **{marker}** [link](http://{marker}.example)": _query(healthy=False),
         },
-        "maintenance": {"running": f"optimize **x** [{marker}](http://evil.example)"},
+        "maintenance": {
+            "running": f"optimize **x** [{marker}](http://evil.example)",
+            "last_by_op": {
+                "backfill": {"error": f"Py4JJavaError: s3a://lakehouse/{marker} objectstore:8333"}
+            },
+        },
     }
 
     app = opened(started(), HEALTH)
@@ -657,12 +681,251 @@ def test_the_health_page_shows_no_place_nor_error_of_a_status_nor_markdown_in_a_
         "Waiting for next trigger",
     ]
     assert list(queries["name"]) == ["cp_metrics_1m", "silver", UNKNOWN_NAME]
-    assert app.error.values == [f"Queries no sanas: silver, {UNKNOWN_NAME}"]
+    assert app.error.values == [
+        f"Queries no sanas: silver, {UNKNOWN_NAME}",
+        f"query_unhealthy{{maintenance={UNKNOWN_NAME},query={UNKNOWN_NAME}}}: "
+        f"La consulta {UNKNOWN_NAME} no está sana durante {UNKNOWN_NAME}.",
+        f"query_unhealthy{{maintenance={UNKNOWN_NAME},query=silver}}: "
+        f"La consulta silver no está sana durante {UNKNOWN_NAME}.",
+    ]
+    assert app.warning.values == [
+        "maintenance_failed{op=backfill}: La última ejecución de backfill falló."
+    ]
     assert app.info.values == [f"Mantenimiento en curso: {UNKNOWN_NAME}"]
     page = page_text(app)
     assert marker not in page
     assert "s3a" not in page
     assert "objectstore" not in page
+
+
+@pytest.mark.usefixtures("dashboard")
+def test_the_health_page_shows_real_metrics(
+    stub: Stub, api_stub: Stub, reader: GoldReader, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    later = datetime(2026, 11, 4, 1, 30, tzinfo=UTC)
+    monkeypatch.setattr(cache, "now", lambda: later)
+    read_tok = secrets.token_hex(16)
+    api_tok = secrets.token_hex(16)
+    monkeypatch.setenv(CONTROL_READ_TOKEN_ENV, read_tok)
+    monkeypatch.setenv(CONTROL_URL_ENV, stub.url)
+    monkeypatch.setenv(API_URL_ENV, api_stub.url)
+    monkeypatch.setenv(API_METRICS_TOKEN_ENV, api_tok)
+
+    five_topics = {
+        "ev.payments.receipts": 2,
+        "ev.sessions.ended": 4,
+        "ev.sessions.started": 6,
+        "ev.telemetry.heartbeats": 12,
+        "ev.telemetry.meter_values": 45,
+    }
+    stub.status = 200
+    stub.body = {
+        "status": "ok",
+        "queries": {
+            "bronze": {
+                "healthy": True,
+                "active": True,
+                "last_progress": {
+                    "at": "2026-11-04T01:29:57+00:00",
+                    "age_s": 3.0,
+                    "batch_id": 12,
+                    "input_rows": 250,
+                    "batch_duration_ms": 420,
+                    "max_offsets_behind_latest": 45,
+                    "offsets_behind_by_topic": five_topics,
+                    "state_memory_bytes": None,
+                    "state_rows": None,
+                    "healthy": True,
+                },
+                "status": {"message": "Waiting for next trigger"},
+            },
+            "silver": {
+                "healthy": True,
+                "active": True,
+                "last_progress": {
+                    "at": "2026-11-04T01:29:58+00:00",
+                    "age_s": 2.0,
+                    "batch_id": 12,
+                    "input_rows": 240,
+                    "batch_duration_ms": 610,
+                    "max_offsets_behind_latest": None,
+                    "state_memory_bytes": 15_728_640,  # 15.0 MiB
+                    "state_rows": 8500,
+                    "healthy": True,
+                },
+                "status": {"message": "Waiting for next trigger"},
+            },
+        },
+        "maintenance": {"running": None, "last_by_op": {}},
+        "driver": {
+            "jvm_heap_used_bytes": 536_870_912,  # 0.50 GiB
+            "jvm_heap_max_bytes": 2_147_483_648,  # 2.00 GiB
+        },
+    }
+    api_stub.routes = {
+        "/ready": (200, {"status": "ok"}),
+        "/metrics": (200, FIXED_API_METRICS),
+    }
+
+    app = opened(started(), HEALTH)
+
+    queries = app.dataframe[0].value
+    assert list(queries["age_s"]) == [3.0, 2.0]
+    assert pd.isna(queries["state_mib"].iloc[0])
+    assert queries["state_mib"].iloc[1] == pytest.approx(15.0)
+    assert pd.isna(queries["state_rows"].iloc[0])
+    assert queries["state_rows"].iloc[1] == pytest.approx(8500.0)
+    columns_json = json.dumps(json.loads(app.dataframe[0].proto.columns), ensure_ascii=False)
+    for col_title in ("Edad del último progreso (s)", "Estado (MiB)", "Filas de estado"):
+        assert col_title in columns_json
+
+    _, lag_rows = drawn(app)["topic"]
+    assert dict(zip(lag_rows["topic"], lag_rows["offsets"], strict=True)) == five_topics
+
+    age = reader.gold_age(later)
+    assert age is not None
+    assert metrics(app) == {
+        "Heap del driver": "0.50 / 2.00 GiB",
+        "Peticiones": "100",
+        "% 5xx": "5.00 %",
+        "p95 (ms)": "750.0",
+        "Exportaciones pendientes": "2",
+        "La más antigua": "146 s",
+        "Ancla de la auditoría": "612 s",
+        "Antigüedad de Gold": views.format_age(age),
+    }
+    assert any("desde el arranque de la API" in cap for cap in app.caption.values)
+    auth_df = app.dataframe[1].value
+    assert dict(zip(auth_df["reason"], auth_df["count"], strict=True)) == {
+        "missing": 4,
+        "revoked": 1,
+    }
+    assert app.success.values == ["Todas las queries están sanas.", "Sin alertas."]
+    assert [req["path"] for req in api_stub.requests] == ["/ready", "/metrics"]
+    assert api_stub.requests[1]["authorization"] == f"Bearer {api_tok}"
+
+
+@pytest.mark.usefixtures("dashboard")
+def test_the_health_page_lists_the_alerts(
+    stub: Stub, closed_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(CONTROL_READ_TOKEN_ENV, secrets.token_hex(16))
+    monkeypatch.setenv(CONTROL_URL_ENV, stub.url)
+    stub.status = 200
+    stub.body = {
+        "status": "ok",
+        "queries": {
+            "bronze": {
+                "healthy": True,
+                "active": True,
+                "last_progress": {
+                    "at": "2026-11-02T23:59:30+00:00",
+                    "age_s": 1.0,
+                    "batch_id": 7,
+                    "input_rows": 40,
+                    "batch_duration_ms": 800,
+                    "max_offsets_behind_latest": 150_000,
+                    "offsets_behind_by_topic": {"ev.telemetry.meter_values": 150_000},
+                    "healthy": True,
+                },
+                "status": {"message": "Waiting for next trigger"},
+            }
+        },
+        "maintenance": {"running": None, "last_by_op": {}},
+    }
+
+    app = opened(started(), HEALTH)
+    assert len(app.warning.values) == 1
+    assert "ev.telemetry.meter_values" in app.warning.values[0]
+    assert "kafka_lag_high" in app.warning.values[0]
+
+    # Driver down -> critical driver_unreachable error.
+    st.cache_resource.clear()
+    cache.control_plane_health.clear()
+    monkeypatch.setenv(CONTROL_URL_ENV, closed_url)
+    app.run()
+
+    assert any("driver_unreachable" in err for err in app.error.values)
+
+
+@pytest.mark.usefixtures("dashboard")
+def test_no_token_reaches_the_page(
+    stub: Stub, api_stub: Stub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read_tok = f"shrt_{secrets.token_hex(16)}"
+    api_tok = f"shmt_{secrets.token_hex(16)}"
+    monkeypatch.setenv(CONTROL_READ_TOKEN_ENV, read_tok)
+    monkeypatch.setenv(CONTROL_URL_ENV, stub.url)
+    monkeypatch.setenv(API_URL_ENV, api_stub.url)
+    monkeypatch.setenv(API_METRICS_TOKEN_ENV, api_tok)
+    stub.status = 200
+    stub.body = {
+        "status": "ok",
+        "queries": {"bronze": _query(healthy=True)},
+        "maintenance": {"running": None},
+    }
+    api_stub.routes = {
+        "/ready": (200, {"status": "ok"}),
+        "/metrics": (200, FIXED_API_METRICS),
+    }
+
+    app = opened(started(), HEALTH)
+    rendered = page_text(app)
+    assert read_tok not in rendered
+    assert api_tok not in rendered
+
+    # Rejection statuses also never leak either token.
+    stub.status = 401
+    api_stub.routes["/metrics"] = (401, {"error": "unauthorized"})
+    cache.control_plane_health.clear()
+    cache.api_overview.clear()
+    app.run()
+
+    rendered_rejected = page_text(app)
+    assert read_tok not in rendered_rejected
+    assert api_tok not in rendered_rejected
+
+
+@pytest.mark.usefixtures("dashboard")
+def test_health_failures_are_not_cached_and_the_fragment_refreshes_every_ten_seconds(
+    stub: Stub, api_stub: Stub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    intervals: list[Any] = []
+    real_fragment = st.fragment
+
+    def recorded_fragment(*args: Any, **kwargs: Any) -> Any:
+        intervals.append(kwargs.get("run_every"))
+        return real_fragment(*args, **kwargs)
+
+    monkeypatch.setattr(st, "fragment", recorded_fragment)
+    monkeypatch.setenv(CONTROL_READ_TOKEN_ENV, secrets.token_hex(16))
+    monkeypatch.setenv(CONTROL_URL_ENV, stub.url)
+    monkeypatch.setenv(API_URL_ENV, api_stub.url)
+    monkeypatch.setenv(API_METRICS_TOKEN_ENV, secrets.token_hex(16))
+
+    # First run: both driver (401) and API metrics (500) fail -> neither failure is cached.
+    stub.status = 401
+    api_stub.routes = {"/ready": (503, {"status": "down"}), "/metrics": (500, "err")}
+    app = opened(started(), HEALTH)
+    assert UNREACHABLE in app.error.values
+    assert ApiUnreachable.MESSAGE in app.error.values
+    assert intervals == [cache.HEALTH_TTL_S]
+    assert cache.HEALTH_TTL_S == 10
+
+    # Without clearing any cache, once both recover the very next run shows live healthy data.
+    stub.status = 200
+    stub.body = {
+        "status": "ok",
+        "queries": {"bronze": _query(healthy=True)},
+        "maintenance": {"running": None},
+    }
+    api_stub.routes = {
+        "/ready": (200, {"status": "ok"}),
+        "/metrics": (200, "streamhouse_api_audit_anchor_readable 1\n"),
+    }
+    app.run()
+    assert app.success.values == ["Todas las queries están sanas.", "Sin alertas."]
+    assert not app.error
 
 
 @pytest.mark.usefixtures("dashboard")
@@ -758,7 +1021,11 @@ def test_each_page_shows_a_fixed_error_without_a_trace_when_its_source_fails(
         CHARGE_POINT: [GoldUnreadable.MESSAGE],
         SESSIONS: [GoldUnreadable.MESSAGE],
         QUALITY: [QualityUnreadable.MESSAGE],
-        HEALTH: [UNREACHABLE, GoldUnreadable.MESSAGE],
+        HEALTH: [
+            UNREACHABLE,
+            "driver_unreachable: El plano de control del driver de streaming no responde.",
+            GoldUnreadable.MESSAGE,
+        ],
         PORTABILITY: [ApiUnreachable.MESSAGE],
     }
 
@@ -823,11 +1090,23 @@ def test_dashboard_settings_that_are_not_valid_are_the_fixed_text_of_the_pages_t
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv(API_URL_ENV, "ftp://api:8000")
+    monkeypatch.setenv(API_METRICS_TOKEN_ENV, secrets.token_hex(16))
 
     app = started()
     for page in (QUALITY, PORTABILITY):
         opened(app, page)
         assert app.error.values == [views.SETTINGS_INVALID], page
+    opened(app, HEALTH)
+    assert app.error.values == [views.SETTINGS_INVALID, views.SETTINGS_INVALID]
+
+    monkeypatch.setenv("STREAMHOUSE_ALERTS_MAX_OFFSETS_BEHIND", "not-an-int")
+    cache.alert_thresholds.clear()
+    app.run()
+    assert app.error.values == [
+        views.SETTINGS_INVALID,
+        views.SETTINGS_INVALID,
+        views.SETTINGS_INVALID,
+    ]
 
 
 @pytest.mark.usefixtures("dashboard")

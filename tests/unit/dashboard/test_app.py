@@ -97,6 +97,7 @@ def test_no_directory_next_to_the_app_is_one_streamlit_discovers_on_its_own() ->
         *((func, cache.GOLD_TTL_S) for func in GOLD_READS),
         (cache.quality_results, cache.QUALITY_TTL_S),
         (cache.control_plane_health, cache.HEALTH_TTL_S),
+        (cache.api_overview, cache.HEALTH_TTL_S),
     ],
     ids=lambda value: value.__name__ if callable(value) else str(value),
 )
@@ -109,7 +110,14 @@ def test_each_read_is_cached_for_the_time_of_its_source(func: Callable[..., Any]
 
 @pytest.mark.parametrize(
     "func",
-    [cache.connection, cache.control_client, cache.dashboard_settings, cache.s3_settings],
+    [
+        cache.connection,
+        cache.control_client,
+        cache.api_metrics_token,
+        cache.alert_thresholds,
+        cache.dashboard_settings,
+        cache.s3_settings,
+    ],
     ids=lambda func: func.__name__,
 )
 def test_the_connection_the_control_client_and_the_settings_are_one_per_process(
@@ -170,7 +178,7 @@ def test_the_reads_of_the_store_are_every_cached_read_but_the_control_plane_s() 
         if isinstance(value, CachedFunc) and value._info.cache_type is CacheType.DATA
     }
 
-    assert reads == {*STORE_READS, "control_plane_health"}
+    assert reads == {*STORE_READS, "control_plane_health", "api_overview"}
 
 
 class _Cursors:

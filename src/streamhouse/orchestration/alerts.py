@@ -303,7 +303,9 @@ def _evaluate_driver(
 
         bronze = queries.get("bronze")
         if isinstance(bronze, Mapping):
-            lag_map = bronze.get("offsets_behind_by_topic")
+            raw_progress = bronze.get("last_progress")
+            bronze_progress = raw_progress if isinstance(raw_progress, Mapping) else bronze
+            lag_map = bronze_progress.get("offsets_behind_by_topic")
             if isinstance(lag_map, Mapping):
                 for raw_topic, raw_lag in lag_map.items():
                     if (
@@ -325,7 +327,7 @@ def _evaluate_driver(
                                 labels={"topic": topic},
                             )
                         )
-            last_input_age = bronze.get("last_input_age_s")
+            last_input_age = bronze_progress.get("last_input_age_s")
             if (
                 thresholds.max_idle_s > 0.0
                 and isinstance(last_input_age, (int, float))

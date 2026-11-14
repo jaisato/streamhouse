@@ -1,9 +1,10 @@
 # Cuadro de mando
 
 Un cuadro de mando en Streamlit para quien opera la plataforma y para quien la evalúa: el estado de la red de carga
-(sesiones, energía, ingresos, puntos de carga), el de las suites de calidad y del informe del Art. 10, el del streaming
-y una demostración de la API de portabilidad. Lee Gold y los resultados de calidad con DuckDB, pregunta al plano de
-control del driver con un token de solo lectura y llama a la API con la clave de un titular de demostración. Las
+(sesiones, energía, ingresos, puntos de carga), el de las suites de calidad y del informe del Art. 10, el del streaming,
+las métricas de la API y las alertas de la plataforma, y una demostración de la API de portabilidad. Lee Gold y los
+resultados de calidad con DuckDB, pregunta al plano de control del driver con un token de solo lectura, consulta
+`/ready` y `/metrics` de la API con su propio token y llama a la API con la clave de un titular de demostración. Las
 decisiones y sus alternativas están en el [ADR-0014](adr/0014-cuadro-de-mando-streamlit-sobre-gold.md).
 
 ## Arranque
@@ -44,9 +45,11 @@ recreaba, y la primera página, que monta la conexión y llena la caché, tardó
 **El servicio de compose:**
 
 - **Lo que recibe**: las variables del almacén (endpoint, claves, región y los buckets `lakehouse` y `quality`), la URL
-  del plano de control (`STREAMHOUSE_ORCHESTRATION_CONTROL_URL=http://streaming:8090`), el token de solo lectura, la
-  clave de demostración y el enlace a las Data Docs (los tres con `:-`, vacíos si no están en `.env`). **No recibe** ni
-  el pepper de las claves de la API, ni la contraseña de la base, ni el token completo del plano de control.
+  del plano de control (`STREAMHOUSE_ORCHESTRATION_CONTROL_URL=http://streaming:8090`), el token de solo lectura del
+  driver, el token de `/metrics` de la API (`STREAMHOUSE_API_METRICS_TOKEN`), los cuatro umbrales de alertas
+  (`STREAMHOUSE_ALERTS_MAX_*`, el mismo ancla `*alert-thresholds` que `streaming_health`), la clave de demostración y el
+  enlace a las Data Docs (los tokens, la clave y el enlace con `:-`, vacíos si no están en `.env`). **No recibe** ni el
+  pepper de las claves de la API, ni la contraseña de la base, ni el token completo del plano de control.
 - **De solo lectura**, con `/tmp` en tmpfs y `HOME=/tmp` (donde Streamlit guarda sus ficheros), usuario 10001,
   `no-new-privileges`, 768 MiB de límite ([Memoria](#memoria)).
 - **Healthcheck** en `/_stcore/health`: 200 cuando Streamlit acepta navegadores, sin ejecutar ninguna página.
@@ -79,8 +82,8 @@ primera sesión tras arrancar recibía su menú antes que el de la aplicación
 | Punto de carga | `/punto-de-carga` | Un punto (sus identificadores naturales, sin el miembro desconocido) y un rango de días UTC (por defecto los siete hasta hoy): la energía de esos días, la energía por hora UTC (barras) y sus sesiones | Gold: `fact_meter_reading_1min`, `dim_charge_point`, `fact_charging_session`, `dim_site` | 5 min |
 | Sesiones | `/sesiones` | Un rango de días UTC y una región («Todas», por defecto, o una con sesiones en esos días): la tabla de sesiones, de la más reciente a la más antigua, con 500 filas como mucho (una línea lo dice cuando hay más), y los histogramas de duración y de energía **de las filas de la tabla** | Gold | 5 min |
 | Calidad | `/calidad` | El último día con resultados de los siete hasta hoy (UTC): número de suites, cuántas con fallos críticos y con avisos, el veredicto del informe del Art. 10, la tabla de suites por capa y las métricas del informe; el botón a las Data Docs si `STREAMHOUSE_DASHBOARD_DATA_DOCS_URL` dice dónde se sirven | `s3://<quality>/gx/results/date=<día>/*.json` y `art10/date=<día>/report.json` | 1 h, por día |
-| Salud | `/salud` | El estado del plano de control (todas las queries sanas, o cuáles no), una fila por query (sana, activa, último progreso, lote, filas, duración, offsets de Kafka por leer y estado: la frase con que Spark lo empieza, abajo), el mantenimiento en curso, y la antigüedad de Gold | `GET /health` del plano de control, con el token de solo lectura (plazo de 5 s); Gold | 10 s el plano; 5 min Gold |
-| Portabilidad | `/portabilidad` | Con la clave de demostración, las respuestas de `/me`, `/me/sessions?limit=10` y `/me/data?type=<tipo>&limit=10` (un selector elige el tipo), cada una con su `curl` equivalente y la clave enmascarada (`shk_…****`). Un estado que no es 200 se enseña con su código y su cuerpo | La API (`STREAMHOUSE_DASHBOARD_API_URL`, plazo de 5 s, sin seguir redirecciones) | ninguna |
+| Salud | `/salud` | El estado del plano de control (todas las queries sanas, o cuáles no), una fila por query (sana, activa, último progreso, edad del último progreso, lote, filas, duración, offsets de Kafka por leer, estado en MiB, filas de estado y la frase con que Spark empieza su estado), el mantenimiento en curso, el retraso de Kafka por topic (barras), el heap JVM del driver, el resumen de la API («Peticiones», «% 5xx» y «p95 (ms)» acumulados desde el arranque de la API, rechazos 401 por causa, cola de exportaciones y edad del ancla de la auditoría), las alertas activas y la antigüedad de Gold | `GET /health` del plano de control (token de solo lectura, 5 s); `GET /ready` y `GET /metrics` de la API (`STREAMHOUSE_API_METRICS_TOKEN`, 5 s); Gold | 10 s el plano y la API (con refresco automático cada 10 s); 5 min Gold |
+| Portabilidad | `/portabilidad` | Con la clave de demostración, las respuestas de `/me`, `/me/sessions?limit=10` y `/me/data?type=<tipo>&limit=10` (un selector elige el tipo), cada una con `X-Request-ID` propio y su `curl` equivalente con la clave enmascarada (`shk_…****`). Un estado que no es 200 se enseña con su código y su cuerpo | La API (`STREAMHOUSE_DASHBOARD_API_URL`, plazo de 5 s, sin seguir redirecciones) | ninguna |
 
 - **Las definiciones de Red.** Una sesión cuenta por su inicio (`started_at` en la ventana); las que no tienen inicio no
   cuentan. Energía es la suma de `energy_kwh` del recibo e ingresos la de `price_total`, con IVA, en euros; una sesión
@@ -108,10 +111,16 @@ primera sesión tras arrancar recibía su menú antes que el de la aplicación
   for data to arrive», «Processing new data», «No new data but cleaning up state», «Getting offsets from», «Writing
   offsets to log», «Stopped» y «Terminated with exception»). Lo que Spark pone detrás no se enseña: tras «Getting
   offsets from», la fuente Delta que lee la query, con su ubicación en el almacén; tras «Terminated with exception», el
-  mensaje del error con el que murió. Un estado que no empieza por ninguna sale vacío. Los nombres de las queries y de
-  la operación de mantenimiento en curso, que la página escribe en Markdown, salen solo si son nombres simples (hasta 32
-  minúsculas o `_`, y también cifras en los de las queries); si no, «(nombre no válido)». El plano de control y
-  `streamhouse streaming control` siguen dando el texto entero a quien opera.
+  mensaje del error con el que murió. Un estado que no empieza por ninguna sale vacío. Los nombres de las queries, de
+  la operación de mantenimiento en curso, de los topics de Kafka, de las causas de 401 y de las etiquetas o resúmenes
+  de las alertas salen solo si cumplen su patrón simple (hasta 32 minúsculas o `_`, con cifras en las queries y hasta
+  64 `[a-z0-9._-]` en los topics); si no, «(nombre no válido)». El plano de control y `streamhouse streaming control`
+  siguen dando el texto entero a quien opera.
+- **Las alertas de Salud** aplican exactamente las mismas reglas y umbrales (`streamhouse.orchestration.alerts`) que el
+  DAG `streaming_health`: las críticas (`driver_unreachable`, `query_unhealthy`, `api_not_ready`, `audit_anchor_stale`,
+  `maintenance_failed`) con `st.error`, las de aviso (`kafka_lag_high`, `bronze_idle`, `api_metrics_unavailable`,
+  `export_queue_stalled`) con `st.warning`, y «Sin alertas.» cuando ninguna salta. Sin `STREAMHOUSE_API_METRICS_TOKEN`,
+  la API no se vigila en ese bloque y la página dice «Métricas de la API sin configurar.».
 
 ## La caché y la frescura
 
@@ -122,17 +131,17 @@ La caché es de Streamlit, del proceso y **compartida por todas las sesiones del
   (256MB), 2 hilos, conexiones al almacén reutilizadas entre ficheros y un plazo de 3 s con un reintento por operación
   de red. Detrás de una puerta que deja correr como mucho `STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES` consultas a la
   vez, 4 por defecto ([abajo](#la-puerta-de-consultas)).
-- **Los ajustes y el cliente del plano de control**, uno por proceso: un cambio de variables pide recrear el servicio
-  (`docker compose up -d dashboard`). La página no ofrece vaciar esta caché: el menú de Streamlit no trae «Clear cache»
-  ([Arranque](#arranque)).
+- **Los ajustes, el cliente del plano de control, el token de métricas de la API y los umbrales de alertas**, uno por
+  proceso: un cambio de variables pide recrear el servicio (`docker compose up -d dashboard`). La página no ofrece
+  vaciar esta caché: el menú de Streamlit no trae «Clear cache» ([Arranque](#arranque)).
 - **Cada lectura guarda como mucho 64 respuestas** (una por combinación de ventana, días, región y punto): Gold, 5
-  minutos; la salud del plano de control, 10 s; la calidad, una hora y por día (un día nuevo se consulta en el acto).
-  **Una lectura de Gold o de calidad que falla no se guarda**, ni tampoco «Sin resultados de calidad»: el siguiente
-  repintado vuelve a intentarlo, así que los primeros resultados salen en cuanto existen (mientras no hay ninguno
-  legible, cada repintado de Calidad vuelve a listar hasta siete días del almacén y, si hay ficheros ilegibles, a
-  leerlos y a registrar `dashboard_quality_file_skipped` por cada uno). **Salud sí guarda su fallo**: un plano de
-  control que no responde es una respuesta más, que se queda sus 10 s, así que al volver el driver la página sigue
-  diciendo «No se ha podido consultar el plano de control.» hasta 10 s.
+  minutos; la salud del plano de control y las métricas de la API, 10 s; la calidad, una hora y por día (un día nuevo se
+  consulta en el acto). **Ninguna lectura que falla se guarda** (ni Gold, ni calidad, ni «Sin resultados de calidad», ni
+  el `/health` del driver, ni `/metrics` de la API): el siguiente repintado o refresco vuelve a intentarlo, así que los
+  primeros resultados de calidad o la recuperación del driver o de la API salen en el siguiente ciclo, sin esperar a que
+  caduque un error guardado (mientras no hay ningún resultado de calidad legible, cada repintado de Calidad vuelve a
+  listar hasta siete días del almacén y, si hay ficheros ilegibles, a leerlos y a registrar
+  `dashboard_quality_file_skipped` por cada uno).
 - **Portabilidad no tiene caché**: cada repintado hace tres llamadas, que cuentan contra el límite de la clave (120
   por minuto, ráfaga de 30, por defecto).
 
@@ -141,11 +150,15 @@ La frescura, página a página:
 - **Red, Punto de carga y Sesiones**: Gold se reconstruye cada hora, y cada respuesta se guarda hasta 5 minutos. Los
   indicadores de Red son de la ventana que acababa cuando se calcularon, como mucho 5 minutos antes.
 - **Calidad**: el último día con resultados de los siete hasta hoy, guardado hasta una hora.
-- **Salud**: al abrir o recargar la página, el estado del plano de control tiene 10 s como mucho. **La página no se
-  refresca sola**: una pestaña abierta enseña el estado de su última ejecución hasta que se recarga o se toca algo en
-  ella. La antigüedad de Gold se recalcula en cada repintado sobre el último cambio guardado: justo después de una
-  reconstrucción puede exagerarla hasta 5 minutos, y con el reloj del contenedor por detrás del de Gold dice «menos de
-  1 min».
+- **Salud**: los bloques vivos (Plano de control, Retraso de Kafka, Driver, API y Alertas) van en un fragmento
+  automático (`st.fragment(run_every=10)`) y **se refrescan solos cada 10 s** sin reejecutar el apartado Gold. Con las
+  fuentes sanas, una pestaña abierta (o varias a la vez, porque comparten `st.cache_data(ttl=10)`) cuesta como mucho **3
+  llamadas HTTP cada 10 s** — 18 por minuto en todo el proceso, ninguna consulta a DuckDB: una a `GET /health` del
+  driver y dos a la API (`GET /ready` y `GET /metrics`; si `STREAMHOUSE_API_METRICS_TOKEN` no está configurado, solo 1
+  cada 10 s, 6 por minuto). Mientras una fuente está caída su fallo no se guarda, así que cada pestaña abierta en Salud
+  reintenta esa fuente cada 10 s hasta que vuelve. La antigüedad de Gold queda fuera del fragmento y se recalcula al
+  abrir o recargar la página sobre el último cambio guardado (5 min de caché): justo después de una reconstrucción puede
+  exagerarla hasta 5 minutos, y con el reloj del contenedor por detrás del de Gold dice «menos de 1 min».
 - **Portabilidad**: en vivo.
 - **Mientras dure su caché, una página sigue enseñando lo último leído** aunque su fuente haya caído (medido abajo).
 
@@ -171,8 +184,8 @@ toda lectura de Gold y de los resultados de calidad pasa por una puerta:
   resultados de calidad…»), un poco más; lo medido, en [Lo verificado](#lo-verificado).
 - **Los huecos no se reparten por orden de llegada**: una consulta que despierta puede perder el hueco que se acaba de
   liberar frente a otra que llega en ese momento. El plazo es lo que acota cuánto puede durar eso.
-- **No pasan por la puerta** la salud del plano de control (es HTTP), la API de Portabilidad ni las sentencias con las
-  que se monta la conexión.
+- **No pasan por la puerta** la salud del plano de control ni las métricas de la API en Salud (son HTTP), la API de
+  Portabilidad ni las sentencias con las que se monta la conexión.
 - **Los dos ajustes van atados.** Subir las consultas simultáneas sin subir `STREAMHOUSE_DASHBOARD_DUCKDB_MEMORY_LIMIT`
   devuelve los `OutOfMemoryException` (unos 46 MiB por consulta de sesiones con un mes de Gold); subir el
   `memory_limit` pide subir también el límite de memoria del servicio en `compose.yaml` (768M), que tiene que dar
@@ -193,6 +206,8 @@ toda lectura de Gold y de los resultados de calidad pasa por una puerta:
 | `STREAMHOUSE_DASHBOARD_DEMO_API_KEY` | ninguno (secreto) | La clave de API del titular de la demostración. Vacía o en blanco cuenta como ausente: la página dice «Clave de demo sin configurar». Con caracteres que no caben tal cual en una cabecera (un salto de línea final, algo que no es ASCII imprimible), la página dice que no es válida, sin enseñarla |
 | `STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN` | ninguno (secreto) | El token de solo lectura del plano de control ([streaming.md](streaming.md#el-token-de-solo-lectura)). Sin él, vacío o mal formado, Salud dice «Plano de control sin configurar.» y el log lleva un aviso `dashboard_control_plane_not_configured` que nombra la variable (`missing` o `invalid`), nunca su valor |
 | `STREAMHOUSE_ORCHESTRATION_CONTROL_URL` | `http://streaming:8090` | La URL del plano de control, la misma variable que lee Airflow. Una que el cliente rechaza es también «sin configurar» |
+| `STREAMHOUSE_API_METRICS_TOKEN` | ninguno (secreto) | El token Bearer de `GET /metrics` de la API (el mismo que lee `streaming_health`). Sin él, vacío o mal formado, Salud dice «Métricas de la API sin configurar.», omite las alertas de la API y escribe un aviso `dashboard_api_metrics_not_configured` con `missing` o `invalid`, nunca el valor |
+| `STREAMHOUSE_ALERTS_MAX_OFFSETS_BEHIND`, `…_MAX_IDLE_S`, `…_MAX_EXPORT_WAIT_S`, `…_MAX_ANCHOR_AGE_S` | `100000`, `1800`, `1800`, `7200` | Los umbrales de alertas que comparten Salud y el DAG `streaming_health` (ancla `*alert-thresholds` en `compose.yaml`): no negativos; un valor no numérico o negativo muestra el texto fijo de configuración no válida en el bloque Alertas |
 | `STREAMHOUSE_S3_ENDPOINT`, `…_ACCESS_KEY`, `…_SECRET_KEY`, `…_REGION`, `…_LAKEHOUSE_BUCKET`, `…_QUALITY_BUCKET` | los de `S3Settings` | El almacén, siempre obligatorio. El endpoint, con un puerto numérico si lo lleva |
 
 Un puerto que no es numérico o está fuera de rango, en `STREAMHOUSE_DASHBOARD_API_URL`,
@@ -220,10 +235,12 @@ Salud enseña solo la frase conocida con que empieza ([arriba](#las-seis-página
 | Ningún resultado de calidad en los últimos 7 días | «Sin resultados de calidad en los últimos 7 días» | — |
 | El plano de control no responde o rechaza | «No se ha podido consultar el plano de control.» | `dashboard_control_plane_unreachable` con el tipo y el estado |
 | Sin token de solo lectura, o mal formado | «Plano de control sin configurar.» | `dashboard_control_plane_not_configured`, una vez por proceso |
-| La API no responde | «No se ha podido llamar a la API de portabilidad.» | `dashboard_api_unreachable` con la ruta y el tipo |
-| La API responde un error (429, 503…) | «La API ha respondido <código>.» y su cuerpo | — |
+| Sin token de métricas de la API, o mal formado | «Métricas de la API sin configurar.» (en Salud) | `dashboard_api_metrics_not_configured`, una vez por proceso |
+| `GET /metrics` de la API no responde, rechaza o no es texto válido | «No se ha podido llamar a la API de portabilidad.» (en Salud) | `dashboard_api_unreachable` con la ruta (`/ready` o `/metrics`) y el tipo |
+| La API no responde en Portabilidad | «No se ha podido llamar a la API de portabilidad.» | `dashboard_api_unreachable` con la ruta, `request_id` y el tipo |
+| La API responde un error (429, 503…) en Portabilidad | «La API ha respondido <código>.» y su cuerpo | — |
 | Sin clave de demostración | «Clave de demo sin configurar» | — |
-| Ajustes del cuadro de mando o del almacén no válidos | «La configuración del cuadro de mando no es válida.» | — |
+| Ajustes del cuadro de mando, del almacén o de los umbrales de alertas no válidos | «La configuración del cuadro de mando no es válida.» | — |
 
 **Medido en el stack de verificación** (con la puerta de cuatro huecos; [Lo verificado](#lo-verificado)), con el
 almacén parado y la caché vacía, abriendo Sesiones a la vez con filtros distintos: una sesión enseñó su texto en 1,1 s;
@@ -233,10 +250,11 @@ filtros se pusieron en fila**: 2,1, 4,1, 6,2, 8,3, 10,3 y 12,4 s. Al volver el a
 el servicio. Un almacén que acepta la conexión y no contesta es el caso lento, por los plazos de DuckDB (3 s y un
 reintento): de 5 a 9 s por consulta, medidos en los tests con un servidor que calla. Con la API parada, Portabilidad
 dio su texto en 1,0 s. Sin `dns_opt` (un contenedor de la misma imagen), una página tardó 10,2 s en dar su texto con el
-almacén parado, y Portabilidad 7,4 s con la API parada. Al parar `streaming`, Salud, repintada cada medio segundo, lo
-enseñó como mucho **11,2 s después de la orden de parada** (dos veces, cuando la página acababa de pedir un estado
-nuevo): los 10 s de su caché más el segundo que tarda en fallar la consulta siguiente. Sin repintarla no cambia: la
-página no se refresca sola.
+almacén parado, y Portabilidad 7,4 s con la API parada. Al parar `streaming`, Salud lo enseña en el siguiente refresco
+en cuanto expiran los 10 s de su última respuesta buena (como mucho **11,2 s después de la orden de parada**, sumando
+el segundo que tarda en fallar la consulta siguiente), y una pestaña abierta refresca sola sus bloques vivos cada 10 s
+(`st.fragment(run_every=10)`). Como los fallos no se guardan, cuando el driver o la API vuelven el siguiente refresco
+muestra sus datos de inmediato.
 
 ## Memoria
 
@@ -422,10 +440,11 @@ contenedores de un solo uso en la red del proyecto: un cliente del WebSocket de 
   y, en una región de 903 sesiones, las 498–500 de la tabla de 500) iguales a la consulta directa.
 - **Calidad** enseña el último día del bucket (8 suites, una con avisos, el informe del Art. 10); sin
   `STREAMHOUSE_DASHBOARD_DATA_DOCS_URL`, sin enlace, y con `/quality/`, con él.
-- **Salud**: con el token de solo lectura, el estado de las cinco queries; sin él, «Plano de control sin
-  configurar.»; contra el driver real, ese token recibe 403 en las cuatro rutas de operación sin que se ejecute nada.
-  Al parar `streaming`, la página, repintada cada medio segundo, lo enseñó como mucho 11,2 s después de la orden de
-  parada (el criterio de la fase son 15 s); sola no se repinta.
+- **Salud**: con el token de solo lectura, el estado de las cinco queries, su edad de progreso, estado, retraso de Kafka
+  y heap del driver, además del resumen de `/metrics` de la API y las alertas; sin los tokens, sus avisos de «sin
+  configurar»; contra el driver real, el token de solo lectura recibe 403 en las cuatro rutas de operación sin que se
+  ejecute nada. Al parar `streaming`, la página lo enseña en cuanto expira su respuesta anterior (como mucho 11,2 s
+  después de la orden de parada, por debajo de los 15 s de la fase) y refresca sus bloques vivos cada 10 s.
 - **Portabilidad**, con la clave de un titular creada con `api keys demo`: `/me`, sus 2 sesiones y 10 lecturas; el
   `curl` lleva la clave enmascarada y la página no la enseña; con `api` parada, su texto fijo en 1,0 s; todas sus
   peticiones, de 10 filas, recibieron 200.
@@ -466,8 +485,11 @@ imprimible sin espacios alrededor. El log de `dashboard` dice cuál de las dos v
 El driver no responde: el perfil `streaming` no está levantado, el contenedor está parado o reiniciándose, o el
 driver no tiene el token de lectura (responde 401): no se recreó tras añadirlo a `.env`, o su imagen es anterior a esta
 PR (`make docker-build-spark` y `docker compose up -d streaming`). `make streaming-health` y `docker compose logs
-streaming` dicen cuál; el [runbook de streaming](runbook.md#muere-el-driver-de-streaming), qué hacer. La página guarda
-cada respuesta 10 s, también esta: al volver el driver, sigue diciéndolo hasta 10 s, y solo cambia al recargarla.
+streaming` dicen cuál; el [runbook de streaming](runbook.md#muere-el-driver-de-streaming), qué hacer. Los fallos de
+`/health` y de `/metrics` no se guardan en la caché, y una pestaña abierta en Salud refresca sus bloques vivos cada
+10 s: cuando el driver o la API vuelven, el siguiente refresco ya enseña su estado sano. Si el bloque API dice
+«Métricas de la API sin configurar.», añade `STREAMHOUSE_API_METRICS_TOKEN` en `.env` (por ejemplo con `openssl rand
+-hex 24`) y recrea `api` y `dashboard` (`docker compose up -d api dashboard`).
 
 ### Una página dice que no está disponible
 
