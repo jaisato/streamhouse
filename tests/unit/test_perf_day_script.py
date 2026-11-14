@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -78,13 +79,24 @@ def progress_line(
 
 
 class TimedProducer:
-    """Ends with ``code`` once the fake clock passes ``end_s``."""
+    """Ends with ``code`` once stopped (or once the fake clock passes ``end_s``, when given)."""
 
-    def __init__(self, clock: FakeClock, end_s: float, code: int = 0, failed: int = 0) -> None:
+    def __init__(
+        self, clock: FakeClock, end_s: float | None = None, code: int = 0, failed: int = 0
+    ) -> None:
         self.clock, self.end_s, self.code, self.failed = clock, end_s, code, failed
+        self.stopped_at: float | None = None
+
+    def stop(self) -> None:
+        if self.stopped_at is None:
+            self.stopped_at = self.clock.t
 
     def poll(self) -> int | None:
-        return self.code if self.clock.t >= self.end_s else None
+        if self.stopped_at is not None:
+            return self.code
+        if self.end_s is not None and self.clock.t >= self.end_s:
+            return self.code
+        return None
 
     def wait(self, timeout_s: float) -> int | None:
         return self.code
@@ -931,6 +943,8 @@ class FakeDayDocker:
         }  # fmt: skip
         self.loads: list[tuple[str, int, str]] = []
         self.optimized = 0
+        self.on_stop_producer: Callable[[], None] | None = None
+        self.on_compact: Callable[[], None] | None = None
 
     def __call__(self, argv: Sequence[str], timeout_s: float) -> Any:
         argv = list(argv)
@@ -957,8 +971,11 @@ class FakeDayDocker:
     @staticmethod
     def kind(perf: ModuleType, argv: list[str]) -> str:
         if argv[:2] != ["docker", "compose"]:
-            return {"ps": "listing", "stats": "stats", "exec": "cgroup", "inspect": "inspect",
-                    "run": "load"}[argv[1]]  # fmt: skip
+            if argv[1] == "exec":
+                cgroup_script = sys.modules["_stack"].CGROUP_SCRIPT
+                return "cgroup" if argv[-1] == cgroup_script else "worker_proc"
+            return {"ps": "listing", "stats": "stats", "inspect": "inspect",
+                    "run": "load", "stop": "stop"}[argv[1]]  # fmt: skip
         last = len(argv) - 1 - argv[::-1].index("--profile")
         tail = argv[last + 2 :]
         if tail[:1] in (["config"], ["down"], ["logs"]):
@@ -1017,10 +1034,27 @@ class FakeDayDocker:
                 "memory.events": "max 0\noom 0\noom_kill 0\n",
             }
             return cgroup_text(files)
+        if kind == "worker_proc":
+            used = self.worker(minute)
+            executor_kib = round(used * 0.75 * 1024)
+            return (
+                "== 1 /usr/bin/tini -- /opt/spark/bin/spark-class\nVmRSS:\t4096 kB\n"
+                "== 7 java org.apache.spark.deploy.worker.Worker spark://spark-master:7077\n"
+                "VmRSS:\t286720 kB\n"
+                "== 42 java org.apache.spark.executor.CoarseGrainedExecutorBackend\n"
+                f"VmRSS:\t{executor_kib} kB\n"
+                "== 88 python3 -m pyspark.worker\nVmRSS:\t184320 kB\n"
+            )
+        if kind == "stop":
+            if self.on_stop_producer is not None:
+                self.on_stop_producer()
+            return f"{argv[-1]}\n"
         if kind == "control queries":
             progress = {"batch_id": 9, "input_rows": 10, "batch_duration_ms": 900}
             return json.dumps({"queries": {"bronze": progress, "silver": progress}})
         if kind == "control compact":
+            if self.on_compact is not None:
+                self.on_compact()
             result = {
                 "silver_meter_values": {
                     "files_added": 1,
@@ -1117,17 +1151,32 @@ SHORT_DAY = ["--day", "--day-minutes", "8", "--compact-every", "3", "--load-ever
 def day_world(perf: ModuleType, tmp_path: Path) -> dict[str, Any]:
     clock = FakeClock()
     spawned: list[list[str]] = []
-
-    def spawn(argv: Sequence[str], log: Path) -> Any:
-        spawned.append(list(argv))
-        duration = int(argv[argv.index("--duration") + 1])
-        return TimedProducer(clock, clock.t + duration)
+    producers: list[TimedProducer] = []
+    docker = FakeDayDocker(perf, clock, 8)
 
     env = tmp_path / "env"
     env.write_text("X=1\n")
-    return {"clock": clock, "docker": FakeDayDocker(perf, clock, 8), "spawn": spawn,
-            "spawned": spawned, "messages": [], "env": env, "out": tmp_path / "reports",
-            "sampler": FixedClockSampler()}  # fmt: skip
+    world: dict[str, Any] = {
+        "clock": clock,
+        "docker": docker,
+        "producers": producers,
+        "spawned": spawned,
+        "messages": [],
+        "env": env,
+        "out": tmp_path / "reports",
+        "sampler": FixedClockSampler(),
+    }
+
+    def spawn(argv: Sequence[str], log: Path) -> Any:
+        spawned.append(list(argv))
+        producer = TimedProducer(clock)
+        producers.append(producer)
+        if world["docker"].on_stop_producer is None:
+            world["docker"].on_stop_producer = producer.stop
+        return producer
+
+    world["spawn"] = spawn
+    return world
 
 
 def run_day(perf: ModuleType, world: dict[str, Any], options: Sequence[str] = SHORT_DAY) -> int:
@@ -1225,7 +1274,7 @@ def test_a_short_day_runs_every_step_and_writes_its_report(
     # The memory of every long-running service and of the producer; a one-off of the Spark image
     # never stands for the driver. Eight minutes leave no window from minute 90: no verdict.
     memory = report["memory"]
-    assert set(memory) == {"series", "summary", "verdict"}
+    assert set(memory) == {"series", "summary", "verdict", "worker_processes"}
     assert {"spark-worker", "streaming", "kafka", "api", "producer"} <= set(memory["series"])
     assert {row[1] for row in memory["series"]["streaming"]} == {1500.0}
     # [t_s, usage, anon, peak, swap, max events, oom kills] and then the page cache and the CPU.
@@ -1257,10 +1306,12 @@ def test_a_short_day_runs_every_step_and_writes_its_report(
         (False, False), (True, True), (True, False), (False, False),
         (True, False), (True, False), (False, False),
     ]  # fmt: skip
-    # The producer at 500 ev/s for 8 minutes, and a teardown of the project with the API's
-    # profile.
+    # The producer at 500 ev/s without --duration, stopped cleanly at 8 monotonic minutes, and a
+    # teardown of the project with the API's profile.
     (produced,) = day_world["spawned"]
-    assert produced[produced.index("--rate") + 1 :][:3] == ["500", "--duration", "480"]
+    assert produced[produced.index("--rate") + 1] == "500"
+    assert "--duration" not in produced
+    assert day_world["producers"][0].stopped_at == 480.0
     down = docker.calls[-1]
     assert down[-3:] == ["down", "-v", "--remove-orphans"]
     assert down[-5:-3] == ["--profile", "serving"]
@@ -1532,7 +1583,7 @@ def test_sigterm_and_sighup_tear_the_day_down_and_write_its_report(
     report = day_report(day_world)
     assert list(report) == list(perf.DAY_REPORT_KEYS)
     assert report["ok"] is False
-    assert set(report["memory"]) == {"series", "summary", "verdict"}
+    assert set(report["memory"]) == {"series", "summary", "verdict", "worker_processes"}
     assert report["clock"]["minutes_with_step"] == [2]
 
 
@@ -1577,7 +1628,7 @@ def test_an_exception_still_leaves_the_memory_and_the_clock_in_the_report(
         run_day(perf, day_world)
 
     report = day_report(day_world)
-    assert set(report["memory"]) == {"series", "summary", "verdict"}
+    assert set(report["memory"]) == {"series", "summary", "verdict", "worker_processes"}
     assert report["memory"]["series"]["spark-worker"]
     assert report["clock"]["steps_back"] == 1
     assert [p["minute"] for p in report["compactions"]] == [3]
@@ -1612,3 +1663,285 @@ def test_the_day_options_and_their_usage_errors(perf: ModuleType) -> None:
         with pytest.raises(SystemExit) as exit_info:
             perf.parse_args(bad)
         assert exit_info.value.code == 2
+
+
+def test_clock_steps_mark_the_wall_minute_when_the_clocks_have_drifted(
+    perf: ModuleType, day_world: dict[str, Any]
+) -> None:
+    """When prior steps pushed the wall clock ahead, a new step marks its wall minute in
+    ``per_minute`` (events' ``kafka_timestamp``), never its monotonic minute."""
+    # By monotonic 120 s (minute 2), the wall clock is already +180 s ahead (wall 300 s, minute 5).
+    # A +7 s step at monotonic 125 s happens at pre-step wall 305 s: wall minute 5, not minute 2.
+    # A step at monotonic 520 s (>= 8 * 60) happened after the producer stopped and is left out.
+    samples = [
+        (1000.0, 0.0),
+        (1120.0, 60.0),
+        (1300.0, 120.0),
+        (1312.0, 125.0),
+        (1715.0, 520.0),
+    ]
+    steps = perf.clock_steps(samples)
+
+    summary = perf.clock_summary(steps, 8, samples=samples, origin_monotonic=0.0)
+
+    assert summary["steps_forward"] == 4
+    assert summary["minutes_with_step"] == [1, 3, 5]
+
+    class DriftedSampler:
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> list[tuple[float, float]]:
+            return [(1000.0, 0.0), (1300.0, 120.0), (1312.0, 125.0), (1667.0, 480.0)]
+
+    day_world["sampler"] = DriftedSampler()
+    assert run_day(perf, day_world) == 0
+    report = day_report(day_world)
+    marked = [row["minute"] for row in report["per_minute"] if row["clock_step"]]
+    assert marked == [2, 5]
+
+
+def test_state_memory_slope_uses_the_monotonic_clock_when_wall_time_drifts(
+    perf: ModuleType, day_world: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R (``state_mib``) must be placed on the same monotonic minutes as W (``spark-worker``),
+    even when the driver's wall-clock timestamps run faster than monotonic time."""
+    # Wall time advances 90 s per 60 monotonic seconds (1.5x). State grows 2.0 MiB per monotonic
+    # minute while W grows 3.0 MiB per monotonic minute: 2.0 >= 3.0 / 2 -> stop == "state".
+    # On raw wall minutes, R's apparent slope would drop to 2.0 / 1.5 = 1.33 < 1.5 ("not_state").
+    samples = [(1000.0 + 90.0 * m, 60.0 * m) for m in range(191)]
+    rates = {"silver": 1.0, "cp_metrics_1m": 0.5, "site_power_15m": 0.5}
+    batches = []
+    for minute in range(191):
+        at = T0 + timedelta(seconds=90 * minute + 30)
+        for query, rate in rates.items():
+            state = round((100 + rate * minute) * MIB)
+            batches.append(perf.Batch(query, minute, 500, 900, at, None, state, 1000))
+
+    def rising(minute: int) -> float:
+        return 1600 + 3.0 * minute
+
+    summary = perf.memory_summary(
+        day_series(rising), batches, 190, T0, clock_samples=samples, origin_monotonic=0.0
+    )
+    verdict = perf.memory_verdict(summary, LIMITS)
+
+    assert summary["state_mib"]["total"]["per_minute_mib"][100] == [100, 500.0]
+    assert summary["state_mib"]["total"]["slope_90_mib_per_min"] == 2.0
+    assert verdict["stop"] == "state"
+
+    # End-to-end wiring through DayRun: the sampler's pairs map driver log timestamps back to W's
+    # monotonic minutes.
+    clock = day_world["clock"]
+    monkeypatch.setattr(clock, "now", lambda: T0 + timedelta(seconds=max(clock.t, 0.0) * 1.5))
+    docker = FakeDayDocker(perf, clock, 190)
+    docker.worker = lambda minute: 1600 + 3.0 * minute
+
+    def drifted_driver_log() -> str:
+        lines = []
+        for minute in range(191):
+            at = T0 + timedelta(seconds=90 * minute + 30)
+            for query in perf.QUERIES:
+                state = None
+                if query in STATEFUL:
+                    state = (round((100 + (2.0 / 3) * minute) * MIB), 1000)
+                lines.append(progress_line(query, minute, 500, 2000, at, state=state))
+        return "\n".join(lines) + "\n"
+
+    monkeypatch.setattr(docker, "driver_log", drifted_driver_log)
+
+    class FastWallSampler:
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> list[tuple[float, float]]:
+            return [(T0.timestamp() + 90.0 * m, 60.0 * m) for m in range(191)]
+
+    day_world["docker"] = docker
+    day_world["sampler"] = FastWallSampler()
+    docker.on_stop_producer = lambda: (
+        day_world["producers"][-1].stop() if day_world["producers"] else None
+    )
+
+    assert run_day(perf, day_world, ["--day"]) == 0
+    report = day_report(day_world)
+    assert report["memory"]["summary"]["state_mib"]["total"]["slope_90_mib_per_min"] == 2.0
+    assert report["memory"]["verdict"]["stop"] == "state"
+
+
+@pytest.mark.parametrize("jump_s", [300, -300])
+def test_the_day_producer_runs_without_wall_duration_and_stops_at_the_monotonic_deadline(
+    perf: ModuleType,
+    stack: ModuleType,
+    day_world: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    jump_s: int,
+) -> None:
+    plan = day_plan_of(perf)
+    argv = perf.day_producer_command(plan)
+    assert "--duration" not in argv
+    assert argv[argv.index("--name") + 1] == f"{DAY}-producer-run-1"
+    assert perf.stop_producer_command(plan) == [
+        "docker",
+        "stop",
+        "-t",
+        "45",
+        f"{DAY}-producer-run-1",
+    ]
+
+    clock = day_world["clock"]
+    wall = clock.now
+    monkeypatch.setattr(
+        clock, "now", lambda: wall() + timedelta(seconds=jump_s if clock.t >= 60 else 0)
+    )
+    # Schedule whose last step is at minute 6, before the 8-minute monotonic deadline (480 s).
+    options = ["--day", "--day-minutes", "8", "--compact-every", "3", "--load-every", "3",
+               "--load-requests", "20"]  # fmt: skip
+
+    assert run_day(perf, day_world, options) == 0
+
+    report = day_report(day_world)
+    assert [p["minute"] for p in report["compactions"]] == [3, 6]
+    assert [s["minute"] for s in report["samples"]] == [6]
+    assert day_world["producers"][0].stopped_at == 480.0
+    stops = [c for c in day_world["docker"].calls if c[:2] == ["docker", "stop"]]
+    assert stops == [["docker", "stop", "-t", "45", f"{DAY}-producer-run-1"]]
+
+    # BackgroundProcess.stop() sends SIGTERM so a real process without --duration prints its
+    # totals and exits with 0.
+    log = tmp_path / "sigterm-producer.log"
+    code = (
+        "import json, signal, sys, time\n"
+        "done = False\n"
+        "signal.signal(signal.SIGTERM, lambda *_: globals().__setitem__('done', True))\n"
+        "print('ready', flush=True)\n"
+        "while not done:\n"
+        "    time.sleep(0.02)\n"
+        "print(json.dumps({'produced': 9, 'delivered': 9, 'failed': 0}), flush=True)\n"
+    )
+    proc = stack.popen_spawner([sys.executable, "-c", code], log)
+    deadline = time.monotonic() + 5
+    while "ready" not in proc.output():
+        if time.monotonic() > deadline:
+            pytest.fail("child did not become ready")
+        time.sleep(0.02)
+    proc.stop()
+    assert proc.wait(5) == 0
+    assert stack.producer_summary(proc.output()) == {"produced": 9, "delivered": 9, "failed": 0}
+
+
+def test_worker_processes_parses_each_role_and_records_its_series_and_peaks(
+    perf: ModuleType, day_world: dict[str, Any], tmp_path: Path
+) -> None:
+    cmd = perf.worker_processes_command(f"{DAY}-spark-worker-1")
+    assert cmd[:4] == ["docker", "exec", f"{DAY}-spark-worker-1", "sh"]
+    fake_proc = tmp_path / "proc"
+    pid_dir = fake_proc / "42"
+    pid_dir.mkdir(parents=True)
+    (pid_dir / "cmdline").write_bytes(
+        b"java\x00org.apache.spark.executor.CoarseGrainedExecutorBackend\x00"
+    )
+    (pid_dir / "status").write_text("Name:\tjava\nVmRSS:\t2048000 kB\nRssAnon:\t1900000 kB\n")
+    vanished = fake_proc / "99"
+    vanished.mkdir()
+    proc_script = perf.WORKER_PROC_SCRIPT.replace("/proc/", f"{fake_proc}/")
+    done = subprocess.run(["sh", "-c", proc_script], capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0
+    assert perf.parse_worker_processes(done.stdout)["executor"] == 2000.0
+    raw = (
+        "== 1 /usr/bin/tini -- /opt/spark/bin/spark-class\nVmRSS:\t4096 kB\nRssAnon:\t1024 kB\n"
+        "== 9 /opt/java/bin/java -Xmx512m org.apache.spark.deploy.worker.Worker spark://m:7077\n"
+        "VmRSS:\t307200 kB\n"
+        "== 41 /opt/java/bin/java org.apache.spark.executor.CoarseGrainedExecutorBackend --id 0\n"
+        "VmRSS:\t2048000 kB\n"
+        "== 42 /opt/java/bin/java org.apache.spark.executor.CoarseGrainedExecutorBackend --id 1\n"
+        "VmRSS:\t512000 kB\n"
+        "== 77 python3 -m pyspark.daemon\nVmRSS:\t32768 kB\n"
+        "== 78 python3 -m pyspark.worker\nVmRSS:\t172032 kB\n"
+        "== 99 vanished-process\n"
+    )
+    assert perf.parse_worker_processes(raw) == {
+        "daemon": 300.0,
+        "executor": 2500.0,
+        "python": 200.0,
+        "other": 4.0,
+    }
+    assert perf.parse_worker_processes("") == {
+        "daemon": 0.0, "executor": 0.0, "python": 0.0, "other": 0.0,
+    }  # fmt: skip
+
+    assert run_day(perf, day_world) == 0
+    wp = day_report(day_world)["memory"]["worker_processes"]
+    assert wp["columns"] == ["t_s", "daemon_mib", "executor_mib", "python_mib", "other_mib"]
+    assert wp["series"][0] == [0.0, 280.0, 1500.0, 180.0, 4.0]
+    assert wp["peak_mib"] == {"daemon": 280.0, "executor": 1500.0, "python": 180.0, "other": 4.0}
+
+    # A failed /proc read logs and leaves a gap without failing the day.
+    day_world["docker"].fail.add("worker_proc")
+    day_world["messages"].clear()
+    assert run_day(perf, day_world) == 0
+    wp_failed = day_report(day_world)["memory"]["worker_processes"]
+    assert wp_failed["series"] == []
+    assert wp_failed["peak_mib"] == {
+        "daemon": None, "executor": None, "python": None, "other": None,
+    }  # fmt: skip
+    assert any("worker processes of" in m for m in day_world["messages"])
+
+
+def test_a_compaction_at_the_final_minute_is_sampled_while_it_runs(
+    perf: ModuleType, day_world: dict[str, Any]
+) -> None:
+    """With ``--day-minutes 40 --compact-every 40``, the producer stops at minute 40 and memory
+    continues to be sampled while the minute-40 compaction runs."""
+    clock = day_world["clock"]
+    docker = FakeDayDocker(perf, clock, 40)
+    in_compact = threading.Event()
+    release_compact = threading.Event()
+    done_compact = threading.Event()
+    compacting = False
+
+    def worker_mib(_minute: float) -> float:
+        return 3100.0 if compacting else 2000.0
+
+    def slow_compact() -> None:
+        nonlocal compacting
+        compacting = True
+        in_compact.set()
+        release_compact.wait(timeout=5)
+        compacting = False
+        done_compact.set()
+
+    docker.worker = worker_mib
+    docker.on_compact = slow_compact
+    day_world["docker"] = docker
+
+    def stop_producer() -> None:
+        if day_world["producers"]:
+            day_world["producers"][-1].stop()
+        in_compact.wait(timeout=5)
+
+    docker.on_stop_producer = stop_producer
+
+    original_sleep = clock.sleep
+
+    def sleep_releasing_compact(seconds: float) -> None:
+        original_sleep(seconds)
+        if in_compact.is_set() and clock.t >= 2460:
+            release_compact.set()
+            done_compact.wait(timeout=5)
+
+    clock.sleep = sleep_releasing_compact  # type: ignore[method-assign]
+    options = ["--day", "--day-minutes", "40", "--compact-every", "40", "--load-every", "20",
+               "--load-requests", "10"]  # fmt: skip
+
+    assert run_day(perf, day_world, options) == 0
+
+    report = day_report(day_world)
+    assert day_world["producers"][0].stopped_at == 2400.0
+    assert [p["minute"] for p in report["compactions"]] == [40]
+    rows = report["memory"]["series"]["spark-worker"]
+    during_window = [row[1] for row in rows if 600 <= row[0] <= 2340]
+    during_pass = [row[1] for row in rows if 2400 <= row[0] < 2460]
+    assert set(during_window) == {2000.0}
+    assert 3100.0 in during_pass

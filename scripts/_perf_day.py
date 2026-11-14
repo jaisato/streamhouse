@@ -17,8 +17,8 @@ import sys
 import tempfile
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass, field
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import FrameType
@@ -53,6 +53,7 @@ from _stack import (
     parse_cpu_percent,
     parse_memory_mib,
     parse_ps,
+    producer_summary,
     ps_command,
     reconcile_command,
     service_of,
@@ -417,6 +418,49 @@ def restart_count_command(container_id: str) -> list[str]:
     return ["docker", "inspect", "--format", "{{.RestartCount}}", container_id]
 
 
+def day_producer_container(target: StackTarget) -> str:
+    """Fixed one-off name for the day's producer; matches ``service_of``'s ``-run-<hex>`` rule."""
+    return f"{target.project}-producer-run-1"
+
+
+def day_producer_command(plan: DayPlan) -> list[str]:
+    """The day's producer, without ``--duration`` so a jumping wall clock never ends it early.
+
+    :meth:`DayRun.finish_producer` stops the container cleanly at the monotonic deadline.
+    """
+    return [
+        *compose(plan), "run", "--rm", "-T", "--no-deps",
+        "--name", day_producer_container(plan), "producer", "produce",
+        "--rate", f"{plan.rate:g}",
+        "--seed", str(plan.seed),
+        "--run-id", plan.run_id,
+        "--faults", plan.faults,
+        "--manifest", f"s3://{plan.bucket}/manifests",
+        "--reference", f"s3://{plan.bucket}/reference",
+    ]  # fmt: skip
+
+
+def stop_producer_command(target: StackTarget) -> list[str]:
+    """Sends SIGTERM to PID 1 of the day's producer container, giving it 45 s to flush."""
+    return ["docker", "stop", "-t", "45", day_producer_container(target)]
+
+
+#: Roles into which :func:`parse_worker_processes` groups the processes inside ``spark-worker``.
+WORKER_PROCESS_ROLES: tuple[str, ...] = ("daemon", "executor", "python", "other")
+WORKER_PROC_SCRIPT = (
+    'self=$$; for d in /proc/[0-9]*; do p=${d#/proc/}; [ "$p" = "$self" ] && continue; '
+    '[ -r "$d/status" ] || continue; '
+    'cmd=$(tr "\\0" " " < "$d/cmdline" 2>/dev/null) || continue; [ -z "$cmd" ] && continue; '
+    'echo "== $p $cmd"; grep -E "^(VmRSS|RssAnon):" "$d/status" 2>/dev/null; '
+    "done; true"
+)
+
+
+def worker_processes_command(container: str) -> list[str]:
+    """Reads ``/proc/<pid>/cmdline`` and ``VmRSS`` inside ``spark-worker``."""
+    return ["docker", "exec", container, "sh", "-c", WORKER_PROC_SCRIPT]
+
+
 # --------------------------------------------------------------------------------------------
 # The simulated day: parsing what its commands answer.
 
@@ -497,25 +541,113 @@ def clock_steps(
     return steps
 
 
-def clock_summary(steps: Sequence[Mapping[str, float]], minutes: float) -> dict[str, Any]:
+def _wall_at_monotonic(samples: Sequence[tuple[float, float]], mono: float) -> float:
+    """The wall timestamp corresponding to ``mono`` in ``samples`` (``(wall, monotonic)`` pairs)."""
+    first_wall, first_mono = samples[0]
+    if mono <= first_mono:
+        return first_wall + (mono - first_mono)
+    for (wall_0, mono_0), (wall_1, mono_1) in itertools.pairwise(samples):
+        if mono <= mono_1:
+            if mono_1 <= mono_0:
+                return wall_1
+            return wall_0 + (wall_1 - wall_0) * (mono - mono_0) / (mono_1 - mono_0)
+    last_wall, last_mono = samples[-1]
+    return last_wall + (mono - last_mono)
+
+
+def _wall_to_monotonic_s(
+    wall_elapsed: float,
+    samples: Sequence[tuple[float, float]],
+    origin_monotonic: float | None,
+) -> float:
+    """Maps wall seconds since the producer's start to monotonic seconds since the producer's start.
+
+    Falls back to ``wall_elapsed`` when fewer than two clock pairs were recorded.
+    """
+    if len(samples) < 2 or origin_monotonic is None:
+        return wall_elapsed
+    wall_origin = _wall_at_monotonic(samples, origin_monotonic)
+    pairs = [(wall - wall_origin, mono - origin_monotonic) for wall, mono in samples]
+    first_wall, first_mono = pairs[0]
+    if wall_elapsed <= first_wall:
+        return first_mono + (wall_elapsed - first_wall)
+    for (w0, m0), (w1, m1) in itertools.pairwise(pairs):
+        low, high = (w0, w1) if w0 <= w1 else (w1, w0)
+        if low <= wall_elapsed <= high:
+            if w1 > w0:
+                return m0 + (m1 - m0) * (wall_elapsed - w0) / (w1 - w0)
+            return wall_elapsed - (w1 - m1)
+    last_wall, last_mono = pairs[-1]
+    return last_mono + (wall_elapsed - last_wall)
+
+
+def clock_summary(
+    steps: Sequence[Mapping[str, float]],
+    minutes: float,
+    *,
+    samples: Sequence[tuple[float, float]] = (),
+    origin_monotonic: float | None = None,
+    threshold_s: float = CLOCK_STEP_S,
+) -> dict[str, Any]:
     """How the wall clock stepped while the day ran (``at_s`` from the producer's start).
 
     Every step counts in ``steps_back`` and ``steps_forward``; ``max_back_s`` and
     ``max_forward_s`` are the largest of each, in seconds (positive). ``minutes_with_step`` lists
-    the producer's minutes, from 0 to ``minutes``, with a step: those whose end-to-end latency
-    (a difference of wall times) may be off by it.
+    the wall minutes of ``per_minute`` affected while the producer was running (``0 <= at_s <
+    minutes * 60`` on the monotonic clock): when ``samples`` and ``origin_monotonic`` are given,
+    each step goes in by its pre-step wall minute rather than its monotonic minute.
     """
     back = [-step["step_s"] for step in steps if step["step_s"] < 0]
     forward = [step["step_s"] for step in steps if step["step_s"] > 0]
+    if len(samples) >= 2 and origin_monotonic is not None:
+        wall_origin = _wall_at_monotonic(samples, origin_monotonic)
+        marked: set[int] = set()
+        for (wall_0, mono_0), (wall_1, mono_1) in itertools.pairwise(samples):
+            step_s = (wall_1 - wall_0) - (mono_1 - mono_0)
+            at_s = mono_1 - origin_monotonic
+            if abs(step_s) > threshold_s and 0 <= at_s < minutes * 60:
+                wall_before = (wall_0 + (mono_1 - mono_0)) - wall_origin
+                if wall_before >= 0:
+                    marked.add(int(wall_before // 60))
+        step_minutes = sorted(marked)
+    else:
+        step_minutes = sorted(
+            {int(step["at_s"] // 60) for step in steps if 0 <= step["at_s"] < minutes * 60}
+        )
     return {
         "steps_back": len(back),
         "steps_forward": len(forward),
         "max_back_s": round(max(back), 3) if back else None,
         "max_forward_s": round(max(forward), 3) if forward else None,
-        "minutes_with_step": sorted(
-            {int(step["at_s"] // 60) for step in steps if 0 <= step["at_s"] < minutes * 60}
-        ),
+        "minutes_with_step": step_minutes,
     }
+
+
+def _worker_role(cmdline: str) -> str:
+    if "org.apache.spark.deploy.worker.Worker" in cmdline:
+        return "daemon"
+    if "CoarseGrainedExecutorBackend" in cmdline:
+        return "executor"
+    if "pyspark" in cmdline:
+        return "python"
+    return "other"
+
+
+def parse_worker_processes(output: str) -> dict[str, float]:
+    """``VmRSS`` in MiB summed by role across the processes of ``spark-worker``."""
+    totals = dict.fromkeys(WORKER_PROCESS_ROLES, 0.0)
+    role: str | None = None
+    for raw in output.splitlines():
+        line = raw.strip()
+        if line.startswith("== "):
+            _, _, cmdline = line[3:].partition(" ")
+            role = _worker_role(cmdline)
+        elif role is not None and line.startswith("VmRSS:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                with suppress(ValueError):
+                    totals[role] += float(parts[1]) / 1024
+    return {name: round(mib, 1) for name, mib in totals.items()}
 
 
 def _one_off(container: str) -> bool:
@@ -758,13 +890,22 @@ def _state_entry(points: Sequence[tuple[int, float]], minutes: float) -> dict[st
     }
 
 
-def _state_memory(batches: Sequence[Batch], minutes: float, t0: datetime) -> dict[str, Any]:
+def _state_memory(
+    batches: Sequence[Batch],
+    minutes: float,
+    t0: datetime,
+    *,
+    clock_samples: Sequence[tuple[float, float]] = (),
+    origin_monotonic: float | None = None,
+) -> dict[str, Any]:
     last: dict[str, dict[int, float]] = {query: {} for query in STATEFUL_QUERIES}
     for batch in batches:
         mib = batch.state_mib
         if batch.query not in last or mib is None:
             continue
-        minute = math.floor((batch.at - t0).total_seconds() / 60)
+        wall_s = (batch.at - t0).total_seconds()
+        mono_s = _wall_to_monotonic_s(wall_s, clock_samples, origin_monotonic)
+        minute = math.floor(mono_s / 60)
         if 0 <= minute <= minutes:
             last[batch.query][minute] = mib
     state = {query: _state_entry(sorted(points.items()), minutes) for query, points in last.items()}
@@ -782,11 +923,32 @@ def _state_memory(batches: Sequence[Batch], minutes: float, t0: datetime) -> dic
     return state
 
 
+def worker_processes_summary(rows: Sequence[Sequence[float]], origin: float) -> dict[str, Any]:
+    """Series and peak RSS (MiB) by role inside ``spark-worker``."""
+    series = [
+        [round(value - origin if idx == 0 else value, 1) for idx, value in enumerate(row)]
+        for row in rows
+    ]
+    kept = [row for row in series if row and row[0] >= 0]
+    peaks = {
+        role: _rounded(max((row[idx + 1] for row in kept), default=None), 1)
+        for idx, role in enumerate(WORKER_PROCESS_ROLES)
+    }
+    return {
+        "columns": ["t_s", *(f"{role}_mib" for role in WORKER_PROCESS_ROLES)],
+        "series": series,
+        "peak_mib": peaks,
+    }
+
+
 def memory_summary(
     series: Mapping[str, Sequence[Sequence[float | None]]],
     batches: Sequence[Batch],
     minutes: float,
     t0: datetime,
+    *,
+    clock_samples: Sequence[tuple[float, float]] = (),
+    origin_monotonic: float | None = None,
 ) -> dict[str, Any]:
     """The memory of the day by service and by stateful query; minute 0 is the producer's start.
 
@@ -800,15 +962,18 @@ def memory_summary(
     :data:`NEAREST_MINUTES`).
 
     ``state_mib``: for each of :data:`STATEFUL_QUERIES` and their ``total`` (R), the last
-    ``state_memory_bytes`` of each minute in the driver's progress lines (``t0``: the producer's
-    start in wall time), its peak and its slope over minutes [90, ``minutes``]. The total carries
-    each query's last value into the minutes where it logged none.
+    ``state_memory_bytes`` of each monotonic minute in the driver's progress lines (mapped from
+    wall timestamps through ``clock_samples`` when given), its peak and its slope over minutes
+    [90, ``minutes``]. The total carries each query's last value into the minutes where it logged
+    none.
     """
     return {
         "services": {
             service: _service_memory(rows, minutes) for service, rows in sorted(series.items())
         },
-        "state_mib": _state_memory(batches, minutes, t0),
+        "state_mib": _state_memory(
+            batches, minutes, t0, clock_samples=clock_samples, origin_monotonic=origin_monotonic
+        ),
     }
 
 
@@ -1072,6 +1237,8 @@ class DayRun(PerfRun):
         self.key_file: Path | None = None
         #: ``[monotonic, usage, anon, peak, swap, max events, oom kills, file, cpu]`` by service.
         self.memory_rows: dict[str, list[list[float | None]]] = {}
+        #: ``[monotonic, daemon, executor, python, other]`` RSS in MiB inside ``spark-worker``.
+        self.worker_process_rows: list[list[float]] = []
         #: The driver's progress lines, once its log is read.
         self.batches_found: list[Batch] = []
         self._pass: _Pass | None = None
@@ -1095,18 +1262,22 @@ class DayRun(PerfRun):
         """
         self.clock_sampler.start()
         self.load_path.write_text("", encoding="utf-8")
+        producer: Background | None = None
         try:
             if self.start():
                 producer = self.produce()
                 self.run_schedule(producer)
-                self.finish_pass()
                 self.finish_producer(producer)
+                self.finish_pass()
                 self.finish_day()
         finally:
+            if producer is not None and producer.poll() is None:
+                producer.stop()
+                producer.wait(5)
             samples = self.clock_sampler.stop()
             self.forget_key()
             self.guarded("the clock", lambda: self.summarise_clock(samples))
-            self.guarded("the memory", self.summarise_memory)
+            self.guarded("the memory", lambda: self.summarise_memory(samples))
             self.guarded("the minutes with a pass", self.mark_minutes)
         return self.day_report.to_dict()
 
@@ -1195,6 +1366,56 @@ class DayRun(PerfRun):
             else:
                 self.start_pass(minute)
 
+    def produce(self) -> Background:
+        """Starts the day's producer without ``--duration``; monotonic time stops it."""
+        self.log(
+            f"starting producer run {self.plan.run_id}: {self.plan.rate:g} ev/s for "
+            f"{self.plan.duration_s} s (monotonic)"
+        )
+        t0 = self._t0 = self.clock.monotonic()
+        self._t0_wall = self.clock.now()
+        for index in self._before_producer:
+            self.samples[index] = replace(
+                self.samples[index], t_s=round(self.samples[index].t_s - t0, 1)
+            )
+        self.report.started_at = iso(self._t0_wall)
+        self._last_sample = None
+        log = self.out_dir / f"{self.plan.name}.producer.log"
+        return self.spawn(day_producer_command(self.day), log)
+
+    def finish_producer(self, producer: Background) -> None:
+        """Samples until the monotonic deadline, stops the producer container cleanly and collects
+        its totals."""
+        while (remaining := self.plan.duration_s - self._elapsed()) > 0:
+            self.collect_pass()
+            if producer.poll() is not None:
+                break
+            self.pause(min(self.timeouts.poll, remaining))
+        if producer.poll() is None:
+            stopped = self.run(stop_producer_command(self.day), self.timeouts.producer_grace)
+            if stopped.code != 0 and producer.poll() is None:
+                producer.stop()
+        code = producer.wait(self.timeouts.producer_grace)
+        if code is None:
+            producer.stop()
+            code = producer.wait(self.timeouts.producer_grace)
+        stats = producer_summary(producer.output())
+        delivered = stats.get("delivered") if stats else None
+        self.report.producer = {
+            "exit_code": code,
+            "stats": stats,
+            "rate_delivered": (
+                round(delivered / self.plan.duration_s, 1) if isinstance(delivered, int) else None
+            ),
+        }
+        self.log(f"producer ended with exit code {code}: {stats}")
+        if code != 0:
+            self.fail(f"the producer exited with code {code}")
+        if stats is None:
+            self.fail("the producer printed no totals")
+        elif stats.get("failed") != 0:
+            self.fail(f"the producer failed to deliver {stats.get('failed')}")
+
     def wait_for_minute(self, minute: float, producer: Background) -> bool:
         """Until ``minute`` of the producer's run, sampling; ``False`` if the producer failed."""
         while (remaining := minute * 60 - self._elapsed()) > 0:
@@ -1239,6 +1460,22 @@ class DayRun(PerfRun):
                 ]
             row.append(usage.cpu_percent)
             self.memory_rows.setdefault(service, []).append(row)
+            if service == WORKER:
+                procs = self.read_worker_processes(name)
+                if procs is not None:
+                    self.worker_process_rows.append(
+                        [now, *(procs[role] for role in WORKER_PROCESS_ROLES)]
+                    )
+
+    def read_worker_processes(self, container: str) -> dict[str, float] | None:
+        done = self.run(worker_processes_command(container), self.timeouts.sample)
+        if done.code != 0:
+            self.log(
+                f"worker processes of {container} failed at {self._elapsed():.0f} s: "
+                f"{tail(done.stderr)}"
+            )
+            return None
+        return parse_worker_processes(done.stdout)
 
     def read_cgroup(self, container: str) -> CgroupSample | None:
         done = self.run(cgroup_command(container), self.timeouts.sample)
@@ -1377,10 +1614,15 @@ class DayRun(PerfRun):
             self.finish_pass()
 
     def finish_pass(self) -> None:
-        """Waits for the pass in flight, if any, and records its answer."""
+        """Waits for the pass in flight, if any, sampling while it runs, and records its answer."""
         current, self._pass = self._pass, None
         if current is None:
             return
+        if current.running:
+            self._last_sample = None
+            self.wait_until(
+                lambda: not current.running, self.timeouts.operation, self.timeouts.poll
+            )
         current.join()
         record, done = current.record, current.done
         minute = record["minute"]
@@ -1512,7 +1754,7 @@ class DayRun(PerfRun):
         except ValueError:
             return None
 
-    def summarise_memory(self) -> None:
+    def summarise_memory(self, clock_samples: Sequence[tuple[float, float]] = ()) -> None:
         """The series, the summary and the verdict of the memory, and ``docker stats``' summary;
         with what the run got to read when it stopped early."""
         t0 = self._t0_wall or self.clock.now()
@@ -1529,9 +1771,21 @@ class DayRun(PerfRun):
             ]
             for service, rows in self.memory_rows.items()
         }
-        summary = memory_summary(series, found, self.day.minutes, t0)
+        summary = memory_summary(
+            series,
+            found,
+            self.day.minutes,
+            t0,
+            clock_samples=clock_samples,
+            origin_monotonic=self._t0,
+        )
         verdict = memory_verdict(summary, self.limits, restarts=self.day_report.restarts)
-        self.day_report.memory = {"series": series, "summary": summary, "verdict": verdict}
+        self.day_report.memory = {
+            "series": series,
+            "summary": summary,
+            "verdict": verdict,
+            "worker_processes": worker_processes_summary(self.worker_process_rows, origin),
+        }
         self.log(
             f"memory: plateau={verdict['plateau']} stop={verdict['stop']} worker over its "
             f"production limit={verdict['worker_over_production_limit']}"
@@ -1546,7 +1800,9 @@ class DayRun(PerfRun):
             origin = self._t0 if self._t0 is not None else samples[0][1]
             lead = samples[0][1] - origin
             steps = [{"at_s": round(s["at_s"] + lead, 3), "step_s": s["step_s"]} for s in steps]
-        self.day_report.clock = clock_summary(steps, self.day.minutes)
+        self.day_report.clock = clock_summary(
+            steps, self.day.minutes, samples=samples, origin_monotonic=origin
+        )
         raw = {
             "threshold_s": CLOCK_STEP_S,
             "origin_monotonic": origin,

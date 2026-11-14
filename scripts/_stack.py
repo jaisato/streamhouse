@@ -272,6 +272,8 @@ class Runner(Protocol):
 class Background(Protocol):
     """A command left running: the producer."""
 
+    def stop(self) -> None: ...
+
     def poll(self) -> int | None: ...
 
     def wait(self, timeout_s: float) -> int | None: ...
@@ -328,6 +330,11 @@ class BackgroundProcess:
         self._process = subprocess.Popen(  # noqa: S603 - argv list built by the scripts
             list(argv), stdout=self._log, stderr=subprocess.STDOUT, text=True
         )
+
+    def stop(self) -> None:
+        """Asks the process to stop cleanly (SIGTERM); :meth:`wait` collects its exit code."""
+        if self._process.poll() is None:
+            self._process.terminate()
 
     def poll(self) -> int | None:
         return self._process.poll()
