@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
 from starlette.datastructures import Headers, MutableHeaders
@@ -20,6 +20,9 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from uuid_utils.compat import uuid7
 
 from streamhouse.logging import get_logger
+
+if TYPE_CHECKING:
+    from streamhouse.api.metrics import ApiMetrics
 
 REQUEST_ID_HEADER = "X-Request-ID"
 #: A request id of the client is kept if it is this, whole: anything else could forge log lines.
@@ -63,8 +66,9 @@ class RequestContextMiddleware:
     request runs and in the ``X-Request-ID`` of the response.
     """
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, metrics: ApiMetrics | None = None) -> None:
         self.app = app
+        self.metrics = metrics
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -87,14 +91,26 @@ class RequestContextMiddleware:
             try:
                 await self.app(scope, receive, send_with_request_id)
             finally:
+                duration_s = time.perf_counter() - started
+                route = route_template(scope)
+                if self.metrics is not None:
+                    self.metrics.observe_request(scope["method"], route, status, duration_s)
+                extra: dict[str, Any] = {}
+                auth_failure = state.get("auth_failure")
+                if status == 401 and auth_failure is not None:
+                    extra["auth"] = auth_failure
+                    presented = state.get("presented_key_id")
+                    if presented is not None:
+                        extra["presented_key_id"] = presented
                 _log.info(
                     "api_request",
                     method=scope["method"],
-                    path=route_template(scope),
+                    path=route,
                     status=status,
-                    duration_ms=round((time.perf_counter() - started) * 1000, 3),
+                    duration_ms=round(duration_s * 1000, 3),
                     request_id=request_id,
                     key_id=state.get("key_id"),
+                    **extra,
                 )
 
 

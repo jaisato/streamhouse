@@ -403,6 +403,7 @@ class ApiSettings(BaseSettings):
     is the lifetime of a presigned export link, at most the 7 days SigV4 allows.
     ``public_s3_endpoint`` is the address of the store those links point at (the signature
     covers the host): it follows the rule of ``STREAMHOUSE_S3_ENDPOINT``, and empty means none.
+    ``metrics_token`` guards ``GET /metrics`` (empty or unset leaves ``/metrics`` answering 404).
     The settings of the holder's queries are checked here, so a bad value stops the service at
     start instead of failing every request: at least one query at a time and one DuckDB thread,
     a DuckDB memory limit of a positive whole number of ``KB``, ``MB`` or ``GB``, pages of at
@@ -438,6 +439,7 @@ class ApiSettings(BaseSettings):
     export_poll_seconds: float = Field(default=5.0, gt=0)
     export_duckdb_memory_limit: str = Field(default="256MB", pattern=MEMORY_LIMIT_PATTERN)
     public_s3_endpoint: str | None = None
+    metrics_token: SecretStr | None = None
 
     @field_validator("key_pepper")
     @classmethod
@@ -475,6 +477,20 @@ class ApiSettings(BaseSettings):
         cls, value: str | None
     ) -> str | None:
         return None if value is None else _require_http_url_without_credentials(value)
+
+    @field_validator("metrics_token", mode="before")
+    @classmethod
+    def _empty_metrics_token_is_none(cls, value: object) -> object:
+        """Compose passes ``${STREAMHOUSE_API_METRICS_TOKEN:-}``: empty when unset."""
+        text = value.get_secret_value() if isinstance(value, SecretStr) else value
+        return None if isinstance(text, str) and not text.strip() else value
+
+    @field_validator("metrics_token")
+    @classmethod
+    def _metrics_token_is_header_safe(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        return _control_token_is_header_safe(value.get_secret_value(), value)
 
 
 class DashboardSettings(BaseSettings):

@@ -257,6 +257,30 @@ def test_append_takes_the_chain_lock_before_it_reads_the_head(
     assert "row_hash" in statements[1]
 
 
+def test_append_times_both_the_lock_statements_and_the_whole_write(
+    engine: Engine, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    observed: list[tuple[float, float]] = []
+
+    class Recorder:
+        def observe_append(self, lock_wait_s: float, total_s: float) -> None:
+            observed.append((lock_wait_s, total_s))
+
+    log = AuditLog(clock, timings=Recorder())
+    with engine.begin() as conn:
+        log.append(conn, an_entry(clock, 0))
+
+    monkeypatch.setattr(audit_module, "chain_lock_sql", lambda _d, _t: ["SELECT 'chain lock'"])
+    with engine.begin() as conn:
+        log.append(conn, an_entry(clock, 1))
+
+    assert len(observed) == 2
+    assert observed[0][0] == 0.0
+    assert observed[0][1] >= observed[0][0]
+    assert observed[1][0] >= 0.0
+    assert observed[1][1] >= observed[1][0]
+
+
 def test_the_log_waits_for_the_chain_lock_as_long_as_it_is_told(
     engine: Engine, clock: FakeClock
 ) -> None:

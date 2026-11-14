@@ -33,6 +33,13 @@ from streamhouse.api.health import (
     postgres_probe,
 )
 from streamhouse.api.keys import KeyStore
+from streamhouse.api.metrics import (
+    AnchorWatch,
+    ApiMetrics,
+    ArrowCollector,
+    DuckPoolCollector,
+    ExportQueueCollector,
+)
 from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.sources import DataSources
 from streamhouse.api.ratelimit import TokenBucketLimiter
@@ -82,6 +89,7 @@ class ApiContext:
     anchors: AnchorSource | None = None
     probe_timeout_s: float = PROBE_TIMEOUT_S
     monotonic: Callable[[], float] = field(default=time.monotonic, repr=False, compare=False)
+    metrics: ApiMetrics = field(default_factory=ApiMetrics, repr=False, compare=False)
     readiness: ProbeRunner = field(init=False, repr=False, compare=False)
     verifying: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False, compare=False
@@ -124,10 +132,13 @@ def assemble_context(
     the newest anchor of ``anchors``, if given. :func:`build_context` gives it the service's
     parts; the offline app of the OpenAPI document and the tests give it theirs.
     """
-    audit = AuditLog(clock)
+    metrics = ApiMetrics()
+    audit = AuditLog(clock, timings=metrics)
     exports = ExportJobStore(engine, audit, clock, max_open=settings.max_open_exports)
     worker = None
+    pools: dict[str, DuckPool] = {"queries": duck}
     if export_pool is not None:
+        pools["exports"] = export_pool
         work = partial(
             run_pending,
             exports,
@@ -140,10 +151,19 @@ def assemble_context(
             max_jobs=1,
         )
         worker = ExportWorker(work, export_pool, poll_seconds=settings.export_poll_seconds)
+    metrics.register("duckdb", DuckPoolCollector(pools))
+    metrics.register("arrow", ArrowCollector())
+    metrics.register(
+        "export_queue", ExportQueueCollector(exports, clock, worker, monotonic=monotonic)
+    )
+    if anchors is not None:
+        metrics.register("audit_anchor", AnchorWatch(anchors, clock, monotonic=monotonic))
     return ApiContext(
         settings=settings,
         engine=engine,
-        keys=KeyStore(engine, derive_subkey(settings.key_pepper, LABEL_API_KEY), clock),
+        keys=KeyStore(
+            engine, derive_subkey(settings.key_pepper, LABEL_API_KEY), clock, audit=audit
+        ),
         audit=audit,
         grants=GrantStore(engine, audit, clock),
         exports=exports,
@@ -159,6 +179,7 @@ def assemble_context(
         anchors=anchors,
         probe_timeout_s=probe_timeout_s,
         monotonic=monotonic,
+        metrics=metrics,
     )
 
 

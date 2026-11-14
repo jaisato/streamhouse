@@ -46,9 +46,29 @@ class DuckPool:
             raise ValueError("max_concurrent must be at least 1")
         self._factory = factory
         self._wait_s = wait_s
+        self._capacity = max_concurrent
         self._slots = threading.BoundedSemaphore(max_concurrent)
         self._lock = threading.Lock()
+        self._in_use = 0
+        self._busy_count = 0
         self._connection: duckdb.DuckDBPyConnection | None = None
+
+    @property
+    def capacity(self) -> int:
+        """Total cursor slots configured on this pool."""
+        return self._capacity
+
+    @property
+    def in_use(self) -> int:
+        """Cursor slots currently held."""
+        with self._lock:
+            return self._in_use
+
+    @property
+    def busy_count(self) -> int:
+        """Total :class:`PoolBusy` refusals since the pool was built."""
+        with self._lock:
+            return self._busy_count
 
     @contextmanager
     def cursor(self) -> Iterator[duckdb.DuckDBPyConnection]:
@@ -57,7 +77,11 @@ class DuckPool:
         :class:`PoolBusy` if no slot frees up within ``wait_s``.
         """
         if not self._slots.acquire(timeout=self._wait_s):
+            with self._lock:
+                self._busy_count += 1
             raise PoolBusy(f"every DuckDB slot stayed taken for {self._wait_s:g} s")
+        with self._lock:
+            self._in_use += 1
         try:
             with self._lock:
                 if self._connection is None:
@@ -69,6 +93,8 @@ class DuckPool:
             finally:
                 cursor.close()
         finally:
+            with self._lock:
+                self._in_use -= 1
             self._slots.release()
 
     def close(self) -> None:

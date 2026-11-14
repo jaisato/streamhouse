@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -183,6 +184,12 @@ class AnchorSource(Protocol):
         ...
 
 
+class AuditTimings(Protocol):
+    """Observer notified of lock wait and total duration of :meth:`AuditLog.append`."""
+
+    def observe_append(self, lock_wait_s: float, total_s: float) -> None: ...
+
+
 def canonical_json(entry: AuditEntry) -> bytes:
     """Return the bytes the chain hashes for ``entry``.
 
@@ -219,9 +226,16 @@ class AuditLog:
     ``lock_timeout_ms`` is how long :meth:`append` waits for the chain's lock in Postgres.
     """
 
-    def __init__(self, clock: Clock, *, lock_timeout_ms: int = CHAIN_LOCK_TIMEOUT_MS) -> None:
+    def __init__(
+        self,
+        clock: Clock,
+        *,
+        lock_timeout_ms: int = CHAIN_LOCK_TIMEOUT_MS,
+        timings: AuditTimings | None = None,
+    ) -> None:
         self.clock = clock
         self.lock_timeout_ms = lock_timeout_ms
+        self._timings = timings
 
     def entry(
         self,
@@ -258,8 +272,14 @@ class AuditLog:
         A chain lock still held by another transaction after ``lock_timeout_ms`` raises an
         :class:`~sqlalchemy.exc.OperationalError` and writes nothing.
         """
-        for statement in chain_lock_sql(conn.dialect.name, self.lock_timeout_ms):
-            conn.execute(text(statement))
+        started = time.perf_counter()
+        lock_statements = chain_lock_sql(conn.dialect.name, self.lock_timeout_ms)
+        if lock_statements:
+            for statement in lock_statements:
+                conn.execute(text(statement))
+            lock_wait_s = max(0.0, time.perf_counter() - started)
+        else:
+            lock_wait_s = 0.0
         head = conn.execute(
             select(audit_log.c.row_hash).order_by(audit_log.c.id.desc()).limit(1)
         ).scalar()
@@ -283,6 +303,9 @@ class AuditLog:
             .returning(audit_log.c.id)
         )
         row_id: int = inserted.scalar_one()
+        if self._timings is not None:
+            total_s = max(lock_wait_s, time.perf_counter() - started)
+            self._timings.observe_append(lock_wait_s, total_s)
         return row_id
 
     def anchor(self, engine: Engine, now: datetime) -> Anchor | None:

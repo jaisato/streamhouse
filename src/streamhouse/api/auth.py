@@ -27,7 +27,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from streamhouse.api.audit import AuditAction, AuditEntry, JsonValue
 from streamhouse.api.context import ApiContext, Ctx
 from streamhouse.api.errors import ApiError, database_error_fields
-from streamhouse.api.keys import Role
+from streamhouse.api.keys import AuthFailure, Role
 from streamhouse.api.middleware import request_id_of, route_template
 from streamhouse.logging import get_logger
 
@@ -84,8 +84,23 @@ def authenticate(
     ``bearer`` is matched in any case. The 429 says when to come back (``Retry-After``, whole
     seconds) and what is left (``X-RateLimit-Remaining``, 0).
     """
-    record = None if credentials is None else ctx.keys.authenticate(credentials.credentials)
+    if "authorization" not in request.headers:
+        reason: AuthFailure = "missing"
+        presented_key_id: str | None = None
+        record = None
+    elif credentials is None:
+        reason = "malformed"
+        presented_key_id = None
+        record = None
+    else:
+        checked = ctx.keys.check(credentials.credentials)
+        record = checked.record
+        reason = checked.failure or "malformed"
+        presented_key_id = checked.presented_key_id
     if record is None:
+        request.state.auth_failure = reason
+        request.state.presented_key_id = presented_key_id
+        ctx.metrics.auth_failed(reason)
         raise ApiError(401, "unauthorized", _UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"})
     request.state.key_id = record.key_id
     decision = ctx.limiter.check(record.key_id)

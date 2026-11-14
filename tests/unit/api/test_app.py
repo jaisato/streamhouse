@@ -185,6 +185,7 @@ def test_every_route_with_personal_data_answers_no_store_and_no_other_route_does
         others = [
             client.get("/health"),
             client.get("/ready"),
+            client.get("/metrics"),
             client.post("/admin/audit/verify", headers=operator),
             client.get("/me/data/schema", headers=holder),
             client.delete(f"/me/grants/{revoked.id}", headers=holder),
@@ -196,8 +197,8 @@ def test_every_route_with_personal_data_answers_no_store_and_no_other_route_does
     for key, answer in answers.items():
         assert answer.status_code in {200, 201, 202}, key
         assert answer.headers.get("cache-control") == "no-store", key
-    assert [answer.status_code for answer in others] == [200, 200, 200, 200, 204, 401, 403]
-    assert [answer.headers.get("cache-control") for answer in others] == [None] * 7
+    assert [answer.status_code for answer in others] == [200, 200, 404, 200, 200, 204, 401, 403]
+    assert [answer.headers.get("cache-control") for answer in others] == [None] * 8
 
 
 # --- /health ----------------------------------------------------------------------------------

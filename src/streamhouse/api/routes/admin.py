@@ -254,4 +254,5 @@ def verify(ctx: Ctx, operator: Operator) -> AuditVerification:
         result = ctx.audit.verify(ctx.engine, batch=VERIFY_BATCH, anchors=ctx.anchors)
     finally:
         ctx.verifying.release()
+    ctx.metrics.verified(result)
     return AuditVerification.model_validate(result, from_attributes=True)

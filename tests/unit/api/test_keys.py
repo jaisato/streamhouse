@@ -12,7 +12,7 @@ from sqlalchemy import Engine, event, select
 from streamhouse.api import keys as keys_module
 from streamhouse.api.audit import AuditLog
 from streamhouse.api.db import api_keys, audit_log
-from streamhouse.api.keys import KeyRecord, KeyStore, Role
+from streamhouse.api.keys import KeyCheck, KeyRecord, KeyStore, Role
 from streamhouse.api.security import ApiKey, generate_key, hash_secret
 from tests.unit.api.support import START, FakeClock
 
@@ -170,6 +170,55 @@ def test_every_refusal_costs_one_lookup_and_one_hmac_comparison(
         statements.clear()
         comparisons.clear()
         assert store.authenticate(raw) is None
+        assert (len(statements), len(comparisons)) == (1, 1), raw
+
+
+def test_check_costs_one_lookup_and_one_hmac_whatever_the_failure(
+    store: KeyStore,
+    clock: FakeClock,
+    statements: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    valid, valid_record = a_holder_key(store)
+    revoked, revoked_record = a_holder_key(store)
+    store.revoke(revoked_record.key_id)
+    expired, expired_record = a_holder_key(store, expires_at=START + timedelta(seconds=1))
+    clock.advance(timedelta(seconds=1))
+    unknown = generate_key()
+    comparisons: list[str] = []
+    real = keys_module.secret_matches
+
+    def counting(subkey: bytes, secret: str, stored: bytes) -> bool:
+        comparisons.append(secret)
+        return real(subkey, secret, stored)
+
+    monkeypatch.setattr(keys_module, "secret_matches", counting)
+    cases = [
+        (str(valid), KeyCheck(record=valid_record, failure=None, presented_key_id=valid.key_id)),
+        ("not a key", KeyCheck(record=None, failure="malformed", presented_key_id=None)),
+        (str(unknown), KeyCheck(record=None, failure="unknown", presented_key_id=unknown.key_id)),
+        (
+            with_secret_char_changed(valid),
+            KeyCheck(record=None, failure="bad_secret", presented_key_id=valid.key_id),
+        ),
+        (
+            with_secret_char_changed(revoked),
+            KeyCheck(record=None, failure="bad_secret", presented_key_id=revoked.key_id),
+        ),
+        (
+            str(revoked),
+            KeyCheck(record=None, failure="revoked", presented_key_id=revoked_record.key_id),
+        ),
+        (
+            str(expired),
+            KeyCheck(record=None, failure="expired", presented_key_id=expired_record.key_id),
+        ),
+    ]
+
+    for raw, expected in cases:
+        statements.clear()
+        comparisons.clear()
+        assert store.check(raw) == expected
         assert (len(statements), len(comparisons)) == (1, 1), raw
 
 

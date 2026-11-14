@@ -183,3 +183,23 @@ def test_neither_the_key_nor_the_query_string_reach_the_logs(
     for secret in (str(key), key.secret, str(other), other.secret, cursor, "cursor"):
         assert secret not in out
     assert [line["key_id"] for line in request_lines(out)] == [key.key_id, None]
+
+
+def test_the_middleware_runs_without_a_metrics_recorder(output: Callable[[], str]) -> None:
+    from fastapi import FastAPI
+
+    from streamhouse.api.middleware import RequestContextMiddleware
+
+    bare = FastAPI()
+    bare.add_middleware(RequestContextMiddleware)
+
+    @bare.get("/ping")
+    def ping() -> dict[str, bool]:
+        return {"ok": True}
+
+    with TestClient(bare) as bare_client:
+        response = bare_client.get("/ping", headers={"X-Request-ID": "bare-req-0001"})
+
+    assert response.status_code == 200
+    [line] = request_lines(output())
+    assert (line["path"], line["status"], line["request_id"]) == ("/ping", 200, "bare-req-0001")

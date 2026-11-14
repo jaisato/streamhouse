@@ -32,6 +32,7 @@ from streamhouse.api.security import (
 from streamhouse.clock import Clock
 
 Role = Literal["holder", "third_party", "operator"]
+AuthFailure = Literal["missing", "malformed", "unknown", "bad_secret", "revoked", "expired"]
 
 #: A holder's ``driver_pseudo_id``, matched whole: 64 lowercase hex digits. The subject of a
 #: ``holder`` key, and so the holder of a grant, an export and a row of the audit log.
@@ -61,6 +62,15 @@ class KeyRecord:
     revoked_at: datetime | None
 
 
+@dataclass(frozen=True, slots=True)
+class KeyCheck:
+    """Outcome of checking a presented API key: its record, or why it was refused."""
+
+    record: KeyRecord | None
+    failure: AuthFailure | None
+    presented_key_id: str | None
+
+
 class KeyStore:
     """Creates, authenticates, revokes and lists API keys in the ``api_keys`` table.
 
@@ -68,11 +78,13 @@ class KeyStore:
     :data:`streamhouse.api.security.LABEL_API_KEY`.
     """
 
-    def __init__(self, engine: Engine, subkey: bytes, clock: Clock) -> None:
+    def __init__(
+        self, engine: Engine, subkey: bytes, clock: Clock, *, audit: AuditLog | None = None
+    ) -> None:
         self._engine = engine
         self._subkey = subkey
         self._clock = clock
-        self._audit = AuditLog(clock)
+        self._audit = AuditLog(clock) if audit is None else audit
 
     def create(
         self,
@@ -118,28 +130,41 @@ class KeyStore:
             self._audit_change(conn, AuditAction.KEY_CREATED, record)
         return key, record
 
-    def authenticate(self, raw: str) -> KeyRecord | None:
-        """Return the record of the key ``raw`` if it is valid now, ``None`` otherwise.
+    def check(self, raw: str) -> KeyCheck:
+        """Check ``raw`` at constant lookup and HMAC cost; return its record or refusal cause.
 
         Malformed, unknown, revoked, expired or with a wrong secret: every refusal costs one
         lookup and one HMAC comparison, so the time taken does not tell them apart.
+        ``presented_key_id`` is kept only when ``raw`` has the form of a key.
         """
         try:
             key = parse_key(raw)
         except InvalidKeyFormat:
             key = _NOT_A_KEY
+            presented: str | None = None
+        else:
+            presented = key.key_id
         with self._engine.connect() as conn:
             row = conn.execute(select(api_keys).where(api_keys.c.key_id == key.key_id)).first()
         stored = _NO_HASH if row is None else row.secret_hash
-        if not secret_matches(self._subkey, key.secret, stored) or row is None:
-            return None
+        matches = secret_matches(self._subkey, key.secret, stored)
+        if presented is None:
+            return KeyCheck(record=None, failure="malformed", presented_key_id=None)
+        if row is None:
+            return KeyCheck(record=None, failure="unknown", presented_key_id=presented)
+        if not matches:
+            return KeyCheck(record=None, failure="bad_secret", presented_key_id=presented)
         record = _record(row)
         now = self._clock.now()
-        if record.revoked_at is not None or (
-            record.expires_at is not None and now >= record.expires_at
-        ):
-            return None
-        return record
+        if record.revoked_at is not None:
+            return KeyCheck(record=None, failure="revoked", presented_key_id=presented)
+        if record.expires_at is not None and now >= record.expires_at:
+            return KeyCheck(record=None, failure="expired", presented_key_id=presented)
+        return KeyCheck(record=record, failure=None, presented_key_id=presented)
+
+    def authenticate(self, raw: str) -> KeyRecord | None:
+        """Return the record of the key ``raw`` if it is valid now, ``None`` otherwise."""
+        return self.check(raw).record
 
     def revoke(self, key_id: str) -> bool:
         """Revoke the key ``key_id``; ``False`` if no key has that id or it was already revoked."""

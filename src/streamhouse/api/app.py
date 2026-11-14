@@ -37,7 +37,7 @@ from streamhouse.api.context import ApiContext
 from streamhouse.api.errors import install_error_handlers
 from streamhouse.api.middleware import REQUEST_ID_DOC, REQUEST_ID_HEADER, RequestContextMiddleware
 from streamhouse.api.personal import NoStoreMiddleware, document_no_store
-from streamhouse.api.routes import admin, data, exports, grants, health, me
+from streamhouse.api.routes import admin, data, exports, grants, health, me, metrics
 from streamhouse.logging import get_logger
 
 _log = get_logger(__name__)
@@ -138,8 +138,9 @@ def create_app(ctx: ApiContext) -> FastAPI:
     app.state.ctx = ctx
     install_error_handlers(app)
     app.add_middleware(NoStoreMiddleware)
-    app.add_middleware(RequestContextMiddleware)
+    app.add_middleware(RequestContextMiddleware, metrics=ctx.metrics)
     app.include_router(health.router)
+    app.include_router(metrics.router)
     app.include_router(me.router)
     app.include_router(data.router)
     app.include_router(grants.router)

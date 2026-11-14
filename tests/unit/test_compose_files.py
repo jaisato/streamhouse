@@ -1342,6 +1342,7 @@ def test_env_example_documents_the_public_address_of_the_store_commented_out() -
 
 FULL_TOKEN = "STREAMHOUSE_STREAMING_CONTROL_TOKEN"
 READ_TOKEN = "STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN"
+API_METRICS_TOKEN = "STREAMHOUSE_API_METRICS_TOKEN"
 DEMO_KEY = "STREAMHOUSE_DASHBOARD_DEMO_API_KEY"
 DASHBOARD_ENVIRONMENT = {
     "STREAMHOUSE_DASHBOARD_BIND_HOST",
@@ -1351,6 +1352,7 @@ DASHBOARD_ENVIRONMENT = {
     DEMO_KEY,
     "STREAMHOUSE_ORCHESTRATION_CONTROL_URL",
     READ_TOKEN,
+    API_METRICS_TOKEN,
     "STREAMHOUSE_S3_ENDPOINT",
     "STREAMHOUSE_S3_ACCESS_KEY",
     "STREAMHOUSE_S3_SECRET_KEY",
@@ -1386,12 +1388,20 @@ def test_only_the_driver_and_the_scheduler_get_the_full_token_of_the_control_pla
     assert holders == {"streaming", "airflow-scheduler"}
 
 
+def test_only_the_api_and_its_metrics_readers_get_the_api_metrics_token() -> None:
+    holders = {name for name in _services() if API_METRICS_TOKEN in _environment(name)}
+
+    assert holders == {"api", "dashboard"}
+    for name in holders:
+        assert _environment(name)[API_METRICS_TOKEN] == f"${{{API_METRICS_TOKEN}:-}}"
+
+
 def test_the_demo_key_and_the_read_only_token_are_optional_for_the_dashboard() -> None:
     # Unset, compose passes them empty, which the dashboard takes as not configured: it starts,
     # and the portability and health pages say so.
     environment = _environment("dashboard")
 
-    for variable in (DEMO_KEY, READ_TOKEN):
+    for variable in (DEMO_KEY, READ_TOKEN, API_METRICS_TOKEN):
         assert environment[variable] == f"${{{variable}:-}}", variable
 
 
