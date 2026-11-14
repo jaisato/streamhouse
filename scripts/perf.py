@@ -121,6 +121,11 @@ QUERY_SAMPLE_KEYS: tuple[str, ...] = (
     "input_rows",
     "batch_duration_ms",
     "max_offsets_behind_latest",
+    "age_s",
+    "last_input_age_s",
+    "state_memory_bytes",
+    "state_rows",
+    "offsets_behind_by_topic",
 )
 #: Percentiles of every latency.
 PERCENTILES: tuple[float, ...] = (0.5, 0.95, 0.99)
@@ -562,6 +567,141 @@ def sustained(per_minute: Sequence[Mapping[str, Any]], discard: float, minutes: 
     return trend is not None and trend <= MAX_P95_SLOPE_MS_PER_MIN and last <= 2 * first
 
 
+#: Relative tolerance and MiB floor when comparing a short run's memory to a baseline day report.
+DRIFT_RATIO = 0.10
+DRIFT_FLOOR_MIB = 64
+DRIFT_WINDOW_MIN: tuple[float, float] = (10, 39)
+#: Services whose usage median and cgroup events decide ``memory_drift["ok"]``.
+HARD_DRIFT_SERVICES: tuple[str, ...] = ("streaming", "spark-worker", "spark-master", "api")
+#: Services with unbounded page cache: compare ``anon_mib`` and report without failing ``ok``.
+INFO_DRIFT_SERVICES: tuple[str, ...] = ("kafka", "objectstore", "postgres")
+
+
+def _series_of(report: Mapping[str, Any]) -> Mapping[str, Sequence[Sequence[float | None]]]:
+    memory = report.get("memory")
+    if not isinstance(memory, Mapping):
+        return {}
+    series = memory.get("series")
+    return series if isinstance(series, Mapping) else {}
+
+
+def _window_counter(
+    rows: Sequence[Sequence[float | None]], column: int, lo_min: float, hi_min: float
+) -> int:
+    """Increase of cumulative cgroup counter ``column`` inside ``[lo_min, hi_min]``."""
+    before = 0
+    in_window: list[int] = []
+    for row in rows:
+        t_s = _number(row[0]) if row else None
+        raw = _number(row[column]) if len(row) > column else None
+        if t_s is None or raw is None:
+            continue
+        minute = t_s / 60
+        if minute < lo_min:
+            before = int(raw)
+        elif minute <= hi_min:
+            in_window.append(int(raw))
+    return max(0, max(in_window) - before) if in_window else 0
+
+
+def memory_drift(
+    baseline: Mapping[str, Any],
+    current: Mapping[str, Any],
+    *,
+    window: tuple[float, float] = DRIFT_WINDOW_MIN,
+) -> dict[str, Any]:
+    """Compares ``current`` against ``baseline`` over ``window`` (minutes from producer start).
+
+    Services in :data:`HARD_DRIFT_SERVICES` are judged on ``docker stats`` usage (column 1) and
+    govern ``ok``; :data:`INFO_DRIFT_SERVICES` compare ``anon_mib`` (column 2) and inform without
+    failing ``ok``. A service with no samples in ``window`` in either report gets ``ok: None``.
+    """
+    lo_min, hi_min = window
+    base_series = _series_of(baseline)
+    curr_series = _series_of(current)
+    services: dict[str, dict[str, Any]] = {}
+    for service in sorted(set(base_series) & set(curr_series)):
+        informational = service in INFO_DRIFT_SERVICES
+        judged = service in HARD_DRIFT_SERVICES
+        col = 2 if informational else 1
+        metric = "anon_mib" if informational else "usage_mib"
+        base_rows = base_series[service]
+        curr_rows = curr_series[service]
+        base_vals = [
+            float(val)
+            for row in base_rows
+            if row
+            and (t_s := _number(row[0])) is not None
+            and lo_min <= t_s / 60 <= hi_min
+            and len(row) > col
+            and (val := _number(row[col])) is not None
+        ]
+        curr_vals = [
+            float(val)
+            for row in curr_rows
+            if row
+            and (t_s := _number(row[0])) is not None
+            and lo_min <= t_s / 60 <= hi_min
+            and len(row) > col
+            and (val := _number(row[col])) is not None
+        ]
+        if not base_vals or not curr_vals:
+            base_med_opt = _rounded(percentile(base_vals, 0.5), 1) if base_vals else None
+            curr_med_opt = _rounded(percentile(curr_vals, 0.5), 1) if curr_vals else None
+            services[service] = {
+                "metric": metric,
+                "judged": judged,
+                "baseline_median_mib": base_med_opt,
+                "current_median_mib": curr_med_opt,
+                "delta_mib": None,
+                "allowed_mib": None,
+                "new_max_events": None,
+                "new_oom_kills": None,
+                "drifted": None,
+                "ok": None,
+            }
+            continue
+        base_med = round(percentile(base_vals, 0.5) or 0.0, 1)
+        curr_med = round(percentile(curr_vals, 0.5) or 0.0, 1)
+        delta = round(curr_med - base_med, 1)
+        allowed = round(max(DRIFT_RATIO * base_med, float(DRIFT_FLOOR_MIB)), 1)
+        new_max = max(
+            0,
+            _window_counter(curr_rows, 5, lo_min, hi_min)
+            - _window_counter(base_rows, 5, lo_min, hi_min),
+        )
+        new_oom = max(
+            0,
+            _window_counter(curr_rows, 6, lo_min, hi_min)
+            - _window_counter(base_rows, 6, lo_min, hi_min),
+        )
+        drifted = delta > allowed or new_max > 0 or new_oom > 0
+        services[service] = {
+            "metric": metric,
+            "judged": judged,
+            "baseline_median_mib": base_med,
+            "current_median_mib": curr_med,
+            "delta_mib": delta,
+            "allowed_mib": allowed,
+            "new_max_events": new_max,
+            "new_oom_kills": new_oom,
+            "drifted": drifted,
+            "ok": (not drifted) if judged else None,
+        }
+    overall_ok = all(
+        entry["ok"] is True
+        for entry in services.values()
+        if entry["judged"] and entry["ok"] is not None
+    )
+    return {
+        "window_minutes": [lo_min, hi_min],
+        "ratio": DRIFT_RATIO,
+        "floor_mib": DRIFT_FLOOR_MIB,
+        "services": services,
+        "ok": overall_ok,
+    }
+
+
 # --------------------------------------------------------------------------------------------
 # The report.
 
@@ -965,6 +1105,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     day.add_argument(
         "--worker-memory", default="4.5G", help="the worker's memory limit while measuring"
     )
+    day.add_argument(
+        "--baseline",
+        default=None,
+        help="reference --day JSON report against which memory_drift is computed",
+    )
     args = parser.parse_args(argv)
     if args.project is None:
         args.project = DAY_PROJECT if args.day else "streamhouse-perf"
@@ -1004,6 +1149,16 @@ def _check_day(parser: argparse.ArgumentParser, args: argparse.Namespace) -> Non
         limit_mib(args.worker_memory)
     except ValueError as error:
         parser.error(f"--worker-memory: {error}")
+    if args.baseline is not None:
+        baseline_path = Path(args.baseline)
+        if not baseline_path.is_file():
+            parser.error(f"--baseline: no file at {args.baseline}")
+        try:
+            loaded = json.loads(baseline_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            parser.error(f"--baseline: invalid JSON: {error}")
+        if not isinstance(loaded, dict):
+            parser.error("--baseline: expected a JSON object")
 
 
 def plans(args: argparse.Namespace, clock: Clock, network_file: str) -> list[PerfPlan]:

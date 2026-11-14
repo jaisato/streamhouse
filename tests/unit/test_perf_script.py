@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
@@ -845,3 +845,286 @@ def test_stats_reads_only_the_project_s_containers_with_the_sample_timeout(
     answers["ps"] = stack.Completed(0, "abc\n", "")
     answers["stats"] = stack.Completed(124, "", "timed out")
     assert run.stats() is None
+
+
+def test_the_samples_keep_the_new_keys(perf: ModuleType, world: dict[str, Any]) -> None:
+    rich_progress = {
+        "batch_id": 11,
+        "input_rows": 25,
+        "batch_duration_ms": 840,
+        "max_offsets_behind_latest": 40,
+        "age_s": 1.4,
+        "last_input_age_s": 2.8,
+        "state_memory_bytes": 4_194_304,
+        "state_rows": 120,
+        "offsets_behind_by_topic": {"raw.meter_values.v1": 30, "raw.status_notifications.v1": 10},
+        "ignored_extra": "dropped",
+    }
+    original = world["docker"].__call__
+
+    def runner(argv: Sequence[str], timeout_s: float) -> Any:
+        tail = list(argv)[len(BASE) :]
+        if FakePerfDocker.kind(tail) == "queries":
+            return sys.modules["_stack"].Completed(
+                0, json.dumps({"queries": {"silver": rich_progress}}), ""
+            )
+        return original(argv, timeout_s)
+
+    run = perf.PerfRun(
+        plan_of(perf),
+        runner,
+        world["spawn"],
+        world["clock"],
+        out_dir=world["out"],
+        log=world["messages"].append,
+    )
+    report = run.execute()
+
+    sample = report.queries_samples[0]["silver"]
+    assert sample == {k: rich_progress[k] for k in perf.QUERY_SAMPLE_KEYS}
+    assert {
+        "age_s",
+        "last_input_age_s",
+        "state_memory_bytes",
+        "state_rows",
+        "offsets_behind_by_topic",
+    } <= set(sample)
+    assert "ignored_extra" not in sample
+
+
+def _series_row(
+    minute: float,
+    usage_mib: float,
+    *,
+    anon_mib: float | None = None,
+    max_events: int = 0,
+    oom_kills: int = 0,
+) -> list[float | None]:
+    anon = round(usage_mib * 0.9, 1) if anon_mib is None else anon_mib
+    return [minute * 60.0, usage_mib, anon, usage_mib + 50.0, 0.0, max_events, oom_kills, 20.0, 5.0]
+
+
+def _drift_report(services: Mapping[str, Sequence[Sequence[float | None]]]) -> dict[str, Any]:
+    return {
+        "memory": {"series": {name: [list(r) for r in rows] for name, rows in services.items()}}
+    }
+
+
+def test_memory_drift_flags_a_container_above_its_margin(perf: ModuleType) -> None:
+    assert (perf.DRIFT_RATIO, perf.DRIFT_FLOOR_MIB, perf.DRIFT_WINDOW_MIN) == (0.10, 64, (10, 39))
+    minutes = (10, 20, 30, 39)
+    base = _drift_report(
+        {
+            "spark-worker": [_series_row(m, 2000.0) for m in minutes],
+            "spark-master": [_series_row(m, 100.0) for m in minutes],
+            "kafka": [_series_row(m, 700.0, anon_mib=500.0) for m in minutes],
+            "objectstore": [_series_row(m, 1500.0, anon_mib=400.0) for m in minutes],
+        }
+    )
+
+    within = _drift_report(
+        {
+            "spark-worker": [_series_row(m, 2150.0) for m in minutes],
+            "spark-master": [_series_row(m, 150.0) for m in minutes],
+            # Informational services compare anon_mib (col 2), never page-cache usage, and never
+            # fail top-level ok even when anon_mib grows beyond the margin.
+            "kafka": [_series_row(m, 1900.0, anon_mib=520.0) for m in minutes],
+            "objectstore": [_series_row(m, 4800.0, anon_mib=700.0) for m in minutes],
+        }
+    )
+    res_ok = perf.memory_drift(base, within)
+    assert res_ok["ok"] is True
+    assert res_ok["services"]["spark-worker"]["drifted"] is False
+    assert res_ok["services"]["spark-worker"]["delta_mib"] == 150.0
+    assert res_ok["services"]["spark-worker"]["allowed_mib"] == 200.0
+    assert res_ok["services"]["spark-master"]["drifted"] is False
+    assert res_ok["services"]["spark-master"]["delta_mib"] == 50.0
+    assert res_ok["services"]["spark-master"]["allowed_mib"] == 64.0
+    assert res_ok["services"]["kafka"]["metric"] == "anon_mib"
+    assert res_ok["services"]["kafka"]["judged"] is False
+    assert res_ok["services"]["kafka"]["delta_mib"] == 20.0
+    assert res_ok["services"]["objectstore"]["metric"] == "anon_mib"
+    assert res_ok["services"]["objectstore"]["drifted"] is True
+    assert res_ok["services"]["objectstore"]["judged"] is False
+
+    over_worker = _drift_report(
+        {
+            "spark-worker": [_series_row(m, 2250.0) for m in minutes],
+            "spark-master": [_series_row(m, 150.0) for m in minutes],
+        }
+    )
+    res_worker = perf.memory_drift(base, over_worker)
+    assert res_worker["ok"] is False
+    assert res_worker["services"]["spark-worker"]["drifted"] is True
+    assert res_worker["services"]["spark-worker"]["delta_mib"] == 250.0
+
+    over_floor = _drift_report(
+        {
+            "spark-worker": [_series_row(m, 2000.0) for m in minutes],
+            "spark-master": [_series_row(m, 170.0) for m in minutes],
+        }
+    )
+    res_floor = perf.memory_drift(base, over_floor)
+    assert res_floor["ok"] is False
+    assert res_floor["services"]["spark-master"]["drifted"] is True
+    assert res_floor["services"]["spark-master"]["delta_mib"] == 70.0
+
+
+def test_memory_drift_flags_new_max_events_and_ooms(perf: ModuleType) -> None:
+    base = _drift_report(
+        {
+            "streaming": [
+                _series_row(5, 1500.0, max_events=3),
+                _series_row(15, 1500.0, max_events=3),
+                _series_row(30, 1500.0, max_events=3),
+            ],
+            "api": [_series_row(15, 300.0), _series_row(30, 300.0)],
+        }
+    )
+    curr = _drift_report(
+        {
+            "streaming": [
+                _series_row(5, 1500.0, max_events=0),
+                _series_row(15, 1500.0, max_events=0),
+                _series_row(30, 1500.0, max_events=2),
+            ],
+            "api": [_series_row(15, 300.0, oom_kills=0), _series_row(30, 300.0, oom_kills=1)],
+        }
+    )
+
+    drift = perf.memory_drift(base, curr)
+
+    assert drift["ok"] is False
+    assert drift["services"]["streaming"]["new_max_events"] == 2
+    assert drift["services"]["streaming"]["drifted"] is True
+    assert drift["services"]["api"]["new_oom_kills"] == 1
+    assert drift["services"]["api"]["drifted"] is True
+
+
+def test_memory_drift_ignores_a_service_missing_in_one_report(perf: ModuleType) -> None:
+    base = _drift_report(
+        {
+            "streaming": [_series_row(15, 1500.0), _series_row(30, 1500.0)],
+            "api": [_series_row(15, 300.0)],
+            "topics-init": [_series_row(0, 80.0)],
+        }
+    )
+    curr = _drift_report(
+        {
+            "streaming": [_series_row(15, 1520.0), _series_row(30, 1520.0)],
+            "spark-worker": [_series_row(15, 4500.0)],
+            "topics-init": [_series_row(0, 90.0)],
+        }
+    )
+
+    drift = perf.memory_drift(base, curr)
+
+    assert drift["ok"] is True
+    assert "api" not in drift["services"]
+    assert "spark-worker" not in drift["services"]
+    assert drift["services"]["topics-init"]["ok"] is None
+    assert drift["services"]["topics-init"]["drifted"] is None
+
+
+def test_the_window_is_taken_by_minutes_not_by_index(perf: ModuleType) -> None:
+    # Dense early samples (indices 0..14 before minute 10), a gap in the middle, and a minute-40
+    # compaction spike right after minute 39: selecting by list index 10..39 would grab early or
+    # minute-40 samples and give the wrong median.
+    base = _drift_report(
+        {
+            "spark-worker": [
+                *(_series_row(m * 0.5, 900.0) for m in range(18)),
+                _series_row(12, 2000.0),
+                _series_row(25, 2000.0),
+                _series_row(39, 2000.0),
+                _series_row(40, 4400.0),
+            ]
+        }
+    )
+    curr = _drift_report(
+        {
+            "spark-worker": [
+                _series_row(1, 900.0),
+                _series_row(15, 2100.0),
+                _series_row(35, 2100.0),
+                _series_row(40, 4500.0),
+            ]
+        }
+    )
+
+    drift = perf.memory_drift(base, curr)
+
+    assert drift["ok"] is True
+    assert drift["services"]["spark-worker"]["baseline_median_mib"] == 2000.0
+    assert drift["services"]["spark-worker"]["current_median_mib"] == 2100.0
+
+
+def test_baseline_never_changes_the_exit_code(
+    perf: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tests.unit.test_perf_day_script import FakeDayDocker, FixedClockSampler, TimedProducer
+
+    clock = FakeClock()
+    docker = FakeDayDocker(perf, clock, 40)
+    docker.worker = lambda _minute: 3800.0  # well above the 2 000 MiB baseline -> drifts
+    producers: list[TimedProducer] = []
+
+    def spawn(_argv: Sequence[str], _log: Path) -> Any:
+        prod = TimedProducer(clock)
+        producers.append(prod)
+        docker.on_stop_producer = prod.stop
+        return prod
+
+    baseline_path = tmp_path / "baseline.json"
+    baseline_path.write_text(
+        json.dumps(
+            _drift_report(
+                {
+                    "spark-worker": [_series_row(m, 2000.0) for m in range(10, 40)],
+                    "streaming": [_series_row(m, 1500.0) for m in range(10, 40)],
+                }
+            )
+        ),
+        encoding="utf-8",
+    )
+    env = tmp_path / "env"
+    env.write_text("X=1\n", encoding="utf-8")
+    out = tmp_path / "out"
+
+    with pytest.raises(SystemExit) as bad_exit:
+        perf.parse_args(["--day", "--baseline", str(tmp_path / "missing.json")])
+    assert bad_exit.value.code == 2
+
+    code = perf.main(
+        [
+            "--day",
+            "--day-minutes",
+            "40",
+            "--compact-every",
+            "40",
+            "--load-every",
+            "20",
+            "--load-requests",
+            "10",
+            "--baseline",
+            str(baseline_path),
+            "--env-file",
+            str(env),
+            "--out",
+            str(out),
+        ],
+        runner=docker,
+        spawn=spawn,
+        clock=clock,
+        log=lambda _m: None,
+        clock_sampler=FixedClockSampler(),
+    )
+
+    assert code == 0
+    saved = json.loads((out / "perf-day.json").read_text(encoding="utf-8"))
+    assert saved["ok"] is True
+    assert saved["memory_drift"]["ok"] is False
+    assert saved["memory_drift"]["services"]["spark-worker"]["drifted"] is True
+    printed = capsys.readouterr().out
+    assert "spark-worker" in printed
+    assert "deriva" in printed.lower()

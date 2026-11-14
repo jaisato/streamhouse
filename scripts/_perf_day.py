@@ -66,6 +66,11 @@ from _stack import (
 from perf import (
     ANALYSIS_CODE,
     DAY_PROJECT,
+    DRIFT_FLOOR_MIB,
+    DRIFT_RATIO,
+    DRIFT_WINDOW_MIN,
+    HARD_DRIFT_SERVICES,
+    INFO_DRIFT_SERVICES,
     QUERIES,
     Batch,
     PerfPlan,
@@ -79,6 +84,7 @@ from perf import (
     batch_stats,
     limit_mib,
     main,
+    memory_drift,
     parse_args,
     parse_progress,
     percentile,
@@ -92,11 +98,17 @@ from perf import (
 __all__ = [
     "ANALYSIS_CODE",
     "DAY_PROJECT",
+    "DRIFT_FLOOR_MIB",
+    "DRIFT_RATIO",
+    "DRIFT_WINDOW_MIN",
+    "HARD_DRIFT_SERVICES",
+    "INFO_DRIFT_SERVICES",
     "QUERIES",
     "Batch",
     "compose",
     "limit_mib",
     "main",
+    "memory_drift",
     "parse_args",
     "parse_progress",
 ]
@@ -1127,6 +1139,7 @@ DAY_REPORT_KEYS: tuple[str, ...] = (
     "reconciliation",
     "nightly_optimize",
     "memory",
+    "memory_drift",
     "resources",
     "restarts",
     "clock",
@@ -1149,6 +1162,7 @@ class DayReport(Report):
     reconciliation: dict[str, Any] = field(default_factory=dict)
     nightly_optimize: list[dict[str, Any]] = field(default_factory=list)
     memory: dict[str, Any] = field(default_factory=dict)
+    memory_drift: dict[str, Any] | None = None
     restarts: dict[str, int | None] = field(default_factory=dict)
     clock: dict[str, Any] = field(default_factory=dict)
     #: The files next to the report with what it only summarises, by what they hold.
@@ -1222,6 +1236,7 @@ class DayRun(PerfRun):
         timeouts: PerfTimeouts | None = None,
         log: Callable[[str], None] | None = None,
         clock_sampler: ClockSampling | None = None,
+        baseline: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(
             plan.perf_plan(), runner, spawn, clock, out_dir=out_dir, timeouts=timeouts, log=log
@@ -1229,6 +1244,7 @@ class DayRun(PerfRun):
         self.day = plan
         self.key_dir = key_dir
         self.clock_sampler = clock_sampler or ClockSampler()
+        self.baseline = baseline
         self.day_report = DayReport("day", plan.run_id, plan.rate, plan.minutes, 0, plan.project)
         self.report = self.day_report
         #: The project's memory limits (compose's own, before the override) and its app image.
@@ -1790,6 +1806,10 @@ class DayRun(PerfRun):
             f"memory: plateau={verdict['plateau']} stop={verdict['stop']} worker over its "
             f"production limit={verdict['worker_over_production_limit']}"
         )
+        if self.baseline is not None:
+            drift = memory_drift(self.baseline, {"memory": self.day_report.memory})
+            self.day_report.memory_drift = drift
+            self.log(f"memory drift vs baseline: ok={drift['ok']}")
 
     def summarise_clock(self, samples: Sequence[tuple[float, float]]) -> None:
         """The steps of the wall clock, from the producer's start (the run's, without one): their
@@ -1856,6 +1876,12 @@ DAY_MEMORY_HEADER = (
     "| pico anónima | pendiente 90-190 (MiB/min) | eventos max | límite actual "
     "| límite propuesto |\n"
     "|:---|" + "---:|" * 15
+)
+#: Header of the table comparing memory against ``--baseline``.
+DAY_DRIFT_HEADER = (
+    "| servicio | métrica | mediana base (MiB) | mediana actual (MiB) | delta (MiB) "
+    "| margen (MiB) | max nuevos | OOM nuevos | deriva |\n"
+    "|:---|:---|---:|---:|---:|---:|---:|---:|:---|"
 )
 
 
@@ -1928,6 +1954,28 @@ def day_tables(report: DayReport, limits: Mapping[str, str]) -> list[str]:
             _cell(proposed.get(service)),
         ]
         lines.append("| " + " | ".join(cells) + " |")
+    if report.memory_drift is not None:
+        lines += ["", DAY_DRIFT_HEADER]
+        for service, entry in (report.memory_drift.get("services") or {}).items():
+            drifted = entry.get("drifted")
+            if drifted is None:
+                verdict_cell = "—"
+            elif entry.get("judged"):
+                verdict_cell = "sí" if drifted else "no"
+            else:
+                verdict_cell = "sí (info)" if drifted else "no (info)"
+            cells = [
+                service,
+                str(entry.get("metric") or "—"),
+                _cell(entry.get("baseline_median_mib")),
+                _cell(entry.get("current_median_mib")),
+                _cell(entry.get("delta_mib")),
+                _cell(entry.get("allowed_mib")),
+                _cell(entry.get("new_max_events")),
+                _cell(entry.get("new_oom_kills")),
+                verdict_cell,
+            ]
+            lines.append("| " + " | ".join(cells) + " |")
     return lines
 
 
@@ -1994,6 +2042,11 @@ def run_day(
             file=sys.stderr,
         )
         return 2
+    baseline = (
+        json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+        if getattr(args, "baseline", None)
+        else None
+    )
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     with (
@@ -2010,6 +2063,7 @@ def run_day(
             key_dir=Path(scratch),
             log=log,
             clock_sampler=clock_sampler,
+            baseline=baseline,
         )
         try:
             run.execute_day()
