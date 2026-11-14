@@ -8,6 +8,29 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Cambiado
 
+- **Logs JSON de cinco claves en todos los procesos propios**
+  ([observability.md](docs/observability.md#logs-estructurados)):
+  los comandos Python (`api`, `streaming`, `producer`, `dashboard`, `topics-init`, `api-migrate` y los contenedores de
+  tarea de Airflow, con `service=airflow-task`), la JVM de Spark (`spark-master`, `spark-worker`, el driver y el
+  `stderr` de los ejecutores, con `JsonTemplateLayout` de Log4j2) y el proceso de Streamlit
+  (`streamhouse.dashboard.launch`) emiten un objeto JSON por línea con `timestamp`, `level`, `service`, `logger` y
+  `event`, limpian cualquier `usuario:contraseña@` en textos y trazas y fijan `service` desde `STREAMHOUSE_SERVICE` en
+  `compose.yaml`. Kafka, SeaweedFS, Postgres y los procesos propios de Airflow conservan su registro nativo. Hay que
+  reconstruir las tres imágenes (`make docker-build docker-build-spark docker-build-airflow`).
+- **El `OPTIMIZE` nocturno acota lo que reescribe** ([streaming.md](docs/streaming.md#optimize),
+  [ADR-0016](docs/adr/0016-observabilidad-y-memoria-del-worker.md)): en las cuatro tablas tipadas de Silver con
+  `driver_pseudo_id` y en `charging_sessions` aplica Z-order solo a la partición de ayer
+  (`<columna> >= DATE'<ayer>' AND <columna> < DATE'<hoy>'`) y compacta sin Z-order las anteriores (`< DATE'<ayer>'`)
+  con los mismos umbrales de la compactación horaria (32 / 128 MiB), dejando intacta la de hoy (y `start_date` NULL en
+  las sesiones) y tomando `SESSIONS_MERGE_LOCK` en `charging_sessions`. Una segunda pasada consecutiva no toca las
+  particiones cerradas anteriores a ayer ni la de hoy. Hay que reconstruir la imagen de Spark
+  (`make docker-build-spark`).
+- **La página Salud del cuadro de mando se refresca sola cada 10 s**
+  ([dashboard.md](docs/dashboard.md#las-seis-páginas), [observability.md](docs/observability.md#la-página-salud-salud))
+  con `@st.fragment(run_every=10)` mientras la pestaña está abierta, sin recargar el resto de la aplicación, y añade el
+  retraso de Kafka por topic, la memoria y las filas de estado de Silver y de los agregados, el montón JVM del driver,
+  el resumen de las métricas de la API (`STREAMHOUSE_API_METRICS_TOKEN`, opcional) y las alertas activas evaluadas con
+  las mismas reglas que Airflow. Hay que reconstruir la imagen de la aplicación (`make docker-build`).
 - **Los textos de error del driver, del mantenimiento, del plano de control y de las comprobaciones salen de un solo
   módulo** (`streamhouse.error_text`): el tipo y la primera línea del error, sin el `usuario:contraseña@` de ninguna
   URL. Los del driver (`startup_retry`, `query_failed`, `query_stop_failed` y el error con el que no arranca) llevan
@@ -122,6 +145,42 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
+- **Métricas Prometheus del driver de streaming** (`GET /metrics` en el puerto de control, con el token completo o el de
+  solo lectura; `streamhouse streaming control metrics` y `make streaming-metrics`;
+  [observability.md](docs/observability.md#catálogo-de-métricas-del-driver)): diecisiete familias `streamhouse_*` sobre
+  el estado de las cinco queries, las edades monótonas del último progreso y de la última entrada, las filas y la
+  duración del lote, los offsets pendientes de Kafka por topic (`streamhouse_kafka_offsets_behind`), la memoria y las
+  filas del estado, las caídas por marca de agua (`streamhouse_query_rows_dropped_by_watermark_total`), las operaciones
+  de mantenimiento, las retenciones de latido, las esperas al candado de sesiones y el montón JVM del driver. `/health`
+  incorpora `age_s` y `last_input_age_s` monótonas, `offsets_behind_by_topic`, `rows_dropped_by_watermark_total` y
+  `driver` (`jvm_heap_used_bytes`, `jvm_heap_max_bytes`). `prometheus-client==0.26.0` entra en las dependencias del
+  paquete (`uv.lock` sube un paquete, sin mover ninguna versión). Hay que reconstruir las tres imágenes.
+- **Métricas Prometheus de la API de portabilidad** (`GET /metrics` fuera de `/openapi.json`, con `Authorization:
+  Bearer` y el nuevo token opcional `STREAMHOUSE_API_METRICS_TOKEN`, generado también por `make env`;
+  [observability.md](docs/observability.md#catálogo-de-métricas-de-la-api)): dieciséis familias `streamhouse_api_*` más
+  `ProcessCollector` (`process_*`), con peticiones y latencias por plantilla de ruta (o `unmatched` en los 404), errores
+  por código estable, rechazos 401 por causa (`missing`, `malformed`, `unknown`, `bad_secret`, `revoked`, `expired`,
+  añadidos también como `auth` y `presented_key_id` en `api_request`), duración y espera del cerrojo de `audit_log`,
+  verificaciones de la cadena, huecos y rechazos `busy` de DuckDB, bytes de Arrow, cola y trabajador de exportaciones y
+  `AnchorWatch` (lectura del ancla diaria en segundo plano cada 5 min). Sin token configurado en `api`, `/metrics`
+  responde 404. Hay que reconstruir la imagen de la aplicación (`make docker-build`).
+- **Reglas compartidas de alerta y webhook firmado opcional** (`streamhouse.orchestration.alerts`;
+  [observability.md](docs/observability.md#reglas-de-alerta-y-webhook-firmado),
+  [runbook.md](docs/runbook.md#alertas-y-cómo-silenciar-el-webhook)): diez reglas puras (`critical` y `warning`) sobre
+  las instantáneas del driver y de la API, con umbrales únicos en `x-alert-thresholds` de `compose.yaml`. El DAG
+  `streaming_health` añade `notify_if_unhealthy` (`trigger_rule="one_failed"`), que vuelve a evaluar si `check_health`
+  agota sus reintentos, registra `alerts_evaluated` y, con `STREAMHOUSE_ALERTS_WEBHOOK_URL` configurada, envía un `POST`
+  HTTPS firmado con HMAC-SHA256 (`X-Streamhouse-Timestamp` y `X-Streamhouse-Signature`, secreto en
+  `STREAMHOUSE_ALERTS_WEBHOOK_SECRET`). Hay que reconstruir la imagen de Airflow (`make docker-build-airflow`).
+- **Comparación frente a línea base en el día simulado y documentación de observabilidad y memoria**
+  (`scripts/perf.py --day --baseline`: `memory_drift` en la ventana común `[10, 39]` min, reloj único del guion y
+  `worker_processes` en `spark-worker`; [docs/observability.md](docs/observability.md),
+  [ADR-0016](docs/adr/0016-observabilidad-y-memoria-del-worker.md), `docs/perf/perf-verify-observability.json`,
+  [Dimensionamiento para producción](docs/performance.md#dimensionamiento-para-producción) y
+  [Esta PR frente al día simulado](docs/performance.md#esta-pr-frente-al-día-simulado)): documenta el cruce con el
+  presupuesto de 13 GiB en sus dos variantes (`docker stats` y memoria anónima), aísla la subida de `spark-worker` en la
+  memoria nativa fuera del heap de `CoarseGrainedExecutorBackend` y mantiene sin cambios los límites de `compose.yaml`
+  hasta medir a 50 ev/s en la PR 18.
 - **`/health` guarda lo último de cada operación** en `maintenance.last_by_op`, por su nombre (`op`, `started_at`,
   `duration_ms` y `result` o `error`): un backfill fallido a las :10 sigue a la vista aunque la compactación corra a las
   :40, y `maintenance.last` sigue siendo solo la última. En las operaciones sobre tablas (`optimize`, `compact`,

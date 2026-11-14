@@ -245,12 +245,19 @@ Queda abierto:
 - **La memoria del worker en ejecuciones largas.** 3,45 GiB de pico de 3,5 GB en la prueba de 45 minutos, todavía
   subiendo despacio. Se atribuía al estado de deduplicación de RocksDB, y el día simulado (190 minutos a 500 ev/s, con
   el estado de cada query registrado) lo desmiente: con 4,5 GB solo para medir, el worker llegó a ese límite y tuvo
-  cuatro OOM de ejecutores, y lo que declara Spark del estado no pasó de 130 MiB (unos 42 MiB en Silver, con 93 de
-  pico) y no crecía. Qué ocupa el worker sigue abierto; la PR 17 dimensiona los límites con esas cifras
-  ([La memoria en el día simulado](performance.md#la-memoria-en-el-día-simulado), [Memoria](#memoria)).
-- **El retraso de Kafka en offsets.** `max_offsets_behind_latest` sale en `query_progress`, `/queries` y `/health`
-  solo en `bronze` y solo cuando Spark lo informa; si no, es `null`. Las cifras publicadas usan el retraso en tiempo
-  (`ingested_at − kafka_timestamp`), y en esos informes `kafka_lag_offsets` es `null`.
+  cuatro OOM de ejecutores (veredicto `invalid`), mientras lo que declara Spark del estado no pasó de 129,5 MiB (unos
+  42 MiB en Silver, con 93 de pico) y no crecía. En la verificación de la PR 17, el desglose `worker_processes` aisló el
+  crecimiento dentro del contenedor: el demonio (~328 MiB) y los trabajadores Python (~427 MiB) permanecen planos, y
+  toda la subida (~2,3 GiB en 40 min, de 1 148 a 3 412 MiB, y 3 797 MiB durante la compactación) es memoria nativa fuera
+  del heap en `CoarseGrainedExecutorBackend` (`-Xmx1500m`). Qué subsistema nativo la retiene y el recorte de límites a
+  50 ev/s pasan a la PR 18
+  ([Dimensionamiento para producción](performance.md#dimensionamiento-para-producción),
+  [Esta PR frente al día simulado](performance.md#esta-pr-frente-al-día-simulado), [Memoria](#memoria)).
+- **El retraso de Kafka en offsets (cerrado en la PR 17).** Además de `max_offsets_behind_latest`, `bronze` expone ahora
+  en `query_progress`, `/queries` y `/health` el desglose exacto por topic (`offsets_behind_by_topic`, suma por
+  partición de `latestOffset − endOffset`), y `/metrics` lo sirve como `streamhouse_kafka_offsets_behind{topic}` para
+  los cinco topics ([observability.md](observability.md#catálogo-de-métricas-del-driver)). Los informes anteriores de
+  `make perf` siguen usando el retraso en tiempo (`ingested_at − kafka_timestamp`).
 - **Qué significa `pending_late` para un operador.** `lakehouse reconcile --late-cutoff <corte>` cuenta como
   `pending_late` (aviso, no fallo) los eventos esperados que faltan con hora real (la del UUIDv7) igual o posterior al
   corte; sin corte, cuentan como perdidos. El caos usa el modo estricto, sin corte. Falta fijar cómo lo usa un operador
@@ -807,14 +814,16 @@ los objetivos de `make` de abajo.
 
 Toda petición lleva `Authorization: Bearer <STREAMHOUSE_STREAMING_CONTROL_TOKEN>`, que se compara en tiempo constante
 (el esquema `Bearer` no distingue mayúsculas). Sin él, o con otro, la respuesta es 401. Las lecturas admiten también
-el [token de solo lectura](#el-token-de-solo-lectura). Toda respuesta es JSON, también los errores, y el driver
-registra una línea `control_request` por petición (método, ruta, estado y duración), nunca una cabecera.
+el [token de solo lectura](#el-token-de-solo-lectura). Las respuestas son JSON salvo `GET /metrics` (formato de texto
+Prometheus `version=0.0.4`), también los errores, y el driver registra una línea `control_request` por petición
+(método, ruta, estado y duración), nunca una cabecera.
 
 | Petición | Qué hace | Respuestas |
 |---|---|---|
-| `GET /health` | Salud de cada query pedida en `--queries` y el mantenimiento en curso y el último | 200 si todas han arrancado y están sanas; 503 si no |
+| `GET /health` | Salud de cada query pedida en `--queries`, montón JVM del driver y el mantenimiento en curso y por operación (`last_by_op`) | 200 si todas han arrancado y están sanas; 503 si no |
 | `GET /queries` | El último progreso de cada query arrancada, con su `status` | 200 |
-| `POST /maintenance/optimize` | Compacta las once tablas (Z-order donde la tabla lo declara) | 200, 409, 500 |
+| `GET /metrics` | Exposición Prometheus de las queries, del retraso de Kafka por topic, del estado, del mantenimiento y del montón JVM ([observability.md](observability.md#catálogo-de-métricas-del-driver)) | 200 (también si `/health` da 503) |
+| `POST /maintenance/optimize` | Compacta las once tablas (Z-order solo de ayer donde la tabla lo declara y compactación de lo anterior) | 200, 409, 500 |
 | `POST /maintenance/compact` | Junta sin Z-order los ficheros pequeños de las particiones de ayer y de hoy de las once tablas, y de la `start_date` NULL de `charging_sessions` ([Compactación horaria](#compactación-horaria)) | 200, 409, 500 |
 | `POST /maintenance/vacuum[?retain_hours=168]` | Borra los ficheros que ninguna versión de los últimos `retain_hours` necesita | 200, 400, 409, 500 |
 | `POST /maintenance/retention` | Borra las particiones caducadas de Bronze y de la cuarentena | 200, 409, 500 |
@@ -846,6 +855,7 @@ Desde el host, con el `.env` (la CLI toma el token de `STREAMHOUSE_STREAMING_CON
 |---|---|---|
 | `make streaming-health` | `streamhouse streaming control health` | `GET /health` |
 | — | `streamhouse streaming control queries` | `GET /queries` |
+| `make streaming-metrics` | `streamhouse streaming control metrics` | `GET /metrics` |
 | `make optimize` | `streamhouse streaming control optimize` | `POST /maintenance/optimize` |
 | `make compact` | `streamhouse streaming control compact` | `POST /maintenance/compact` |
 | `make vacuum` | `streamhouse streaming control vacuum [--retain-hours 168]` | `POST /maintenance/vacuum` |
@@ -864,9 +874,9 @@ mantenimiento. Airflow (el scheduler) conserva el completo; el driver recibe los
 
 | Petición | Con el token de solo lectura |
 |---|---|
-| `GET /health`, `GET /queries` | Como con el completo: 200 (o 503 en `/health` si alguna query no está sana) |
+| `GET /health`, `GET /queries`, `GET /metrics` | Como con el completo: 200 (o 503 en `/health` si alguna query no está sana; `/metrics` responde 200 igualmente) |
 | Cualquier método en `/maintenance/optimize`, `/maintenance/compact`, `/maintenance/vacuum`, `/maintenance/retention` o `/backfill` | 403 `{"error": "forbidden", "detail": "read-only token"}`, sin ejecutar nada |
-| Otro método en `/health` o `/queries` | 405, como con el completo |
+| Otro método en `/health`, `/queries` o `/metrics` | 405, como con el completo |
 | Una ruta desconocida | 404 |
 
 - **Sin token, o con uno que no es ninguno de los dos**, 401 como siempre. El servidor compara el recibido con los dos,
@@ -943,11 +953,16 @@ falla y lo que hace el mantenimiento:
 Cada query de `--queries` aparece desde el arranque. Una que aún no ha arrancado tiene `active: false` y
 `last_progress: null`, y la respuesta es 503 hasta que **todas** han arrancado y están sanas. También es 503 si una
 query arrancada se ha parado o lleva más que su ventana sin progresar. `batch_id`, `input_rows` y `batch_duration_ms`
-son `null` hasta el primer lote. `last_progress` lleva también `max_offsets_behind_latest`: los offsets que la fuente de
-Kafka iba por detrás del final de los topics en ese lote (el máximo por partición, según Spark), solo en `bronze`; las
-queries que leen tablas Delta lo dejan en `null` (el ejemplo es anterior a ese campo). `maintenance.last` guarda la
-última operación (`op`, `started_at`, `duration_ms` y `result` o `error`), y vuelve a `null` al reiniciar el driver,
-como en el ejemplo (tomado tras un reinicio y recortado a dos de las cinco queries). `maintenance.last_by_op` guarda lo
+son `null` hasta el primer lote. La ventana de salud (`healthy`), `age_s` (segundos desde el último evento de progreso o
+inactividad) y `last_input_age_s` (segundos desde el último lote con filas) se miden con reloj monótono
+(`time.monotonic`), inmunes a saltos del reloj de pared. `last_progress` lleva también `max_offsets_behind_latest` y
+`offsets_behind_by_topic` (`{topic: offsets}` en `bronze`; `null` en las queries que leen tablas Delta), y en las tres
+queries con estado (`silver`, `cp_metrics_1m` y `site_power_15m`), `state_memory_bytes`, `state_rows` y
+`rows_dropped_by_watermark_total` (`null` en las demás; el ejemplo de arriba es anterior a estos campos). La raíz de
+`/health` añade `driver: {"jvm_heap_used_bytes": …, "jvm_heap_max_bytes": …}` (o `null` si la JVM no responde).
+`maintenance.last` guarda la última operación (`op`, `started_at`, `duration_ms` y `result` o `error`), y vuelve a
+`null` al reiniciar el driver, como en el ejemplo (tomado tras un reinicio y recortado a dos de las cinco queries).
+`maintenance.last_by_op` guarda lo
 mismo para la última vez que corrió cada operación, por su nombre (`{}` tras un reinicio; el ejemplo es anterior a este
 campo): un relleno fallido a las :10 sigue ahí aunque la compactación corra a las :40. Una operación sobre tablas que
 termina cuenta además en `tables_skipped` las que se saltó. Durante una operación, `running`
@@ -999,6 +1014,13 @@ día, nunca en bucle.
 Medido en compose, sobre un stack recién creado: 55 s para las once tablas. Bronze pasó de 272 ficheros a 5, cada
 tabla de Silver sin Z-order y la cuarentena de 54–68 a 1, `cp_metrics_1m` de 20 a 1 y `site_power_15m` de 4 a 1; en un
 stack sin partición de ayer aún, las tablas con Z-order salen a 0 y 0 porque hoy queda para la compactación horaria.
+En la verificación de la PR 17 ([performance.md](performance.md#esta-pr-frente-al-día-simulado)): con solo `hoy` tras
+40 min a 500 ev/s, la primera pasada tardó **13,0 s** (`bronze_events` `16 → 5`, resto `0 → 0`) y la segunda seguida
+**1,8 s** (`0 → 0` en las once tablas, frente a 69,2 s y 32,5 s antes de limitar el Z-order). Sembrando tres días
+anteriores (`hoy − 3`, `hoy − 2` y `ayer`, cuatro ficheros por fecha en Silver), la primera tardó **16,4 s** (compactó
+`hoy − 3` y `hoy − 2` de 4 a 1 sin Z-order, ordenó `ayer` de 4 a 1 con Z-order y no tocó `hoy`) y la segunda seguida
+**7,1 s**, reescribiendo `1 → 1` únicamente en `ayer` en las cinco tablas con Z-order y dejando intactos los ficheros
+Parquet de `hoy − 3`, `hoy − 2`, `hoy` y `start_date IS NULL`.
 
 ### Compactación horaria
 
@@ -1166,7 +1188,11 @@ Bronze en 14,5 s y no insertó ninguna (nada llevaba aún una hora de retraso); 
   queda en el directorio de la aplicación hasta que el driver termina o se recrea `spark-worker`. Si muere el
   contenedor entero y Docker lo reinicia, la capa de escritura se conserva, y lo que hubiera ahí queda huérfano hasta
   recrearlo. Esas escrituras pasan además por la caché de páginas, que cuenta en el límite de 3,5 GB de
-  `spark-worker`: el núcleo la recupera, pero hay que vigilarla cuando se repita la medición en el stack.
+  `spark-worker`: el núcleo la recupera, pero hay que vigilarla cuando se repita la medición en el stack. En la
+  verificación aislada de 40 minutos a 500 ev/s ([performance.md](performance.md#esta-pr-frente-al-día-simulado)), el
+  `backfill` de 4 horas terminó en **27,3 s** sobre 1 244 270 filas, y un segundo `backfill --hours 2` con las cinco
+  queries en marcha escaneó 1 339 010 filas e insertó 93 312 válidas y 414 en cuarentena en **43,3 s**, sin eventos
+  `max`, sin OOM, sin `Full GC` en el ejecutor y con `/tmp` bajando de 224,3 a 177,2 MB al terminar.
 - **Lo que no hace.** Nunca lee Kafka ni publica en él (un rechazado recuperado va a la cuarentena, no a `ev.dlq`),
   nunca escribe en los checkpoints y nunca toca los agregados. `charging_sessions` funde las sesiones recuperadas como
   cualquier evento tardío (solo rellena), pero `cp_metrics_1m` y `site_power_15m` descartan lo que llega más tarde que
@@ -1322,8 +1348,16 @@ su límite es el worker: 3,45 GiB de pico de 3,5 GB, todavía subiendo despacio 
 minutos a 500 ev/s, con 4,5 GB solo para medir) el worker pasó de 3,5 GB hacia el minuto 43 y tuvo cuatro OOM que
 mataron ejecutores, y lo que declara Spark del estado (el de deduplicación de RocksDB incluido) no pasó de 130 MiB ni
 crecía: no explica ese crecimiento
-([La memoria en el día simulado](performance.md#la-memoria-en-el-día-simulado)). Qué lo ocupa sigue abierto; la PR 17
-toma de ahí el dimensionamiento. Vigílalo con `docker stats`.
+([La memoria en el día simulado](performance.md#la-memoria-en-el-día-simulado)). Con el veredicto `invalid` del día
+simulado a 500 ev/s (4 584 MiB en `docker stats` y 4 609 MiB en el cgroup, censurados por el tope de 4,5 GB), los
+límites de `compose.yaml` no se tocan en la PR 17: el dimensionamiento completo del stack y su cruce con el presupuesto
+de 13 GiB quedan documentados en [Dimensionamiento para producción](performance.md#dimensionamiento-para-producción) y
+en el [ADR-0016](adr/0016-observabilidad-y-memoria-del-worker.md). El muestreador `worker_processes` comprobó en la
+carga de 40 minutos ([Esta PR frente al día simulado](performance.md#esta-pr-frente-al-día-simulado)) que el demonio
+(~328 MiB) y los trabajadores Python (~427 MiB; 553 MiB durante el `backfill`) permanecen planos y que todo el
+crecimiento (~2,3 GiB, hasta 3 412 MiB en streaming y 3 797 MiB en la compactación) es memoria nativa fuera del heap en
+`CoarseGrainedExecutorBackend`; la PR 18 fija los límites finales midiendo a 50 ev/s. Vigílalo con `docker stats` y
+`make streaming-metrics`.
 
 El driver es de solo lectura salvo `/tmp`, que es un volumen con nombre (`streaming-tmp`) y no un `tmpfs`: ahí van el
 latido, los directorios locales del driver y, solo con un master `local[*]`, el estado de RocksDB, y un `tmpfs` contaría

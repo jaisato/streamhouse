@@ -30,20 +30,48 @@ make down-volumes                          # para todo y lo borra: Kafka, el alm
 
 | Señal | Comando | Qué dice |
 |---|---|---|
-| Healthcheck de compose | `make ps` | `healthy` si el latido (`/tmp/heartbeat`) tiene menos de 60 s; el driver solo lo escribe si cada query progresó dentro de su ventana |
-| `GET /health` | `make streaming-health` | 200 si las cinco queries han arrancado y progresan, y 503 con la que falla si no; también el mantenimiento en curso y el último. La CLI sale con 1 si no es 200 |
-| Log del driver | `make streaming-logs` | Una línea `query_progress` por micro-lote con datos (filas, duración y, en `bronze`, `max_offsets_behind_latest`); `heartbeat_withheld` es una query que no progresa y `query_terminated`, una que ha fallado |
+| Healthcheck de compose | `make ps` | `healthy` si el latido (`/tmp/heartbeat`) tiene menos de 60 s; el driver solo lo escribe si cada query progresó dentro de su ventana monótona |
+| `GET /health` | `make streaming-health` | 200 si las cinco queries han arrancado y progresan, y 503 con la que falla si no; también edad monótona, estado de operadores, retraso por topic, montón JVM del driver, mantenimiento en curso y `last_by_op`. La CLI sale con 1 si no es 200 |
+| `GET /metrics` (driver) | `make streaming-metrics` | Las 17 familias Prometheus del driver (200 incluso si `/health` da 503), sin pasar el token en `argv` ([observability.md](observability.md#catálogo-de-métricas-del-driver)) |
+| `GET /metrics` (API) | `curl -sS -H @- http://127.0.0.1:8000/metrics <<< "Authorization: Bearer $STREAMHOUSE_API_METRICS_TOKEN"` | Peticiones, errores, rechazos 401, latencias y cerrojo de auditoría, `DuckPool`, Arrow, cola de exportaciones, ancla y memoria RSS del proceso ([observability.md](observability.md#catálogo-de-métricas-de-la-api)) |
+| Logs JSON | `make streaming-logs` / `docker compose logs --no-log-prefix <servicio>` | Una línea JSON con `timestamp`, `level`, `service`, `logger` y `event` en todos los procesos propios; `query_progress` por micro-lote con datos, `heartbeat_withheld` si una query no progresa y `query_terminated` si ha fallado |
 | Las tablas | `make lakehouse-show` | Las once tablas con sus filas, su versión y su protocolo |
-| El cuadro de mando | <http://localhost:8501/salud> (perfil `serving`) | Lo mismo que `GET /health`, de hace 10 s como mucho y con el token de solo lectura, y la antigüedad de Gold ([dashboard.md](dashboard.md)) |
+| El cuadro de mando | <http://localhost:8501/salud> (perfil `serving`) | El plano de control, el retraso de Kafka por topic, el montón del driver, el resumen de la API y las alertas activas (refresco automático cada 10 s), más la antigüedad de Gold ([dashboard.md](dashboard.md)) |
 
 Un `heartbeat_withheld` suelto durante el primer lote tras arrancar, una ráfaga del productor, un `OPTIMIZE` o una
 compactación horaria es normal y no tumba el healthcheck ([Salud: el latido](streaming.md#salud-el-latido)). En el día
 simulado se midieron como mucho 7 latidos retenidos seguidos durante una pasada (~60 s), por debajo de los 2 minutos
 entre reintentos de `check_health` en el DAG `streaming_health` (también en la ejecución de las `02:30` que coincide
-con `lakehouse_maintenance_daily`); si una consulta aparece no sana en medio de una operación, `query_unhealthy` lleva
-`maintenance=<op>` («durante `<op>`»), y si la última ejecución de una operación terminó con fallo, salta
-`maintenance_failed{op}` hasta que la siguiente pasada de esa operación acabe bien. Cómo saber si Silver va al día, en
+con `lakehouse_maintenance_daily`). Cómo saber si Silver va al día, en
 [Lo que tienes que saber como operador](streaming.md#lo-que-tienes-que-saber-como-operador).
+
+### Alertas y cómo silenciar el webhook
+
+Tanto el DAG `streaming_health` (cada 15 minutos) como la página Salud evalúan las mismas diez reglas
+([observability.md](observability.md#reglas-de-alerta)). Qué mirar cuando salta cada una:
+
+| Alerta | Gravedad | Qué mirar |
+|---|---|---|
+| `driver_unreachable` | `critical` | `make ps` sobre `streaming` y `docker compose logs --no-log-prefix streaming`. Si está reiniciándose, busca `StartupError` o `query_terminated` ([Muere el driver](#muere-el-driver-de-streaming)). Verifica también `STREAMHOUSE_STREAMING_CONTROL_TOKEN` / `_READ_TOKEN`. |
+| `query_unhealthy` | `critical` | `make streaming-health` para ver qué query está fuera de ventana y si `maintenance` indica una pasada en curso (`durante <op>`). Si corre `compact`, `optimize` o `vacuum`, espera a que termine; si la query está `active: false` o parada sin mantenimiento, revisa `query_terminated` en `streaming` y errores de ejecutores en `/opt/spark/work/app-*/*/stderr` de `spark-worker`. |
+| `kafka_lag_high` | `warning` | `make streaming-metrics` (`streamhouse_kafka_offsets_behind{topic}`) y la duración de lote de `bronze` y `silver`. Comprueba si hubo una ráfaga o parada previa y si el retraso baja entre lotes; si no baja, revisa CPU/memoria de `spark-worker` y latencia de `objectstore`. |
+| `ingest_idle` | `warning` | `bronze` lleva más de `STREAMHOUSE_ALERTS_MAX_IDLE_S` (30 min por defecto) sin lotes con filas: mira `make ps` y `docker compose logs --no-log-prefix producer kafka`. En un entorno sin tráfico esperado, pon `STREAMHOUSE_ALERTS_MAX_IDLE_S=0` para apagar esta regla. |
+| `maintenance_failed` | `warning` | `make streaming-health` enseña en `maintenance.last_by_op.<op>.error` la clase y la primera línea del fallo (la alerta nunca expone ese texto). Revisa el intento fallido del DAG correspondiente en Airflow y relanza la operación (`make <op>`) cuando la causa esté resuelta: la alerta se limpia en cuanto `<op>` termina bien. |
+| `api_not_ready` | `critical` | `curl -i http://127.0.0.1:8000/ready` y `docker compose logs --no-log-prefix api postgres objectstore`. Si el stack acaba de arrancar sin sesiones aún, `lakehouse: no Delta table` desaparece tras el primer minuto de `streaming`; si falla `postgres`, comprueba `make api-migrate`. |
+| `api_metrics_unreadable` | `warning` | Comprueba que `STREAMHOUSE_API_METRICS_TOKEN` coincide en `api`, `dashboard` y `airflow-scheduler` (`docker compose up -d api dashboard airflow-scheduler` tras editar `.env`) y que `api` responde en `/health`. |
+| `export_queue_stalled` | `warning` | Con `cause=worker`, el hilo `ExportWorker` murió: revisa `export_worker_*` en `docker compose logs --no-log-prefix api` y reinicia `api`. Con `cause=wait`, hay trabajos `pending` de más de 30 min: comprueba si `objectstore` responde (`export_store_unavailable` en el log) o drena a mano con `make export-run` ([api.md](api.md#las-exportaciones)). |
+| `sweep_stale` | `warning` | El ancla de auditoría tiene más de `STREAMHOUSE_ALERTS_MAX_ANCHOR_AGE_S` (2 h por defecto): mira en Airflow si `portability_sweep` está en pausa, esperando hueco en `docker_tasks` detrás de `dbt`/`GX`, o en rojo ([api.md](api.md#el-barrido-no-escribe-el-ancla)). A mano, `make api-sweep`. |
+| `audit_anchor_unreadable` | `critical` | La API no pudo leer o validar el objeto de ancla más reciente en `s3://quality/audit/anchors/`: comprueba `objectstore` y ejecuta `make api-audit-verify` ([api.md](api.md#la-verificación-no-consulta-el-ancla)). |
+
+**Cómo silenciar el webhook sin apagar la vigilancia.** Deja `STREAMHOUSE_ALERTS_WEBHOOK_URL=` vacía en `.env` (o
+quítala) y recrea el scheduler para que tome el entorno nuevo:
+
+```bash
+COMPOSE_PROFILES=core,streaming,orchestration docker compose up -d airflow-scheduler
+```
+
+Con la URL vacía, `streaming_health` y la página Salud siguen evaluando todas las reglas y `notify_if_unhealthy` sigue
+dejando constancia en `alerts_evaluated`, pero no sale ninguna petición HTTP externa.
 
 ## Recuperación
 
@@ -373,9 +401,12 @@ make perf-day                     # el día simulado de la compactación horaria
 
 `make perf-day` levanta su propio proyecto aislado (`streamhouse-perf-day`, con la API) y no construye nada: usa las
 imágenes de `IMAGE_TAG`, así que constrúyelas antes. Tiene que empezar antes de las 19:50 UTC (si no, sale con 2 sin
-medir) y pide la máquina sin otra suite ni otro stack. La medición del 13-11 salió con 1: el backfill de 4 horas del
-final murió por falta de memoria en el ejecutor ([El resultado: salida 1](performance.md#el-resultado-salida-1)); desde
-la PR 17 el backfill cachea en disco y no en el heap, y la medición está por repetir. Qué mide y lo medido, en
+medir) y pide la máquina sin otra suite ni otro stack. Con `--baseline docs/perf/perf-day.json` compara además la
+memoria de cada contenedor frente al informe de referencia (`memory_drift`) sin alterar su código de salida. La medición
+de 190 minutos del 13-11 salió con 1 porque el backfill de 4 horas murió por heap en el ejecutor
+([El resultado: salida 1](performance.md#el-resultado-salida-1)); con el backfill cacheado en disco y el Z-order
+nocturno limitado, la carga de verificación de 40 minutos salió limpia
+([Esta PR frente al día simulado](performance.md#esta-pr-frente-al-día-simulado)). Qué mide y lo medido, en
 [performance.md](performance.md#la-compactación-horaria-un-día-simulado).
 
 Cada tasa escribe `perf/perf-<tasa>.json` (fuera de git) e imprime una fila Markdown; los informes de las cifras
