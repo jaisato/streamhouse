@@ -1424,9 +1424,11 @@ def test_scheduler_and_dashboard_share_alert_thresholds_and_only_scheduler_gets_
         assert scheduler_env[name] == value
         assert dashboard_env[name] == value
 
+    # `-` (not `:-`) so setting `STREAMHOUSE_ALERTS_API_URL=` in `.env` passes an empty string and
+    # disables API monitoring for streaming-only runs, while leaving it unset defaults to api:8000.
     assert (
         scheduler_env["STREAMHOUSE_ALERTS_API_URL"]
-        == "${STREAMHOUSE_ALERTS_API_URL:-http://api:8000}"
+        == "${STREAMHOUSE_ALERTS_API_URL-http://api:8000}"
     )
     for webhook_var in ("STREAMHOUSE_ALERTS_WEBHOOK_URL", "STREAMHOUSE_ALERTS_WEBHOOK_SECRET"):
         assert scheduler_env[webhook_var] == f"${{{webhook_var}:-}}"
@@ -1436,6 +1438,7 @@ def test_scheduler_and_dashboard_share_alert_thresholds_and_only_scheduler_gets_
     example = (ROOT / ".env.example").read_text()
     for name, default in ALERT_THRESHOLD_DEFAULTS.items():
         assert re.search(rf"^# {name}={default}$", example, re.M), name
+    assert re.search(r"^# STREAMHOUSE_ALERTS_API_URL=http://api:8000$", example, re.M)
     for webhook_var in ("STREAMHOUSE_ALERTS_WEBHOOK_URL", "STREAMHOUSE_ALERTS_WEBHOOK_SECRET"):
         assert re.search(rf"^# {webhook_var}=$", example, re.M), webhook_var
 

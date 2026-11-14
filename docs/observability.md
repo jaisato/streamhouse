@@ -215,8 +215,9 @@ en `airflow-scheduler` como en `dashboard`, para que el DAG y la página enseñe
 
 ### Evaluación en `streaming_health`
 
-El DAG `streaming_health` corre cada 15 minutos con dos tareas de solo lectura fuera del pool `control_plane`
-([orchestration.md](orchestration.md#streaming_health-las-reglas-de-alerta-y-el-webhook-firmado)):
+El DAG `streaming_health` corre cada 15 minutos fuera del pool `control_plane`, con dos tareas de solo lectura y una
+hoja `EmptyOperator` (`health_ok`;
+[orchestration.md](orchestration.md#streaming_health-las-reglas-de-alerta-y-el-webhook-firmado)):
 
 1. **`check_health`** (`retries=2`, `retry_delay=2 min`, `execution_timeout=1 min`): recoge las señales y ejecuta
    `evaluate`. Si salta cualquier regla (también `warning`, como retraso o inactividad), falla con `AlertsRaised`. En
@@ -228,6 +229,9 @@ El DAG `streaming_health` corre cada 15 minutos con dos tareas de solo lectura f
    (una tarea fallida no deja XCom y la condición puede haber desaparecido): registra siempre `alerts_evaluated` con la
    lista vigente y, solo si sigue habiendo alertas y `STREAMHOUSE_ALERTS_WEBHOOK_URL` está configurada, entrega al
    webhook. Es sin estado: mientras la alerta dure se envía una vez por ejecución del DAG, sin mensaje de resolución.
+3. **`health_ok`** (`EmptyOperator`, `trigger_rule="all_success"`, `retries=0`): hoja paralela a `notify_if_unhealthy`
+   que pasa a `upstream_failed` si `check_health` cae, preservando el estado `failed` de la ejecución del DAG aunque la
+   notificación tenga éxito.
 
 ### Cuerpo del webhook y verificación de la firma
 

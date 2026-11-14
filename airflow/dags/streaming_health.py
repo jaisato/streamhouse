@@ -6,6 +6,7 @@ import os
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from airflow.providers.standard.operators.empty import EmptyOperator
 from airflow.sdk import task
 
 from streamhouse.orchestration.alerts import check_platform, notify
@@ -19,7 +20,8 @@ Cada 15 minutos evalúa las reglas de alerta sobre `/health` del plano de contro
 (consultas no sanas, retraso de Kafka por topic, inactividad de ingesta y fallos de
 mantenimiento) y, cuando `STREAMHOUSE_ALERTS_API_URL` está definida, sobre `/ready` y `/metrics`
 de la API (disponibilidad, cola de exportaciones y ancla de auditoría). Si alguna alerta salta,
-`check_health` falla tras dos reintentos a dos minutos y `notify_if_unhealthy` vuelve a evaluar,
+`check_health` falla tras dos reintentos a dos minutos, `health_ok` queda en `upstream_failed`
+(conservando en `failed` el estado final del DAG) y `notify_if_unhealthy` vuelve a evaluar,
 registra `alerts_evaluated` y entrega al webhook firmado opcional si está configurado. Solo lee:
 no usa el pool `control_plane`.
 """
@@ -36,4 +38,5 @@ with streamhouse_dag("streaming_health", layer="streaming", doc_md=DOC):
         """Re-evaluate alerts after ``check_health`` exhausts its retries and notify if active."""
         return notify(ControlClient.from_env(), os.environ, now=datetime.now(UTC))
 
-    check_health() >> notify_if_unhealthy()
+    checked = check_health()
+    checked >> [notify_if_unhealthy(), EmptyOperator(task_id="health_ok", retries=0)]

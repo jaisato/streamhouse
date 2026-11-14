@@ -171,7 +171,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   `streaming_health` añade `notify_if_unhealthy` (`trigger_rule="one_failed"`), que vuelve a evaluar si `check_health`
   agota sus reintentos, registra `alerts_evaluated` y, con `STREAMHOUSE_ALERTS_WEBHOOK_URL` configurada, envía un `POST`
   HTTPS firmado con HMAC-SHA256 (`X-Streamhouse-Timestamp` y `X-Streamhouse-Signature`, secreto en
-  `STREAMHOUSE_ALERTS_WEBHOOK_SECRET`). Hay que reconstruir la imagen de Airflow (`make docker-build-airflow`).
+  `STREAMHOUSE_ALERTS_WEBHOOK_SECRET`), junto a una hoja `EmptyOperator` (`health_ok`) que conserva en `failed` el
+  estado final del DAG. Hay que reconstruir la imagen de Airflow (`make docker-build-airflow`).
 - **Comparación frente a línea base en el día simulado y documentación de observabilidad y memoria**
   (`scripts/perf.py --day --baseline`: `memory_drift` en la ventana común `[10, 39]` min, reloj único del guion y
   `worker_processes` en `spark-worker`; [docs/observability.md](docs/observability.md),

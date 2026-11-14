@@ -78,9 +78,10 @@ marcha, faltaban cuatro piezas antes de preparar el despliegue de producción en
 **4. Alertas compartidas en `streaming_health` y en Salud, con webhook firmado opcional.**
 
 - Una función pura (`alerts.evaluate`, 10 reglas con resúmenes fijos en castellano y etiquetas saneadas) gobierna tanto
-  `streaming_health` (`check_health` con 2 reintentos a 2 min → `notify_if_unhealthy` con `trigger_rule="one_failed"`,
-  que vuelve a evaluar antes de avisar) como la página Salud (que se refresca sola cada 10 s con `st.fragment` y no
-  guarda errores en caché), leyendo los mismos umbrales de `x-alert-thresholds`.
+  `streaming_health` (`check_health` con 2 reintentos a 2 min → `[notify_if_unhealthy, health_ok]`, donde
+  `notify_if_unhealthy` usa `trigger_rule="one_failed"` y `health_ok` preserva el fallo del DAG) como la página Salud
+  (que se refresca sola cada 10 s con `st.fragment` y no guarda errores en caché), leyendo los mismos umbrales de
+  `x-alert-thresholds`.
 - `WebhookNotifier` envía `POST` HTTPS sin redirecciones con `X-Streamhouse-Timestamp` y
   `X-Streamhouse-Signature: sha256=<HMAC-SHA256(secreto, timestamp + "." + cuerpo)>`. En `v0.1.0` queda apagado por
   defecto mientras el operador no defina una URL y un secreto de al menos 32 caracteres: el scheduler tiene acceso al
