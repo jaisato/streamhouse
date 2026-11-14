@@ -969,21 +969,36 @@ cuyo estado no se puede leer (el driver está parando). El drenaje de `make chao
 
 ### OPTIMIZE
 
-Compacta los ficheros pequeños de cada tabla (`executeCompaction`) y, en las que declaran columnas de Z-order (las de
-Silver con `driver_pseudo_id` y `charging_sessions`), los ordena por ellas (`executeZOrderBy`). El resultado da, por
-tabla, `files_added` y `files_removed`. Sus commits llevan `dataChange=false`: las fuentes Delta de las queries no los
+En las tablas sin columnas de Z-order (Bronze, `silver_status_notifications`, `silver_heartbeats`, la cuarentena,
+`cp_metrics_1m` y `site_power_15m`), junta los ficheros pequeños de todas las particiones (`executeCompaction`; Delta
+no reescribe las particiones que ya están en un solo fichero). En las que declaran Z-order (las cuatro de Silver con
+`driver_pseudo_id` y `charging_sessions`), hace dos pasadas sobre cada tabla:
+
+1. **Z-order solo de ayer** (`<columna> >= DATE'<ayer>' AND <columna> < DATE'<hoy>'`, por la primera columna de
+   partición, con `executeZOrderBy`). La partición de hoy queda para la [compactación horaria](#compactación-horaria)
+   (un fichero pequeño ordenado a las 02:30 lo volvería a juntar la pasada de las 02:40), y en `charging_sessions`
+   tampoco se toca la partición `start_date` NULL.
+2. **Compactación sin Z-order de lo anterior a ayer** (`<columna> < DATE'<ayer>'`), con los umbrales de la compactación
+   horaria (`minFileSize` = 32 MiB y `maxFileSize` = 128 MiB, puestos en la sesión solo mientras dura ese paso): junta
+   los ficheros pequeños que haya dejado algún [backfill](#el-backfill) tardío y salta sin reescribir las particiones
+   que ya quedaron en un fichero.
+
+Así ni la reescritura nocturna ni las copias pendientes de `VACUUM` crecen con la historia de Silver (que no tiene
+retención por antigüedad, a diferencia de Bronze y la cuarentena; reordenar toda la tabla cada noche reescribiría un día
+más cada día y dejaría siete copias en el almacén hasta el `VACUUM` semanal). El resultado suma los dos commits de la
+tabla en `files_added` y `files_removed`. Sus commits llevan `dataChange=false`: las fuentes Delta de las queries no los
 releen. Los ficheros sustituidos dejan de estar vivos, pero siguen en el almacén hasta un `VACUUM`.
 
-**`OPTIMIZE` frente al `MERGE`.** El `OPTIMIZE` solo compacta `charging_sessions` antes de hoy
-(`start_date < current_date()`): las sesiones de hoy son las que el `MERGE` reescribe en cada lote, y sus ficheros
-pequeños los junta la [compactación horaria](#compactación-horaria), que se excluye con el `MERGE` con un candado. El
-`OPTIMIZE` no lo toma: si aun así se cruzan, el `MERGE` reintenta (avisos `merge_conflict_retry`, normales durante un
-`OPTIMIZE`) y el `OPTIMIZE` de esa tabla, tras un reintento, queda `skipped`. Lánzalo como mucho una vez al día, nunca
-en bucle.
+**`OPTIMIZE` frente al `MERGE`.** El `MERGE` de `charging_sessions` sigue actualizando sesiones empezadas ayer (finales
+y recibos que llegan tras la medianoche, o tardíos recuperados), así que el `OPTIMIZE` de `charging_sessions` toma
+`SESSIONS_MERGE_LOCK` dentro de cada intento, igual que la [compactación horaria](#compactación-horaria): nunca
+confirman a la vez, la espera de 1 s antes de un reintento no retiene el candado, y un `MERGE` que espere 1 s o más al
+`OPTIMIZE` nocturno queda registrado también bajo el evento `merge_waited_for_compaction`. Lánzalo como mucho una vez al
+día, nunca en bucle.
 
 Medido en compose, sobre un stack recién creado: 55 s para las once tablas. Bronze pasó de 272 ficheros a 5, cada
-tabla de Silver y la cuarentena de 54–68 a 1, `cp_metrics_1m` de 20 a 1 y `site_power_15m` de 4 a 1;
-`charging_sessions` no tocó nada (0 y 0), porque todas sus sesiones eran de hoy.
+tabla de Silver sin Z-order y la cuarentena de 54–68 a 1, `cp_metrics_1m` de 20 a 1 y `site_power_15m` de 4 a 1; en un
+stack sin partición de ayer aún, las tablas con Z-order salen a 0 y 0 porque hoy queda para la compactación horaria.
 
 ### Compactación horaria
 
@@ -1043,11 +1058,12 @@ las queries que leen estas tablas como flujo no releen nada.
 - **Más disco hasta el `VACUUM`.** Cada pasada reescribe lo nuevo del día (y en las tablas pequeñas, todo lo que llevan
   de ayer y de hoy), y lo que sustituye sigue en el almacén hasta el [`VACUUM`](#vacuum) semanal, que lo borra de 7 a
   14 días después: es más disco que con solo el `OPTIMIZE` nocturno.
-- **El candado con el `MERGE`.** `charging_sessions` se compacta con `SESSIONS_MERGE_LOCK` tomado, el mismo candado
-  que toma cada `MERGE` de la query de sesiones mientras se funde y se reintenta: nunca se solapan, así que ni el
-  `MERGE` reintenta (`merge_conflict_retry`) ni la compactación de la tabla queda `skipped` por él. Solo lo toma para
-  esa tabla y dentro de cada intento, así que la espera de 1 s antes de un reintento no lo retiene. Un lote de sesiones
-  que llega mientras se compacta su tabla espera, y si espera un segundo o más el driver lo registra:
+- **El candado con el `MERGE`.** `charging_sessions` se compacta (y se optimiza de noche) con `SESSIONS_MERGE_LOCK`
+  tomado, el mismo candado que toma cada `MERGE` de la query de sesiones mientras se funde y se reintenta: nunca se
+  solapan, así que ni el `MERGE` reintenta (`merge_conflict_retry`) ni el mantenimiento de la tabla queda `skipped` por
+  él. Solo lo toma para esa tabla y dentro de cada intento, así que la espera de 1 s antes de un reintento no lo
+  retiene. Un lote de sesiones que llega mientras se compacta o se optimiza su tabla espera, y si espera un segundo o
+  más el driver lo registra:
   `merge_waited_for_compaction` (INFO, con `query`, `batch_id` y `waited_ms`). Las otras diez tablas solo reciben
   `append` de las queries, que no chocan con un `OPTIMIZE`, y no necesitan candado. Por qué así y no con reintentos o
   dentro del escritor, en el [ADR-0015](adr/0015-compactacion-horaria-de-las-particiones-recientes.md).

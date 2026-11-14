@@ -17,22 +17,28 @@ result also carries its ``duration_ms``, the retry and its wait included, and th
 operation on tables counts in ``tables_skipped`` the ones it skipped. Durations are read from the
 monotonic clock, which the wall clock's steps do not move.
 
-- ``optimize``: compaction, or Z-order by ``spec.z_order`` where the spec has one. Its commits are
-  ``dataChange=false``, so the Delta streams that read the tables ignore them. ``charging_sessions``
-  is only compacted before today (``start_date`` before the clock's UTC date): today's sessions
-  are the ones the MERGE keeps rewriting, and an OPTIMIZE that loses a conflict to it is skipped,
-  not retried in a loop (the MERGE itself retries three times).
+- ``optimize``: on tables with ``spec.z_order``, Z-orders yesterday's partition only
+  (:func:`nightly_zorder_scope`; today's stays with ``compact``) and then compacts the partitions
+  older than yesterday (:func:`older_partitions`) under :data:`COMPACT_CONFS`, summing
+  ``files_added`` and ``files_removed`` across both commits so neither the nightly rewrite nor the
+  disk awaiting ``VACUUM`` grows with the table's history. Tables without ``z_order`` are compacted
+  as a whole (Delta's plain compaction skips single-file partitions). Its commits are
+  ``dataChange=false``, so the Delta streams that read the tables ignore them.
+  ``charging_sessions`` runs under
+  :data:`~streamhouse.streaming.aggregations.sessions.SESSIONS_MERGE_LOCK` inside each attempt, so
+  its rewrite of yesterday's partition and the sessions ``MERGE`` never commit at once.
 - ``compact``: compaction without Z-order of the partitions of yesterday and today, by the first
   partition column, and of the NULL ``start_date`` of ``charging_sessions``
   (:func:`recent_partitions`), where the streams keep adding small files. Only the files under
   :data:`COMPACT_MIN_FILE_BYTES` are rewritten, into files of up to
   :data:`COMPACT_MAX_FILE_BYTES` (:data:`COMPACT_CONFS`, set on the session only while it runs):
   each pass gathers what was written since the one before, and what a pass gathered past the
-  threshold is not rewritten again. The Z-order and the final file size stay with ``optimize``.
-  ``charging_sessions`` is compacted holding
+  threshold is not rewritten again. Yesterday's Z-order, its full-size bin and the compaction of
+  older partitions stay with ``optimize``. ``charging_sessions`` is compacted holding
   :data:`~streamhouse.streaming.aggregations.sessions.SESSIONS_MERGE_LOCK`, the lock every merge
-  of the sessions query holds, so the two never commit at once. Per table ``files_added``,
-  ``files_removed`` and ``files_considered`` (the files of those partitions before the pass).
+  of the sessions query and ``optimize`` on that table hold, so they never commit at once. Per
+  table ``files_added``, ``files_removed`` and ``files_considered`` (the files of those partitions
+  before the pass).
 - ``vacuum``: deletes the files no version within ``retain_hours`` (7 days by default) needs. Delta
   refuses less than the table's retention (7 days) unless its check is turned off, which only the
   tests do, on their own session: time travel and a lagging stream need those files.
@@ -112,17 +118,10 @@ MAINTENANCE_POOL = "maintenance"
 BACKFILL_APP_ID = "backfill"
 #: What ``vacuum`` keeps by default: Delta's own minimum, the table's 7-day retention.
 DEFAULT_RETAIN_HOURS = 168
-#: The ``OPTIMIZE`` restriction of a table that a query keeps rewriting: ``charging_sessions``
-#: (:data:`~streamhouse.lakehouse.specs.CHARGING_SESSIONS`), whose MERGE rewrites today's sessions
-#: on every batch. ``{today}`` is the clock's UTC date (the session's time zone is UTC, so it is
-#: ``current_date()``, but one date for the whole operation and one the tests can set). Keyed by
-#: table name because specs are not hashable.
-OPTIMIZE_WHERE: Mapping[str, str] = MappingProxyType(
-    {CHARGING_SESSIONS.name: "start_date < DATE'{today}'"}
-)
 #: Delta's session confs of ``OPTIMIZE`` compaction (1 GiB both by default): the files smaller than
 #: the minimum are rewritten, binned into files of up to the maximum. There is no option per
-#: command, so ``compact`` sets them on the session only while it runs (:func:`session_confs`).
+#: command, so ``compact`` and ``optimize``'s older-partition pass set them on the session only
+#: while they run (:func:`session_confs`).
 MIN_FILE_SIZE_CONF = "spark.databricks.delta.optimize.minFileSize"
 MAX_FILE_SIZE_CONF = "spark.databricks.delta.optimize.maxFileSize"
 #: What ``compact`` rewrites (files under 32 MiB) and into what (files of up to 128 MiB). An hour of
@@ -308,15 +307,32 @@ def recent_partitions(spec: TableSpec, today: date) -> str:
     return since
 
 
+def nightly_zorder_scope(spec: TableSpec, today: date) -> str:
+    """The ``OPTIMIZE`` predicate of the nightly Z-order: yesterday's partition only.
+
+    Today's partition stays with ``compact``, and the NULL ``start_date`` partition of
+    ``charging_sessions`` is excluded as well.
+    """
+    column = spec.partition_by[0]
+    yesterday = today - timedelta(days=1)
+    return f"{column} >= DATE'{yesterday}' AND {column} < DATE'{today}'"
+
+
+def older_partitions(spec: TableSpec, today: date) -> str:
+    """The ``OPTIMIZE`` predicate for the partitions older than yesterday."""
+    column = spec.partition_by[0]
+    return f"{column} < DATE'{today - timedelta(days=1)}'"
+
+
 @contextmanager
 def session_confs(spark: SparkSession, confs: Mapping[str, str]) -> Iterator[None]:
     """Set ``confs`` on ``spark`` for the block, then put back what each one was, also on error.
 
     A conf that was not set before is unset again. Two blocks over the same keys must not
-    overlap: each puts back what it saw, so they restore out of order. ``compact`` and
-    ``backfill``, its users, run one at a time under the operations' lock. The streaming queries
-    already started do not see these confs: each runs on a copy of the session taken when it
-    started. One built meanwhile (only in the driver's first seconds, while each query starts in
+    overlap: each puts back what it saw, so they restore out of order. ``compact``, ``optimize``
+    and ``backfill``, its users, run one at a time under the operations' lock. The streaming
+    queries already started do not see these confs: each runs on a copy of the session taken when
+    it started. One built meanwhile (only in the driver's first seconds, while each query starts in
     its own thread and the control plane already answers) would copy them.
     """
     before = {key: spark.conf.get(key, None) for key in confs}
@@ -341,8 +357,9 @@ class MaintenanceOps:
 
     ``specs`` are the tables ``optimize``, ``compact`` and ``vacuum`` work on when given none.
     ``delta_table`` stands in for :class:`delta.tables.DeltaTable` in tests. ``sessions_lock`` is
-    the lock ``compact`` holds while it compacts ``charging_sessions``: the one every merge of the
-    sessions query holds. ``monotonic`` is the clock of the durations, seconds from any origin.
+    the lock ``compact`` and ``optimize`` hold while they work on ``charging_sessions``: the one
+    every merge of the sessions query holds. ``monotonic`` is the clock of the durations, seconds
+    from any origin.
     """
 
     def __init__(
@@ -524,16 +541,34 @@ class MaintenanceOps:
             return {"skipped": type(error).__name__}
 
     def _optimize(self, spec: TableSpec, uri: str) -> TableResult:
-        builder = self._delta.forPath(self.spark, uri).optimize()
-        if spec.name in OPTIMIZE_WHERE:
-            builder = builder.where(OPTIMIZE_WHERE[spec.name].format(today=self._today()))
-        done = (
-            builder.executeZOrderBy(*spec.z_order) if spec.z_order else builder.executeCompaction()
-        )
-        metrics = done.first()["metrics"]
+        table = self._delta.forPath(self.spark, uri)
+        if not spec.z_order:
+            metrics = table.optimize().executeCompaction().first()["metrics"]
+            return {
+                "files_added": int(metrics["numFilesAdded"]),
+                "files_removed": int(metrics["numFilesRemoved"]),
+            }
+        today = self._today()
+        # The sessions MERGE rewrites yesterday's partition too: never both at once. Taken here,
+        # in the action, so that the wait before a retry (``_attempt``) does not hold it.
+        guard = self._sessions_lock if spec.name == CHARGING_SESSIONS.name else nullcontext()
+        with guard:
+            zordered = (
+                table.optimize()
+                .where(nightly_zorder_scope(spec, today))
+                .executeZOrderBy(*spec.z_order)
+                .first()["metrics"]
+            )
+            with session_confs(self.spark, COMPACT_CONFS):
+                compacted = (
+                    table.optimize()
+                    .where(older_partitions(spec, today))
+                    .executeCompaction()
+                    .first()["metrics"]
+                )
         return {
-            "files_added": int(metrics["numFilesAdded"]),
-            "files_removed": int(metrics["numFilesRemoved"]),
+            "files_added": int(zordered["numFilesAdded"]) + int(compacted["numFilesAdded"]),
+            "files_removed": int(zordered["numFilesRemoved"]) + int(compacted["numFilesRemoved"]),
         }
 
     def _compact(self, spec: TableSpec, uri: str) -> TableResult:
