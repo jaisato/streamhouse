@@ -136,6 +136,7 @@ warn_unreachable = true
 files = [
   "src",
   "scripts/_stack.py",
+  "scripts/_perf_day.py",
   "scripts/chaos.py",
   "scripts/perf.py",
   "scripts/bench_compare.py",

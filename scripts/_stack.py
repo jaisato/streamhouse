@@ -356,6 +356,14 @@ def popen_spawner(argv: Sequence[str], log: Path) -> Background:
     return BackgroundProcess(argv, log)
 
 
+class ClockSampling(Protocol):
+    """What the simulated day needs of :class:`ClockSampler`."""
+
+    def start(self) -> None: ...
+
+    def stop(self) -> list[tuple[float, float]]: ...
+
+
 class ClockSampler:
     """Pairs the wall clock with the monotonic one, every ``every_s`` seconds, from a daemon thread.
 

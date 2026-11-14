@@ -104,7 +104,8 @@ rendimiento a propósito (o la referencia se queda vieja tras cambiar de tipo de
 ## Estilo
 
 - Python 3.12, ruff con `line-length = 100` y mypy estricto sobre `src/` y los guiones `scripts/_stack.py`,
-  `scripts/chaos.py`, `scripts/perf.py` y `scripts/bench_compare.py` (`files` de `[tool.mypy]` en `pyproject.toml`).
+  `scripts/chaos.py`, `scripts/perf.py`, `scripts/_perf_day.py` y `scripts/bench_compare.py` (`files` de `[tool.mypy]`
+  en `pyproject.toml`).
 - Identificadores, docstrings y comentarios de código en inglés; documentación y mensajes de commit en castellano.
 - Cobertura mínima del 85 % de líneas y ramas sobre `tests/unit`.
 - Ningún secreto en el repositorio: `.env` está ignorado y gitleaks revisa cada commit cuando los ganchos de

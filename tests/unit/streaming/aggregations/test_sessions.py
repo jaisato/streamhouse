@@ -68,7 +68,7 @@ from streamhouse.streaming.aggregations.site_power_15m import MissingReferenceEr
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.maintenance import MaintenanceOps
 from streamhouse.streaming.writes import txn_app_id
-from tests.unit.streaming.test_writes import files_added
+from tests.unit.streaming.support import files_added
 
 T0 = datetime(2026, 11, 6, 10, 0, tzinfo=UTC)
 DAY = date(2026, 11, 6)
