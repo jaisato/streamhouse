@@ -1902,6 +1902,8 @@ def test_a_compaction_at_the_final_minute_is_sampled_while_it_runs(
     compacting = False
 
     def worker_mib(_minute: float) -> float:
+        if clock.t >= 2400 and not done_compact.is_set():
+            in_compact.wait(timeout=5)
         return 3100.0 if compacting else 2000.0
 
     def slow_compact() -> None:
@@ -1915,13 +1917,9 @@ def test_a_compaction_at_the_final_minute_is_sampled_while_it_runs(
     docker.worker = worker_mib
     docker.on_compact = slow_compact
     day_world["docker"] = docker
-
-    def stop_producer() -> None:
-        if day_world["producers"]:
-            day_world["producers"][-1].stop()
-        in_compact.wait(timeout=5)
-
-    docker.on_stop_producer = stop_producer
+    docker.on_stop_producer = lambda: (
+        day_world["producers"][-1].stop() if day_world["producers"] else None
+    )
 
     original_sleep = clock.sleep
 
@@ -1945,3 +1943,72 @@ def test_a_compaction_at_the_final_minute_is_sampled_while_it_runs(
     during_pass = [row[1] for row in rows if 2400 <= row[0] < 2460]
     assert set(during_window) == {2000.0}
     assert 3100.0 in during_pass
+
+
+def test_the_final_sample_does_not_delay_stopping_the_producer(
+    perf: ModuleType, day_world: dict[str, Any]
+) -> None:
+    """When ``day_schedule`` places a sample on the final minute (as default 190-min/5-min does),
+    the producer stops at ``duration_s`` before the file count and API bursts run."""
+    clock = day_world["clock"]
+    docker = day_world["docker"]
+    original_load = docker.load
+
+    def realistic_load(argv: list[str]) -> str:
+        clock.t += 15.0
+        return original_load(argv)
+
+    docker.load = realistic_load  # type: ignore[method-assign]
+
+    assert run_day(perf, day_world) == 0
+
+    report = day_report(day_world)
+    assert [s["minute"] for s in report["samples"]] == [6, 8]
+    assert day_world["producers"][0].stopped_at == 480.0
+    stops = [c for c in docker.calls if c[:2] == ["docker", "stop"]]
+    assert stops == [["docker", "stop", "-t", "45", f"{DAY}-producer-run-1"]]
+
+
+def test_a_slow_scheduled_step_crossing_the_deadline_still_stops_the_producer_on_time(
+    perf: ModuleType, day_world: dict[str, Any]
+) -> None:
+    """If an earlier scheduled operation blocks past ``duration_s``, the deadline watcher stops
+    the producer at ``duration_s`` without waiting for the blocking call to return."""
+    clock = day_world["clock"]
+    docker = day_world["docker"]
+    original_load = docker.load
+    in_blocking_load = False
+    stopped_during_load = False
+    stopped_event = threading.Event()
+
+    def stop_producer() -> None:
+        nonlocal stopped_during_load
+        if day_world["producers"]:
+            day_world["producers"][-1].stop()
+        stopped_during_load = in_blocking_load
+        stopped_event.set()
+
+    docker.on_stop_producer = stop_producer
+    overran = False
+
+    def overrunning_load(argv: list[str]) -> str:
+        nonlocal in_blocking_load, overran
+        if not overran and clock.t >= 360.0:
+            overran = True
+            in_blocking_load = True
+            clock.t = 480.0
+            stopped_event.wait(timeout=1.0)
+            clock.t = 505.0
+            in_blocking_load = False
+        return original_load(argv)
+
+    docker.load = overrunning_load  # type: ignore[method-assign]
+
+    assert run_day(perf, day_world) == 0
+
+    report = day_report(day_world)
+    assert stopped_during_load is True
+    assert day_world["producers"][0].stopped_at == 480.0
+    assert [s["minute"] for s in report["samples"]] == [6, 8]
+    stops = [c for c in docker.calls if c[:2] == ["docker", "stop"]]
+    assert stops == [["docker", "stop", "-t", "45", f"{DAY}-producer-run-1"]]

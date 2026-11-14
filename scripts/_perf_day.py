@@ -39,6 +39,7 @@ from _stack import (
     Spawner,
     StackRun,
     StackTarget,
+    SystemClock,
     Usage,
     cgroup_command,
     compose,
@@ -1258,6 +1259,12 @@ class DayRun(PerfRun):
         #: The driver's progress lines, once its log is read.
         self.batches_found: list[Batch] = []
         self._pass: _Pass | None = None
+        self._producer_stop_lock = threading.Lock()
+        self._stop_attempted = False
+        self._producer_stopped = False
+        self._producer_stop_error: str | None = None
+        self._deadline_done = threading.Event()
+        self._deadline_thread: threading.Thread | None = None
         #: Next to the report: every burst of the load and every pair of the clock sampler.
         self.load_path = out_dir / f"{self.plan.name}.load.jsonl"
         self.clock_path = out_dir / f"{self.plan.name}.clock.json"
@@ -1287,6 +1294,7 @@ class DayRun(PerfRun):
                 self.finish_pass()
                 self.finish_day()
         finally:
+            self._close_deadline_watcher()
             if producer is not None and producer.poll() is None:
                 producer.stop()
                 producer.wait(5)
@@ -1375,6 +1383,8 @@ class DayRun(PerfRun):
                     f"the producer ended early: the steps from minute {minute:g} on are skipped"
                 )
                 return
+            if self._elapsed() >= self.plan.duration_s:
+                self._stop_producer_once(producer)
             if step == "keys":
                 self.make_keys()
             elif step == "sample":
@@ -1396,8 +1406,57 @@ class DayRun(PerfRun):
             )
         self.report.started_at = iso(self._t0_wall)
         self._last_sample = None
+        self._stop_attempted = False
+        self._producer_stopped = False
+        self._producer_stop_error = None
+        self._deadline_done.clear()
         log = self.out_dir / f"{self.plan.name}.producer.log"
-        return self.spawn(day_producer_command(self.day), log)
+        producer = self.spawn(day_producer_command(self.day), log)
+        self._deadline_thread = threading.Thread(
+            target=self._watch_producer_deadline,
+            args=(producer,),
+            name="producer-deadline",
+            daemon=True,
+        )
+        self._deadline_thread.start()
+        return producer
+
+    def _watch_producer_deadline(self, producer: Background) -> None:
+        """Enforces ``plan.duration_s`` even while a scheduled step blocks the main thread."""
+        real_clock = isinstance(self.clock, SystemClock)
+        while not self._deadline_done.is_set():
+            remaining = self.plan.duration_s - self._elapsed()
+            if remaining <= 0:
+                self._stop_producer_once(producer)
+                return
+            self._deadline_done.wait(remaining if real_clock else min(0.01, remaining))
+
+    def _stop_producer_once(self, producer: Background) -> None:
+        """Stops the producer container at most once; safe from the deadline thread or main."""
+        with self._producer_stop_lock:
+            if self._stop_attempted:
+                return
+            self._stop_attempted = True
+            self._deadline_done.set()
+            try:
+                if producer.poll() is None:
+                    self._producer_stopped = True
+                    stopped = self.run(
+                        stop_producer_command(self.day), self.timeouts.producer_grace
+                    )
+                    if stopped.code != 0 and producer.poll() is None:
+                        producer.stop()
+            except Exception as error:
+                self._producer_stop_error = repr(error)
+
+    def _close_deadline_watcher(self) -> None:
+        self._deadline_done.set()
+        thread, self._deadline_thread = self._deadline_thread, None
+        if thread is not None:
+            thread.join()
+        if self._producer_stop_error is not None:
+            self.fail(f"stopping the producer failed: {self._producer_stop_error}")
+            self._producer_stop_error = None
 
     def finish_producer(self, producer: Background) -> None:
         """Samples until the monotonic deadline, stops the producer container cleanly and collects
@@ -1407,10 +1466,8 @@ class DayRun(PerfRun):
             if producer.poll() is not None:
                 break
             self.pause(min(self.timeouts.poll, remaining))
-        if producer.poll() is None:
-            stopped = self.run(stop_producer_command(self.day), self.timeouts.producer_grace)
-            if stopped.code != 0 and producer.poll() is None:
-                producer.stop()
+        self._stop_producer_once(producer)
+        self._close_deadline_watcher()
         code = producer.wait(self.timeouts.producer_grace)
         if code is None:
             producer.stop()
@@ -1436,10 +1493,10 @@ class DayRun(PerfRun):
         """Until ``minute`` of the producer's run, sampling; ``False`` if the producer failed."""
         while (remaining := minute * 60 - self._elapsed()) > 0:
             self.collect_pass()
-            if producer.poll() not in (None, 0):
+            if not self._producer_stopped and producer.poll() not in (None, 0):
                 return False
             self.pause(min(self.timeouts.poll, remaining))
-        return True
+        return self._producer_stopped or producer.poll() in (None, 0)
 
     # -- every minute ----------------------------------------------------------------------
 
