@@ -24,7 +24,9 @@ which run in the request's own thread. It is stopped before the queries are.
 
 from __future__ import annotations
 
+import json
 import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -181,15 +183,49 @@ def offsets_behind_latest(progress: Any) -> int | None:
     return None
 
 
+def offsets_behind_by_topic(progress: Any) -> dict[str, int] | None:
+    """Per-topic Kafka lag summed over partitions from ``latestOffset - endOffset``, or ``None``."""
+    for source in getattr(progress, "sources", None) or ():
+        metrics = getattr(source, "metrics", None) or {}
+        if "maxOffsetsBehindLatest" not in metrics:
+            continue
+        end_raw = getattr(source, "endOffset", None)
+        latest_raw = getattr(source, "latestOffset", None)
+        if not isinstance(end_raw, str) or not isinstance(latest_raw, str):
+            return None
+        try:
+            end_map = json.loads(end_raw)
+            latest_map = json.loads(latest_raw)
+        except ValueError:
+            return None
+        if not isinstance(end_map, dict) or not isinstance(latest_map, dict):
+            return None
+        if not all(isinstance(v, dict) for v in (*end_map.values(), *latest_map.values())):
+            return None
+        lag: dict[str, int] = {}
+        try:
+            for topic, latest_parts in latest_map.items():
+                end_parts = end_map.get(str(topic), {})
+                lag[str(topic)] = sum(
+                    max(0, int(latest_off) - int(end_parts.get(part, 0)))
+                    for part, latest_off in latest_parts.items()
+                )
+        except (TypeError, ValueError):
+            return None
+        return lag
+    return None
+
+
 class StateTotals(NamedTuple):
     """The state a query keeps, summed over its stateful operators."""
 
     memory_bytes: int
     rows: int
+    dropped: int = 0
 
 
 def state_totals(progress: Any) -> StateTotals | None:
-    """``memoryUsedBytes`` and ``numRowsTotal`` summed over the ``stateOperators`` of ``progress``.
+    """``memoryUsedBytes``, ``numRowsTotal`` and dropped rows summed over ``stateOperators``.
 
     ``None`` for a query without stateful operators: Bronze, and the sessions, whose ``MERGE``
     runs in ``foreachBatch``. Read by attribute, as :func:`offsets_behind_latest` reads the
@@ -201,73 +237,123 @@ def state_totals(progress: Any) -> StateTotals | None:
     return StateTotals(
         memory_bytes=sum(int(operator.memoryUsedBytes) for operator in operators),
         rows=sum(int(operator.numRowsTotal) for operator in operators),
+        dropped=sum(
+            int(getattr(operator, "numRowsDroppedByWatermark", 0)) for operator in operators
+        ),
     )
+
+
+@dataclass(frozen=True)
+class _BatchReport:
+    """Fields of a query's latest ``QueryProgressEvent`` exposed by the control plane."""
+
+    batch_id: int
+    input_rows: int
+    duration_ms: int
+    behind: int | None
+    behind_by_topic: dict[str, int] | None
+    state_memory_bytes: int | None
+    state_rows: int | None
 
 
 class ProgressListener(StreamingQueryListener):
     """Logs one INFO line per progress event and remembers when each query last made progress.
 
     It also remembers how long each query's last batch with input rows took: the next one may take
-    as long, so a slow query gets a wider health window than the trigger alone gives. Spark calls
-    the listener from its own threads, so the maps are guarded by a lock. An idle event (the query
-    is waiting for data) counts as progress, without a batch: waiting is healthy. ``within`` is the
-    health window :meth:`last_progress` uses when it is given none (the driver passes the
-    heartbeat's).
+    as long, so a slow query gets a wider health window than the trigger alone gives. Ages and
+    health windows use ``monotonic`` so wall-clock steps cannot mark a healthy query stale or yield
+    negative ages; ``clock`` provides the ISO wall timestamp ``at``. Spark calls the listener from
+    its own threads, so the maps are guarded by a lock. An idle event (the query is waiting for
+    data) counts as progress, without a batch: waiting is healthy. ``within`` is the health window
+    :meth:`last_progress` uses when it is given none (the driver passes the heartbeat's).
     """
 
-    def __init__(self, clock: Clock, *, within: timedelta = _DEFAULT_WITHIN) -> None:
+    def __init__(
+        self,
+        clock: Clock,
+        *,
+        within: timedelta = _DEFAULT_WITHIN,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
         super().__init__()
         self._clock = clock
+        self._monotonic = monotonic
         self.within = within
         self._lock = threading.Lock()
         self._last: dict[str, datetime] = {}
+        self._last_mono: dict[str, float] = {}
+        self._last_input_mono: dict[str, float] = {}
         self._batch: dict[str, timedelta] = {}
-        # Of the last progress event: batch id, input rows, duration (ms) and the Kafka offsets
-        # behind the latest (None for a source that does not report it), for the control plane.
-        self._report: dict[str, tuple[int, int, int, int | None]] = {}
+        self._report: dict[str, _BatchReport] = {}
+        self._dropped: dict[str, int] = {}
         self._names: dict[str, str] = {}
         self._warned: set[str] = set()
+        self._heartbeats_withheld = 0
+
+    @property
+    def heartbeats_withheld(self) -> int:
+        """How many heartbeat ticks were withheld because at least one active query was stale."""
+        with self._lock:
+            return self._heartbeats_withheld
+
+    def note_heartbeat_withheld(self) -> None:
+        """Record one withheld heartbeat tick."""
+        with self._lock:
+            self._heartbeats_withheld += 1
 
     def register(self, name: str, query_id: str) -> None:
         """Track the query ``name``; its start counts as its first progress."""
+        now = self._clock.now()
+        mono = self._monotonic()
         with self._lock:
             self._names[query_id] = name
-            self._last[name] = self._clock.now()
+            self._last[name] = now
+            self._last_mono[name] = mono
+            self._last_input_mono.pop(name, None)
             self._batch.pop(name, None)
             self._report.pop(name, None)
+            self._dropped.pop(name, None)
 
     def forget(self, name: str) -> None:
         """Stop tracking ``name`` (the query ended)."""
         with self._lock:
             self._last.pop(name, None)
+            self._last_mono.pop(name, None)
+            self._last_input_mono.pop(name, None)
             self._batch.pop(name, None)
             self._report.pop(name, None)
+            self._dropped.pop(name, None)
 
     def last_progress(self, name: str, within: timedelta | None = None) -> dict[str, Any] | None:
-        """What the control plane shows of ``name``, as JSON-ready values; ``None`` if untracked.
-
-        ``at`` is the ISO time of its last progress (its start, an idle event or a batch);
-        ``batch_id``, ``input_rows``, ``batch_duration_ms`` and ``max_offsets_behind_latest``
-        (:func:`offsets_behind_latest`: only a Kafka source has it) are those of its last progress
-        event (``None`` before the first); ``healthy`` is :meth:`healthy` for this query alone,
-        within ``within`` or, without one, the listener's own window.
-        """
-        now = self._clock.now()
+        """What the control plane shows of ``name``, as JSON-ready values; ``None`` if untracked."""
+        mono_now = self._monotonic()
         window = self.within if within is None else within
         with self._lock:
             if name not in self._last:
                 return None
             last = self._last[name]
-            batch_id, input_rows, duration_ms, behind = self._report.get(
-                name, (None, None, None, None)
-            )
-            healthy = now - last <= self._window(name, window)
+            age_s = max(0.0, mono_now - self._last_mono[name])
+            last_input = self._last_input_mono.get(name)
+            last_input_age_s = None if last_input is None else max(0.0, mono_now - last_input)
+            report = self._report.get(name)
+            dropped = self._dropped.get(name)
+            healthy = age_s <= self._window(name, window).total_seconds()
         return {
             "at": last.isoformat(),
-            "batch_id": batch_id,
-            "input_rows": input_rows,
-            "batch_duration_ms": duration_ms,
-            "max_offsets_behind_latest": behind,
+            "age_s": age_s,
+            "last_input_age_s": last_input_age_s,
+            "batch_id": None if report is None else report.batch_id,
+            "input_rows": None if report is None else report.input_rows,
+            "batch_duration_ms": None if report is None else report.duration_ms,
+            "max_offsets_behind_latest": None if report is None else report.behind,
+            "offsets_behind_by_topic": (
+                None
+                if report is None or report.behind_by_topic is None
+                else dict(report.behind_by_topic)
+            ),
+            "state_memory_bytes": None if report is None else report.state_memory_bytes,
+            "state_rows": None if report is None else report.state_rows,
+            "rows_dropped_by_watermark_total": dropped,
             "healthy": healthy,
         }
 
@@ -276,12 +362,13 @@ class ProgressListener(StreamingQueryListener):
 
         Recently is within ``within`` or, for a query whose last batch with input rows took longer
         than a third of it, within :data:`_STALE_TRIGGERS` times that batch's duration, capped at
-        :data:`_HEALTH_WINDOW_CAP`.
+        :data:`_HEALTH_WINDOW_CAP`, measured on the monotonic clock.
         """
-        now = self._clock.now()
+        mono_now = self._monotonic()
         with self._lock:
             return all(
-                name in self._last and now - self._last[name] <= self._window(name, within)
+                name in self._last_mono
+                and (mono_now - self._last_mono[name]) <= self._window(name, within).total_seconds()
                 for name in names
             )
 
@@ -294,17 +381,12 @@ class ProgressListener(StreamingQueryListener):
         query_id: str,
         name: str | None = None,
         batch_ms: int | None = None,
-        report: tuple[int, int, int, int | None] | None = None,
+        report: _BatchReport | None = None,
+        dropped: int | None = None,
     ) -> None:
-        """Record progress of the query with id ``query_id``.
-
-        The id, filled from ``query.id`` when the driver starts each query, is what links an event
-        to the registry key: Spark's ``queryName`` is free text and may differ from it. ``name`` is
-        only the fallback for an event that beats the registration. ``batch_ms`` is the duration
-        of the batch the event reports; an idle event or a batch without input has none and keeps
-        the last one. ``report`` (batch id, input rows, duration) is that of a progress event; an
-        idle event has none and keeps the last one.
-        """
+        """Record progress of the query with id ``query_id``."""
+        now = self._clock.now()
+        mono_now = self._monotonic()
         with self._lock:
             resolved = self._names.get(query_id)
             unknown = resolved is None and query_id not in self._warned
@@ -312,11 +394,15 @@ class ProgressListener(StreamingQueryListener):
                 self._warned.add(query_id)
             resolved = resolved or name
             if resolved is not None and resolved in self._last:
-                self._last[resolved] = self._clock.now()
+                self._last[resolved] = now
+                self._last_mono[resolved] = mono_now
                 if batch_ms is not None:
                     self._batch[resolved] = timedelta(milliseconds=batch_ms)
+                    self._last_input_mono[resolved] = mono_now
                 if report is not None:
                     self._report[resolved] = report
+                if dropped is not None:
+                    self._dropped[resolved] = self._dropped.get(resolved, 0) + dropped
         if unknown:
             _log.warning("progress_for_unknown_query", query_id=query_id, query=name)
 
@@ -331,9 +417,24 @@ class ProgressListener(StreamingQueryListener):
         # how long the next batch with data takes.
         batch_ms = progress.batchDuration if progress.numInputRows > 0 else None
         behind = offsets_behind_latest(progress)
+        by_topic = offsets_behind_by_topic(progress)
         state = state_totals(progress)
-        report = (progress.batchId, progress.numInputRows, progress.batchDuration, behind)
-        self._touch(str(progress.id), progress.name, batch_ms, report)
+        report = _BatchReport(
+            batch_id=progress.batchId,
+            input_rows=progress.numInputRows,
+            duration_ms=progress.batchDuration,
+            behind=behind,
+            behind_by_topic=by_topic,
+            state_memory_bytes=None if state is None else state.memory_bytes,
+            state_rows=None if state is None else state.rows,
+        )
+        self._touch(
+            str(progress.id),
+            progress.name,
+            batch_ms,
+            report,
+            None if state is None else state.dropped,
+        )
         _log.info(
             "query_progress",
             query=progress.name,
@@ -343,6 +444,7 @@ class ProgressListener(StreamingQueryListener):
             batch_duration_ms=progress.batchDuration,
             sink_rows=output_rows if output_rows >= 0 else None,
             max_offsets_behind_latest=behind,
+            offsets_behind_by_topic=by_topic,
             state_memory_bytes=None if state is None else state.memory_bytes,
             state_rows=None if state is None else state.rows,
         )
@@ -379,6 +481,7 @@ def run_streaming(
     *,
     session_factory: SessionFactory = build_spark_session,
     clock: Clock = SystemClock(),  # noqa: B008 - stateless
+    monotonic: Callable[[], float] = time.monotonic,
     queries: Mapping[str, QueryStarter] = QUERIES,
     heartbeat_every_s: float = 10,
     after_session: Callable[[SparkSession], None] | None = None,
@@ -421,7 +524,7 @@ def run_streaming(
         _log.info("stop_requested_during_startup")
         return 0
     within = timedelta(seconds=_STALE_TRIGGERS * ctx.settings.trigger_seconds)
-    listener = ProgressListener(clock, within=within)
+    listener = ProgressListener(clock, within=within, monotonic=monotonic)
     spark.streams.addListener(listener)
     try:
         return _supervise(
@@ -574,6 +677,7 @@ def _beat(
     if listener.healthy(active, within):
         path.write_text(now.isoformat(), encoding="utf-8")
     else:
+        listener.note_heartbeat_withheld()
         _log.warning("heartbeat_withheld", queries=list(active))
 
 

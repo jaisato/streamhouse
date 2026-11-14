@@ -106,6 +106,15 @@ MERGE_ATTEMPTS = len(MERGE_RETRY_WAITS_S) + 1
 SESSIONS_MERGE_LOCK = threading.Lock()
 #: A merge that waited at least this many seconds for :data:`SESSIONS_MERGE_LOCK` logs it.
 MERGE_WAIT_LOG_S = 1.0
+_merge_lock_waits_lock = threading.Lock()
+_merge_lock_waits = [0]
+
+
+def merge_lock_waits() -> int:
+    """How many merges waited at least :data:`MERGE_WAIT_LOG_S` for :data:`SESSIONS_MERGE_LOCK`."""
+    with _merge_lock_waits_lock:
+        return _merge_lock_waits[0]
+
 
 STARTED, ENDED, RECEIPT = "started", "ended", "receipt"
 #: Columns an update does not fill: the key, and ``updated_at``, which every update sets. The
@@ -248,6 +257,8 @@ def merge_sessions(
             with lock:
                 waited = clock() - asked
                 if waited >= MERGE_WAIT_LOG_S:
+                    with _merge_lock_waits_lock:
+                        _merge_lock_waits[0] += 1
                     _log.info(
                         "merge_waited_for_compaction",
                         query=QUERY_NAME,

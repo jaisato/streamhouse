@@ -10,10 +10,13 @@ the health with it and never holds the token that runs the maintenance.
 
 - ``GET /health``: per requested query ``healthy`` (started, active and progressing within the
   heartbeat's window), ``active``, ``last_progress`` and ``status``, plus ``maintenance.running``,
-  ``maintenance.last`` and ``maintenance.last_by_op`` (the last run of each operation). 200 when
-  every requested query has started and is healthy, 503 otherwise (so also during start-up, until
-  the last one is up).
+  ``maintenance.last`` and ``maintenance.last_by_op`` (the last run of each operation), and
+  ``driver`` (``jvm_heap_used_bytes``, ``jvm_heap_max_bytes``). 200 when every requested query has
+  started and is healthy, 503 otherwise (so also during start-up, until the last one is up).
 - ``GET /queries``: the ``last_progress`` of each started query, with its ``status``.
+- ``GET /metrics``: Prometheus text exposition 0.0.4 of the driver's queries, Kafka lag per topic,
+  maintenance state, withheld heartbeats, session merge lock waits and JVM heap; 200 even when
+  ``/health`` answers 503.
 
 ``status`` is :attr:`StreamingQuery.status` read at request time: ``is_trigger_active``,
 ``is_data_available`` and ``message``; ``null`` for a query not started yet or whose status cannot
@@ -43,6 +46,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import timedelta
 from enum import Enum
+from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Protocol
@@ -53,6 +57,8 @@ from pyspark.sql.streaming.query import StreamingQuery
 
 from streamhouse.error_text import MAX_OPERATOR_ERROR_TEXT, describe
 from streamhouse.logging import get_logger
+from streamhouse.observability.exposition import CONTENT_TYPE, render
+from streamhouse.streaming.aggregations.sessions import merge_lock_waits
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.maintenance import (
     DEFAULT_RETAIN_HOURS,
@@ -61,6 +67,7 @@ from streamhouse.streaming.maintenance import (
     MaintenanceOps,
     tables_skipped,
 )
+from streamhouse.streaming.metrics import JvmMemory, driver_families, jvm_memory
 
 #: Largest ``retain_hours`` accepted: a year.
 MAX_RETAIN_HOURS = 24 * 365
@@ -70,11 +77,15 @@ _INTEGER = re.compile(r"[0-9]{1,7}")
 
 _log = get_logger(__name__)
 
-Answer = tuple[int, dict[str, Any], dict[str, str]]
+Answer = tuple[int, dict[str, Any] | str, dict[str, str]]
 
 
 class ProgressSource(Protocol):
     """What the control plane reads of the driver's progress listener."""
+
+    @property
+    def heartbeats_withheld(self) -> int:
+        """How many heartbeat ticks were withheld because at least one query was stale."""
 
     def last_progress(self, name: str, within: timedelta | None = None) -> dict[str, Any] | None:
         """The JSON-ready last progress of ``name``, with ``healthy``; ``None`` if untracked."""
@@ -134,6 +145,7 @@ class _Route:
     method: str
     action: Callable[[dict[str, int]], Answer]
     params: Mapping[str, _Param]
+    text: bool = False
 
 
 class ControlServer:
@@ -160,6 +172,8 @@ class ControlServer:
         host: str = "0.0.0.0",  # noqa: S104 - inside the container; compose publishes loopback
         port: int | None = None,
         read_token: str | None = None,
+        jvm: Callable[[], JvmMemory | None] = lambda: None,
+        merge_lock_waits: Callable[[], int] = lambda: 0,
     ) -> None:
         if not token.strip():
             raise ValueError("the control token must not be empty")
@@ -177,6 +191,8 @@ class ControlServer:
         self.port = ctx.settings.control_port if port is None else port
         self._token = token
         self._read_token = read_token
+        self._jvm = jvm
+        self._merge_lock_waits = merge_lock_waits
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         retain = _Param(DEFAULT_RETAIN_HOURS, DEFAULT_RETAIN_HOURS, MAX_RETAIN_HOURS)
@@ -185,6 +201,7 @@ class ControlServer:
         self._routes: dict[str, _Route] = {
             "/health": _Route("GET", self._health, {}),
             "/queries": _Route("GET", self._queries, {}),
+            "/metrics": _Route("GET", self._metrics, {}, text=True),
             "/maintenance/optimize": _Route("POST", self._optimize, {}),
             "/maintenance/compact": _Route("POST", self._compact, {}),
             "/maintenance/vacuum": _Route("POST", self._vacuum, {"retain_hours": retain}),
@@ -261,7 +278,13 @@ class ControlServer:
             return _Access.ALL
         return _Access.READ if read else None
 
-    def _health(self, _params: dict[str, int]) -> Answer:
+    def _read_jvm(self) -> JvmMemory | None:
+        try:
+            return self._jvm()
+        except Exception:
+            return None
+
+    def _query_snapshots(self) -> dict[str, dict[str, Any]]:
         queries: dict[str, dict[str, Any]] = {}
         handles = dict(self.handles)
         for name in dict.fromkeys([*self.queries, *handles]):
@@ -275,6 +298,11 @@ class ControlServer:
                 "last_progress": progress,
                 "status": _status(query),
             }
+        return queries
+
+    def _health(self, _params: dict[str, int]) -> Answer:
+        queries = self._query_snapshots()
+        heap = self._read_jvm()
         ok = bool(queries) and all(query["healthy"] for query in queries.values())
         body = {
             "status": "ok" if ok else "unhealthy",
@@ -284,8 +312,23 @@ class ControlServer:
                 "last": self.ops.last,
                 "last_by_op": self.ops.last_by_op,
             },
+            "driver": {
+                "jvm_heap_used_bytes": None if heap is None else heap.used_bytes,
+                "jvm_heap_max_bytes": None if heap is None else heap.max_bytes,
+            },
         }
         return (200 if ok else 503), body, {}
+
+    def _metrics(self, _params: dict[str, int]) -> Answer:
+        families = driver_families(
+            self._query_snapshots(),
+            running=self.ops.running,
+            last_by_op=self.ops.last_by_op,
+            jvm=self._read_jvm(),
+            heartbeats_withheld=self.listener.heartbeats_withheld,
+            merge_lock_waits=self._merge_lock_waits(),
+        )
+        return 200, render(families), {}
 
     def _queries(self, _params: dict[str, int]) -> Answer:
         handles = dict(self.handles)
@@ -407,10 +450,17 @@ def _handler_for(plane: ControlServer) -> type[BaseHTTPRequestHandler]:
             # (BrokenPipe) leaves a recorded state that was never delivered.
             self._answer(status, body, headers)
 
-        def _answer(self, status: int, body: dict[str, Any], headers: Mapping[str, str]) -> None:
-            payload = json.dumps(body).encode()
+        def _answer(
+            self, status: int, body: dict[str, Any] | str, headers: Mapping[str, str]
+        ) -> None:
+            if isinstance(body, str):
+                payload = body.encode("utf-8")
+                content_type = CONTENT_TYPE
+            else:
+                payload = json.dumps(body).encode()
+                content_type = "application/json"
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(payload)))
             for key, value in headers.items():
                 self.send_header(key, value)
@@ -455,4 +505,6 @@ def control_plane(
         within,
         queries=queries,
         read_token=None if read is None else read.get_secret_value(),
+        jvm=partial(jvm_memory, spark),
+        merge_lock_waits=merge_lock_waits,
     )

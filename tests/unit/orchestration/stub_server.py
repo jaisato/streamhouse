@@ -49,11 +49,19 @@ def stub() -> Iterator[Stub]:
                 self.wfile.write(state.raw_reply)
                 self.close_connection = True
                 return
-            raw = state.body if isinstance(state.body, bytes) else None
-            payload = raw if raw is not None else json.dumps(state.body).encode()
+            if isinstance(state.body, bytes):
+                payload = state.body
+                default_type = "application/json"
+            elif isinstance(state.body, str):
+                payload = state.body.encode("utf-8")
+                default_type = "text/plain; charset=utf-8"
+            else:
+                payload = json.dumps(state.body).encode()
+                default_type = "application/json"
             try:
                 self.send_response(state.status)
-                self.send_header("Content-Type", "application/json")
+                if "Content-Type" not in state.headers:
+                    self.send_header("Content-Type", default_type)
                 self.send_header("Content-Length", str(len(payload)))
                 for key, value in state.headers.items():
                     self.send_header(key, value)

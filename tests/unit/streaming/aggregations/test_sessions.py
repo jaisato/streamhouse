@@ -834,6 +834,7 @@ def test_a_merge_waits_while_the_sessions_lock_is_held(
     lock, clock = SignallingLock(), SteppingClock()
     reference = reference_frame(spark)
     lock.hold()  # a compaction of the table is running
+    before_waits = sessions.merge_lock_waits()
     worker = threading.Thread(
         target=merge_sessions,
         args=(one_session, 5, ctx, reference),
@@ -858,6 +859,7 @@ def test_a_merge_waits_while_the_sessions_lock_is_held(
 
     assert MERGE_WAIT_LOG_S == 1.0
     assert waits_logged(logs) == [("info", "charging_sessions", 5, ms) for ms in logged_ms]
+    assert sessions.merge_lock_waits() - before_waits == len(logged_ms)
 
 
 def test_the_sessions_lock_is_released_when_the_merge_fails(

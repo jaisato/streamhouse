@@ -74,6 +74,9 @@ class FakeClock:
     def elapsed(self) -> float:
         return (self.current - T0).total_seconds()
 
+    def monotonic(self) -> float:
+        return self.elapsed
+
 
 class FakeQuery:
     """A streaming query that runs until ``stop`` (or ``finish``), like a Spark one."""
@@ -123,15 +126,19 @@ def progress_event(
     )
 
 
-def state_operator(memory_bytes: int, rows: int) -> Any:
+def state_operator(memory_bytes: int, rows: int, dropped: int = 0) -> Any:
     """A ``StateOperatorProgress``: what the listener reads of it."""
-    return SimpleNamespace(memoryUsedBytes=memory_bytes, numRowsTotal=rows)
+    return SimpleNamespace(
+        memoryUsedBytes=memory_bytes, numRowsTotal=rows, numRowsDroppedByWatermark=dropped
+    )
 
 
-def kafka_source(behind: Any) -> Any:
+def kafka_source(behind: Any, *, end_offset: Any = None, latest_offset: Any = None) -> Any:
     """A Kafka ``SourceProgress``: its metrics are strings, as Spark reports them."""
     return SimpleNamespace(
-        metrics={"maxOffsetsBehindLatest": behind, "minOffsetsBehindLatest": "0"}
+        metrics={"maxOffsetsBehindLatest": behind, "minOffsetsBehindLatest": "0"},
+        endOffset=end_offset,
+        latestOffset=latest_offset,
     )
 
 
@@ -169,12 +176,14 @@ def run_with(
     **kwargs: Any,
 ) -> int:
     session = spark if spark is not None else fake_session()
+    monotonic = kwargs.pop("monotonic", clock.monotonic)
     return run_streaming(
         ctx,
         names,
         stop,
         session_factory=lambda *_args, **_kwargs: session,
         clock=clock,
+        monotonic=monotonic,
         queries=queries,
         **kwargs,
     )
@@ -714,6 +723,7 @@ def test_the_heartbeat_follows_progress_and_stops_when_a_query_stops_progressing
     # Last progress at t0 + 30: the beat at +40 (10 s old) passes, from +50 (20 s > 15 s) none.
     assert T0 + timedelta(seconds=30) <= last_beat <= T0 + timedelta(seconds=45)
     assert any(log["event"] == "heartbeat_withheld" for log in logs)
+    assert listener_of(spark).heartbeats_withheld >= 1
 
 
 def test_a_stale_heartbeat_is_removed_before_start_up_and_rewritten_only_by_the_first_beat(
@@ -742,12 +752,14 @@ def test_a_stale_heartbeat_is_removed_before_start_up_and_rewritten_only_by_the_
         if clock.elapsed >= 30:
             stop.set()
 
+    clock = FakeClock(on_sleep)
     code = run_streaming(
         ctx,
         ["q"],
         stop,
         session_factory=factory,
-        clock=FakeClock(on_sleep),
+        clock=clock,
+        monotonic=clock.monotonic,
         queries={"q": fake_starter(query)},
         heartbeat_every_s=10,
     )
@@ -801,6 +813,7 @@ def test_the_listener_logs_one_info_line_per_progress_event() -> None:
         "batch_duration_ms": 120,
         "sink_rows": 7,
         "max_offsets_behind_latest": None,
+        "offsets_behind_by_topic": None,
         "state_memory_bytes": None,
         "state_rows": None,
     }
@@ -824,12 +837,22 @@ def test_query_progress_logs_the_state_of_its_operators() -> None:
     assert (logs[1]["state_memory_bytes"], logs[1]["state_rows"]) == (None, None)
     assert (logs[2]["state_memory_bytes"], logs[2]["state_rows"]) == (None, None)
     assert driver.state_totals(progress_event(query, state_operators=operators).progress) == (
-        driver.StateTotals(memory_bytes=157286400, rows=1500)
+        driver.StateTotals(memory_bytes=157286400, rows=1500, dropped=0)
     )
-    # Nothing else changes in what the control plane shows.
     assert set(listener.last_progress("silver") or {}) == {
-        "at", "batch_id", "input_rows", "batch_duration_ms", "max_offsets_behind_latest", "healthy",
-    }  # fmt: skip
+        "at",
+        "age_s",
+        "last_input_age_s",
+        "batch_id",
+        "input_rows",
+        "batch_duration_ms",
+        "max_offsets_behind_latest",
+        "offsets_behind_by_topic",
+        "state_memory_bytes",
+        "state_rows",
+        "rows_dropped_by_watermark_total",
+        "healthy",
+    }
 
 
 #: A failure as Spark words it: most of a public line goes before the root cause.
@@ -891,7 +914,7 @@ def test_the_listener_logs_an_error_only_for_a_query_that_ended_with_an_exceptio
 
 def test_progress_is_resolved_by_query_id_even_if_spark_names_the_query_differently() -> None:
     clock = FakeClock()
-    listener = ProgressListener(clock)
+    listener = ProgressListener(clock, monotonic=clock.monotonic)
     query = FakeQuery("silver_events")  # Spark's queryName, not the registry key
     listener.register("silver", str(query.id))
     clock.current = T0 + timedelta(seconds=10)
@@ -923,7 +946,7 @@ def test_progress_for_an_unknown_query_id_warns_once() -> None:
 
 def test_health_needs_every_query_registered_and_recent() -> None:
     clock = FakeClock()
-    listener = ProgressListener(clock)
+    listener = ProgressListener(clock, monotonic=clock.monotonic)
     within = timedelta(seconds=15)
 
     assert listener.healthy([], within)
@@ -942,7 +965,7 @@ def test_health_needs_every_query_registered_and_recent() -> None:
 
 def test_a_slow_last_batch_widens_the_health_window_of_its_own_query_only() -> None:
     clock = FakeClock()
-    listener = ProgressListener(clock)
+    listener = ProgressListener(clock, monotonic=clock.monotonic)
     within = timedelta(seconds=15)
     slow, fast = FakeQuery("silver"), FakeQuery("bronze")
     listener.register("silver", str(slow.id))
@@ -963,7 +986,7 @@ def test_a_slow_last_batch_widens_the_health_window_of_its_own_query_only() -> N
 
 def test_short_batches_keep_the_window_and_a_short_batch_shrinks_it_again() -> None:
     clock = FakeClock()
-    listener = ProgressListener(clock)
+    listener = ProgressListener(clock, monotonic=clock.monotonic)
     within = timedelta(seconds=15)
     query = FakeQuery("silver")
     listener.register("silver", str(query.id))
@@ -991,7 +1014,7 @@ def test_short_batches_keep_the_window_and_a_short_batch_shrinks_it_again() -> N
 def test_the_learned_window_is_capped_at_ten_minutes() -> None:
     # One 10-minute catch-up batch must not hide a stuck query for 30 minutes.
     clock = FakeClock()
-    listener = ProgressListener(clock)
+    listener = ProgressListener(clock, monotonic=clock.monotonic)
     within = timedelta(seconds=15)
     query = FakeQuery("silver")
     listener.register("silver", str(query.id))
@@ -1007,17 +1030,23 @@ def test_the_learned_window_is_capped_at_ten_minutes() -> None:
 
 def test_last_progress_is_json_ready_and_follows_the_events() -> None:
     clock = FakeClock()
-    listener = ProgressListener(clock, within=timedelta(seconds=15))
+    listener = ProgressListener(clock, within=timedelta(seconds=15), monotonic=clock.monotonic)
     query = FakeQuery("silver")
 
     assert listener.last_progress("silver") is None  # not registered
     listener.register("silver", str(query.id))
     assert listener.last_progress("silver") == {
         "at": T0.isoformat(),
+        "age_s": 0.0,
+        "last_input_age_s": None,
         "batch_id": None,
         "input_rows": None,
         "batch_duration_ms": None,
         "max_offsets_behind_latest": None,
+        "offsets_behind_by_topic": None,
+        "state_memory_bytes": None,
+        "state_rows": None,
+        "rows_dropped_by_watermark_total": None,
         "healthy": True,
     }
     clock.current = T0 + timedelta(seconds=5)
@@ -1026,10 +1055,16 @@ def test_last_progress_is_json_ready_and_follows_the_events() -> None:
     listener.onQueryIdle(cast(Any, SimpleNamespace(id=query.id)))  # newer time, same batch
     expected = {
         "at": (T0 + timedelta(seconds=9)).isoformat(),
+        "age_s": 0.0,
+        "last_input_age_s": 4.0,
         "batch_id": 3,
         "input_rows": 7,
         "batch_duration_ms": 120,
         "max_offsets_behind_latest": None,
+        "offsets_behind_by_topic": None,
+        "state_memory_bytes": None,
+        "state_rows": None,
+        "rows_dropped_by_watermark_total": None,
         "healthy": True,
     }
     assert listener.last_progress("silver") == expected
@@ -1040,6 +1075,150 @@ def test_last_progress_is_json_ready_and_follows_the_events() -> None:
     assert listener.last_progress("silver", timedelta(seconds=30))["healthy"] is True  # type: ignore[index]
     listener.forget("silver")
     assert listener.last_progress("silver") is None
+
+
+def test_the_state_reaches_health_with_the_rows_dropped_by_the_watermark() -> None:
+    clock = FakeClock()
+    listener = ProgressListener(clock, monotonic=clock.monotonic)
+    query = FakeQuery("silver")
+    listener.register("silver", str(query.id))
+    operators = [
+        state_operator(100 * 1024**2, 1000, dropped=2),
+        state_operator(50 * 1024**2, 500, dropped=3),
+    ]
+
+    listener.onQueryProgress(progress_event(query, state_operators=operators))
+    first = listener.last_progress("silver")
+    assert first is not None
+    assert first["state_memory_bytes"] == 157_286_400
+    assert first["state_rows"] == 1500
+    assert first["rows_dropped_by_watermark_total"] == 5
+
+    listener.onQueryProgress(progress_event(query, state_operators=operators))
+    second = listener.last_progress("silver")
+    assert second is not None
+    assert second["state_memory_bytes"] == 157_286_400
+    assert second["state_rows"] == 1500
+    assert second["rows_dropped_by_watermark_total"] == 10
+
+
+def test_a_query_without_state_reports_none() -> None:
+    clock = FakeClock()
+    listener = ProgressListener(clock, monotonic=clock.monotonic)
+    query = FakeQuery("bronze")
+    listener.register("bronze", str(query.id))
+
+    listener.onQueryProgress(progress_event(query))
+    last = listener.last_progress("bronze")
+
+    assert last is not None
+    assert last["state_memory_bytes"] is None
+    assert last["state_rows"] is None
+    assert last["rows_dropped_by_watermark_total"] is None
+
+
+def test_the_kafka_lag_is_given_per_topic() -> None:
+    end = json.dumps(
+        {
+            "ev.telemetry.meter_values": {"0": 100, "1": 200, "2": 50},
+            "ev.telemetry.status": {"0": 5},
+        }
+    )
+    latest = json.dumps(
+        {
+            "ev.telemetry.meter_values": {"0": 150, "1": 300},
+            "ev.telemetry.status": {"0": 5},
+        }
+    )
+    clock = FakeClock()
+    listener = ProgressListener(clock, monotonic=clock.monotonic)
+    query = FakeQuery("bronze")
+    listener.register("bronze", str(query.id))
+
+    with capture_logs() as logs:
+        listener.onQueryProgress(
+            progress_event(
+                query,
+                sources=[kafka_source("100", end_offset=end, latest_offset=latest)],
+            )
+        )
+
+    expected = {"ev.telemetry.meter_values": 150, "ev.telemetry.status": 0}
+    assert logs[0]["offsets_behind_by_topic"] == expected
+    last = listener.last_progress("bronze")
+    assert last is not None
+    assert last["offsets_behind_by_topic"] == expected
+
+    # Clamped at zero if endOffset exceeds latestOffset; broken JSON, non-dicts or Delta -> None.
+    ahead = progress_event(
+        query,
+        sources=[
+            kafka_source(
+                "0",
+                end_offset='{"ev.sessions":{"0":10}}',
+                latest_offset='{"ev.sessions":{"0":8}}',
+            )
+        ],
+    ).progress
+    assert driver.offsets_behind_by_topic(ahead) == {"ev.sessions": 0}
+    for bad_sources in (
+        [kafka_source("1", end_offset="not-json", latest_offset="{}")],
+        [kafka_source("1", end_offset="[]", latest_offset="{}")],
+        [kafka_source("1", end_offset='{"t": []}', latest_offset='{"t": {}}')],
+        [kafka_source("1", end_offset='{"t": {"0": "x"}}', latest_offset='{"t": {"0": 1}}')],
+        [kafka_source("1", end_offset=None, latest_offset=None)],
+        [SimpleNamespace(metrics={"numFilesOutstanding": "3"})],
+        [],
+    ):
+        bad_progress = progress_event(query, sources=bad_sources).progress
+        assert driver.offsets_behind_by_topic(bad_progress) is None
+
+
+def test_the_age_of_the_last_progress_is_monotonic_and_ignores_the_wall_clock_steps() -> None:
+    clock = FakeClock()
+    mono = 100.0
+    listener = ProgressListener(clock, within=timedelta(seconds=15), monotonic=lambda: mono)
+    query = FakeQuery("bronze")
+    listener.register("bronze", str(query.id))
+    listener.onQueryProgress(progress_event(query))
+
+    # Wall clock steps backward by 7 s while monotonic only moves 1 s: age is never negative.
+    clock.current = T0 - timedelta(seconds=7)
+    mono = 101.0
+    back = listener.last_progress("bronze")
+    assert back is not None
+    assert back["age_s"] == 1.0
+    assert back["healthy"] is True
+
+    # Wall clock jumps forward by 20 s (past 15 s window), monotonic is only +3 s: still healthy.
+    clock.current = T0 + timedelta(seconds=20)
+    mono = 103.0
+    jumped = listener.last_progress("bronze")
+    assert jumped is not None
+    assert jumped["age_s"] == 3.0
+    assert jumped["healthy"] is True
+    assert listener.healthy(["bronze"], timedelta(seconds=15)) is True
+
+
+def test_last_input_age_counts_from_the_last_batch_with_rows() -> None:
+    clock = FakeClock()
+    mono = 0.0
+    listener = ProgressListener(clock, monotonic=lambda: mono)
+    query = FakeQuery("bronze")
+    listener.register("bronze", str(query.id))
+    assert listener.last_progress("bronze")["last_input_age_s"] is None  # type: ignore[index]
+
+    listener.onQueryProgress(progress_event(query, rows=12))  # batch with rows at m = 0
+    mono = 40.0
+    listener.onQueryProgress(progress_event(query, rows=0, batch_ms=10))  # empty batch
+    mono = 98.0
+    listener.onQueryIdle(cast(Any, SimpleNamespace(id=query.id)))  # idle event
+    mono = 100.0
+
+    last = listener.last_progress("bronze")
+    assert last is not None
+    assert last["last_input_age_s"] == 100.0
+    assert last["age_s"] == 2.0
 
 
 @pytest.mark.parametrize(
