@@ -12,6 +12,14 @@ name: streamhouse
 x-restart: &restart
   restart: unless-stopped
 
+# Umbrales comunes de alerta compartidos por `airflow-scheduler` (DAG `streaming_health`) y `dashboard`
+# (página Salud), para que ambos evalúen exactamente las mismas reglas.
+x-alert-thresholds: &alert-thresholds
+  STREAMHOUSE_ALERTS_MAX_OFFSETS_BEHIND: ${STREAMHOUSE_ALERTS_MAX_OFFSETS_BEHIND:-100000}
+  STREAMHOUSE_ALERTS_MAX_IDLE_S: ${STREAMHOUSE_ALERTS_MAX_IDLE_S:-1800}
+  STREAMHOUSE_ALERTS_MAX_EXPORT_WAIT_S: ${STREAMHOUSE_ALERTS_MAX_EXPORT_WAIT_S:-1800}
+  STREAMHOUSE_ALERTS_MAX_ANCHOR_AGE_S: ${STREAMHOUSE_ALERTS_MAX_ANCHOR_AGE_S:-7200}
+
 # Imagen de Spark (docker/spark/Dockerfile) común a spark-master, spark-worker y streaming; el
 # entrypoint elige el papel por el primer argumento. `make docker-build-spark` la construye, y
 # `compose up` también si no existe. Los argumentos son los de docker/versions.env (lo comprueba
@@ -510,6 +518,7 @@ services:
     profiles: [serving]
     command: ["dashboard", "serve"]
     environment:
+      <<: *alert-thresholds
       STREAMHOUSE_SERVICE: dashboard
       STREAMHOUSE_DASHBOARD_BIND_HOST: 0.0.0.0
       # Consultas que corren a la vez en su DuckDB, sean cuantas sean las sesiones del navegador (las demás
@@ -663,9 +672,13 @@ services:
     <<: *airflow
     command: ["scheduler"]
     environment:
-      <<: *airflow-env
+      <<: [*airflow-env, *alert-thresholds]
       STREAMHOUSE_STREAMING_CONTROL_TOKEN: ${STREAMHOUSE_STREAMING_CONTROL_TOKEN:?define STREAMHOUSE_STREAMING_CONTROL_TOKEN en .env (make env)}
       STREAMHOUSE_ORCHESTRATION_CONTROL_URL: http://streaming:8090
+      STREAMHOUSE_ALERTS_API_URL: ${STREAMHOUSE_ALERTS_API_URL:-http://api:8000}
+      STREAMHOUSE_API_METRICS_TOKEN: ${STREAMHOUSE_API_METRICS_TOKEN:-}
+      STREAMHOUSE_ALERTS_WEBHOOK_URL: ${STREAMHOUSE_ALERTS_WEBHOOK_URL:-}
+      STREAMHOUSE_ALERTS_WEBHOOK_SECRET: ${STREAMHOUSE_ALERTS_WEBHOOK_SECRET:-}
       STREAMHOUSE_APP_IMAGE: ${STREAMHOUSE_IMAGE:-streamhouse-app}:${IMAGE_TAG:-local}
       STREAMHOUSE_DOCKER_URL: tcp://docker-socket-proxy:2375
       STREAMHOUSE_DOCKER_NETWORK: streamhouse

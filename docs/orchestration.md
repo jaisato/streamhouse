@@ -51,6 +51,10 @@ con valores fijos o los de `.env`:
 | Variable | Valor en compose | Para qué |
 |---|---|---|
 | `STREAMHOUSE_ORCHESTRATION_CONTROL_URL` | `http://streaming:8090` | El plano de control dentro de la red de compose. |
+| `STREAMHOUSE_ALERTS_API_URL` | `${STREAMHOUSE_ALERTS_API_URL:-http://api:8000}` | La URL base de la API para `/ready` y `/metrics` en `streaming_health`; vacía, apaga la vigilancia de la API. |
+| `STREAMHOUSE_API_METRICS_TOKEN` | `${STREAMHOUSE_API_METRICS_TOKEN:-}` | El token propio de `GET /metrics` de la API (compartido con `api` y `dashboard`). Sin él, `streaming_health` solo comprueba `/ready`. |
+| `STREAMHOUSE_ALERTS_MAX_*` | ancla `x-alert-thresholds` (`100000` offsets, `1800` s de inactividad, `1800` s en cola de exportación, `7200` s de edad del ancla) | Umbrales comunes fusionados en `airflow-scheduler` y `dashboard` para que ambos evalúen las mismas reglas (`MAX_IDLE_S=0` desactiva `ingest_idle`). |
+| `STREAMHOUSE_ALERTS_WEBHOOK_URL`, `STREAMHOUSE_ALERTS_WEBHOOK_SECRET` | `${…:-}` (solo en `airflow-scheduler`) | Destino HTTPS opcional y secreto HMAC-SHA256 (mínimo 32 caracteres) de `notify_if_unhealthy`. |
 | `STREAMHOUSE_APP_IMAGE` | `${STREAMHOUSE_IMAGE:-streamhouse-app}:${IMAGE_TAG:-local}` | La imagen de las tareas Docker; nunca se descarga: si falta, la tarea falla y pide `make docker-build`. |
 | `STREAMHOUSE_DOCKER_URL` | `tcp://docker-socket-proxy:2375` | El proxy del socket. |
 | `STREAMHOUSE_DOCKER_NETWORK` | `streamhouse` | La red de los contenedores de tarea (la red por defecto de compose tiene ese nombre fijo). Un proyecto que renombre esa red (como hacen `make chaos` y `make perf`) y active `orchestration` tiene que cambiar también este valor, o las tareas Docker arrancarán en una red equivocada. |
@@ -72,7 +76,7 @@ Todos en UTC, con `catchup=False`, `max_active_runs=1`, `start_date` 2026-11-01 
 
 | DAG | Horario | Tareas | Pool | Plazo | Reintentos | Qué llama |
 |---|---|---|---|---|---|---|
-| `streaming_health` | `*/15 * * * *` | `check_health` | `default_pool` | 1 min | 2, a 2 min | `GET /health`; falla si alguna query no está sana y nombra cuál |
+| `streaming_health` | `*/15 * * * *` | `check_health` → `notify_if_unhealthy` | `default_pool` | 1 min | 2 (a 2 min) y 0 | Evalúa las reglas de alerta sobre `/health` del driver y `/ready` + `/metrics` de la API; si `check_health` agota sus reintentos, `notify_if_unhealthy` (`trigger_rule="one_failed"`) vuelve a evaluar, registra `alerts_evaluated` y entrega al webhook firmado si está configurado |
 | `streaming_backfill` | `10 * * * *` | `wait_for_driver` → `backfill_late_events` | `control_plane` (la segunda) | 30 min | 4, a 10 min | `POST /backfill?hours=2`; emite el asset `silver` |
 | `lakehouse_compaction_hourly` | `40 * * * *` | `wait_for_driver` → `compact_recent_partitions` | `control_plane` (la segunda) | 30 min | 4, a 10 min | `POST /maintenance/compact`: junta sin Z-order los ficheros pequeños de las particiones de ayer y de hoy de las once tablas ([streaming.md](streaming.md#compactación-horaria)) |
 | `lakehouse_maintenance_daily` | `30 2 * * *` | `wait_for_driver` → `apply_retention` → `optimize_tables` | `control_plane` | 30 y 60 min | 4, a 10 min | `POST /maintenance/retention` y después `POST /maintenance/optimize` |
@@ -98,6 +102,36 @@ Todos en UTC, con `catchup=False`, `max_active_runs=1`, `start_date` 2026-11-01 
   tarea, 227 MiB de pico), así que Gold se rehace cada hora sin más lógica ([data-model.md](data-model.md#medido),
   [ADR-0009](adr/0009-dbt-duckdb-y-marts-parquet.md)). Un DAG con horario por asset no corre al despausarlo: espera al
   siguiente evento de `silver`, o lánzalo a mano.
+
+### `streaming_health`, las reglas de alerta y el webhook firmado
+
+`streaming_health` corre cada 15 minutos con dos tareas de solo lectura fuera del pool `control_plane`:
+
+1. **`check_health`** (`retries=2`, `retry_delay=2 min`, `execution_timeout=1 min`) recoge `/health` del driver y, si
+   `STREAMHOUSE_ALERTS_API_URL` no está vacía, `/ready` y `/metrics` de la API, y evalúa la función pura
+   `streamhouse.orchestration.alerts.evaluate` con los umbrales de `x-alert-thresholds`. Si alguna alerta está activa,
+   lanza `AlertsRaised` nombrando únicamente `regla{etiquetas}` (nunca el texto crudo de una excepción ni credenciales).
+2. **`notify_if_unhealthy`** (`trigger_rule="one_failed"`, `retries=0`, `execution_timeout=1 min`) solo corre cuando
+   `check_health` ha agotado sus dos reintentos (~4 minutos tras el primer fallo). Vuelve a consultar y evaluar:
+   registra siempre `alerts_evaluated` con las reglas y etiquetas vigentes y, si la condición sigue presente y hay
+   `STREAMHOUSE_ALERTS_WEBHOOK_URL`, envía un `POST` HTTPS sin seguir redirecciones con JSON
+   `{"source": "streamhouse", "sent_at", "alerts": [...]}` firmado en `X-Streamhouse-Timestamp` y
+   `X-Streamhouse-Signature: sha256=<HMAC-SHA256(secreto, timestamp + "." + cuerpo)>`. Si la condición ya desapareció,
+   no envía ninguna petición.
+
+Las reglas evaluadas (ordenadas siempre con `critical` primero, luego nombre de regla y etiquetas) son:
+`driver_unreachable` (critical, oculta las demás del driver), `query_unhealthy` (critical, una por consulta no sana, con
+`maintenance=<op>` y «durante `<op>`» cuando hay una pasada en curso), `kafka_lag_high` (warning, por topic de `bronze`
+sobre `MAX_OFFSETS_BEHIND`), `ingest_idle` (warning, `last_input_age_s` monótona de `bronze` sobre `MAX_IDLE_S`),
+`maintenance_failed` (warning, etiqueta `op` desde `last_by_op` cuando la última ejecución dejó error), `api_not_ready`
+(critical, `/ready` distinto de 200 o sin respuesta), `api_metrics_unreadable` (warning, hay token de métricas pero
+`/metrics` falla), `export_queue_stalled` (warning, `cause=wait` o `cause=worker`), `sweep_stale` (warning, edad del
+ancla sobre `MAX_ANCHOR_AGE_S`) y `audit_anchor_unreadable` (critical, `streamhouse_api_audit_anchor_readable = 0`).
+
+Durante una pasada de compactación o de mantenimiento en el día simulado se observaron como mucho 7 latidos retenidos
+seguidos (~60 s), menos que los 2 minutos entre reintentos de `check_health` (incluso cuando la ejecución de las
+`02:30` coincide con el arranque de `lakehouse_maintenance_daily`), de modo que una contención pasajera se resuelve en
+el reintento sin disparar `notify_if_unhealthy`.
 
 ### `silver_to_gold_dbt` y el entorno de Gold
 

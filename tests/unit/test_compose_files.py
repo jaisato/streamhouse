@@ -694,6 +694,18 @@ PROXY_FLAGS = {
     "ALLOW_STOP": "1",
     "EVENTS": "0",
 }
+ALERT_THRESHOLD_DEFAULTS = {
+    "STREAMHOUSE_ALERTS_MAX_OFFSETS_BEHIND": "100000",
+    "STREAMHOUSE_ALERTS_MAX_IDLE_S": "1800",
+    "STREAMHOUSE_ALERTS_MAX_EXPORT_WAIT_S": "1800",
+    "STREAMHOUSE_ALERTS_MAX_ANCHOR_AGE_S": "7200",
+}
+SCHEDULER_ALERT_ONLY = (
+    "STREAMHOUSE_ALERTS_API_URL",
+    "STREAMHOUSE_API_METRICS_TOKEN",
+    "STREAMHOUSE_ALERTS_WEBHOOK_URL",
+    "STREAMHOUSE_ALERTS_WEBHOOK_SECRET",
+)
 #: What only the scheduler's task runner needs: the control plane and the task containers.
 SCHEDULER_ONLY = (
     "STREAMHOUSE_STREAMING_CONTROL_TOKEN",
@@ -701,6 +713,8 @@ SCHEDULER_ONLY = (
     "STREAMHOUSE_DOCKER_URL",
     "STREAMHOUSE_DOCKER_NETWORK",
     "STREAMHOUSE_ORCHESTRATION_CONTROL_URL",
+    *ALERT_THRESHOLD_DEFAULTS,
+    *SCHEDULER_ALERT_ONLY,
     *schedules.FORWARDED_ENV,
 )
 #: What the scheduler forwards of the application database besides its host and password: the
@@ -1353,6 +1367,7 @@ DASHBOARD_ENVIRONMENT = {
     "STREAMHOUSE_ORCHESTRATION_CONTROL_URL",
     READ_TOKEN,
     API_METRICS_TOKEN,
+    *ALERT_THRESHOLD_DEFAULTS,
     "STREAMHOUSE_S3_ENDPOINT",
     "STREAMHOUSE_S3_ACCESS_KEY",
     "STREAMHOUSE_S3_SECRET_KEY",
@@ -1391,9 +1406,38 @@ def test_only_the_driver_and_the_scheduler_get_the_full_token_of_the_control_pla
 def test_only_the_api_and_its_metrics_readers_get_the_api_metrics_token() -> None:
     holders = {name for name in _services() if API_METRICS_TOKEN in _environment(name)}
 
-    assert holders == {"api", "dashboard"}
+    assert holders == {"api", "dashboard", "airflow-scheduler"}
     for name in holders:
         assert _environment(name)[API_METRICS_TOKEN] == f"${{{API_METRICS_TOKEN}:-}}"
+
+
+def test_scheduler_and_dashboard_share_alert_thresholds_and_only_scheduler_gets_webhook() -> None:
+    compose = _load("compose.yaml")
+    expected_anchor = {
+        name: f"${{{name}:-{default}}}" for name, default in ALERT_THRESHOLD_DEFAULTS.items()
+    }
+    assert compose["x-alert-thresholds"] == expected_anchor
+
+    scheduler_env = _environment("airflow-scheduler")
+    dashboard_env = _environment("dashboard")
+    for name, value in expected_anchor.items():
+        assert scheduler_env[name] == value
+        assert dashboard_env[name] == value
+
+    assert (
+        scheduler_env["STREAMHOUSE_ALERTS_API_URL"]
+        == "${STREAMHOUSE_ALERTS_API_URL:-http://api:8000}"
+    )
+    for webhook_var in ("STREAMHOUSE_ALERTS_WEBHOOK_URL", "STREAMHOUSE_ALERTS_WEBHOOK_SECRET"):
+        assert scheduler_env[webhook_var] == f"${{{webhook_var}:-}}"
+        holders = {svc for svc in _services() if webhook_var in _environment(svc)}
+        assert holders == {"airflow-scheduler"}
+
+    example = (ROOT / ".env.example").read_text()
+    for name, default in ALERT_THRESHOLD_DEFAULTS.items():
+        assert re.search(rf"^# {name}={default}$", example, re.M), name
+    for webhook_var in ("STREAMHOUSE_ALERTS_WEBHOOK_URL", "STREAMHOUSE_ALERTS_WEBHOOK_SECRET"):
+        assert re.search(rf"^# {webhook_var}=$", example, re.M), webhook_var
 
 
 def test_the_demo_key_and_the_read_only_token_are_optional_for_the_dashboard() -> None:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import subprocess
 import sys
 
-MODULES = ("versions", "control_client", "schedules", "tasks")
+MODULES = ("versions", "control_client", "schedules", "tasks", "alerts")
 #: Modules outside orchestration that it imports: they are stdlib only too.
 SHARED = (
     "streamhouse.http",

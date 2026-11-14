@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from streamhouse.orchestration.alerts import AlertsRaised
 from streamhouse.orchestration.control_client import (
     CONTROL_TOKEN_ENV,
     ControlClient,
@@ -30,6 +31,7 @@ class FakeClient:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.health_status = 200
+        self.health_body: dict[str, Any] | None = None
         self.error: Exception | None = None
         self.built = 0
 
@@ -58,6 +60,8 @@ class FakeClient:
         self.calls.append(("health", kwargs))
         if self.error is not None:
             raise self.error
+        if self.health_body is not None:
+            return ControlResponse(self.health_status, self.health_body)
         body = HEALTHY if self.health_status == 200 else UNHEALTHY
         return ControlResponse(self.health_status, body)
 
@@ -161,9 +165,7 @@ def test_the_sensor_fails_on_a_wrong_token(
     assert raised.value.status == 401
 
 
-def test_the_health_check_returns_the_body_of_a_healthy_driver(
-    dagbag: Any, client: FakeClient
-) -> None:
+def test_check_health_returns_the_health_body(dagbag: Any, client: FakeClient) -> None:
     assert _callable(dagbag, "streaming_health", "check_health")() == HEALTHY
 
 
@@ -172,6 +174,42 @@ def test_the_health_check_fails_naming_the_unhealthy_queries(
 ) -> None:
     client.health_status = 503
 
-    with pytest.raises(ControlPlaneError, match="silver") as raised:
+    with pytest.raises(AlertsRaised, match="silver"):
         _callable(dagbag, "streaming_health", "check_health")()
-    assert raised.value.status == 503
+
+
+def test_check_health_fails_on_lag_alone(dagbag: Any, client: FakeClient) -> None:
+    client.health_status = 200
+    client.health_body = {
+        "status": "ok",
+        "queries": {
+            "bronze": {
+                "healthy": True,
+                "offsets_behind_by_topic": {"ev.telemetry.meter_values": 150_000},
+            },
+            "silver": {"healthy": True},
+        },
+    }
+
+    with pytest.raises(AlertsRaised, match="kafka_lag_high"):
+        _callable(dagbag, "streaming_health", "check_health")()
+
+
+def test_notify_without_a_webhook_makes_no_request(dagbag: Any, client: FakeClient) -> None:
+    client.health_status = 503
+
+    emitted = _callable(dagbag, "streaming_health", "notify_if_unhealthy")()
+
+    assert [item["rule"] for item in emitted] == ["query_unhealthy"]
+    assert [name for name, _ in client.calls] == ["health"]
+
+
+def test_notify_sends_nothing_when_the_condition_is_gone(
+    dagbag: Any, client: FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_ALERTS_WEBHOOK_URL", "https://hooks.example.test/alerts")
+    monkeypatch.setenv("STREAMHOUSE_ALERTS_WEBHOOK_SECRET", "s" * 40)
+
+    emitted = _callable(dagbag, "streaming_health", "notify_if_unhealthy")()
+
+    assert emitted == []

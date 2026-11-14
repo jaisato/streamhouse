@@ -46,6 +46,7 @@ READ_ONLY_TASKS = {
     ("lakehouse_maintenance_daily", "wait_for_driver"),
     ("lakehouse_vacuum_weekly", "wait_for_driver"),
     ("streaming_health", "check_health"),
+    ("streaming_health", "notify_if_unhealthy"),
 }
 #: The tasks that start a container in the application image.
 DOCKER_TASKS = {
@@ -74,7 +75,7 @@ LAYERS = {
 
 #: Expected ``upstream → downstream`` edges of each DAG.
 EDGES = {
-    "streaming_health": set(),
+    "streaming_health": {("check_health", "notify_if_unhealthy")},
     "streaming_backfill": {("wait_for_driver", "backfill_late_events")},
     "lakehouse_compaction_hourly": {("wait_for_driver", "compact_recent_partitions")},
     "lakehouse_maintenance_daily": {
@@ -248,12 +249,19 @@ def test_the_driver_sensors_reschedule_every_minute_for_fifteen_minutes(
 
 
 def test_the_health_check_retries_twice_quickly(dagbag: Any) -> None:
+    dag = _dag(dagbag, "streaming_health")
     task = _all_tasks(dagbag)[("streaming_health", "check_health")]
+    notify = _all_tasks(dagbag)[("streaming_health", "notify_if_unhealthy")]
 
     assert task.retries == 2
     assert task.retry_delay == timedelta(minutes=2)
     assert task.execution_timeout == timedelta(minutes=1)
     assert task.pool != CONTROL_PLANE_POOL
+    assert notify.trigger_rule == "one_failed"
+    assert notify.retries == 0
+    assert notify.execution_timeout == timedelta(minutes=1)
+    assert notify.pool != CONTROL_PLANE_POOL
+    assert "API" in dag.doc_md
 
 
 def test_every_docker_task_is_the_restricted_operator_in_its_pool(

@@ -37,8 +37,12 @@ make down-volumes                          # para todo y lo borra: Kafka, el alm
 | El cuadro de mando | <http://localhost:8501/salud> (perfil `serving`) | Lo mismo que `GET /health`, de hace 10 s como mucho y con el token de solo lectura, y la antigüedad de Gold ([dashboard.md](dashboard.md)) |
 
 Un `heartbeat_withheld` suelto durante el primer lote tras arrancar, una ráfaga del productor, un `OPTIMIZE` o una
-compactación horaria es normal y no tumba el healthcheck ([Salud: el latido](streaming.md#salud-el-latido)). Cómo
-saber si Silver va al día, en
+compactación horaria es normal y no tumba el healthcheck ([Salud: el latido](streaming.md#salud-el-latido)). En el día
+simulado se midieron como mucho 7 latidos retenidos seguidos durante una pasada (~60 s), por debajo de los 2 minutos
+entre reintentos de `check_health` en el DAG `streaming_health` (también en la ejecución de las `02:30` que coincide
+con `lakehouse_maintenance_daily`); si una consulta aparece no sana en medio de una operación, `query_unhealthy` lleva
+`maintenance=<op>` («durante `<op>`»), y si la última ejecución de una operación terminó con fallo, salta
+`maintenance_failed{op}` hasta que la siguiente pasada de esa operación acabe bien. Cómo saber si Silver va al día, en
 [Lo que tienes que saber como operador](streaming.md#lo-que-tienes-que-saber-como-operador).
 
 ## Recuperación
