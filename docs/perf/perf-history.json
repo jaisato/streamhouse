@@ -1,0 +1,260 @@
+{
+  "measured_at": "2026-11-15T23:05:07Z",
+  "project": "streamhouse-e2e",
+  "seed": 42,
+  "sessions_per_day": 21024,
+  "rule_d9": {
+    "task_memory_limit_mib": 1536,
+    "gold_build_max_peak_mib": 1228.0,
+    "peak_metric": "anon_peak_mib",
+    "gold_build_max_duration_s": 1800.0,
+    "dashboard_all_pages_ok": true
+  },
+  "horizons": {
+    "30d": {
+      "seed": {
+        "start_date": "2026-10-16",
+        "until_date": "2026-11-15",
+        "days": 30,
+        "charge_points": 360,
+        "cp_metrics_1m_rows": 15552000,
+        "charging_sessions_rows": 630720,
+        "elapsed_monotonic_s": 29.67,
+        "container_wall_monotonic_s": 32.29
+      },
+      "gold_build": {
+        "exit_code": 0,
+        "oom_killed": false,
+        "duration_monotonic_s": 51.07,
+        "limit_mib": 1536,
+        "peak_mib": 1005.4,
+        "docker_stats_peak_mib": 1347.6,
+        "cgroup_peak_mib": 1536.4,
+        "anon_peak_mib": 1005.4,
+        "file_peak_mib": 635.5,
+        "max_events": 36972,
+        "oom_kills": 0,
+        "swap_peak_mib": 0.0,
+        "cgroup_samples": 89,
+        "log_tail": [
+          "23:00:31  ",
+          "23:00:31  Completed successfully",
+          "23:00:31  ",
+          "23:00:31  Done. PASS=104 WARN=0 ERROR=0 SKIP=0 NO-OP=0 REUSED=0 TOTAL=104",
+          "gold build ok (target prod)"
+        ]
+      },
+      "storage": {
+        "counts": {
+          "cp_metrics_1m_rows": 15552000,
+          "charging_sessions_rows": 630720,
+          "fact_meter_reading_1min_rows": 15552000,
+          "fact_charging_session_rows": 630720
+        },
+        "prefixes": {
+          "aggregates/cp_metrics_1m": {
+            "objects": 35,
+            "bytes": 140654167,
+            "mib": 134.14,
+            "parquet_objects": 30,
+            "parquet_mib": 134.07
+          },
+          "aggregates/charging_sessions": {
+            "objects": 35,
+            "bytes": 82866880,
+            "mib": 79.03,
+            "parquet_objects": 30,
+            "parquet_mib": 78.89
+          },
+          "gold": {
+            "objects": 8,
+            "bytes": 1002356655,
+            "mib": 955.92,
+            "parquet_objects": 8,
+            "parquet_mib": 955.92
+          }
+        }
+      },
+      "dashboard_apptest": {
+        "pages": {
+          "network": {
+            "duration_ms": 300.3,
+            "exceptions": 0,
+            "exception_previews": []
+          },
+          "charge_point": {
+            "duration_ms": 751.4,
+            "exceptions": 0,
+            "exception_previews": []
+          },
+          "sessions": {
+            "duration_ms": 76.4,
+            "exceptions": 0,
+            "exception_previews": []
+          },
+          "quality": {
+            "duration_ms": 26.8,
+            "exceptions": 0,
+            "exception_previews": []
+          },
+          "health": {
+            "duration_ms": 53.9,
+            "exceptions": 0,
+            "exception_previews": []
+          },
+          "portability": {
+            "duration_ms": 51.6,
+            "exceptions": 0,
+            "exception_previews": []
+          }
+        },
+        "total_duration_ms": 1260.8,
+        "apptest_ru_maxrss_mib": 529.1,
+        "all_ok": true,
+        "container_cgroup": {
+          "limit_mib": 768.0,
+          "cgroup_peak_mib": 480.4,
+          "anon_mib": 59.0,
+          "max_events": 0,
+          "oom_kills": 0,
+          "swap_mib": 0.0
+        }
+      },
+      "api_me_sessions_no_since": {
+        "requests": 20,
+        "cold_ms": 268.29,
+        "p50_ms": 100.92,
+        "p95_ms": 108.14,
+        "max_ms": 112.2,
+        "min_ms": 94.74,
+        "rows_per_page": 172
+      },
+      "passes_d9": true
+    },
+    "90d": {
+      "seed_additional_60d": {
+        "start_date": "2026-08-17",
+        "until_date": "2026-10-16",
+        "days": 60,
+        "charge_points": 360,
+        "cp_metrics_1m_rows": 31104000,
+        "charging_sessions_rows": 1261440,
+        "elapsed_monotonic_s": 49.09,
+        "container_wall_monotonic_s": 51.98
+      },
+      "gold_build": {
+        "exit_code": 0,
+        "oom_killed": false,
+        "duration_monotonic_s": 163.2,
+        "limit_mib": 1536,
+        "peak_mib": 1085.6,
+        "docker_stats_peak_mib": 1408.0,
+        "cgroup_peak_mib": 1536.5,
+        "anon_peak_mib": 1085.6,
+        "file_peak_mib": 886.7,
+        "max_events": 163301,
+        "oom_kills": 0,
+        "swap_peak_mib": 0.0,
+        "cgroup_samples": 289,
+        "log_tail": [
+          "23:04:37  ",
+          "23:04:37  Completed successfully",
+          "23:04:37  ",
+          "23:04:37  Done. PASS=104 WARN=0 ERROR=0 SKIP=0 NO-OP=0 REUSED=0 TOTAL=104",
+          "gold build ok (target prod)"
+        ]
+      },
+      "storage": {
+        "counts": {
+          "cp_metrics_1m_rows": 46656000,
+          "charging_sessions_rows": 1892160,
+          "fact_meter_reading_1min_rows": 46656000,
+          "fact_charging_session_rows": 1892160
+        },
+        "prefixes": {
+          "aggregates/cp_metrics_1m": {
+            "objects": 97,
+            "bytes": 421944363,
+            "mib": 402.4,
+            "parquet_objects": 90,
+            "parquet_mib": 402.26
+          },
+          "aggregates/charging_sessions": {
+            "objects": 97,
+            "bytes": 248346819,
+            "mib": 236.84,
+            "parquet_objects": 90,
+            "parquet_mib": 236.58
+          },
+          "gold": {
+            "objects": 8,
+            "bytes": 3050282210,
+            "mib": 2908.98,
+            "parquet_objects": 8,
+            "parquet_mib": 2908.98
+          }
+        }
+      },
+      "dashboard_apptest": {
+        "pages": {
+          "network": {
+            "duration_ms": 305.2,
+            "exceptions": 0,
+            "exception_previews": []
+          },
+          "charge_point": {
+            "duration_ms": 2572.0,
+            "exceptions": 0,
+            "exception_previews": []
+          },
+          "sessions": {
+            "duration_ms": 153.1,
+            "exceptions": 0,
+            "exception_previews": []
+          },
+          "quality": {
+            "duration_ms": 32.3,
+            "exceptions": 0,
+            "exception_previews": []
+          },
+          "health": {
+            "duration_ms": 35.4,
+            "exceptions": 0,
+            "exception_previews": []
+          },
+          "portability": {
+            "duration_ms": 54.8,
+            "exceptions": 0,
+            "exception_previews": []
+          }
+        },
+        "total_duration_ms": 3153.2,
+        "apptest_ru_maxrss_mib": 682.2,
+        "all_ok": true,
+        "container_cgroup": {
+          "limit_mib": 768.0,
+          "cgroup_peak_mib": 637.5,
+          "anon_mib": 59.0,
+          "max_events": 0,
+          "oom_kills": 0,
+          "swap_mib": 0.0
+        }
+      },
+      "api_me_sessions_no_since": {
+        "requests": 20,
+        "cold_ms": 630.85,
+        "p50_ms": 402.8,
+        "p95_ms": 473.15,
+        "max_ms": 515.95,
+        "min_ms": 367.67,
+        "rows_per_page": 565
+      },
+      "passes_d9": true
+    }
+  },
+  "verdict": {
+    "passed_30d": true,
+    "passed_90d": true,
+    "selected_silver_retention_days": 90
+  }
+}
