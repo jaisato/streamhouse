@@ -49,7 +49,7 @@ El perfil `serving` levanta dos servicios con la imagen `streamhouse-app:local`:
 | Servicio | Qué hace | Límite de memoria |
 |---|---|---|
 | `api-migrate` | Trabajo de un solo uso: `streamhouse api migrate` lleva la base `streamhouse` a la última revisión de Alembic de su código (`migrate.HEAD`), imprime `API database at revision <NNNN>` con ella y termina con 0. Repetirlo no cambia nada. Con la base en una revisión posterior a la de su código (una imagen anterior sobre una base que ya migró otra más nueva), no la toca: avisa en stderr y termina con 0 ([Volver a una imagen anterior](#volver-a-una-imagen-anterior)). Solo recibe la base: nunca ve el pepper. | 256 MiB |
-| `api` | `streamhouse api serve`: FastAPI en un único proceso de uvicorn, en el puerto 8000 (en local, `127.0.0.1:8000`, `compose.override.yaml`), con el hilo que escribe las exportaciones en el mismo proceso. Arranca cuando `api-migrate` y `objectstore-init` han terminado bien. Su healthcheck pide `/health`. De solo lectura salvo `/tmp`. Lleva además `ARROW_DEFAULT_MEMORY_POOL=jemalloc`, `DUCKDB_JE_MALLOC_CONF=narenas:4`, sus `sysctls` de red y un intento de 1 s para resolver nombres ([por qué](#memoria-y-rendimiento)). | 1 536 MiB (512 en la PR 13, 1 024 en la PR 14; [por qué](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)) |
+| `api` | `streamhouse api serve`: FastAPI en un único proceso de uvicorn (sin cabecera `Server`, `timeout_keep_alive=5`, `limit_concurrency=48` y `forwarded_allow_ips` validado), en el puerto 8000 (en local, `127.0.0.1:8000`, `compose.override.yaml`), con el hilo que escribe las exportaciones en el mismo proceso. Arranca cuando `api-migrate` y `objectstore-init` han terminado bien. Su healthcheck pide `/health`. De solo lectura salvo `/tmp`. Lleva además `ARROW_DEFAULT_MEMORY_POOL=jemalloc`, `DUCKDB_JE_MALLOC_CONF=narenas:4`, sus `sysctls` de red y un intento de 1 s para resolver nombres ([por qué](#memoria-y-rendimiento)). | 1 536 MiB (512 en la PR 13, 1 024 en la PR 14; [por qué](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)) |
 
 - **Desde el host**, sin contenedores: `make api-migrate`, `make api-serve` (en `127.0.0.1:8000`, así que con el perfil
   `serving` parado) y `make api-audit-verify`. Los tres leen `.env` y necesitan `make up`.
@@ -96,16 +96,21 @@ Postgres si la necesita, su instantánea (el test que falla imprime lo que hay q
 | `STREAMHOUSE_API_METRICS_TOKEN` | opcional (ASCII imprimible sin espacios alrededor); `make env` genera 48 hexadecimales | El token de `GET /metrics` ([Métricas](#métricas)). Sin él (o vacío), `/metrics` responde 404 `not_found`. En compose es opcional (`${STREAMHOUSE_API_METRICS_TOKEN:-}`): a un `.env` anterior, añádelo con `openssl rand -hex 24`. |
 | `STREAMHOUSE_API_BIND_HOST`, `STREAMHOUSE_API_PORT` | `127.0.0.1` y 8000; en compose, `0.0.0.0` | Dónde escucha uvicorn. Dentro del contenedor, en todas sus interfaces; el host solo lo ve en `127.0.0.1`. |
 | `STREAMHOUSE_API_PUBLIC_S3_ENDPOINT` | opcional; en compose, `http://localhost:8333` | La dirección del almacén que ve el cliente en los enlaces de descarga de las exportaciones: la firma incluye el host, así que un enlace firmado para otra dirección no vale. Sin ella, la del almacén (`STREAMHOUSE_S3_ENDPOINT`). |
-| `STREAMHOUSE_API_RATE_LIMIT_PER_MINUTE`, `STREAMHOUSE_API_RATE_LIMIT_BURST` | 120 y 30 | El [límite de peticiones](#límite-de-peticiones). Compose no las pasa al contenedor: allí valen siempre los valores por defecto. |
+| `STREAMHOUSE_API_RATE_LIMIT_PER_MINUTE`, `STREAMHOUSE_API_RATE_LIMIT_BURST` | 120 y 30 | El [límite de peticiones](#límite-de-peticiones) por clave autenticada. Compose no las pasa al contenedor: allí valen siempre los valores por defecto. |
+| `STREAMHOUSE_API_AUTH_FAILURES_PER_MINUTE`, `STREAMHOUSE_API_AUTH_FAILURES_BURST` | 20 y 10 (más de 0) | El cubo de fallos de autenticación por dirección IP ([Límite de peticiones](#límite-de-peticiones)). |
+| `STREAMHOUSE_API_MAX_IN_FLIGHT_PER_KEY` | 2 (de 1 a `STREAMHOUSE_API_MAX_CONCURRENT_QUERIES`) | Las peticiones que una misma clave puede mantener en vuelo a la vez ([Límite de peticiones](#límite-de-peticiones)). |
+| `STREAMHOUSE_API_LIMIT_CONCURRENCY` | 48 (al menos 8) | El tope de peticiones concurrentes de uvicorn para todo el proceso antes de rechazar con 503. |
+| `STREAMHOUSE_API_FORWARDED_ALLOW_IPS` | `127.0.0.1` | Lista separada por comas de direcciones IP o redes CIDR de confianza cuyos encabezados `X-Forwarded-For` y `X-Forwarded-Proto` se aceptan; cualquier valor mal formado o red con bits de host detiene el arranque. |
 | `STREAMHOUSE_API_DUCKDB_MEMORY_LIMIT`, `STREAMHOUSE_API_DUCKDB_THREADS` | `256MB` y 2 | La instancia de DuckDB de las consultas y la sonda del lakehouse; los hilos valen también para la del trabajador de exportaciones. |
 | `STREAMHOUSE_API_MAX_CONCURRENT_QUERIES` | 4 | Los huecos del semáforo: las páginas que se leen y se escriben a la vez ([Los datos del titular](#los-datos-del-titular)). |
 | `STREAMHOUSE_API_REQUEST_THREADS` | 16 (de 4 a 64) | Los hilos en los que corren las rutas síncronas; los de anyio eran 40. |
 | `STREAMHOUSE_API_DEFAULT_PAGE_SIZE`, `STREAMHOUSE_API_MAX_PAGE_SIZE` | 1 000 y 4 000; el máximo admite hasta 4 999 | El tamaño de una página sin `limit` y el máximo de `limit`. Con más de 4 999, la API no arranca: DuckDB dejaría de leer la página con un Top-N ([por qué](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)). Hasta la PR 14, el máximo era 10 000. |
 | `STREAMHOUSE_API_SETTLE_SECONDS` | 7 200 | El tiempo de asentamiento de `settled` (la marca de agua de 1 hora más el backfill horario). |
+| `STREAMHOUSE_API_MAX_GRANTS_PER_DAY` | 20 (al menos 1) | Las concesiones que puede crear un titular en una ventana móvil de 24 horas ([Las concesiones](#las-concesiones)). |
 | `STREAMHOUSE_API_EXPORT_WORKER_ENABLED` | `true` | Si el proceso corre el hilo que escribe las exportaciones. |
 | `STREAMHOUSE_API_EXPORT_POLL_SECONDS` | 5 (más de 0) | Cada cuánto busca el hilo una exportación nueva mientras no hay ninguna. |
 | `STREAMHOUSE_API_EXPORT_DUCKDB_MEMORY_LIMIT` | `256MB` | La instancia de DuckDB propia del hilo de exportaciones, que no derrama a disco: es lo que fija el [límite de filas de una exportación](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15). |
-| `STREAMHOUSE_API_MAX_OPEN_EXPORTS`, `STREAMHOUSE_API_EXPORT_RETENTION_DAYS` | 3 y 7 (al menos 1) | Las exportaciones pendientes o en curso que puede tener un titular, y los días que se guarda una exportación terminada. |
+| `STREAMHOUSE_API_MAX_OPEN_EXPORTS`, `STREAMHOUSE_API_MAX_EXPORTS_PER_DAY`, `STREAMHOUSE_API_EXPORT_RETENTION_DAYS` | 3, 10 y 7 (al menos 1) | Las exportaciones pendientes o en curso que puede tener un titular, las que puede pedir en 24 horas y los días que se guarda una exportación terminada. |
 | `STREAMHOUSE_API_EXPORT_URL_TTL_SECONDS` | 900 (de 1 a 604 800) | Cuánto vale un enlace firmado de una exportación; nunca más que lo que le queda a la exportación. |
 | `DUCKDB_JE_MALLOC_CONF` | en compose, `narenas:4` | La configuración del jemalloc que lleva dentro DuckDB: cuatro arenas en vez de una por CPU de la máquina, que retienen menos memoria en el pico. No arranca el hilo de purga ([qué hace cada pieza](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)). |
 
@@ -133,7 +138,7 @@ anclar (`no anchor yet`) ([El ancla diaria](#el-ancla-diaria)).
 | `GET /health`, `HEAD /health` | no | `{"status": "ok", "version": …}` (con `HEAD`, solo el 200). No pregunta nada a la base ni al almacén y no ocupa un hilo del pool de las rutas síncronas: responde aunque `/ready` y las rutas de datos los tengan todos esperando. |
 | `GET /ready` | no | 200 `{"status": "ready", "checks": {"postgres": …, "lakehouse": …}}` si todas las sondas pasan en 3 s, o 503 `not_ready` con las mismas comprobaciones en `detail.checks`. |
 | `GET /metrics` | `STREAMHOUSE_API_METRICS_TOKEN` | Las métricas Prometheus de la API ([Métricas](#métricas)), fuera de `openapi.json`. Sin token configurado responde 404 `not_found`; no usa claves de API ni gasta su límite. |
-| `GET /docs`, `GET /openapi.json` | no | El Swagger UI de FastAPI y el documento OpenAPI. Swagger UI carga sus recursos de `cdn.jsdelivr.net` y el favicon de `fastapi.tiangolo.com` (los dos cuentan para una CSP): sin Internet, la página sale en blanco, pero `/openapi.json` funciona. |
+| `GET /docs`, `GET /openapi.json` | no | La interfaz Swagger UI (fijada a `swagger-ui-dist@5.34.1` con SRI, fuera de `openapi.json`) y el documento OpenAPI. Sin Internet, `/docs` sale en blanco, pero `/openapi.json` funciona. |
 | `GET /me` | cualquier rol | `{"key_id", "role", "subject", "rate_limit": {"per_minute", "burst"}}`: cada clave ve su propio sujeto, nunca el de otra. |
 | `GET /me/data?type=…` | `holder` | Una página de los registros del titular de un tipo ([Los datos del titular](#los-datos-del-titular)). |
 | `GET /me/sessions` | `holder` | Una página de las sesiones de carga del titular. |
@@ -154,10 +159,12 @@ se redirige a la que no la tiene: es un 404 `not_found` como cualquier ruta desc
 de autenticar, sin el cuerpo de error de la API y, detrás de un proxy mal configurado, mandaría al cliente a repetir su
 clave por HTTP.
 
-**Riesgo conocido de `/docs`**: el Swagger UI que sirve FastAPI es `swagger-ui-dist@5`, sin versión exacta ni SRI, y se
-carga en el mismo origen donde se pega la clave para probar las rutas. Un CDN comprometido o una versión nueva
-maliciosa tendrían esa clave a su alcance. Se decide con el proxy de producción (PR 18): servir los recursos desde la
-imagen con versión fija, o apagar `/docs` fuera de local.
+**`/docs` fijado con SRI y su propia CSP**: en vez de la página por defecto de FastAPI (`swagger-ui-dist@5` sin hash y
+favicon en `fastapi.tiangolo.com`), `/docs` sirve una página propia fuera de `openapi.json` que fija
+`swagger-ui-dist@5.34.1` en `cdn.jsdelivr.net` con `integrity` SHA-384 y `crossorigin="anonymous"` en hoja de estilo y
+script, lleva su propio icono en `data:image/svg+xml` y envía `Content-Security-Policy: default-src 'none'; script-src
+https://cdn.jsdelivr.net 'sha256-…'; style-src https://cdn.jsdelivr.net; img-src 'self' data:; connect-src 'self';
+frame-ancestors 'none'; base-uri 'none'`, con el SHA-256 exacto del único script en línea.
 
 Las sondas de `/ready` son dos:
 
@@ -452,6 +459,12 @@ curl -s -X DELETE -H "Authorization: Bearer $HOLDER" http://127.0.0.1:8000/me/gr
   la haya recogido ya el barrido o no. Una ajena o inexistente es 404.
 - **El estado** de `GET /me/grants` es el del momento de la respuesta: `active`, `revoked` o `expired`. Una concesión
   termina una sola vez, revocada o caducada.
+- **Como mucho 20 creadas en 24 horas** por titular (`STREAMHOUSE_API_MAX_GRANTS_PER_DAY`, ventana móvil `created_at >
+  ahora − 24 h` sobre todos los estados, incluidas las revocadas y caducadas). La 21.ª responde 409
+  `grant_quota_exceeded` con `Retry-After` (segundos hasta que vence la más antigua de la ventana, al menos 1), sin
+  escribir fila ni auditar. El recuento y el alta van bajo el cerrojo asesor por titular
+  `pg_advisory_xact_lock(7245, <clave del titular>)` (plazo de 5 s, antes del de la cadena `7243`), de modo que dos
+  peticiones simultáneas nunca superan la cuota.
 
 **El tercero** lee con las mismas rutas de datos, bajo la concesión: `GET /grants/{grant_id}/data?type=…` y `GET
 /grants/{grant_id}/sessions`, con los parámetros, los formatos, la paginación y el corte de `/me/*`
@@ -494,10 +507,12 @@ curl -s -H "Authorization: Bearer $HOLDER" http://127.0.0.1:8000/me/exports/$EXP
 - **Un fichero por tipo**, con lo que darían `/me/data` y `/me/sessions` con `freshness=settled` en el momento de
   escribirse y en el mismo orden (en CSV, el mismo texto, byte a byte), más un `manifest.json` con `export_id`,
   `format`, `as_of`, `schema_version` y, por tipo, el objeto, sus filas y su SHA-256, releído del almacén.
-- **Como mucho 3 abiertas** (pendientes o en curso) por titular (`STREAMHOUSE_API_MAX_OPEN_EXPORTS`); la cuarta es 409
-  `too_many_exports`. El tope es atómico: dos peticiones simultáneas no dejan cuatro. Limita cuántas hay a la vez, no
-  cuántas se piden: no hay cuota en el tiempo ([límites que
-  quedan](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)).
+- **Como mucho 3 abiertas y 10 pedidas en 24 horas** por titular (`STREAMHOUSE_API_MAX_OPEN_EXPORTS` y
+  `STREAMHOUSE_API_MAX_EXPORTS_PER_DAY`), ambas comprobadas bajo el cerrojo por titular
+  `pg_advisory_xact_lock(7244, <clave del titular>)`: primero el tope de abiertas (la cuarta responde 409
+  `too_many_exports`) y después la ventana móvil `created_at > ahora − 24 h` sobre todos los estados, incluidas
+  terminadas, fallidas y caducadas (la 11.ª responde 409 `export_quota_exceeded` con `Retry-After`, sin escribir fila ni
+  auditar).
 - **`GET /me/exports/{export_id}`**:
   - pendiente, en curso o fallida: su estado (la fallida, con `error`, el texto que ve el titular);
   - terminada y sin caducar: su manifiesto y un enlace firmado por fichero (`files`), que valen 15 minutos
@@ -556,9 +571,12 @@ decidir según ellos.
 | `invalid_request` | 422 | Un parámetro o un cuerpo no vale: un `format` desconocido, un `limit` fuera de 1–4 000, un `since` posterior a `until`, un `grant_id` o `export_id` que no es un UUID, una concesión de más de 90 días o con una finalidad fuera de 10–500 caracteres o con caracteres de control, separadores de línea o controles de dirección. `detail` es la lista de problemas de Pydantic sin los valores recibidos. | |
 | `not_found` | 404 | Ninguna ruta casa, tampoco con una barra final de más (`/me/`): no hay redirecciones. También la concesión que no vale para el tercero (ajena, revocada, caducada o inexistente, sin distinguir el motivo y sin auditar), la concesión ajena o inexistente al revocarla, y la exportación ajena o inexistente. | |
 | `too_many_exports` | 409 | El titular ya tiene el máximo de exportaciones pendientes o en curso (3 por defecto). | |
+| `export_quota_exceeded` | 409 | El titular ya pidió el máximo de exportaciones en las últimas 24 horas (10 por defecto, en cualquier estado). No escribe ni audita nada. | `Retry-After` (segundos enteros, al menos 1) |
+| `grant_quota_exceeded` | 409 | El titular ya creó el máximo de concesiones en las últimas 24 horas (20 por defecto, en cualquier estado). No escribe ni audita nada. | `Retry-After` (segundos enteros, al menos 1) |
 | `export_expired` | 410 | La exportación caducó (o le queda menos de un segundo): sus ficheros se borran. Se pide otra. | |
 | `method_not_allowed` | 405 | La ruta existe con otro método. | `Allow` |
-| `rate_limited` | 429 | La clave gastó su límite. | `Retry-After` (segundos enteros, al menos 1), `X-RateLimit-Remaining: 0` |
+| `rate_limited` | 429 | La clave gastó su límite de peticiones, o la dirección IP agotó el cubo de fallos de clave y envió `Authorization`. | `Retry-After` (segundos enteros, al menos 1), `X-RateLimit-Remaining: 0` |
+| `too_many_in_flight` | 429 | La clave ya mantiene en vuelo el máximo de peticiones simultáneas (2 por defecto), incluido el envío completo del cuerpo en streaming. | `Retry-After: 1` |
 | `audit_unavailable` | 503 | No se pudo escribir la fila de auditoría de un acceso, así que el acceso no se hace (no se entregan datos ni enlaces): la base no responde, otra transacción retiene el bloqueo de la cadena más de 5 s o la cadena rechaza la fila. También un cambio auditado en su misma transacción que no se pudo hacer: crear o revocar una concesión, pedir una exportación. | `Retry-After: 5` |
 | `database_unavailable` | 503 | La base no responde en cualquier paso, también al autenticar: no conecta en 5 s (`connect_timeout`) o el pool no da una conexión en 5 s (`pool_timeout`). | `Retry-After: 5` |
 | `busy` | 503 | `POST /admin/audit/verify` mientras corre otra verificación: va una a la vez. En las rutas de datos (`/me/data`, `/me/sessions` y las del tercero, `/grants/{grant_id}/data` y `/grants/{grant_id}/sessions`), ningún hueco del semáforo de DuckDB se liberó en 2 s. | `Retry-After: 5` (verificación) o `Retry-After: 2` (datos) |
@@ -568,16 +586,29 @@ decidir según ellos.
 
 ## Límite de peticiones
 
-Cada clave tiene un cubo de fichas en memoria: caben 30 peticiones seguidas (la ráfaga) y se recupera a 120 por
-minuto, una cada 0,5 s. Solo gasta una clave que ya se autenticó, así que un desconocido no puede crear cubos. Un cubo
-lleno que lleva 10 minutos sin usarse se olvida: la memoria no acumula las claves que ya no preguntan.
+Tres acotaciones viven en memoria del proceso y se aplican en orden al autenticar:
+
+1. **Fallos de clave por dirección IP** (`STREAMHOUSE_API_AUTH_FAILURES_PER_MINUTE=20`,
+   `STREAMHOUSE_API_AUTH_FAILURES_BURST=10`). Cada petición con `Authorization` que falla con 401 descuenta una ficha
+   del cubo de esa IP; una clave válida no gasta nada ni crea cubo. Con el cubo de la IP vacío, cualquier petición con
+   `Authorization` desde ella —incluso con una clave buena— recibe 429 `rate_limited` antes de consultar las claves, sin
+   afectar a las demás direcciones. La IP real del cliente solo se lee de `X-Forwarded-For` cuando la conexión procede
+   de un proxy listado en `STREAMHOUSE_API_FORWARDED_ALLOW_IPS` (`127.0.0.1` por defecto).
+2. **Cubo de peticiones por clave** (`STREAMHOUSE_API_RATE_LIMIT_PER_MINUTE=120`, `STREAMHOUSE_API_RATE_LIMIT_BURST=30`):
+   caben 30 peticiones seguidas y se recupera una cada 0,5 s. Solo gasta una clave que ya se autenticó, así que un
+   desconocido no puede crear cubos de claves. Todo cubo lleno que lleva 10 minutos sin usarse se olvida.
+3. **Dos peticiones en vuelo por clave** (`STREAMHOUSE_API_MAX_IN_FLIGHT_PER_KEY=2`, siempre menor o igual que
+   `STREAMHOUSE_API_MAX_CONCURRENT_QUERIES`): una dependencia `yield` con `scope="request"` reserva un hueco al
+   autenticar y lo devuelve solo cuando termina de enviarse toda la respuesta (incluidos los generadores de streaming) o
+   cuando falla la ruta. La tercera petición simultánea de la misma clave recibe 429 `too_many_in_flight` con
+   `Retry-After: 1` ([runbook](#429-too_many_in_flight)). Por encima, uvicorn acota el proceso entero a 48 conexiones
+   concurrentes (`STREAMHOUSE_API_LIMIT_CONCURRENCY`), sin cabecera `Server` y con `timeout_keep_alive=5`.
 
 - **Medido**: 31 peticiones seguidas a `/me` con la misma clave tardaron 57 ms. Las 30 primeras dieron 200 y la 31, 429
   con `Retry-After: 1` y `X-RateLimit-Remaining: 0`.
 - **Vive en el proceso.** Vale porque hay un único proceso de uvicorn
-  ([ADR-0011](adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md)). Reiniciar `api` llena todos los cubos. Con más
-  de un proceso o réplica, cada uno tendría su cubo y una clave podría gastar la suma: entonces hace falta un contador
-  compartido.
+  ([ADR-0011](adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md)). Reiniciar `api` vacía las peticiones en vuelo y
+  llena todos los cubos. Con más de un proceso o réplica, cada uno tendría los suyos y haría falta estado compartido.
 
 ## Auditoría encadenada
 
@@ -611,7 +642,10 @@ row_hash = SHA-256(prev_hash ‖ canonical_json(fila))       prev_hash de la pri
 - **Disparadores.** Postgres rechaza `UPDATE` y `DELETE` (por fila) y `TRUNCATE` (por sentencia) con
   `audit_log is append-only`. Comprobado con `psql` como `streamhouse`: los tres fallan.
 - **La sesión** va en UTC (`TimeZone=UTC`, así que `timestamptz` vuelve en UTC), con un pool de 5 conexiones (más 10 de
-  desborde, el valor de SQLAlchemy) y los plazos de 5 s de la tabla de errores.
+  desborde, el valor de SQLAlchemy), plazos de conexión y de pool de 5 s, `statement_timeout=15000` (15 s por
+  sentencia; desactivado en `api migrate`, y levantado con `SET LOCAL statement_timeout = 0` dentro de la transacción de
+  `AuditLog.verify`), `idle_in_transaction_session_timeout=60000` (60 s), `keepalives=1` (`keepalives_idle=10`,
+  `keepalives_interval=5`, `keepalives_count=3`) y `tcp_user_timeout=30000` (30 s).
 
 Qué se audita:
 
@@ -634,8 +668,9 @@ Los cambios de estado de las concesiones y las exportaciones se auditan en la mi
 `request_id` de la petición cuando la hay: las filas que escriben el trabajador y el barrido no lo llevan, porque no
 vienen de una petición. **No se auditan**: un 401 (queda en el log), un error de parámetros o de cursor (no se lee
 nada), un 503 del lakehouse, `/me`, `/me/data/schema`, las listas (`GET /me/grants`, `GET /grants`, `GET /me/exports`),
-la consulta de una exportación que aún no tiene enlaces, los 404 de una concesión o una exportación que no vale, el 409
-`too_many_exports` (la petición no escribe nada), el 410 `export_expired`, el reclamo de un trabajo por el trabajador y
+la consulta de una exportación que aún no tiene enlaces, los 404 de una concesión o una exportación que no vale, los 409
+(`too_many_exports`, `export_quota_exceeded` y `grant_quota_exceeded`: la petición no escribe nada), el 410
+`export_expired`, los 429 (`rate_limited` y `too_many_in_flight`), el reclamo de un trabajo por el trabajador y
 su vuelta a la cola, la anotación del borrado de los ficheros de una exportación (la columna `files_deleted_at` de su
 fila: se audita su caducidad o su fallo, no el borrado), ni la lectura de `/admin/audit` por un operador: esa lectura
 queda en el log de peticiones con su `key_id`, no en la cadena. Si un operador tiene que dejar rastro en la cadena al
@@ -1071,11 +1106,10 @@ filas, en cinco tandas JSON (1 000 peticiones) 2 recibieron 503 `audit_unavailab
 una en cada una de dos tandas, sin datos, como manda auditar antes de responder. En cinco tandas Parquet (otras 1 000),
 ninguna.
 
-**Un cliente que no lee retiene memoria.** Un cuerpo ya escrito vive hasta que el cliente lo lee. Un cliente con clave
-que pida páginas grandes y no lea las respuestas, o las lea despacio, retiene esos cuerpos, y hoy no hay tope de
-conexiones ni de peticiones en vuelo por clave: el límite de peticiones (120 por minuto y clave) acota el ritmo, no la
-memoria retenida. Hoy la API solo escucha en local. El tope de conexiones y de peticiones en vuelo por clave es
-trabajo de la PR 18 (infraestructura de producción), con la exposición a Internet.
+**Un cliente que no lee retiene memoria acotada.** Un cuerpo ya escrito vive hasta que el cliente lo lee, pero cada
+clave mantiene como mucho dos peticiones en vuelo a la vez (`STREAMHOUSE_API_MAX_IN_FLIGHT_PER_KEY`, retenidas hasta que
+acaba el envío del cuerpo) y uvicorn corta en 48 las conexiones concurrentes del proceso
+(`STREAMHOUSE_API_LIMIT_CONCURRENCY`, con `timeout_keep_alive=5`).
 
 ### Memoria y límites de las concesiones y las exportaciones (PR 15)
 
@@ -1244,11 +1278,10 @@ Las alternativas medidas y descartadas:
   swap como memoria (`memory.swap.max` = el límite). Fue lo que escondió el problema en la primera verificación: ningún
   `oom_kill`, y hasta 292 MiB en swap. La política de swap de los servicios es trabajo de la infraestructura de
   producción (PR 18).
-- **No hay cuota de exportaciones en el tiempo.** El tope de 3 abiertas limita la concurrencia, no el volumen: un
-  titular, o un cliente en bucle, puede pedir una tras otra en cuanto termina la anterior, y cada una es una copia
-  completa de sus datos que se guarda 7 días en el bucket de exportaciones, que comparte almacén y disco con el
-  lakehouse. Solo lo frenan el ritmo del trabajador y las 120 peticiones por minuto de la clave. Una cuota por titular
-  en el tiempo es condición para exponer la API, y se hará con el resto del endurecimiento de producción (PR 18).
+- **Cuotas por titular, disco compartido entre titulares.** Un titular puede pedir como mucho 10 exportaciones cada 24
+  horas (`STREAMHOUSE_API_MAX_EXPORTS_PER_DAY`, además de las 3 abiertas) y crear 20 concesiones cada 24 horas
+  (`STREAMHOUSE_API_MAX_GRANTS_PER_DAY`). Muchos titulares distintos exportando la misma semana siguen sumando espacio
+  en el bucket de exportaciones durante los 7 días de retención.
 - **Las listas no paginan.** `GET /me/grants`, `GET /grants` y `GET /me/exports` devuelven todas las filas de una vez,
   y crecen con el tiempo.
 
@@ -1553,14 +1586,42 @@ falla. Para verlas: `SELECT id, attempts, started_at FROM export_jobs WHERE stat
   entrega de enlaces) o `audited_change_failed` (crear o revocar una concesión, pedir una exportación), o `keys
   create|revoke` dicen `the audit chain is busy, try again in a moment`: otra transacción retiene
   el bloqueo de la cadena más de 5 s. Un `POST /me/exports` espera además, antes, el cerrojo de las peticiones de su
-  titular (`pg_advisory_xact_lock(7244, <clave del titular>)`), con el mismo plazo: hasta 10 s en total. Para ver quién
-  retiene uno u otro:
-  `SELECT a.pid, a.state, a.xact_start, a.query, l.classid, l.objid FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE l.locktype = 'advisory' AND l.granted AND ((l.objsubid = 1 AND l.classid = 0 AND l.objid = 7243) OR (l.objsubid = 2 AND l.classid = 7244))`.
+  titular (`pg_advisory_xact_lock(7244, <clave del titular>)`), y un `POST /me/grants`, el suyo (`7245`), con el mismo
+  plazo: hasta 10 s en total. Para ver quién retiene uno u otro:
+  `SELECT a.pid, a.state, a.xact_start, a.query, l.classid, l.objid FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE l.locktype = 'advisory' AND l.granted AND ((l.objsubid = 1 AND l.classid = 0 AND l.objid = 7243) OR (l.objsubid = 2 AND l.classid IN (7244, 7245)))`.
   Si no termina sola, `SELECT pg_terminate_backend(<pid>)` cierra su sesión y revierte su transacción (cancelar solo la
   consulta no basta: el bloqueo dura hasta que acaba la transacción). Las peticiones vuelven a auditarse en cuanto se
   suelta.
   Un 503 suelto así con mucha carga de páginas JSON grandes es esperable ([La auditoría bajo
   carga](#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)): el cliente repite tras `Retry-After`.
+
+### 429 `too_many_in_flight`
+
+La clave ya tiene en vuelo el máximo de peticiones simultáneas (`STREAMHOUSE_API_MAX_IN_FLIGHT_PER_KEY`, 2 por defecto)
+y la respuesta lleva `Retry-After: 1`. El hueco no se suelta al devolver las cabeceras, sino cuando termina de enviarse
+todo el cuerpo (o falla la ruta):
+
+- **Cliente legítimo en paralelo o que lee despacio**: serializa sus descargas o consume los cuerpos enteros antes de
+  lanzar más peticiones con la misma clave, y reintenta pasado `Retry-After`. Otras claves no comparten sus huecos.
+- **Peticiones enganchadas en la base o el almacén**: en Postgres ninguna sentencia pasa de 15 s (`statement_timeout`);
+  en el almacén, revisa si responde lento (`make logs SERVICE=api` y `SERVICE=objectstore`), porque una consulta a
+  DuckDB retiene tanto el hueco de la clave como uno de los cuatro del semáforo.
+
+### 409 `export_quota_exceeded` y `grant_quota_exceeded`
+
+`POST /me/exports` devuelve 409 `export_quota_exceeded` cuando el titular ya pidió 10 exportaciones en las últimas 24
+horas (`STREAMHOUSE_API_MAX_EXPORTS_PER_DAY`), y `POST /me/grants` devuelve 409 `grant_quota_exceeded` cuando ya creó 20
+concesiones en las últimas 24 horas (`STREAMHOUSE_API_MAX_GRANTS_PER_DAY`). Cuentan todas las filas de ese titular con
+`created_at > ahora − 24 h`, incluidas las exportaciones fallidas o caducadas y las concesiones revocadas o caducadas;
+la respuesta incluye `Retry-After` con los segundos que faltan para que salga de la ventana la más antigua:
+
+- **Cliente en bucle tras un fallo**: si las exportaciones fallan seguidas (`GET /me/exports` las muestra `failed`),
+  corrige antes la causa ([Una exportación fallida o demasiado grande](#una-exportación-fallida-o-demasiado-grande)) en
+  vez de reintentar hasta agotar la cuota del día.
+- **Ver cuándo vence la ventana de un titular**:
+  `docker compose exec postgres psql -U streamhouse -d streamhouse -c "SELECT id, status, created_at FROM export_jobs WHERE holder = '<driver_pseudo_id>' AND created_at > now() - interval '24 hours' ORDER BY created_at"`.
+  (Para concesiones, la misma consulta sobre `grants`.) No borres filas para «vaciar» la cuota: las filas ya quedaron
+  encadenadas en `audit_log`.
 
 ### Volver a una imagen anterior
 

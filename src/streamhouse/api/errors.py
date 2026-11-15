@@ -136,6 +136,16 @@ _ERRORS: dict[str, _ErrorDoc] = {
         "ya tienes el máximo de exportaciones pendientes o en curso; pide otra cuando termine"
         " alguna.",
     ),
+    "export_quota_exceeded": _ErrorDoc(
+        409,
+        "ya has pedido el máximo diario de exportaciones; espera lo que diga `Retry-After`.",
+        ("Retry-After",),
+    ),
+    "grant_quota_exceeded": _ErrorDoc(
+        409,
+        "ya has creado el máximo diario de concesiones; espera lo que diga `Retry-After`.",
+        ("Retry-After",),
+    ),
     "export_expired": _ErrorDoc(
         410,
         "la exportación caducó y sus ficheros se borran: ya no se puede descargar. Pide otra.",
@@ -145,8 +155,15 @@ _ERRORS: dict[str, _ErrorDoc] = {
     ),
     "rate_limited": _ErrorDoc(
         429,
-        "la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+        "la clave o la dirección han hecho demasiadas peticiones: espera lo que diga"
+        " `Retry-After`.",
         ("Retry-After", "X-RateLimit-Remaining"),
+    ),
+    "too_many_in_flight": _ErrorDoc(
+        429,
+        "la clave ya tiene en vuelo todas las peticiones simultáneas que admite; espera lo que"
+        " diga `Retry-After`.",
+        ("Retry-After",),
     ),
     "database_unavailable": _ErrorDoc(
         503,

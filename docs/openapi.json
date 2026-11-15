@@ -1168,7 +1168,7 @@
                 }
               }
             },
-            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "description": "- `rate_limited`: la clave o la dirección han hecho demasiadas peticiones: espera lo que diga `Retry-After`.\n- `too_many_in_flight`: la clave ya tiene en vuelo todas las peticiones simultáneas que admite; espera lo que diga `Retry-After`.",
             "headers": {
               "Retry-After": {
                 "description": "Segundos que esperar antes de volver a intentarlo.",
@@ -1288,7 +1288,7 @@
                 }
               }
             },
-            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "description": "- `rate_limited`: la clave o la dirección han hecho demasiadas peticiones: espera lo que diga `Retry-After`.\n- `too_many_in_flight`: la clave ya tiene en vuelo todas las peticiones simultáneas que admite; espera lo que diga `Retry-After`.",
             "headers": {
               "Retry-After": {
                 "description": "Segundos que esperar antes de volver a intentarlo.",
@@ -1411,7 +1411,7 @@
                 }
               }
             },
-            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "description": "- `rate_limited`: la clave o la dirección han hecho demasiadas peticiones: espera lo que diga `Retry-After`.\n- `too_many_in_flight`: la clave ya tiene en vuelo todas las peticiones simultáneas que admite; espera lo que diga `Retry-After`.",
             "headers": {
               "Retry-After": {
                 "description": "Segundos que esperar antes de volver a intentarlo.",
@@ -1789,7 +1789,7 @@
                 }
               }
             },
-            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "description": "- `rate_limited`: la clave o la dirección han hecho demasiadas peticiones: espera lo que diga `Retry-After`.\n- `too_many_in_flight`: la clave ya tiene en vuelo todas las peticiones simultáneas que admite; espera lo que diga `Retry-After`.",
             "headers": {
               "Retry-After": {
                 "description": "Segundos que esperar antes de volver a intentarlo.",
@@ -2152,7 +2152,7 @@
                 }
               }
             },
-            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "description": "- `rate_limited`: la clave o la dirección han hecho demasiadas peticiones: espera lo que diga `Retry-After`.\n- `too_many_in_flight`: la clave ya tiene en vuelo todas las peticiones simultáneas que admite; espera lo que diga `Retry-After`.",
             "headers": {
               "Retry-After": {
                 "description": "Segundos que esperar antes de volver a intentarlo.",
@@ -2289,7 +2289,7 @@
                 }
               }
             },
-            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "description": "- `rate_limited`: la clave o la dirección han hecho demasiadas peticiones: espera lo que diga `Retry-After`.\n- `too_many_in_flight`: la clave ya tiene en vuelo todas las peticiones simultáneas que admite; espera lo que diga `Retry-After`.",
             "headers": {
               "Retry-After": {
                 "description": "Segundos que esperar antes de volver a intentarlo.",
@@ -2640,7 +2640,7 @@
                 }
               }
             },
-            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "description": "- `rate_limited`: la clave o la dirección han hecho demasiadas peticiones: espera lo que diga `Retry-After`.\n- `too_many_in_flight`: la clave ya tiene en vuelo todas las peticiones simultáneas que admite; espera lo que diga `Retry-After`.",
             "headers": {
               "Retry-After": {
                 "description": "Segundos que esperar antes de volver a intentarlo.",
@@ -2795,7 +2795,7 @@
                 }
               }
             },
-            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "description": "- `rate_limited`: la clave o la dirección han hecho demasiadas peticiones: espera lo que diga `Retry-After`.\n- `too_many_in_flight`: la clave ya tiene en vuelo todas las peticiones simultáneas que admite; espera lo que diga `Retry-After`.",
             "headers": {
               "Retry-After": {
                 "description": "Segundos que esperar antes de volver a intentarlo.",
@@ -2921,7 +2921,7 @@
                 }
               }
             },
-            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "description": "- `rate_limited`: la clave o la dirección han hecho demasiadas peticiones: espera lo que diga `Retry-After`.\n- `too_many_in_flight`: la clave ya tiene en vuelo todas las peticiones simultáneas que admite; espera lo que diga `Retry-After`.",
             "headers": {
               "Retry-After": {
                 "description": "Segundos que esperar antes de volver a intentarlo.",
@@ -3053,8 +3053,14 @@
                 }
               }
             },
-            "description": "- `too_many_exports`: ya tienes el máximo de exportaciones pendientes o en curso; pide otra cuando termine alguna.",
+            "description": "- `too_many_exports`: ya tienes el máximo de exportaciones pendientes o en curso; pide otra cuando termine alguna.\n- `export_quota_exceeded`: ya has pedido el máximo diario de exportaciones; espera lo que diga `Retry-After`.",
             "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
               "X-Request-ID": {
                 "$ref": "#/components/headers/X-Request-ID"
               }
@@ -3083,7 +3089,7 @@
                 }
               }
             },
-            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "description": "- `rate_limited`: la clave o la dirección han hecho demasiadas peticiones: espera lo que diga `Retry-After`.\n- `too_many_in_flight`: la clave ya tiene en vuelo todas las peticiones simultáneas que admite; espera lo que diga `Retry-After`.",
             "headers": {
               "Retry-After": {
                 "description": "Segundos que esperar antes de volver a intentarlo.",
@@ -3266,7 +3272,7 @@
                 }
               }
             },
-            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "description": "- `rate_limited`: la clave o la dirección han hecho demasiadas peticiones: espera lo que diga `Retry-After`.\n- `too_many_in_flight`: la clave ya tiene en vuelo todas las peticiones simultáneas que admite; espera lo que diga `Retry-After`.",
             "headers": {
               "Retry-After": {
                 "description": "Segundos que esperar antes de volver a intentarlo.",
@@ -3394,7 +3400,7 @@
                 }
               }
             },
-            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "description": "- `rate_limited`: la clave o la dirección han hecho demasiadas peticiones: espera lo que diga `Retry-After`.\n- `too_many_in_flight`: la clave ya tiene en vuelo todas las peticiones simultáneas que admite; espera lo que diga `Retry-After`.",
             "headers": {
               "Retry-After": {
                 "description": "Segundos que esperar antes de volver a intentarlo.",
@@ -3517,6 +3523,27 @@
               }
             }
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "- `grant_quota_exceeded`: ya has creado el máximo diario de concesiones; espera lo que diga `Retry-After`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que esperar antes de volver a intentarlo.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "X-Request-ID": {
+                "$ref": "#/components/headers/X-Request-ID"
+              }
+            }
+          },
           "422": {
             "content": {
               "application/json": {
@@ -3540,7 +3567,7 @@
                 }
               }
             },
-            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "description": "- `rate_limited`: la clave o la dirección han hecho demasiadas peticiones: espera lo que diga `Retry-After`.\n- `too_many_in_flight`: la clave ya tiene en vuelo todas las peticiones simultáneas que admite; espera lo que diga `Retry-After`.",
             "headers": {
               "Retry-After": {
                 "description": "Segundos que esperar antes de volver a intentarlo.",
@@ -3698,7 +3725,7 @@
                 }
               }
             },
-            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "description": "- `rate_limited`: la clave o la dirección han hecho demasiadas peticiones: espera lo que diga `Retry-After`.\n- `too_many_in_flight`: la clave ya tiene en vuelo todas las peticiones simultáneas que admite; espera lo que diga `Retry-After`.",
             "headers": {
               "Retry-After": {
                 "description": "Segundos que esperar antes de volver a intentarlo.",
@@ -4032,7 +4059,7 @@
                 }
               }
             },
-            "description": "- `rate_limited`: la clave ha hecho demasiadas peticiones: espera lo que diga `Retry-After`.",
+            "description": "- `rate_limited`: la clave o la dirección han hecho demasiadas peticiones: espera lo que diga `Retry-After`.\n- `too_many_in_flight`: la clave ya tiene en vuelo todas las peticiones simultáneas que admite; espera lo que diga `Retry-After`.",
             "headers": {
               "Retry-After": {
                 "description": "Segundos que esperar antes de volver a intentarlo.",

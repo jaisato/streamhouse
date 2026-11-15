@@ -91,6 +91,26 @@ class TokenBucketLimiter:
             wait_s = -(-missing // per_second)  # integer ceiling division
             return Decision(allowed=False, retry_after_s=wait_s, remaining=0)
 
+    def peek(self, key: str) -> Decision:
+        """Inspect ``key``'s bucket without spending a token or creating a bucket."""
+        with self._lock:
+            bucket = self._buckets.get(key)
+            if bucket is None:
+                return Decision(
+                    allowed=True,
+                    retry_after_s=0,
+                    remaining=self._capacity // _UNITS_PER_REQUEST,
+                )
+            units = self._refilled(bucket, self._clock.now())
+            if units >= _UNITS_PER_REQUEST:
+                return Decision(
+                    allowed=True, retry_after_s=0, remaining=units // _UNITS_PER_REQUEST
+                )
+            missing = _UNITS_PER_REQUEST - units
+            per_second = self._per_minute * _MICROSECONDS_PER_SECOND
+            wait_s = -(-missing // per_second)
+            return Decision(allowed=False, retry_after_s=wait_s, remaining=0)
+
     def _refilled(self, bucket: _Bucket, now: datetime) -> int:
         """The units ``bucket`` holds at ``now``: none earned for time it has already counted."""
         elapsed_us = max(0, (now - bucket.updated) // _MICROSECOND)
@@ -105,3 +125,37 @@ class TokenBucketLimiter:
         ]
         for key in idle:
             del self._buckets[key]
+
+
+class InFlightLimiter:
+    """Thread-safe per-key bound on requests currently executing, dropping idle keys."""
+
+    def __init__(self, per_key: int) -> None:
+        if per_key <= 0:
+            raise ValueError("per_key must be positive")
+        self._per_key = per_key
+        self._lock = threading.Lock()
+        self._active: dict[str, int] = {}
+
+    def acquire(self, key: str) -> bool:
+        """Claim one in-flight slot for ``key`` if fewer than ``per_key`` are held."""
+        with self._lock:
+            current = self._active.get(key, 0)
+            if current >= self._per_key:
+                return False
+            self._active[key] = current + 1
+            return True
+
+    def release(self, key: str) -> None:
+        """Give back one in-flight slot of ``key``; drop the key when it reaches zero."""
+        with self._lock:
+            current = self._active.get(key, 0)
+            if current <= 1:
+                self._active.pop(key, None)
+            else:
+                self._active[key] = current - 1
+
+    def in_flight(self, key: str) -> int:
+        """How many slots ``key`` holds right now."""
+        with self._lock:
+            return self._active.get(key, 0)

@@ -19,7 +19,15 @@ from sqlalchemy import Engine, event, inspect, text
 from sqlalchemy.exc import IntegrityError
 
 from streamhouse.api import migrate as migrate_module
-from streamhouse.api.db import as_utc, make_engine, metadata
+from streamhouse.api.db import (
+    IDLE_IN_TRANSACTION_TIMEOUT_MS,
+    KEEPALIVES,
+    STATEMENT_TIMEOUT_MS,
+    TCP_USER_TIMEOUT_MS,
+    as_utc,
+    make_engine,
+    metadata,
+)
 from streamhouse.api.migrate import (
     HEAD,
     SCRIPT_LOCATION,
@@ -519,8 +527,24 @@ def connect_params(engine: Engine) -> dict[str, Any]:
     return seen
 
 
-def test_every_session_of_the_engine_runs_in_utc() -> None:
-    assert connect_params(make_engine(a_database()))["options"] == "-c TimeZone=UTC"
+def test_the_engine_bounds_every_statement_and_dead_connections() -> None:
+    assert STATEMENT_TIMEOUT_MS == 15_000
+    assert IDLE_IN_TRANSACTION_TIMEOUT_MS == 60_000
+    assert KEEPALIVES == (10, 5, 3)
+    assert TCP_USER_TIMEOUT_MS == 30_000
+
+    params = connect_params(make_engine(a_database()))
+    assert params["options"] == (
+        "-c TimeZone=UTC -c statement_timeout=15000 -c idle_in_transaction_session_timeout=60000"
+    )
+    assert params["keepalives"] == 1
+    assert params["keepalives_idle"] == 10
+    assert params["keepalives_interval"] == 5
+    assert params["keepalives_count"] == 3
+    assert params["tcp_user_timeout"] == 30_000
+
+    unbounded = connect_params(make_engine(a_database(), statement_timeout_ms=None))
+    assert unbounded["options"] == "-c TimeZone=UTC -c idle_in_transaction_session_timeout=60000"
 
 
 def test_opening_a_connection_gives_up_after_five_seconds() -> None:

@@ -747,6 +747,13 @@ def test_api_settings_defaults_and_a_pepper_kept_out_of_the_repr(
         "export_url_ttl_seconds": 900,
         "export_retention_days": 7,
         "max_open_exports": 3,
+        "max_exports_per_day": 10,
+        "max_grants_per_day": 20,
+        "max_in_flight_per_key": 2,
+        "limit_concurrency": 48,
+        "forwarded_allow_ips": "127.0.0.1",
+        "auth_failures_per_minute": 20,
+        "auth_failures_burst": 10,
         "export_worker_enabled": True,
         "export_poll_seconds": 5.0,
         "export_duckdb_memory_limit": "256MB",
@@ -936,6 +943,12 @@ def test_an_export_link_lives_at_most_the_seven_days_sigv4_allows(
         ("export_duckdb_memory_limit", "0MB"),
         ("export_worker_enabled", "maybe"),
         ("max_open_exports", "0"),
+        ("max_exports_per_day", "0"),
+        ("max_grants_per_day", "0"),
+        ("max_in_flight_per_key", "0"),
+        ("limit_concurrency", "7"),
+        ("auth_failures_per_minute", "0"),
+        ("auth_failures_burst", "0"),
         ("export_retention_days", "0"),
     ],
 )
@@ -951,6 +964,49 @@ def test_the_query_settings_fail_at_start_not_in_every_request(
 
     [line] = describe_settings_error(excinfo.value, ApiSettings)
     assert line.startswith(f"Valor no válido en {variable}: ")
+
+
+def test_in_flight_per_key_cannot_exceed_concurrent_queries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+    monkeypatch.setenv("STREAMHOUSE_API_MAX_CONCURRENT_QUERIES", "3")
+    monkeypatch.setenv("STREAMHOUSE_API_MAX_IN_FLIGHT_PER_KEY", "4")
+
+    with pytest.raises(ValidationError) as excinfo:
+        ApiSettings()
+
+    [line] = describe_settings_error(excinfo.value, ApiSettings)
+    assert line.startswith("Valor no válido en STREAMHOUSE_API_MAX_IN_FLIGHT_PER_KEY: ")
+    assert "STREAMHOUSE_API_MAX_CONCURRENT_QUERIES (3)" in line
+
+
+def test_forwarded_allow_ips_accepts_addresses_and_networks_and_refuses_wildcards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+    monkeypatch.setenv(
+        "STREAMHOUSE_API_FORWARDED_ALLOW_IPS", " 127.0.0.1 , 10.231.18.0/24, ::1, fd00::/64 "
+    )
+
+    assert ApiSettings().forwarded_allow_ips == "127.0.0.1,10.231.18.0/24,::1,fd00::/64"
+
+    for bad in (
+        "",
+        "   ",
+        "*",
+        "127.0.0.1,*",
+        "127.0.0.1,,::1",
+        "not-an-ip-secret",
+        "10.0.0.1/99",
+        "10.231.18.5/24",
+    ):
+        monkeypatch.setenv("STREAMHOUSE_API_FORWARDED_ALLOW_IPS", bad)
+        with pytest.raises(ValidationError) as excinfo:
+            ApiSettings()
+        [line] = describe_settings_error(excinfo.value, ApiSettings)
+        assert line.startswith("Valor no válido en STREAMHOUSE_API_FORWARDED_ALLOW_IPS: ")
+        assert "not-an-ip-secret" not in f"{line}\n{excinfo.value}\n{excinfo.value!r}"
 
 
 def test_the_largest_page_is_at_least_the_default_one(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -998,6 +1054,7 @@ def test_the_query_settings_accept_their_bounds(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
     for variable, value in {
         "MAX_CONCURRENT_QUERIES": "1",
+        "MAX_IN_FLIGHT_PER_KEY": "1",
         "DUCKDB_THREADS": "1",
         "DUCKDB_MEMORY_LIMIT": "1KB",
         "DEFAULT_PAGE_SIZE": "1",

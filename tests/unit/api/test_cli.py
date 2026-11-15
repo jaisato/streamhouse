@@ -105,6 +105,7 @@ class Database:
     path: Path
     engine: Engine
     opened_with: list[DatabaseSettings] = field(default_factory=list)
+    statement_timeouts: list[int | None] = field(default_factory=list)
 
 
 @pytest.fixture
@@ -114,8 +115,13 @@ def database(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Databa
     path = tmp_path / "api.db"
     database = Database(path, create_engine(f"sqlite:///{path}"))
 
-    def make_engine(settings: DatabaseSettings) -> Engine:
+    def make_engine(
+        settings: DatabaseSettings,
+        *,
+        statement_timeout_ms: int | None = 15_000,
+    ) -> Engine:
         database.opened_with.append(settings)
+        database.statement_timeouts.append(statement_timeout_ms)
         return create_engine(f"sqlite:///{path}")
 
     monkeypatch.setattr(db_module, "make_engine", make_engine)
@@ -937,7 +943,9 @@ def test_a_database_that_does_not_answer_ends_the_command_with_its_message(
 ) -> None:
     monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", secrets.token_hex(12))
     unreachable = f"sqlite:///{tmp_path / 'no-such-directory' / 'api.db'}"
-    monkeypatch.setattr(db_module, "make_engine", lambda settings: create_engine(unreachable))
+    monkeypatch.setattr(
+        db_module, "make_engine", lambda settings, **_kw: create_engine(unreachable)
+    )
 
     result = runner.invoke(app, ["api", "migrate"])
 
@@ -991,7 +999,7 @@ class UniqueViolation(sqlite3.IntegrityError):
 def _failing_engine(monkeypatch: pytest.MonkeyPatch, database: Database, error: Exception) -> None:
     """Make each ``make_engine`` of the commands give an engine whose statements raise ``error``."""
 
-    def make_engine(settings: DatabaseSettings) -> Engine:
+    def make_engine(settings: DatabaseSettings, **_kw: Any) -> Engine:
         engine = create_engine(f"sqlite:///{database.path}")
 
         @event.listens_for(engine, "do_execute")
@@ -1129,7 +1137,7 @@ def test_any_other_error_of_the_database_ends_the_command_with_its_first_line_on
 # --- serve --------------------------------------------------------------------------------------
 
 
-def test_serve_runs_the_app_of_the_settings_in_a_single_uvicorn_process(
+def test_serve_runs_uvicorn_bounded_and_without_server_header(
     pepper: SecretStr, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     environment = {
@@ -1162,6 +1170,10 @@ def test_serve_runs_the_app_of_the_settings_in_a_single_uvicorn_process(
         "log_config": None,
         "access_log": False,
         "proxy_headers": True,
+        "forwarded_allow_ips": "127.0.0.1",
+        "limit_concurrency": 48,
+        "server_header": False,
+        "timeout_keep_alive": 5,
     }
     assert isinstance(served, FastAPI)
     ctx = served.state.ctx
@@ -1172,6 +1184,16 @@ def test_serve_runs_the_app_of_the_settings_in_a_single_uvicorn_process(
     assert ctx.settings.export_duckdb_memory_limit == "512MB"
     assert ctx.export_worker is not None
     assert (ctx.export_worker.alive, ctx.export_worker.poll_seconds) == (False, 2.5)
+
+
+def test_migrations_run_without_a_statement_timeout(database: Database, pepper: SecretStr) -> None:
+    assert pepper.get_secret_value()
+    migrated = runner.invoke(app, ["api", "migrate"])
+    listed = runner.invoke(app, ["api", "keys", "list"])
+
+    assert migrated.exit_code == 0, migrated.output
+    assert listed.exit_code == 0, listed.output
+    assert database.statement_timeouts == [None, db_module.STATEMENT_TIMEOUT_MS]
 
 
 def test_serve_runs_no_export_worker_when_told_not_to(
@@ -1368,7 +1390,9 @@ def test_exports_run_that_cannot_reach_the_database_exits_1_with_one_line(
 ) -> None:
     monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", secrets.token_hex(12))
     unreachable = f"sqlite:///{tmp_path / 'no-such-directory' / 'api.db'}"
-    monkeypatch.setattr(db_module, "make_engine", lambda settings: create_engine(unreachable))
+    monkeypatch.setattr(
+        db_module, "make_engine", lambda settings, **_kw: create_engine(unreachable)
+    )
     monkeypatch.setattr(export_worker, "run_pending", real_run_pending)
 
     result = runner.invoke(app, ["api", "exports", "run"])
@@ -1639,7 +1663,9 @@ def test_sweep_that_cannot_reach_the_database_exits_1_with_one_line(
 ) -> None:
     monkeypatch.setenv("STREAMHOUSE_DB_PASSWORD", secrets.token_hex(12))
     unreachable = f"sqlite:///{tmp_path / 'no-such-directory' / 'api.db'}"
-    monkeypatch.setattr(db_module, "make_engine", lambda settings: create_engine(unreachable))
+    monkeypatch.setattr(
+        db_module, "make_engine", lambda settings, **_kw: create_engine(unreachable)
+    )
 
     result = runner.invoke(app, ["api", "sweep"])
 

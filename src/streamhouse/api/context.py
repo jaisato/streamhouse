@@ -42,7 +42,7 @@ from streamhouse.api.metrics import (
 )
 from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.sources import DataSources
-from streamhouse.api.ratelimit import TokenBucketLimiter
+from streamhouse.api.ratelimit import InFlightLimiter, TokenBucketLimiter
 from streamhouse.api.security import LABEL_API_KEY, derive_subkey
 from streamhouse.api.sharing.export_objects import S3ExportObjects
 from streamhouse.api.sharing.export_worker import ExportWorker, run_pending
@@ -81,6 +81,8 @@ class ApiContext:
     exports: ExportJobStore
     presigner: Presigner
     limiter: TokenBucketLimiter
+    in_flight: InFlightLimiter
+    auth_failures: TokenBucketLimiter
     clock: Clock
     probes: Sequence[Probe]
     duck: DuckPool
@@ -134,7 +136,13 @@ def assemble_context(
     """
     metrics = ApiMetrics()
     audit = AuditLog(clock, timings=metrics)
-    exports = ExportJobStore(engine, audit, clock, max_open=settings.max_open_exports)
+    exports = ExportJobStore(
+        engine,
+        audit,
+        clock,
+        max_open=settings.max_open_exports,
+        max_per_day=settings.max_exports_per_day,
+    )
     worker = None
     pools: dict[str, DuckPool] = {"queries": duck}
     if export_pool is not None:
@@ -165,11 +173,15 @@ def assemble_context(
             engine, derive_subkey(settings.key_pepper, LABEL_API_KEY), clock, audit=audit
         ),
         audit=audit,
-        grants=GrantStore(engine, audit, clock),
+        grants=GrantStore(engine, audit, clock, max_per_day=settings.max_grants_per_day),
         exports=exports,
         presigner=Presigner(s3, settings.public_s3_endpoint, settings.export_url_ttl_seconds),
         limiter=TokenBucketLimiter(
             settings.rate_limit_per_minute, settings.rate_limit_burst, clock
+        ),
+        in_flight=InFlightLimiter(settings.max_in_flight_per_key),
+        auth_failures=TokenBucketLimiter(
+            settings.auth_failures_per_minute, settings.auth_failures_burst, clock
         ),
         clock=clock,
         probes=tuple(probes),

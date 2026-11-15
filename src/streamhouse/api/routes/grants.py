@@ -63,7 +63,7 @@ from streamhouse.api.routes.data import (
     page_params,
     serve_records,
 )
-from streamhouse.api.sharing.grants import Grant
+from streamhouse.api.sharing.grants import Grant, GrantQuotaExceeded
 
 #: The error codes of a page read under a grant: a holder's page's, a grant that is not there and
 #: a type out of its scope.
@@ -86,7 +86,7 @@ ThirdParty = Annotated[Principal, Depends(require_role("third_party"))]
     summary=docs.CREATE_SUMMARY,
     description=docs.CREATE_DESCRIPTION,
     response_description="La concesión hecha, vigente.",
-    responses=error_responses(*ROLE_ERRORS, "invalid_request"),
+    responses=error_responses(*ROLE_ERRORS, "grant_quota_exceeded", "invalid_request"),
     openapi_extra=personal_data(*docs.GRANTING_LEGAL_BASIS),  # the grant names its holder
 )
 def create_grant(
@@ -102,6 +102,13 @@ def create_grant(
     except ValueError as error:
         problem = {"type": "value_error", "loc": ["body", "expires_at"], "msg": str(error)}
         raise ApiError(422, "invalid_request", [problem]) from None
+    except GrantQuotaExceeded as error:
+        raise ApiError(
+            409,
+            "grant_quota_exceeded",
+            str(error),
+            headers={"Retry-After": str(error.retry_after_s)},
+        ) from None
     return docs.GrantView.of(made, ctx.clock.now())
 
 

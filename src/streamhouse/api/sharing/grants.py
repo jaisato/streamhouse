@@ -13,6 +13,8 @@ is audited once by :meth:`GrantStore.expire_due`, and the row of the grant is le
 
 from __future__ import annotations
 
+import hashlib
+import math
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -21,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import ColumnElement, Engine, Exists, Row, exists, insert, select, update
+from sqlalchemy import ColumnElement, Engine, Exists, Row, exists, insert, select, text, update
 from uuid_utils.compat import uuid7
 
 from streamhouse.api.audit import AuditAction, AuditLog
@@ -39,6 +41,10 @@ if TYPE_CHECKING:
 MAX_GRANT_DAYS = 90
 #: How long a grant lasts when its holder does not say.
 DEFAULT_GRANT_DAYS = 30
+#: How many grants a holder may create in a rolling 24-hour window, unless told otherwise.
+MAX_GRANTS_PER_DAY = 20
+#: First key of the transaction advisory lock that serialises grant creation per holder.
+GRANT_REQUESTS_LOCK = 7245
 MIN_PURPOSE_LENGTH = 10
 MAX_PURPOSE_LENGTH = 500
 #: What a purpose never holds besides the control characters (category ``Cc``): the line and
@@ -51,6 +57,31 @@ _REFUSED_IN_PURPOSE = frozenset(
 _REFUSED_CATEGORIES = frozenset({"Cc", "Zl", "Zp"})
 
 GrantStatus = Literal["active", "revoked", "expired"]
+
+
+class GrantQuotaExceeded(Exception):
+    """The holder already created as many grants in the last 24 hours as the store allows."""
+
+    def __init__(self, retry_after_s: int) -> None:
+        super().__init__(
+            f"the daily grant quota was reached: wait {retry_after_s} s until the oldest leaves"
+            " the 24-hour window"
+        )
+        self.retry_after_s = retry_after_s
+
+
+def grant_requests_lock_sql(dialect: str, holder: str, timeout_ms: int = 5_000) -> list[str]:
+    """Return the statements that take the lock of ``holder``'s grant creations; none elsewhere."""
+    if timeout_ms < 1:
+        raise ValueError(f"the wait for the lock is at least 1 ms, not {timeout_ms}")
+    if dialect != "postgresql":
+        return []
+    key = int.from_bytes(hashlib.sha256(holder.encode("utf-8")).digest()[:4], "big", signed=True)
+    return [
+        f"SET LOCAL lock_timeout = '{int(timeout_ms)}ms'",
+        f"SELECT pg_advisory_xact_lock({GRANT_REQUESTS_LOCK}, {key})",
+        "SET LOCAL lock_timeout = DEFAULT",
+    ]
 
 
 def check_scope(scope: Sequence[str]) -> None:
@@ -141,10 +172,20 @@ class GrantStore:
     third party never learns of a grant that is another's, revoked or expired.
     """
 
-    def __init__(self, engine: Engine, audit: AuditLog, clock: Clock) -> None:
+    def __init__(
+        self,
+        engine: Engine,
+        audit: AuditLog,
+        clock: Clock,
+        *,
+        max_per_day: int = MAX_GRANTS_PER_DAY,
+    ) -> None:
+        if max_per_day < 1:
+            raise ValueError(f"a holder may create at least one grant per day, not {max_per_day}")
         self._engine = engine
         self._audit = audit
         self._clock = clock
+        self.max_per_day = max_per_day
 
     def create(
         self, holder: str, req: GrantRequest, actor: Principal, *, request_id: str | None = None
@@ -190,7 +231,32 @@ class GrantStore:
                 "data_since": None if grant.data_since is None else grant.data_since.isoformat(),
             },
         )
+        lock = grant_requests_lock_sql(
+            self._engine.dialect.name, holder, self._audit.lock_timeout_ms
+        )
+        window_start = as_utc(now) - timedelta(days=1)
         with self._engine.begin() as conn:
+            for statement in lock:
+                conn.execute(text(statement))
+            recent = (
+                conn.execute(
+                    select(grants.c.created_at)
+                    .where(
+                        grants.c.holder == holder,
+                        grants.c.created_at > window_start,
+                    )
+                    .order_by(grants.c.created_at.asc())
+                )
+                .scalars()
+                .all()
+            )
+            if len(recent) >= self.max_per_day:
+                oldest = as_utc(recent[0])
+                retry_after_s = max(
+                    1,
+                    math.ceil((oldest + timedelta(days=1) - as_utc(now)).total_seconds()),
+                )
+                raise GrantQuotaExceeded(retry_after_s)
             conn.execute(
                 insert(grants).values(
                     id=grant.id,

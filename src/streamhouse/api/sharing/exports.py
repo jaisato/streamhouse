@@ -16,6 +16,7 @@ that writes them; claiming it, putting it back in the queue and recording its de
 from __future__ import annotations
 
 import hashlib
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -52,6 +53,8 @@ if TYPE_CHECKING:
 #: How many exports a holder may have pending or running at once, unless the store is told
 #: otherwise (the API's ``max_open_exports``).
 MAX_OPEN_EXPORTS = 3
+#: How many exports a holder may ask for in a rolling 24-hour window, unless told otherwise.
+MAX_EXPORTS_PER_DAY = 10
 #: The first key of the transaction advisory locks that serialise the export requests of each
 #: holder; the second comes from the holder. Keys of two integers never meet the one-integer key
 #: of the audit chain's lock.
@@ -69,6 +72,17 @@ _ENDED: tuple[ExportStatus, ...] = ("expired", "failed")
 
 class TooManyExports(Exception):
     """The holder already has as many exports pending or running as the store allows."""
+
+
+class ExportQuotaExceeded(Exception):
+    """The holder already asked for as many exports in the last 24 hours as the store allows."""
+
+    def __init__(self, retry_after_s: int) -> None:
+        super().__init__(
+            f"the daily export quota was reached: wait {retry_after_s} s until the oldest leaves"
+            " the 24-hour window"
+        )
+        self.retry_after_s = retry_after_s
 
 
 def export_requests_lock_sql(dialect: str, holder: str, timeout_ms: int) -> list[str]:
@@ -160,14 +174,23 @@ class ExportJobStore:
     """
 
     def __init__(
-        self, engine: Engine, audit: AuditLog, clock: Clock, *, max_open: int = MAX_OPEN_EXPORTS
+        self,
+        engine: Engine,
+        audit: AuditLog,
+        clock: Clock,
+        *,
+        max_open: int = MAX_OPEN_EXPORTS,
+        max_per_day: int = MAX_EXPORTS_PER_DAY,
     ) -> None:
         if max_open < 1:
             raise ValueError(f"a holder may have at least one open export, not {max_open}")
+        if max_per_day < 1:
+            raise ValueError(f"a holder may ask for at least one export per day, not {max_per_day}")
         self._engine = engine
         self._audit = audit
         self._clock = clock
         self.max_open = max_open
+        self.max_per_day = max_per_day
 
     def request(
         self, holder: str, req: ExportRequest, actor: Principal, *, request_id: str | None = None
@@ -229,6 +252,24 @@ class ExportJobStore:
                     f"a holder has {self.max_open} exports pending or running at most:"
                     " wait until one of them finishes"
                 )
+            window_start = as_utc(job.created_at) - timedelta(days=1)
+            recent = (
+                conn.execute(
+                    select(export_jobs.c.created_at)
+                    .where(
+                        export_jobs.c.holder == holder,
+                        export_jobs.c.created_at > window_start,
+                    )
+                    .order_by(export_jobs.c.created_at.asc())
+                )
+                .scalars()
+                .all()
+            )
+            if len(recent) >= self.max_per_day:
+                oldest = as_utc(recent[0])
+                remaining = oldest + timedelta(days=1) - as_utc(job.created_at)
+                retry_after_s = max(1, math.ceil(remaining.total_seconds()))
+                raise ExportQuotaExceeded(retry_after_s)
             conn.execute(
                 insert(export_jobs).values(
                     id=job.id,

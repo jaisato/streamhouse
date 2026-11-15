@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -393,6 +394,31 @@ MEMORY_LIMIT_PATTERN = r"^[1-9][0-9]*(KB|MB|GB)$"
 PAGE_QUERY_MAX_ROWS = 5_000
 
 
+_FORWARDED_ALLOW_IPS_FORMAT = (
+    "debe ser una lista separada por comas de direcciones IP o redes CIDR sin comodines, "
+    "por ejemplo 127.0.0.1,10.231.18.0/24"
+)
+
+
+def _normalise_forwarded_allow_ips(value: str) -> str:
+    """Validate and normalise a comma-separated list of IP addresses or strict CIDR networks.
+
+    Wildcards (``*``) and empty items are rejected, and the error never echoes ``value``.
+    """
+    parts = [item.strip() for item in value.split(",")]
+    if not parts or any(not part or part == "*" for part in parts):
+        raise PydanticCustomError("forwarded_allow_ips", _FORWARDED_ALLOW_IPS_FORMAT)
+    for part in parts:
+        try:
+            if "/" in part:
+                ipaddress.ip_network(part)
+            else:
+                ipaddress.ip_address(part)
+        except ValueError:
+            raise PydanticCustomError("forwarded_allow_ips", _FORWARDED_ALLOW_IPS_FORMAT) from None
+    return ",".join(parts)
+
+
 class ApiSettings(BaseSettings):
     """The data portability API (``STREAMHOUSE_API_*``).
 
@@ -435,6 +461,13 @@ class ApiSettings(BaseSettings):
     export_url_ttl_seconds: int = Field(default=900, gt=0, le=604_800)
     export_retention_days: int = Field(default=7, ge=1)
     max_open_exports: int = Field(default=3, ge=1)
+    max_exports_per_day: int = Field(default=10, ge=1)
+    max_grants_per_day: int = Field(default=20, ge=1)
+    max_in_flight_per_key: int = Field(default=2, ge=1)
+    limit_concurrency: int = Field(default=48, ge=8)
+    forwarded_allow_ips: str = "127.0.0.1"
+    auth_failures_per_minute: int = Field(default=20, gt=0)
+    auth_failures_burst: int = Field(default=10, gt=0)
     export_worker_enabled: bool = True
     export_poll_seconds: float = Field(default=5.0, gt=0)
     export_duckdb_memory_limit: str = Field(default="256MB", pattern=MEMORY_LIMIT_PATTERN)
@@ -465,6 +498,19 @@ class ApiSettings(BaseSettings):
                 "Top-N, sorting every row of the holder, so its memory grows with the holder"
             )
         return value
+
+    @field_validator("max_in_flight_per_key")
+    @classmethod
+    def _in_flight_per_key_within_concurrent_queries(cls, value: int, info: ValidationInfo) -> int:
+        queries = info.data.get("max_concurrent_queries")
+        if queries is not None and value > queries:
+            raise ValueError(f"must be at most STREAMHOUSE_API_MAX_CONCURRENT_QUERIES ({queries})")
+        return value
+
+    @field_validator("forwarded_allow_ips")
+    @classmethod
+    def _forwarded_allow_ips_are_ips_or_networks(cls, value: str) -> str:
+        return _normalise_forwarded_allow_ips(value)
 
     @field_validator("public_s3_endpoint", mode="before")
     @classmethod

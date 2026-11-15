@@ -29,11 +29,14 @@ import anyio.to_thread
 import pyarrow
 from fastapi import FastAPI
 from fastapi.openapi.utils import get_openapi
+from fastapi.responses import HTMLResponse
 from fastapi.routing import APIRoute
 from starlette.routing import BaseRoute
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 import streamhouse
 from streamhouse.api.context import ApiContext
+from streamhouse.api.docs_page import docs_response
 from streamhouse.api.errors import install_error_handlers
 from streamhouse.api.middleware import REQUEST_ID_DOC, REQUEST_ID_HEADER, RequestContextMiddleware
 from streamhouse.api.personal import NoStoreMiddleware, document_no_store
@@ -130,7 +133,7 @@ def create_app(ctx: ApiContext) -> FastAPI:
         lifespan=_lifespan,
         title="streamhouse API",
         version=streamhouse.__version__,
-        docs_url="/docs",
+        docs_url=None,
         redoc_url=None,
         swagger_ui_oauth2_redirect_url=None,  # keys are bearer tokens: no OAuth2 flow to finish
         redirect_slashes=False,
@@ -139,6 +142,12 @@ def create_app(ctx: ApiContext) -> FastAPI:
     install_error_handlers(app)
     app.add_middleware(NoStoreMiddleware)
     app.add_middleware(RequestContextMiddleware, metrics=ctx.metrics)
+    app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=ctx.settings.forwarded_allow_ips)
+
+    @app.get("/docs", include_in_schema=False)
+    def swagger_docs() -> HTMLResponse:
+        return docs_response(app.openapi_url or "/openapi.json")
+
     app.include_router(health.router)
     app.include_router(metrics.router)
     app.include_router(me.router)

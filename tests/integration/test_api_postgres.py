@@ -949,3 +949,43 @@ def test_the_cli_on_a_database_never_migrated_asks_to_migrate_it_and_shows_no_sq
     assert "run `streamhouse api migrate`" in result.output
     for leak in (SUBJECT, "phone", "LINE 1", "[SQL", "[parameters", "secret_hash"):
         assert leak not in result.output
+
+
+def test_a_burst_of_requests_never_passes_the_daily_quota(pg_engine: Engine) -> None:
+    from streamhouse.api.sharing.exports import ExportQuotaExceeded
+
+    store = ExportJobStore(pg_engine, AuditLog(CLOCK), CLOCK, max_open=30, max_per_day=10)
+    holder, actor = a_holder()
+    ready = threading.Event()
+
+    def burst(_: int) -> str:
+        ready.wait()
+        try:
+            store.request(holder, ExportRequest(), actor)
+        except ExportQuotaExceeded:
+            return "quota"
+        return "created"
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(burst, idx) for idx in range(30)]
+        ready.set()
+        outcomes = [future.result() for future in futures]
+
+    assert outcomes.count("created") == 10
+    assert outcomes.count("quota") == 20
+    assert len(store.for_holder(holder)) == 10
+
+
+def test_a_statement_past_its_timeout_fails_fast(new_database: DatabaseSettings) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    engine = make_engine(new_database)
+    try:
+        started = time.monotonic()
+        with pytest.raises(OperationalError), engine.connect() as conn:
+            conn.execute(text("SELECT pg_sleep(20)"))
+        elapsed = time.monotonic() - started
+    finally:
+        engine.dispose()
+
+    assert 14.0 <= elapsed < 17.0

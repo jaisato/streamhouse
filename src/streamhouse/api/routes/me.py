@@ -48,7 +48,7 @@ class Me(BaseModel):
     responses=error_responses(*KEY_ERRORS),
     openapi_extra=personal_data("GDPR Art. 15(1)"),  # the subject of a holder key: its pseudonym
 )
-def me(ctx: Ctx, principal: Annotated[Principal, Depends(authenticate)]) -> Me:
+def me(ctx: Ctx, principal: Annotated[Principal, Depends(authenticate, scope="request")]) -> Me:
     """The key's id, role and subject (the holder's pseudonym, the organisation or none)."""
     return Me(
         key_id=principal.key_id,

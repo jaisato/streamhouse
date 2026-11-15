@@ -117,6 +117,12 @@ def api_context(
     export_pool: DuckPool | None = None,
     anchors: AnchorSource | None = None,
     metrics_token: str | SecretStr | None = None,
+    max_exports_per_day: int = 10,
+    max_grants_per_day: int = 20,
+    max_in_flight_per_key: int = 2,
+    forwarded_allow_ips: str = "127.0.0.1",
+    auth_failures_per_minute: int = 20,
+    auth_failures_burst: int = 10,
 ) -> Iterator[ApiContext]:
     """A context assembled as the service's is, on test doubles; its engine and pool closed after.
 
@@ -147,6 +153,12 @@ def api_context(
         rate_limit_per_minute=per_minute,
         rate_limit_burst=burst,
         request_threads=request_threads,
+        max_exports_per_day=max_exports_per_day,
+        max_grants_per_day=max_grants_per_day,
+        max_in_flight_per_key=max_in_flight_per_key,
+        forwarded_allow_ips=forwarded_allow_ips,
+        auth_failures_per_minute=auth_failures_per_minute,
+        auth_failures_burst=auth_failures_burst,
         **sizes,
     )
     database = engine if engine is not None else thread_safe_engine()

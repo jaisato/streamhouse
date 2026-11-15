@@ -361,7 +361,9 @@ class AuditLog:
         expected, last_id = GENESIS, 0
         rows, head, breaks = 0, GENESIS, 0
         first: tuple[int, RowCheck] | None = None
-        with engine.connect() as conn:
+        with engine.begin() as conn:
+            if conn.dialect.name == "postgresql":
+                conn.execute(text("SET LOCAL statement_timeout = 0"))
             while True:
                 page = conn.execute(
                     select(audit_log)

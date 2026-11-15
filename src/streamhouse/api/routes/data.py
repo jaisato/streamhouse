@@ -496,7 +496,7 @@ def my_sessions(
     operation_id="get_record_schema",
     summary=docs.SCHEMA_SUMMARY,
     description=docs.SCHEMA_DESCRIPTION,
-    dependencies=[Depends(authenticate)],
+    dependencies=[Depends(authenticate, scope="request")],
     responses={
         200: docs.schema_response(),
         **error_responses(*KEY_ERRORS, "invalid_request"),

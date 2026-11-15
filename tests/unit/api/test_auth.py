@@ -1,20 +1,25 @@
 """Keys by role: Bearer only, 401 for anything else, then the rate limit, then 403 audited."""
 
 import sqlite3
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from pathlib import Path
 from typing import Annotated, Any
 
 import pytest
 from fastapi import Depends
+from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, event, func, insert, select
+from sqlalchemy import Engine, create_engine, event, func, insert, select
 from structlog.testing import capture_logs
 
 from streamhouse.api.app import create_app
-from streamhouse.api.auth import Principal, require_role
+from streamhouse.api.auth import Principal, authenticate, require_role
 from streamhouse.api.context import ApiContext
 from streamhouse.api.db import audit_log
+from streamhouse.api.migrate import upgrade
 from streamhouse.api.security import generate_key
 from tests.unit.api.support import (
     START,
@@ -257,3 +262,199 @@ def test_the_open_routes_need_no_key_and_spend_no_limit(clock: FakeClock, path: 
         assert statuses == [200] * 3
         assert with_a_key.status_code == 200
         assert ctx.limiter.bucket_count() == 0
+
+
+# --- in-flight slots per key and IP auth-failure throttling -----------------------------------
+
+
+def _file_engine(tmp_path: Path) -> Engine:
+    engine = create_engine(f"sqlite:///{tmp_path / 'auth.db'}")
+    upgrade(engine)
+    return engine
+
+
+def test_a_key_holds_at_most_two_requests_in_flight(clock: FakeClock, tmp_path: Path) -> None:
+    engine = _file_engine(tmp_path)
+    gate = threading.Event()
+    entered_count = 0
+    entered_lock = threading.Lock()
+    two_inside = threading.Event()
+
+    with api_context(clock, engine=engine) as ctx:
+        app = create_app(ctx)
+
+        @app.get("/stream")
+        def stream(
+            _principal: Annotated[Principal, Depends(authenticate, scope="request")],
+        ) -> StreamingResponse:
+            def chunks() -> Iterator[bytes]:
+                nonlocal entered_count
+                with entered_lock:
+                    entered_count += 1
+                    if entered_count == 2:
+                        two_inside.set()
+                yield b"head-"
+                gate.wait(timeout=5)
+                yield b"tail"
+
+            return StreamingResponse(chunks(), media_type="text/plain")
+
+        key = holder_key(ctx)
+        with TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(client.get, "/stream", headers=bearer(key))
+            second = pool.submit(client.get, "/stream", headers=bearer(key))
+            assert two_inside.wait(timeout=5)
+            assert ctx.in_flight.in_flight(key.key_id) == 2
+
+            third = client.get("/stream", headers=bearer(key))
+            assert third.status_code == 429
+            assert third.headers["retry-after"] == "1"
+            assert third.json()["error"] == "too_many_in_flight"
+
+            gate.set()
+            r1, r2 = first.result(timeout=5), second.result(timeout=5)
+            assert (r1.status_code, r1.text) == (200, "head-tail")
+            assert (r2.status_code, r2.text) == (200, "head-tail")
+            assert ctx.in_flight.in_flight(key.key_id) == 0
+
+
+def test_the_slot_is_released_when_the_route_fails(ctx: ApiContext) -> None:
+    app = create_app(ctx)
+
+    @app.get("/boom")
+    def boom(
+        _principal: Annotated[Principal, Depends(authenticate, scope="request")],
+    ) -> dict[str, str]:
+        raise RuntimeError("boom")
+
+    key = holder_key(ctx)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get("/boom", headers=bearer(key))
+
+    assert response.status_code == 500
+    assert ctx.in_flight.in_flight(key.key_id) == 0
+
+
+def test_two_keys_do_not_share_their_slots(clock: FakeClock, tmp_path: Path) -> None:
+    engine = _file_engine(tmp_path)
+    gate = threading.Event()
+    entered = 0
+    lock = threading.Lock()
+    two_inside = threading.Event()
+
+    with api_context(clock, engine=engine) as ctx:
+        app = create_app(ctx)
+
+        @app.get("/stream")
+        def stream(
+            _principal: Annotated[Principal, Depends(authenticate, scope="request")],
+        ) -> StreamingResponse:
+            def chunks() -> Iterator[bytes]:
+                nonlocal entered
+                with lock:
+                    entered += 1
+                    if entered == 2:
+                        two_inside.set()
+                yield b"ok"
+                gate.wait(timeout=5)
+
+            return StreamingResponse(chunks(), media_type="text/plain")
+
+        key_a = holder_key(ctx)
+        key_b = operator_key(ctx)
+        with TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(client.get, "/stream", headers=bearer(key_a))
+            f2 = pool.submit(client.get, "/stream", headers=bearer(key_a))
+            assert two_inside.wait(timeout=5)
+
+            other = client.get("/me", headers=bearer(key_b))
+            assert other.status_code == 200
+            assert ctx.in_flight.in_flight(key_b.key_id) == 0
+
+            gate.set()
+            statuses = (f1.result(timeout=5).status_code, f2.result(timeout=5).status_code)
+            assert statuses == (200, 200)
+
+
+def test_failed_logins_from_one_ip_are_throttled_and_others_are_not(clock: FakeClock) -> None:
+    with api_context(clock, auth_failures_per_minute=20, auth_failures_burst=10) as ctx:
+        app = create_app(ctx)
+        good = holder_key(ctx)
+        with (
+            TestClient(app, client=("203.0.113.7", 50_000)) as attacker,
+            TestClient(app, client=("198.51.100.9", 50_000)) as bystander,
+        ):
+            statuses = [
+                attacker.get("/me", headers=bearer(generate_key())).status_code for _ in range(10)
+            ]
+            assert statuses == [401] * 10
+
+            eleventh_bad = attacker.get("/me", headers=bearer(generate_key()))
+            eleventh_good = attacker.get("/me", headers=bearer(good))
+            other_ip = bystander.get("/me", headers=bearer(good))
+
+            assert eleventh_bad.status_code == 429
+            assert eleventh_bad.json()["error"] == "rate_limited"
+            assert eleventh_bad.headers["retry-after"] == "3"
+            assert eleventh_bad.headers["x-ratelimit-remaining"] == "0"
+            assert eleventh_good.status_code == 429
+            assert eleventh_good.json()["error"] == "rate_limited"
+            assert other_ip.status_code == 200
+
+            clock.advance(timedelta(seconds=3))
+            assert attacker.get("/me", headers=bearer(good)).status_code == 200
+
+
+def test_a_good_key_spends_nothing_of_the_ip_bucket(clock: FakeClock) -> None:
+    with api_context(clock, auth_failures_per_minute=20, auth_failures_burst=10) as ctx:
+        app = create_app(ctx)
+        good = holder_key(ctx)
+        with TestClient(app, client=("203.0.113.7", 50_000)) as client:
+            statuses = [client.get("/me", headers=bearer(good)).status_code for _ in range(25)]
+
+        assert statuses == [200] * 25
+        assert ctx.auth_failures.bucket_count() == 0
+
+
+def test_the_client_ip_comes_from_the_proxy_only_when_it_is_trusted(clock: FakeClock) -> None:
+    with api_context(
+        clock,
+        forwarded_allow_ips="10.231.18.0/24",
+        auth_failures_per_minute=20,
+        auth_failures_burst=10,
+    ) as ctx:
+        app = create_app(ctx)
+        good = holder_key(ctx)
+        with (
+            TestClient(app, client=("10.231.18.5", 50_000)) as via_proxy,
+            TestClient(app, client=("172.17.0.1", 50_000)) as direct,
+        ):
+            for _ in range(10):
+                res = via_proxy.get(
+                    "/me",
+                    headers={**bearer(generate_key()), "X-Forwarded-For": "203.0.113.7"},
+                )
+                assert res.status_code == 401
+            assert (
+                via_proxy.get(
+                    "/me", headers={**bearer(good), "X-Forwarded-For": "203.0.113.7"}
+                ).status_code
+                == 429
+            )
+            assert (
+                via_proxy.get(
+                    "/me", headers={**bearer(good), "X-Forwarded-For": "198.51.100.9"}
+                ).status_code
+                == 200
+            )
+
+            for idx in range(10):
+                res = direct.get(
+                    "/me",
+                    headers={**bearer(generate_key()), "X-Forwarded-For": f"198.51.100.{idx + 20}"},
+                )
+                assert res.status_code == 401
+            spoofed = direct.get(
+                "/me", headers={**bearer(good), "X-Forwarded-For": "198.51.100.99"}
+            )
+            assert spoofed.status_code == 429
