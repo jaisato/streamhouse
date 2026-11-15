@@ -14,8 +14,11 @@ from tests.e2e.conftest import E2EStack
 pytestmark = pytest.mark.e2e
 
 
-def _driver_batches(stack: E2EStack) -> dict[str, int] | None:
-    """Return ``{query_name: batch_id}`` when ``/health`` is 200, else ``None``."""
+_TRACKED_QUERIES = ("bronze", "silver", "charging_sessions")
+
+
+def _driver_state(stack: E2EStack) -> dict[str, tuple[int, bool]] | None:
+    """Return ``{query_name: (batch_id, is_busy)}`` when ``/health`` is 200, else ``None``."""
     read_token = stack.read_env("STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN")
     probe = (
         "import json, os, urllib.request\n"
@@ -51,32 +54,57 @@ def _driver_batches(stack: E2EStack) -> dict[str, int] | None:
     q_map = q_resp.get("queries") if isinstance(q_resp, dict) else None
     if not isinstance(q_map, dict) or not q_map:
         return None
-    out: dict[str, int] = {}
+    out: dict[str, tuple[int, bool]] = {}
     for name, info in q_map.items():
         if not isinstance(info, dict) or info.get("healthy") is False:
             return None
         bid = info.get("batch_id")
-        out[str(name)] = int(bid) if isinstance(bid, int) else -1
+        st = info.get("status")
+        busy = bool(
+            isinstance(st, dict) and (st.get("is_trigger_active") or st.get("is_data_available"))
+        )
+        out[str(name)] = (int(bid) if isinstance(bid, int) else -1, busy)
     return out
 
 
-def _wait_batches_advanced(
-    stack: E2EStack,
-    baseline: dict[str, int],
-    *,
-    min_delta: int = 2,
-    timeout_s: float = 150.0,
-) -> dict[str, int]:
-    """Wait until ``bronze`` and ``silver`` are healthy and advanced by ``min_delta`` batches."""
+def _wait_driver_ready(stack: E2EStack, *, timeout_s: float = 120.0) -> dict[str, tuple[int, bool]]:
+    """Wait until the streaming driver reports ``ok`` and return query states."""
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        current = _driver_batches(stack)
-        if current is not None and all(
-            current.get(q, -1) >= baseline.get(q, 0) + min_delta for q in ("bronze", "silver")
-        ):
+        current = _driver_state(stack)
+        if current is not None and all(q in current for q in _TRACKED_QUERIES):
             return current
         time.sleep(3.0)
-    raise AssertionError(f"streaming queries did not advance {min_delta} batches in {timeout_s}s")
+    raise AssertionError(f"streaming driver was not healthy within {timeout_s}s")
+
+
+def _wait_ingest_settled(
+    stack: E2EStack,
+    *,
+    before_emit: dict[str, tuple[int, bool]],
+    post_emit: dict[str, tuple[int, bool]],
+    timeout_s: float = 150.0,
+) -> None:
+    """Wait until emitted events are ingested in both steady and pre-burst-quiet windows."""
+    deadline = time.monotonic() + timeout_s
+    idle_streak = 0
+    while time.monotonic() < deadline:
+        current = _driver_state(stack)
+        if current is not None and all(
+            current.get(q, (-1, True))[0] >= before_emit[q][0] + 1 for q in _TRACKED_QUERIES
+        ):
+            if all(current[q][0] >= post_emit[q][0] + 2 for q in _TRACKED_QUERIES):
+                return
+            if all(not current[q][1] for q in _TRACKED_QUERIES):
+                idle_streak += 1
+                if idle_streak >= 3:
+                    return
+            else:
+                idle_streak = 0
+        else:
+            idle_streak = 0
+        time.sleep(3.0)
+    raise AssertionError(f"streaming ingestion did not settle within {timeout_s}s")
 
 
 def _pick_driver_with_sessions(stack: E2EStack) -> str:
@@ -121,6 +149,7 @@ def test_full_production_stack_flow(e2e_stack: E2EStack) -> None:
     producer_id = "e2e-verifier"
 
     # 1. Emit >= 2,000 events under an isolated producer_id and run_id.
+    before_emit = _wait_driver_ready(e2e_stack)
     prod_res = e2e_stack.compose(
         "run",
         "--rm",
@@ -152,11 +181,10 @@ def test_full_production_stack_flow(e2e_stack: E2EStack) -> None:
     delivered = int(summary_lines[-1]["delivered"])
     assert delivered >= 2_000, f"expected >= 2000 events, got {delivered}"
 
-    # 2. Wait for Bronze/Silver batches to advance past emission, then run streaming_backfill.
-    post_emit_batches = _wait_batches_advanced(e2e_stack, {}, min_delta=0)
-    after_ingest = _wait_batches_advanced(e2e_stack, post_emit_batches, min_delta=3)
+    # 2. Wait for Bronze/Silver/Sessions to ingest the emitted events, then run backfill.
+    post_emit = _wait_driver_ready(e2e_stack)
+    _wait_ingest_settled(e2e_stack, before_emit=before_emit, post_emit=post_emit)
     e2e_stack.trigger_and_wait_dag("streaming_backfill")
-    _wait_batches_advanced(e2e_stack, after_ingest, min_delta=1)
 
     # 3. Reconcile the exact producer run via the hardened StreamhouseDockerOperator DAG.
     rec_run = e2e_stack.trigger_and_wait_dag(
