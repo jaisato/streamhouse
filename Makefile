@@ -218,8 +218,10 @@ history-measure: ## Siembra HISTORY_DAYS días antes de HISTORY_UNTIL en E2E_PRO
 		--entrypoint bash "$(E2E_IMAGE_PREFIX)-spark:$(E2E_TAG)" -eu -c \
 		'py4j=(/opt/spark/python/lib/py4j-*-src.zip); export PYTHONPATH="/opt/spark/python/lib/pyspark.zip:$${py4j[0]}"; exec /app/.venv/bin/python /tmp/history_seed.py --days "$(HISTORY_DAYS)" --until "$(HISTORY_UNTIL)" --seed "$(SEED)"'; \
 	docker run --rm --network "$(E2E_PROJECT)" \
+		--user 10001:10001 \
 		--cap-drop ALL --security-opt no-new-privileges:true \
 		--memory 1536m --memory-swap 1536m --pids-limit 512 \
+		-e HOME=/tmp \
 		--env-file "$$seed_env" \
 		"$(E2E_IMAGE_PREFIX)-app:$(E2E_TAG)" gold build --target prod
 

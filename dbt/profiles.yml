@@ -9,10 +9,13 @@ streamhouse:
   target: prod
   outputs:
     # El lakehouse real en S3 (contenedor de la imagen de la aplicación o `make gold-build`).
+    # Un modelo de dbt a la vez (`threads: 1`) para no abrir dos `delta_scan` en paralelo dentro del
+    # contenedor de tarea (1 536 MiB sin swap); DuckDB ejecuta cada modelo con dos hilos propios,
+    # tope de 768 MB, derrame en /tmp/streamhouse_gold_spill e hilo de purga de jemalloc activo.
     prod:
       type: duckdb
       path: /tmp/streamhouse_gold.duckdb
-      threads: 2
+      threads: 1
       extensions: [httpfs, delta]
       # extension_directory va en config_options y no en settings: dbt-duckdb aplica settings a
       # cada cursor DESPUÉS de instalar las extensiones; config_options llega a duckdb.connect,
@@ -20,8 +23,17 @@ streamhouse:
       # sin red ni $HOME); vacío es el defecto de DuckDB (~/.duckdb/extensions).
       config_options:
         extension_directory: "{{ env_var('STREAMHOUSE_DBT_EXTENSION_DIRECTORY', '') }}"
+        memory_limit: 768MB
+        threads: 2
+        temp_directory: /tmp/streamhouse_gold_spill
+        allocator_background_threads: true
+        preserve_insertion_order: false
       settings:
         TimeZone: UTC
+        # Por defecto httpfs reserva partes de ~80 MB (800 GB / 10 000) × 4 hilos dentro del
+        # gestor de memoria de DuckDB; con 20 GB y 2 hilos cada parte usa el mínimo de S3 (5 MiB).
+        s3_uploader_max_filesize: 20GB
+        s3_uploader_thread_limit: 2
       secrets:
         - type: s3
           key_id: "{{ env_var('DBT_ENV_SECRET_STREAMHOUSE_S3_KEY_ID') }}"

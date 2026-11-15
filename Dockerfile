@@ -74,6 +74,8 @@ COPY dbt ./dbt
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     STREAMHOUSE_DUCKDB_EXTENSION_DIRECTORY=/app/duckdb-extensions \
+    ARROW_DEFAULT_MEMORY_POOL=jemalloc \
+    DUCKDB_JE_MALLOC_CONF="narenas:4" \
     DBT_TARGET_PATH=/tmp/dbt/target \
     DBT_LOG_PATH=/tmp/dbt/logs \
     GX_ANALYTICS_ENABLED=false \

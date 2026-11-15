@@ -229,6 +229,8 @@ def test_the_runtime_points_duckdb_dbt_and_gx_at_writable_or_baked_places() -> N
         "DBT_LOG_PATH": "/tmp/dbt/logs",  # noqa: S108
         "GX_ANALYTICS_ENABLED": "false",
     }
+    assert "ARROW_DEFAULT_MEMORY_POOL=jemalloc" in runtime
+    assert 'DUCKDB_JE_MALLOC_CONF="narenas:4"' in runtime
 
 
 def test_the_lakehouse_extra_brings_duckdb_without_spark() -> None:

@@ -182,3 +182,31 @@ def test_history_seed_refuses_to_run_when_control_plane_answers(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_own_spark_session_respects_jars_baked_without_control_token(
+    seed_mod: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, object] = {}
+
+    def _fake_build(
+        streaming_cfg: object,
+        _s3_cfg: object,
+        _app_name: str,
+        *,
+        packages: tuple[str, ...],
+        warehouse: Path,
+    ) -> str:
+        captured["streaming_cfg"] = streaming_cfg
+        captured["packages"] = packages
+        captured["warehouse"] = warehouse
+        return "fake-session"
+
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_JARS_BAKED", "true")
+    monkeypatch.delenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", raising=False)
+    monkeypatch.setattr(seed_mod, "build_spark_session", _fake_build)
+
+    session, cfg = seed_mod._own_spark_session()
+    assert session == "fake-session"
+    assert cfg.jars_baked is True
+    assert captured["packages"] == ()
