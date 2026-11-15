@@ -224,6 +224,9 @@ CLUSTER_KEYS = (
     "spark.executor.memory",
     "spark.executor.cores",
     "spark.cores.max",
+    "spark.executor.logs.rolling.strategy",
+    "spark.executor.logs.rolling.maxSize",
+    "spark.executor.logs.rolling.maxRetainedFiles",
 )
 
 
@@ -306,3 +309,23 @@ def test_delta_rebuilds_its_snapshots_with_the_session_s_shuffle_size(
     conf = spark_conf(settings, s3_settings)
 
     assert conf["spark.databricks.delta.snapshotPartitions"] == str(partitions)
+
+
+def test_the_executor_logs_roll_at_20_mib_keeping_five(
+    s3_settings: S3Settings, streaming_settings: StreamingSettings
+) -> None:
+    local = spark_conf(streaming_settings, s3_settings)
+    cluster = spark_conf(
+        streaming_settings.model_copy(update={"master": "spark://spark-master:7077"}),
+        s3_settings,
+    )
+
+    for key in (
+        "spark.executor.logs.rolling.strategy",
+        "spark.executor.logs.rolling.maxSize",
+        "spark.executor.logs.rolling.maxRetainedFiles",
+    ):
+        assert key not in local
+    assert cluster["spark.executor.logs.rolling.strategy"] == "size"
+    assert cluster["spark.executor.logs.rolling.maxSize"] == "20971520"
+    assert cluster["spark.executor.logs.rolling.maxRetainedFiles"] == "5"

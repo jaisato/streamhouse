@@ -77,11 +77,15 @@ def test_development_ports_bind_to_localhost_only() -> None:
             assert str(port).startswith("127.0.0.1:"), f"{name} publica {port} fuera de localhost"
 
 
-def test_images_are_pinned_to_a_version() -> None:
+def test_third_party_images_are_pinned_by_digest() -> None:
+    pinned = re.compile(r"^\S+:(?!latest@)\S+@sha256:[0-9a-f]{64}$")
     for name, service in _load("compose.yaml")["services"].items():
         image = service["image"]
-        assert ":" in image, f"{name} sin etiqueta"
-        assert not image.endswith(":latest"), f"{name} usa latest"
+        if image.startswith("${STREAMHOUSE_"):
+            assert ":" in image, name
+            assert not image.endswith(":latest"), name
+        else:
+            assert pinned.fullmatch(image), f"{name} sin digest sha256: {image}"
 
 
 def test_long_running_services_have_healthchecks() -> None:
@@ -445,11 +449,13 @@ def test_the_spark_services_share_one_locally_built_image_in_the_streaming_profi
 
 
 def test_the_spark_build_args_are_the_ones_of_versions_env() -> None:
+    expected = {
+        key: versions.versions_env()[key]
+        for key in ("SPARK_IMAGE_TAG", "SPARK_IMAGE_DIGEST", "UV_VERSION", "UV_IMAGE_DIGEST")
+    }
     for name in SPARK_SERVICES:
         args = _load("compose.yaml")["services"][name]["build"]["args"]
-        assert args == {
-            key: versions.versions_env()[key] for key in ("SPARK_IMAGE_TAG", "UV_VERSION")
-        }
+        assert args == expected
 
 
 @pytest.mark.parametrize(
@@ -492,10 +498,22 @@ def test_the_worker_offers_two_cores_and_two_gigabytes_once_the_master_is_health
 
     assert service["environment"]["SPARK_WORKER_CORES"] == 2
     assert service["environment"]["SPARK_WORKER_MEMORY"] == "2g"
+    assert service["environment"]["SPARK_LOCAL_DIRS"] == "/tmp/spark"  # noqa: S108
     assert service["depends_on"] == {"spark-master": {"condition": "service_healthy"}}
-    # It writes the application directories, so it is not read-only: a named volume holds them.
-    assert "read_only" not in service
-    assert service["volumes"] == ["spark-work:/opt/spark/work"]
+    assert service["read_only"] is True
+    assert "tmpfs" not in service
+    assert service["volumes"] == ["spark-work:/opt/spark/work", "spark-worker-tmp:/tmp"]
+    assert "spark-worker-tmp" in _load("compose.yaml")["volumes"]
+
+
+def test_the_worker_cleans_up_old_application_directories() -> None:
+    opts = _load("compose.yaml")["services"]["spark-worker"]["environment"]["SPARK_WORKER_OPTS"]
+
+    assert set(opts.split()) == {
+        "-Dspark.worker.cleanup.enabled=true",
+        "-Dspark.worker.cleanup.interval=3600",
+        "-Dspark.worker.cleanup.appDataTtl=86400",
+    }
 
 
 def test_the_streaming_driver_runs_the_five_queries_against_the_cluster() -> None:
@@ -681,6 +699,8 @@ ORCHESTRATION_SERVICES = ("docker-socket-proxy", *AIRFLOW_SERVICES)
 AIRFLOW_IMAGE = "${STREAMHOUSE_AIRFLOW_IMAGE:-streamhouse-airflow}:${IMAGE_TAG:-local}"
 AIRFLOW_BUILD_ARGS = (
     "AIRFLOW_IMAGE_TAG",
+    "AIRFLOW_IMAGE_DIGEST",
+    "AIRFLOW_CONSTRAINTS_SHA256",
     "AIRFLOW_VERSION",
     "AIRFLOW_PROVIDERS_DOCKER_VERSION",
     "AIRFLOW_PROVIDERS_POSTGRES_VERSION",
@@ -814,6 +834,7 @@ def test_the_proxy_is_read_only_with_tmpfs_for_what_haproxy_writes() -> None:
 def test_the_proxy_image_is_the_tag_of_versions_env() -> None:
     assert _services()["docker-socket-proxy"]["image"] == (
         f"tecnativa/docker-socket-proxy:{orchestration_versions.DOCKER_SOCKET_PROXY_TAG}"
+        f"@{orchestration_versions.DOCKER_SOCKET_PROXY_DIGEST}"
     )
 
 
@@ -844,8 +865,10 @@ def test_the_airflow_services_share_one_locally_built_image(name: str) -> None:
 
 
 def test_the_airflow_build_args_are_the_ones_of_versions_env() -> None:
+    streaming_env = versions.versions_env()
     expected = {key: orchestration_versions.versions_env()[key] for key in AIRFLOW_BUILD_ARGS}
-    expected["UV_VERSION"] = versions.UV_VERSION
+    for key in ("UV_VERSION", "UV_IMAGE_DIGEST", "PYTHON_IMAGE_DIGEST"):
+        expected[key] = streaming_env[key]
 
     for name in AIRFLOW_SERVICES:
         assert _services()[name]["build"]["args"] == expected

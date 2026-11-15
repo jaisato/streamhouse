@@ -114,7 +114,7 @@ TARGETS: tuple[tuple[str, float], ...] = (
 JITTER = 0.05
 #: Image of the helper that sends the SIGKILL: the object store's, already pulled by the stack
 #: (tests/unit/test_chaos_script.py checks it matches compose.yaml).
-KILLER_IMAGE = "chrislusf/seaweedfs:4.51"
+KILLER_IMAGE = "chrislusf/seaweedfs:4.51@sha256:f7a49e3f3972ebed5be2ed4befa4a0c68eb7bdddba6e692d42729ceb545134b8"  # noqa: E501
 #: Hours of Bronze the final backfill looks back on.
 BACKFILL_HOURS = 1
 #: Keys of the report, always all of them.

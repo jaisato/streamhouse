@@ -25,9 +25,16 @@ from tests.conftest import isolated_settings
 ROOT = Path(__file__).resolve().parents[2]
 
 # Same images as compose.yaml; tests/unit/test_compose_files.py fails if they drift apart.
-KAFKA_IMAGE = "apache/kafka:4.4.0"
-SEAWEEDFS_IMAGE = "chrislusf/seaweedfs:4.51"
-POSTGRES_IMAGE = "postgres:17-alpine"
+KAFKA_IMAGE = (
+    "apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f"
+)
+SEAWEEDFS_IMAGE = (
+    "chrislusf/seaweedfs:4.51"
+    "@sha256:f7a49e3f3972ebed5be2ed4befa4a0c68eb7bdddba6e692d42729ceb545134b8"
+)
+POSTGRES_IMAGE = (
+    "postgres:17-alpine@sha256:a77aa70e641402a21411b92b721c58d10f23b50ae5fdd2333efd22d166e1e5f7"
+)
 
 STARTUP_TIMEOUT_S = 120
 

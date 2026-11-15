@@ -11,12 +11,20 @@ from pathlib import Path
 
 from streamlit import config as streamlit_config
 
+from streamhouse.streaming import versions
+
 ROOT = Path(__file__).resolve().parents[2]
 DOCKERFILE = (ROOT / "Dockerfile").read_text()
+JOINED_INSTRUCTIONS = [
+    line.strip()
+    for line in re.sub(r"\\\n\s*", " ", DOCKERFILE).splitlines()
+    if line.strip() and not line.startswith("#")
+]
 INSTRUCTIONS = [
     line.strip() for line in DOCKERFILE.splitlines() if line.strip() and not line.startswith("#")
 ]
 ALLOWED_IN_CONTEXT = {"pyproject.toml", "uv.lock", "README.md", "LICENSE", "src", "config", "dbt"}
+PINNED_FROM = re.compile(r"^FROM \S+@(?:\$\{\w+_DIGEST\}|sha256:[0-9a-f]{64})(?: AS \w+)?$")
 
 
 def _dockerignore() -> list[str]:
@@ -84,11 +92,63 @@ def test_the_image_starts_the_cli_and_stays_slim() -> None:
 
 
 def test_the_builder_uses_a_pinned_uv_and_the_lock_file() -> None:
-    assert re.search(r"COPY --from=ghcr\.io/astral-sh/uv:\d+\.\d+\.\d+ /uv /uvx /bin/", DOCKERFILE)
+    assert "FROM ghcr.io/astral-sh/uv:${UV_VERSION}@${UV_IMAGE_DIGEST} AS uv" in INSTRUCTIONS
+    assert "COPY --from=uv /uv /uvx /bin/" in INSTRUCTIONS
     syncs = [line for line in INSTRUCTIONS if "uv sync" in line]
     assert len(syncs) == 2
     assert all("--locked" in line and "--no-dev" in line for line in syncs)
     assert "--no-install-project" in syncs[0]
+
+
+def _arg_default(name: str, text: str = DOCKERFILE) -> str:
+    match = re.search(rf"^ARG {name}=(\S+)$", text, re.M)
+    assert match, f"falta ARG {name} con valor por defecto"
+    return match.group(1)
+
+
+def test_every_from_is_pinned_by_digest() -> None:
+    froms = [line for line in JOINED_INSTRUCTIONS if line.startswith("FROM ")]
+
+    assert len(froms) == 3
+    assert [line for line in froms if not PINNED_FROM.fullmatch(line)] == []
+
+
+def test_the_digest_defaults_are_the_ones_of_versions_env() -> None:
+    env = versions.versions_env()
+
+    assert _arg_default("PYTHON_IMAGE_DIGEST") == env["PYTHON_IMAGE_DIGEST"]
+    assert _arg_default("UV_VERSION") == env["UV_VERSION"]
+    assert _arg_default("UV_IMAGE_DIGEST") == env["UV_IMAGE_DIGEST"]
+
+
+def test_the_images_carry_version_revision_and_licenses() -> None:
+    runtime = _runtime_stage()
+    labels = " ".join(
+        line
+        for line in re.sub(r"\\\n\s*", " ", runtime).splitlines()
+        if line.strip().startswith("LABEL ")
+    )
+
+    assert _arg_default("VERSION", runtime) == "dev"
+    assert _arg_default("REVISION", runtime) == "unknown"
+    assert 'org.opencontainers.image.version="${VERSION}"' in labels
+    assert 'org.opencontainers.image.revision="${REVISION}"' in labels
+    assert 'org.opencontainers.image.licenses="MIT"' in labels
+
+
+def test_the_app_image_has_a_spill_directory_owned_by_its_user() -> None:
+    runtime_lines = [
+        line.strip()
+        for line in re.sub(r"\\\n\s*", " ", _runtime_stage()).splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    spill = "install -d -o 10001 -g 10001 -m 700 /var/lib/streamhouse/spill"
+    matches = [
+        i for i, line in enumerate(runtime_lines) if line.startswith("RUN ") and spill in line
+    ]
+
+    assert len(matches) == 1
+    assert matches[0] < runtime_lines.index("USER 10001")
 
 
 def test_hadolint_has_no_silenced_rules_without_a_reason() -> None:
@@ -147,7 +207,7 @@ def _runtime_stage() -> str:
 def test_the_duckdb_extensions_are_baked_into_the_image_at_build_time() -> None:
     """delta and httpfs are installed in the builder: a read-only container without network
     (and user 10001 has no home for DuckDB's default ~/.duckdb) only loads them."""
-    builder = DOCKERFILE.split("\nFROM ")[1]
+    builder = DOCKERFILE.split("AS builder\n")[1].split("\nFROM ")[0]
     bake = [line for line in builder.split("\nRUN ") if "INSTALL delta" in line]
 
     assert len(bake) == 1

@@ -6,6 +6,7 @@ minutes: the rules the CI relies on are asserted here, where checking them is fr
 
 import json
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -154,7 +155,11 @@ def test_integration_builds_both_images_and_runs_them_after_the_tests() -> None:
         # The Spark image takes its build arguments from docker/versions.env, as the Makefile does.
         ". docker/versions.env",
         "docker build -f docker/spark/Dockerfile \\",
-        '--build-arg "SPARK_IMAGE_TAG=$SPARK_IMAGE_TAG" --build-arg "UV_VERSION=$UV_VERSION" \\',
+        (
+            '--build-arg "SPARK_IMAGE_TAG=$SPARK_IMAGE_TAG" '
+            '--build-arg "SPARK_IMAGE_DIGEST=$SPARK_IMAGE_DIGEST" \\'
+        ),
+        '--build-arg "UV_VERSION=$UV_VERSION" --build-arg "UV_IMAGE_DIGEST=$UV_IMAGE_DIGEST" \\',
         "-t streamhouse-spark:ci .",
         "docker run --rm streamhouse-spark:ci driver --version",
         "docker run --rm --entrypoint /opt/spark/bin/spark-submit streamhouse-spark:ci --version",
@@ -219,41 +224,106 @@ def test_shellcheck_covers_the_scripts_of_the_images_in_ci_and_in_the_makefile()
         assert "scripts/*.sh" in globs
 
 
-def test_the_makefile_builds_the_spark_image_with_the_versions_of_versions_env() -> None:
-    target = re.search(
-        r"^docker-build-spark:.*\n((?:\t.*\n)+)", (ROOT / "Makefile").read_text(), re.M
-    )
-
-    assert target
-    recipe = target.group(1)
-    assert ". docker/versions.env" in recipe
-    assert "-f docker/spark/Dockerfile" in recipe
-    assert '--build-arg "SPARK_IMAGE_TAG=$$SPARK_IMAGE_TAG"' in recipe
-    assert '--build-arg "UV_VERSION=$$UV_VERSION"' in recipe
-    assert "-t streamhouse-spark:local" in recipe
-
-
+APP_BUILD_ARGS = ("PYTHON_IMAGE_DIGEST", "UV_VERSION", "UV_IMAGE_DIGEST")
+SPARK_BUILD_ARGS = ("SPARK_IMAGE_TAG", "SPARK_IMAGE_DIGEST", "UV_VERSION", "UV_IMAGE_DIGEST")
 AIRFLOW_BUILD_ARGS = (
     "AIRFLOW_IMAGE_TAG",
+    "AIRFLOW_IMAGE_DIGEST",
+    "AIRFLOW_CONSTRAINTS_SHA256",
     "AIRFLOW_VERSION",
     "AIRFLOW_PROVIDERS_DOCKER_VERSION",
     "AIRFLOW_PROVIDERS_POSTGRES_VERSION",
     "UV_VERSION",
+    "UV_IMAGE_DIGEST",
+    "PYTHON_IMAGE_DIGEST",
+)
+TRIVY_IMAGE = (
+    "aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb"
 )
 
 
-def test_the_makefile_builds_the_airflow_image_with_the_versions_of_versions_env() -> None:
-    target = re.search(
-        r"^docker-build-airflow:.*\n((?:\t.*\n)+)", (ROOT / "Makefile").read_text(), re.M
-    )
+def test_the_makefile_builds_the_app_image_with_the_versions_of_versions_env() -> None:
+    makefile = (ROOT / "Makefile").read_text()
+    recipe = _recipe("docker-build")
 
-    assert target
-    recipe = target.group(1)
+    assert re.search(r"^IMAGE_PREFIX \?= streamhouse$", makefile, re.M)
+    assert re.search(r"^TAG \?= local$", makefile, re.M)
+    assert re.search(r"^VERSION \?= dev$", makefile, re.M)
+    assert re.search(r"^REVISION \?= \$\(shell git rev-parse --short HEAD\)$", makefile, re.M)
+    assert ". docker/versions.env" in recipe
+    for name in APP_BUILD_ARGS:
+        assert f'--build-arg "{name}=$${name}"' in recipe
+    assert '--build-arg "VERSION=$(VERSION)"' in recipe
+    assert '--build-arg "REVISION=$(REVISION)"' in recipe
+    assert "-t $(IMAGE_PREFIX)-app:$(TAG)" in recipe
+
+
+def test_the_makefile_builds_the_spark_image_with_the_versions_of_versions_env() -> None:
+    recipe = _recipe("docker-build-spark")
+
+    assert ". docker/versions.env" in recipe
+    assert "-f docker/spark/Dockerfile" in recipe
+    for name in SPARK_BUILD_ARGS:
+        assert f'--build-arg "{name}=$${name}"' in recipe
+    assert '--build-arg "VERSION=$(VERSION)"' in recipe
+    assert '--build-arg "REVISION=$(REVISION)"' in recipe
+    assert "-t $(IMAGE_PREFIX)-spark:$(TAG)" in recipe
+
+
+def test_the_makefile_builds_the_airflow_image_with_the_versions_of_versions_env() -> None:
+    recipe = _recipe("docker-build-airflow")
+
     assert ". docker/versions.env" in recipe
     assert "-f docker/airflow/Dockerfile" in recipe
     for name in AIRFLOW_BUILD_ARGS:
         assert f'--build-arg "{name}=$${name}"' in recipe
-    assert "-t streamhouse-airflow:local" in recipe
+    assert '--build-arg "VERSION=$(VERSION)"' in recipe
+    assert '--build-arg "REVISION=$(REVISION)"' in recipe
+    assert "-t $(IMAGE_PREFIX)-airflow:$(TAG)" in recipe
+
+
+def test_image_scan_uses_the_pinned_trivy() -> None:
+    makefile = (ROOT / "Makefile").read_text()
+    dry_run = subprocess.run(
+        ["make", "-n", "image-scan", "TAG=x"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+    assert TRIVY_IMAGE in dry_run
+    assert "--ignore-unfixed" in dry_run
+    assert "--ignorefile .trivyignore.yaml" in dry_run
+    assert "streamhouse-trivy-cache" in dry_run
+    assert "--severity HIGH,CRITICAL --exit-code 1 streamhouse-app:x" in dry_run
+    assert "--severity HIGH,CRITICAL --exit-code 1 streamhouse-airflow:x" in dry_run
+    assert "--severity HIGH --exit-code 0 streamhouse-spark:x" in dry_run
+    assert "--severity CRITICAL --exit-code 1 streamhouse-spark:x" in dry_run
+    assert re.search(r"^\.PHONY:.* image-scan( |$)", makefile, re.M)
+    assert re.search(r"^\.PHONY:.* image-digests( |$)", makefile, re.M)
+    assert "imagetools inspect" in _recipe("image-digests")
+
+
+def test_image_scan_can_scan_one_image_without_third_parties() -> None:
+    makefile = (ROOT / "Makefile").read_text()
+    assert re.search(r"^SCAN_IMAGES \?= app spark airflow$", makefile, re.M)
+    assert re.search(r"^SCAN_THIRD_PARTY \?= yes$", makefile, re.M)
+
+    result = subprocess.run(
+        ["make", "-n", "image-scan", "TAG=x", "SCAN_IMAGES=spark", "SCAN_THIRD_PARTY=no"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert "streamhouse-spark:x" in result.stdout
+    assert "--severity HIGH --exit-code 0 streamhouse-spark:x" in result.stdout
+    assert "--severity CRITICAL --exit-code 1 streamhouse-spark:x" in result.stdout
+    assert "streamhouse-app:x" not in result.stdout
+    assert "streamhouse-airflow:x" not in result.stdout
+    assert "compose.yaml" not in result.stdout
 
 
 @all_workflows

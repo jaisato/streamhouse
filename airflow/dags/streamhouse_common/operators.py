@@ -26,6 +26,7 @@ rendered, nor stored in the metadata database, nor shown in the UI.
 
 from __future__ import annotations
 
+import functools
 import inspect
 import os
 import re
@@ -43,11 +44,19 @@ from streamhouse.orchestration.schedules import (
     TASK_USER,
 )
 
-__all__ = ["AirflowException", "StreamhouseDockerOperator"]
+__all__ = ["HARDENED_HOST_CONFIG", "AirflowException", "StreamhouseDockerOperator"]
 
 IMAGE_ENV = "STREAMHOUSE_APP_IMAGE"
 DOCKER_URL_ENV = "STREAMHOUSE_DOCKER_URL"
 NETWORK_ENV = "STREAMHOUSE_DOCKER_NETWORK"
+
+#: HostConfig options the Docker provider 4.6.1 does not forward on its own.
+HARDENED_HOST_CONFIG: dict[str, Any] = {
+    "cap_drop": ["ALL"],
+    "security_opt": ["no-new-privileges:true"],
+    "memswap_limit": TASK_MEMORY_LIMIT,
+    "pids_limit": 512,
+}
 
 #: The application image runs as user 10001, which has no home directory; DuckDB needs one.
 TASK_HOME = "/tmp"  # noqa: S108 - a container's own /tmp, not the host's
@@ -133,8 +142,25 @@ class StreamhouseDockerOperator(DockerOperator):
             name: os.environ[name] for name in FORWARDED_ENV if name in os.environ
         }
         # DockerOperator would pull a missing image; this one only runs what was built locally.
-        if not self.cli.images(name=self.image):
+        client = self.cli
+        if not client.images(name=self.image):
             raise AirflowException(
                 f"la imagen {self.image} no existe en el daemon; constrúyela (make docker-build)"
             )
-        return super().execute(context)
+        original_create_host_config = client.create_host_config
+
+        @functools.wraps(original_create_host_config)
+        def hardened_create_host_config(*args: Any, **kwargs: Any) -> Any:
+            overlap = sorted(set(kwargs) & set(HARDENED_HOST_CONFIG))
+            if overlap:
+                raise AirflowException(
+                    "el provider de Docker ya define opciones reservadas por el operador: "
+                    f"{', '.join(overlap)}"
+                )
+            return original_create_host_config(*args, **kwargs, **HARDENED_HOST_CONFIG)
+
+        client.create_host_config = hardened_create_host_config  # type: ignore[method-assign]
+        try:
+            return super().execute(context)
+        finally:
+            client.create_host_config = original_create_host_config  # type: ignore[method-assign]

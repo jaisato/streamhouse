@@ -13,6 +13,20 @@ COMPOSE_DUMMY_ENV := POSTGRES_PASSWORD=x STREAMHOUSE_DB_PASSWORD=x AIRFLOW_DB_PA
 
 # Imagen de hadolint fijada por digest; la usan este Makefile y el job «Repositorio» del CI.
 HADOLINT_IMAGE := hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
+# Imagen de Trivy fijada por digest para `make image-scan`.
+TRIVY_IMAGE := aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+TRIVY_RUN = docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro \
+	-v streamhouse-trivy-cache:/root/.cache/ \
+	-v "$(CURDIR)/.trivyignore.yaml:/work/.trivyignore.yaml:ro" -w /work \
+	$(TRIVY_IMAGE) image --scanners vuln --ignore-unfixed --ignorefile .trivyignore.yaml
+
+# Prefijo, etiqueta y metadatos OCI de `make docker-build*` y `make image-scan`.
+IMAGE_PREFIX ?= streamhouse
+TAG ?= local
+VERSION ?= dev
+REVISION ?= $(shell git rev-parse --short HEAD)
+SCAN_IMAGES ?= app spark airflow
+SCAN_THIRD_PARTY ?= yes
 
 # Eventos por segundo de `make produce`.
 RATE ?= 50
@@ -29,7 +43,7 @@ PERF_RATES ?= 500,1000,2000
 SOAK ?= 0
 PERF_ARGS = --rates=$(PERF_RATES) --minutes $(MINUTES) --soak $(SOAK) --env-file $(ENV_FILE)
 
-.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf perf-day audit repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
+.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf perf-day audit repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -117,24 +131,63 @@ streaming-logs: ## Sigue los logs del driver de streaming (perfil streaming), se
 airflow-logs: ## Sigue los logs de los componentes de Airflow (perfil orchestration), sea cual sea COMPOSE_PROFILES
 	$(COMPOSE) --profile '*' logs -f --tail=100 airflow-init airflow-apiserver airflow-scheduler airflow-dag-processor
 
-docker-build: ## Construye la imagen de la aplicación (streamhouse-app:local)
-	docker build -t streamhouse-app:local .
+docker-build: ## Construye la imagen de la aplicación ($(IMAGE_PREFIX)-app:$(TAG))
+	. docker/versions.env && docker build \
+		--build-arg "PYTHON_IMAGE_DIGEST=$$PYTHON_IMAGE_DIGEST" \
+		--build-arg "UV_VERSION=$$UV_VERSION" --build-arg "UV_IMAGE_DIGEST=$$UV_IMAGE_DIGEST" \
+		--build-arg "VERSION=$(VERSION)" --build-arg "REVISION=$(REVISION)" \
+		-t $(IMAGE_PREFIX)-app:$(TAG) .
 
 # Los argumentos salen de docker/versions.env (fuente: src/streamhouse/streaming/versions.py).
-docker-build-spark: ## Construye la imagen de Spark (streamhouse-spark:local): master, worker y driver
+docker-build-spark: ## Construye la imagen de Spark ($(IMAGE_PREFIX)-spark:$(TAG)): master, worker y driver
 	. docker/versions.env && docker build -f docker/spark/Dockerfile \
-		--build-arg "SPARK_IMAGE_TAG=$$SPARK_IMAGE_TAG" --build-arg "UV_VERSION=$$UV_VERSION" \
-		-t streamhouse-spark:local .
+		--build-arg "SPARK_IMAGE_TAG=$$SPARK_IMAGE_TAG" --build-arg "SPARK_IMAGE_DIGEST=$$SPARK_IMAGE_DIGEST" \
+		--build-arg "UV_VERSION=$$UV_VERSION" --build-arg "UV_IMAGE_DIGEST=$$UV_IMAGE_DIGEST" \
+		--build-arg "VERSION=$(VERSION)" --build-arg "REVISION=$(REVISION)" \
+		-t $(IMAGE_PREFIX)-spark:$(TAG) .
 
 # Los argumentos salen de docker/versions.env (fuentes: src/streamhouse/orchestration/versions.py y,
-# para uv, src/streamhouse/streaming/versions.py).
-docker-build-airflow: ## Construye la imagen de Airflow con los DAG horneados (streamhouse-airflow:local)
+# para uv y Python, src/streamhouse/streaming/versions.py).
+docker-build-airflow: ## Construye la imagen de Airflow con los DAG horneados ($(IMAGE_PREFIX)-airflow:$(TAG))
 	. docker/versions.env && docker build -f docker/airflow/Dockerfile \
-		--build-arg "AIRFLOW_IMAGE_TAG=$$AIRFLOW_IMAGE_TAG" --build-arg "AIRFLOW_VERSION=$$AIRFLOW_VERSION" \
+		--build-arg "AIRFLOW_IMAGE_TAG=$$AIRFLOW_IMAGE_TAG" --build-arg "AIRFLOW_IMAGE_DIGEST=$$AIRFLOW_IMAGE_DIGEST" \
+		--build-arg "AIRFLOW_CONSTRAINTS_SHA256=$$AIRFLOW_CONSTRAINTS_SHA256" \
+		--build-arg "AIRFLOW_VERSION=$$AIRFLOW_VERSION" \
 		--build-arg "AIRFLOW_PROVIDERS_DOCKER_VERSION=$$AIRFLOW_PROVIDERS_DOCKER_VERSION" \
 		--build-arg "AIRFLOW_PROVIDERS_POSTGRES_VERSION=$$AIRFLOW_PROVIDERS_POSTGRES_VERSION" \
-		--build-arg "UV_VERSION=$$UV_VERSION" \
-		-t streamhouse-airflow:local .
+		--build-arg "UV_VERSION=$$UV_VERSION" --build-arg "UV_IMAGE_DIGEST=$$UV_IMAGE_DIGEST" \
+		--build-arg "PYTHON_IMAGE_DIGEST=$$PYTHON_IMAGE_DIGEST" \
+		--build-arg "VERSION=$(VERSION)" --build-arg "REVISION=$(REVISION)" \
+		-t $(IMAGE_PREFIX)-airflow:$(TAG) .
+
+image-scan: ## Escanea con Trivy las imágenes propias (SCAN_IMAGES, TAG) y, en modo informe, las de terceros (SCAN_THIRD_PARTY)
+	$(if $(filter-out app spark airflow,$(SCAN_IMAGES)),$(error SCAN_IMAGES desconocido: $(filter-out app spark airflow,$(SCAN_IMAGES))))
+ifneq ($(filter app,$(SCAN_IMAGES)),)
+	$(TRIVY_RUN) --severity HIGH,CRITICAL --exit-code 1 $(IMAGE_PREFIX)-app:$(TAG)
+endif
+ifneq ($(filter airflow,$(SCAN_IMAGES)),)
+	$(TRIVY_RUN) --severity HIGH,CRITICAL --exit-code 1 $(IMAGE_PREFIX)-airflow:$(TAG)
+endif
+ifneq ($(filter spark,$(SCAN_IMAGES)),)
+	$(TRIVY_RUN) --severity HIGH --exit-code 0 $(IMAGE_PREFIX)-spark:$(TAG)
+	$(TRIVY_RUN) --severity CRITICAL --exit-code 1 $(IMAGE_PREFIX)-spark:$(TAG)
+endif
+ifeq ($(SCAN_THIRD_PARTY),yes)
+	for img in $$($(UV) run python -c "import pathlib, yaml; files = [pathlib.Path(p) for p in ('compose.yaml', 'compose.prod.yaml') if pathlib.Path(p).is_file()]; imgs = sorted({svc['image'] for f in files for svc in yaml.safe_load(f.read_text()).get('services', {}).values() if 'image' in svc and not str(svc['image']).startswith('\$${')}); print(' '.join(imgs))"); do $(TRIVY_RUN) --severity HIGH,CRITICAL --exit-code 0 "$$img"; done
+endif
+
+image-digests: ## Imprime tag -> digest actual en el registro de cada imagen fijada, sin modificar ficheros
+	@. docker/versions.env && for ref in \
+		"python:3.12-slim-bookworm" \
+		"ghcr.io/astral-sh/uv:$$UV_VERSION" \
+		"apache/spark:$$SPARK_IMAGE_TAG" \
+		"apache/airflow:$$AIRFLOW_IMAGE_TAG" \
+		"tecnativa/docker-socket-proxy:$$DOCKER_SOCKET_PROXY_TAG" \
+		$$($(UV) run python -c "import pathlib, yaml; files = [pathlib.Path(p) for p in ('compose.yaml', 'compose.prod.yaml') if pathlib.Path(p).is_file()]; refs = sorted({str(svc['image']).split('@', 1)[0] for f in files for svc in yaml.safe_load(f.read_text()).get('services', {}).values() if 'image' in svc and not str(svc['image']).startswith('\$${')}); print(' '.join(refs))"); \
+	do \
+		digest=$$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "$$ref" | tr -d '"'); \
+		printf '%-52s -> %s\n' "$$ref" "$$digest"; \
+	done | sort -u
 
 hadolint: ## Comprueba los tres Dockerfile (aplicación, Spark y Airflow) con hadolint (requiere Docker)
 	docker run --rm -i $(HADOLINT_IMAGE) < Dockerfile

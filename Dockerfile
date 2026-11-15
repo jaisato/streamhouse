@@ -3,12 +3,18 @@
 # perfil (Streamlit: extra dashboard), y las tareas Docker de Airflow (`lakehouse_reconcile` lee Silver con
 # DuckDB: extra lakehouse; Gold con dbt y el proyecto dbt/, y las validaciones con Great Expectations: extra
 # quality).
-# Dos etapas: la primera instala las dependencias con uv desde uv.lock; la segunda copia solo el
-# entorno virtual, sin uv, sin compiladores y sin caché. Sin JVM: Spark corre en su propia imagen.
+# Tres etapas: `uv` fija el binario por digest; `builder` instala las dependencias con uv desde uv.lock; la
+# final copia solo el entorno virtual, sin uv, sin compiladores y sin caché. Sin JVM: Spark corre en su imagen.
 
-FROM python:3.12-slim-bookworm AS builder
+ARG PYTHON_IMAGE_DIGEST=sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
+ARG UV_VERSION=0.13.7
+ARG UV_IMAGE_DIGEST=sha256:96f40d3904aad8d0bd010539001d36c8e2188b981e1334471a90c4a1d93bb490
 
-COPY --from=ghcr.io/astral-sh/uv:0.13.7 /uv /uvx /bin/
+FROM ghcr.io/astral-sh/uv:${UV_VERSION}@${UV_IMAGE_DIGEST} AS uv
+
+FROM python:3.12-slim-bookworm@${PYTHON_IMAGE_DIGEST} AS builder
+
+COPY --from=uv /uv /uvx /bin/
 
 # Bytecode compilado al construir (los servicios de compose corren con el sistema de ficheros de solo lectura) y
 # copias en lugar de enlaces duros, porque la caché de uv no viaja a la segunda etapa.
@@ -35,14 +41,22 @@ COPY src ./src
 RUN uv sync --locked --no-dev --no-editable --extra producer --extra serving --extra lakehouse --extra quality --extra dashboard
 
 
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-bookworm@${PYTHON_IMAGE_DIGEST}
+
+ARG VERSION=dev
+ARG REVISION=unknown
 
 LABEL org.opencontainers.image.source="https://github.com/jaisato/streamhouse" \
       org.opencontainers.image.title="streamhouse" \
-      org.opencontainers.image.description="CLI de streamhouse: simulador de la red de carga, topics de Kafka, productor, API de portabilidad y cuadro de mando"
+      org.opencontainers.image.description="CLI de streamhouse: simulador de la red de carga, topics de Kafka, productor, API de portabilidad y cuadro de mando" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.licenses="MIT"
 
 # Usuario de sistema sin shell ni directorio personal; el uid fijo permite fijarlo en Kubernetes.
-RUN useradd --system --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin streamhouse
+# /var/lib/streamhouse/spill es el punto de montaje de los volúmenes de derrame de DuckDB (api y dashboard).
+RUN useradd --system --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin streamhouse \
+    && install -d -o 10001 -g 10001 -m 700 /var/lib/streamhouse/spill
 
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
@@ -55,7 +69,7 @@ COPY config ./config
 COPY dbt ./dbt
 
 # dbt escribe target/ y logs/: van a /tmp, que en los servicios de compose es un tmpfs (los contenedores de tarea
-# aún tienen capa escribible; la PR 18 los endurece). Ni GX ni Streamlit envían
+# usan su capa escribible para el derrame de dbt y GX, sin capacidades ni swap). Ni GX ni Streamlit envían
 # analítica de uso.
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \

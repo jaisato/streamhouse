@@ -5,18 +5,20 @@
 #     entrypoint), así la versión del lado Python y la de los jars no pueden divergir;
 #   - los jars de Kafka, S3A y Delta (SPARK_PACKAGES), resueltos con Ivy al construir y horneados en
 #     /opt/spark/jars: en ejecución no hay Ivy ni red.
-# Las versiones vienen de docker/versions.env (fuente: src/streamhouse/streaming/versions.py); los
-# ARG llevan por defecto las mismas y `make docker-build-spark` las pasa desde ese fichero.
+# Las versiones y digests vienen de docker/versions.env (fuente: src/streamhouse/streaming/versions.py);
+# los ARG llevan por defecto las mismas y `make docker-build-spark` las pasa desde ese fichero.
 
 ARG SPARK_IMAGE_TAG=4.1.4-scala2.13-java21-ubuntu
+ARG SPARK_IMAGE_DIGEST=sha256:d7a09d9408dbae2a85f312d0768eacfe9f66727f56102c031f843e881bc44be5
 ARG UV_VERSION=0.13.7
+ARG UV_IMAGE_DIGEST=sha256:96f40d3904aad8d0bd010539001d36c8e2188b981e1334471a90c4a1d93bb490
 
-FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
+FROM ghcr.io/astral-sh/uv:${UV_VERSION}@${UV_IMAGE_DIGEST} AS uv
 
 
 # Python 3.12 gestionado por uv en una ruta fija, que las demás etapas copian tal cual. Es la única
 # etapa que corre como root: deja /app y /opt/streamhouse al usuario `spark` (185) de la imagen base.
-FROM apache/spark:${SPARK_IMAGE_TAG} AS python
+FROM apache/spark:${SPARK_IMAGE_TAG}@${SPARK_IMAGE_DIGEST} AS python
 
 USER 0
 COPY --from=uv /uv /uvx /bin/
@@ -58,11 +60,17 @@ RUN --mount=type=cache,target=/tmp/uv-cache,uid=185,gid=185 \
     uv sync --locked --no-dev --no-editable --extra streaming --no-install-package pyspark
 
 
-FROM apache/spark:${SPARK_IMAGE_TAG}
+FROM apache/spark:${SPARK_IMAGE_TAG}@${SPARK_IMAGE_DIGEST}
+
+ARG VERSION=dev
+ARG REVISION=unknown
 
 LABEL org.opencontainers.image.source="https://github.com/jaisato/streamhouse" \
       org.opencontainers.image.title="streamhouse-spark" \
-      org.opencontainers.image.description="Spark de streamhouse: master, worker y driver de streaming con Python 3.12 y los jars de Kafka, S3A y Delta"
+      org.opencontainers.image.description="Spark de streamhouse: master, worker y driver de streaming con Python 3.12 y los jars de Kafka, S3A y Delta" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.licenses="MIT"
 
 # De lo que menos cambia a lo que más: los jars (1,1 GB) primero, para que un cambio en Python o en
 # el código no reescriba su capa.

@@ -1,0 +1,230 @@
+# Vulnerabilidades aceptadas temporalmente en el escaneo de imágenes (Trivy).
+# Cada entrada exige `id`, `statement` y `expired_at` (máximo 90 días, lo comprueba
+# tests/unit/test_trivyignore.py). Las sin parche se filtran con --ignore-unfixed.
+vulnerabilities:
+  # --- apache/spark:4.1.4-scala2.13-java21-ubuntu y hadoop-aws 3.4.1 (CRITICAL) ---
+  - id: CVE-2026-75595
+    expired_at: 2027-02-10
+    statement: >-
+      io.netty:netty-handler incluido en apache/spark:4.1.4 y en el bundle AWS SDK de hadoop-aws 3.4.1;
+      afecta al enrutamiento SNI de servidores TLS Netty y Spark corre en red interna aislada sin TLS ni Spark Connect.
+  - id: CVE-2022-46337
+    expired_at: 2027-02-10
+    statement: >-
+      org.apache.derby:derby 10.16.1.1 incluido en /opt/spark/jars de apache/spark:4.1.4;
+      streamhouse no usa el metastore Derby ni expone autenticación LDAP de Derby.
+
+  # --- apache/airflow:slim-3.3.2-python3.12: paquetes Debian 12 heredados de la imagen oficial ---
+  - id: CVE-2026-109518
+    expired_at: 2027-02-10
+    statement: >-
+      Paquete apt heredado de apache/airflow:slim-3.3.2-python3.12; la imagen corre como usuario airflow
+      sin privilegios root y no ejecuta apt en construcción propia ni en producción.
+  - id: CVE-2026-111497
+    expired_at: 2027-02-10
+    statement: >-
+      libbrotli1 heredada de Debian 12 en apache/airflow:slim-3.3.2-python3.12 a la espera de nueva imagen oficial;
+      Airflow solo recibe tráfico autenticado tras el proxy inverso.
+  - id: CVE-2024-28757
+    expired_at: 2027-02-10
+    statement: >-
+      libexpat1 heredada de Debian 12 en apache/airflow:slim-3.3.2-python3.12; Airflow no procesa XML externo no fiable.
+  - id: CVE-2025-59375
+    expired_at: 2027-02-10
+    statement: >-
+      libexpat1 heredada de Debian 12 en apache/airflow:slim-3.3.2-python3.12; Airflow no procesa XML externo no fiable.
+  - id: CVE-2026-25210
+    expired_at: 2027-02-10
+    statement: >-
+      libexpat1 heredada de Debian 12 en apache/airflow:slim-3.3.2-python3.12; Airflow no procesa XML externo no fiable.
+  - id: CVE-2026-45186
+    expired_at: 2027-02-10
+    statement: >-
+      libexpat1 heredada de Debian 12 en apache/airflow:slim-3.3.2-python3.12; Airflow no procesa XML externo no fiable.
+  - id: CVE-2026-66046
+    expired_at: 2027-02-10
+    statement: >-
+      libexpat1 heredada de Debian 12 en apache/airflow:slim-3.3.2-python3.12; Airflow no procesa XML externo no fiable.
+  - id: CVE-2026-77214
+    expired_at: 2027-02-10
+    statement: >-
+      libexpat1 heredada de Debian 12 en apache/airflow:slim-3.3.2-python3.12; Airflow no procesa XML externo no fiable.
+  - id: CVE-2026-93990
+    expired_at: 2027-02-10
+    statement: >-
+      libexpat1 heredada de Debian 12 en apache/airflow:slim-3.3.2-python3.12; Airflow no procesa XML externo no fiable.
+  - id: CVE-2026-103111
+    expired_at: 2027-02-10
+    statement: >-
+      libpcre2-8-0 heredada de Debian 12 en apache/airflow:slim-3.3.2-python3.12; sin expresiones regulares de usuario.
+  - id: CVE-2026-8376
+    expired_at: 2027-02-10
+    statement: >-
+      Perl heredado de Debian 12 en apache/airflow:slim-3.3.2-python3.12 (además específico de arquitecturas de 32 bits);
+      streamhouse no ejecuta Perl en Airflow.
+  - id: CVE-2026-13221
+    expired_at: 2027-02-10
+    statement: >-
+      Perl heredado de Debian 12 en apache/airflow:slim-3.3.2-python3.12; streamhouse no ejecuta Perl en Airflow.
+  - id: CVE-2026-42496
+    expired_at: 2027-02-10
+    statement: >-
+      Archive::Tar de Perl heredado de apache/airflow:slim-3.3.2-python3.12; no se extraen archivos tar con Perl.
+  - id: CVE-2026-42497
+    expired_at: 2027-02-10
+    statement: >-
+      Archive::Tar de Perl heredado de apache/airflow:slim-3.3.2-python3.12; no se extraen archivos tar con Perl.
+  - id: CVE-2026-48962
+    expired_at: 2027-02-10
+    statement: >-
+      IO::Compress de Perl heredado de apache/airflow:slim-3.3.2-python3.12; streamhouse no ejecuta Perl en Airflow.
+  - id: CVE-2026-57432
+    expired_at: 2027-02-10
+    statement: >-
+      Perl heredado de Debian 12 en apache/airflow:slim-3.3.2-python3.12; streamhouse no ejecuta Perl en Airflow.
+  - id: CVE-2026-57433
+    expired_at: 2027-02-10
+    statement: >-
+      Módulo Storable de Perl heredado de apache/airflow:slim-3.3.2-python3.12; streamhouse no usa Perl en Airflow.
+  - id: CVE-2026-84782
+    expired_at: 2027-02-10
+    statement: >-
+      libssl3/openssl heredados de Debian 12 en apache/airflow:slim-3.3.2-python3.12; afecta a DTLS, no usado por Airflow.
+  - id: CVE-2026-53783
+    expired_at: 2027-02-10
+    statement: >-
+      rsync preinstalado en apache/airflow:slim-3.3.2-python3.12; Airflow no ejecuta rsync ni su demonio.
+  - id: CVE-2026-53784
+    expired_at: 2027-02-10
+    statement: >-
+      rsync preinstalado en apache/airflow:slim-3.3.2-python3.12; Airflow no ejecuta rsync ni su demonio.
+  - id: CVE-2026-53785
+    expired_at: 2027-02-10
+    statement: >-
+      rsync preinstalado en apache/airflow:slim-3.3.2-python3.12; Airflow no ejecuta rsync ni su demonio.
+  - id: CVE-2026-53789
+    expired_at: 2027-02-10
+    statement: >-
+      rsync preinstalado en apache/airflow:slim-3.3.2-python3.12; Airflow no ejecuta rsync ni su demonio.
+  - id: CVE-2026-53790
+    expired_at: 2027-02-10
+    statement: >-
+      rsync preinstalado en apache/airflow:slim-3.3.2-python3.12; Airflow no ejecuta rsync ni su demonio.
+  - id: CVE-2026-53791
+    expired_at: 2027-02-10
+    statement: >-
+      rsync preinstalado en apache/airflow:slim-3.3.2-python3.12; Airflow no ejecuta rsync ni su demonio.
+  - id: CVE-2026-53793
+    expired_at: 2027-02-10
+    statement: >-
+      rsync preinstalado en apache/airflow:slim-3.3.2-python3.12; Airflow no ejecuta rsync ni su demonio.
+  - id: CVE-2026-53795
+    expired_at: 2027-02-10
+    statement: >-
+      rsync preinstalado en apache/airflow:slim-3.3.2-python3.12; Airflow no ejecuta rsync ni su demonio.
+  - id: CVE-2026-53802
+    expired_at: 2027-02-10
+    statement: >-
+      rsync preinstalado en apache/airflow:slim-3.3.2-python3.12; Airflow no ejecuta rsync ni su demonio.
+  - id: CVE-2026-53803
+    expired_at: 2027-02-10
+    statement: >-
+      rsync preinstalado en apache/airflow:slim-3.3.2-python3.12; Airflow no ejecuta rsync ni su demonio.
+  - id: CVE-2026-70452
+    expired_at: 2027-02-10
+    statement: >-
+      rsync preinstalado en apache/airflow:slim-3.3.2-python3.12; Airflow no ejecuta rsync ni su demonio.
+  - id: CVE-2026-70455
+    expired_at: 2027-02-10
+    statement: >-
+      rsync preinstalado en apache/airflow:slim-3.3.2-python3.12; Airflow no ejecuta rsync ni su demonio.
+  - id: CVE-2026-70456
+    expired_at: 2027-02-10
+    statement: >-
+      rsync preinstalado en apache/airflow:slim-3.3.2-python3.12; Airflow no ejecuta rsync ni su demonio.
+  - id: CVE-2026-70457
+    expired_at: 2027-02-10
+    statement: >-
+      rsync preinstalado en apache/airflow:slim-3.3.2-python3.12; Airflow no ejecuta rsync ni su demonio.
+  - id: CVE-2026-70458
+    expired_at: 2027-02-10
+    statement: >-
+      rsync preinstalado en apache/airflow:slim-3.3.2-python3.12; Airflow no ejecuta rsync ni su demonio.
+  - id: CVE-2026-70460
+    expired_at: 2027-02-10
+    statement: >-
+      rsync preinstalado en apache/airflow:slim-3.3.2-python3.12; Airflow no ejecuta rsync ni su demonio.
+  - id: CVE-2026-70461
+    expired_at: 2027-02-10
+    statement: >-
+      rsync preinstalado en apache/airflow:slim-3.3.2-python3.12; Airflow no ejecuta rsync ni su demonio.
+  - id: CVE-2026-70463
+    expired_at: 2027-02-10
+    statement: >-
+      rsync preinstalado en apache/airflow:slim-3.3.2-python3.12; Airflow no ejecuta rsync ni su demonio.
+  - id: CVE-2026-70464
+    expired_at: 2027-02-10
+    statement: >-
+      rsync preinstalado en apache/airflow:slim-3.3.2-python3.12; Airflow no ejecuta rsync ni su demonio.
+  - id: CVE-2026-119741
+    expired_at: 2027-02-10
+    statement: >-
+      rsync preinstalado en apache/airflow:slim-3.3.2-python3.12; Airflow no ejecuta rsync ni su demonio.
+
+  # --- apache/airflow:slim-3.3.2-python3.12: binario /usr/bin/docker y constraints oficiales de Python ---
+  - id: CVE-2026-78667
+    expired_at: 2027-02-10
+    statement: >-
+      Go stdlib en /usr/bin/docker preinstalado en apache/airflow:slim-3.3.2-python3.12;
+      los DAG usan el SDK de Python contra docker-socket-proxy y no invocan ese binario.
+  - id: CVE-2026-78669
+    expired_at: 2027-02-10
+    statement: >-
+      Go stdlib en /usr/bin/docker preinstalado en apache/airflow:slim-3.3.2-python3.12;
+      los DAG usan el SDK de Python contra docker-socket-proxy y no invocan ese binario.
+  - id: CVE-2026-97031
+    expired_at: 2027-02-10
+    statement: >-
+      Go stdlib en /usr/bin/docker preinstalado en apache/airflow:slim-3.3.2-python3.12;
+      los DAG usan el SDK de Python contra docker-socket-proxy y no invocan ese binario.
+  - id: CVE-2026-111943
+    expired_at: 2027-02-10
+    statement: >-
+      Go stdlib en /usr/bin/docker preinstalado en apache/airflow:slim-3.3.2-python3.12;
+      los DAG usan el SDK de Python contra docker-socket-proxy y no invocan ese binario.
+  - id: GHSA-6q48-6c7w-9gw2
+    expired_at: 2027-02-10
+    statement: >-
+      certifi fijado por las constraints oficiales de Apache Airflow 3.3.2; Airflow solo habla por red interna.
+  - id: CVE-2026-114605
+    expired_at: 2027-02-10
+    statement: >-
+      dnspython fijado por las constraints oficiales de Apache Airflow 3.3.2; resolución DNS solo en red interna Docker.
+  - id: CVE-2026-128089
+    expired_at: 2027-02-10
+    statement: >-
+      dnspython fijado por las constraints oficiales de Apache Airflow 3.3.2; resolución DNS solo en red interna Docker.
+  - id: CVE-2026-114613
+    expired_at: 2027-02-10
+    statement: >-
+      msgpack fijado por las constraints oficiales de Apache Airflow 3.3.2; sin entrada msgpack externa no confiable.
+  - id: GHSA-6v7p-g79w-8964
+    expired_at: 2027-02-10
+    statement: >-
+      msgpack fijado por las constraints oficiales de Apache Airflow 3.3.2; sin entrada msgpack externa no confiable.
+  - id: CVE-2025-47273
+    expired_at: 2027-02-10
+    statement: >-
+      setuptools preinstalado en apache/airflow:slim-3.3.2-python3.12; PackageIndex no se usa en tiempo de ejecución.
+  - id: CVE-2026-97687
+    expired_at: 2027-02-10
+    statement: >-
+      urllib3 fijado por las constraints oficiales de Apache Airflow 3.3.2; sin proxies HTTPS salientes en Airflow.
+  - id: CVE-2026-97689
+    expired_at: 2027-02-10
+    statement: >-
+      urllib3 fijado por las constraints oficiales de Apache Airflow 3.3.2; tráfico HTTP interno a docker-socket-proxy.
+  - id: GHSA-hq85-5cpj-mr62
+    expired_at: 2027-02-10
+    statement: >-
+      uv preinstalado en apache/airflow:slim-3.3.2-python3.12; no se ejecuta en construcción propia ni en producción.
