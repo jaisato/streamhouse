@@ -34,6 +34,10 @@ TERRAFORM_IMAGE := hashicorp/terraform:1.17.1@sha256:a5d5a5a892c98f60fcbfa81eac2
 CLOUD_INIT_IMAGE := ubuntu:24.04@sha256:2198e4c65076e9cb0b3d695219df667c0e3b0072da64ca3c2648aca17dcecaf5
 TF_RUN = docker run --rm -u "$$(id -u):$$(id -g)" -e HOME=/tmp -v "$(CURDIR):/work" -w /work $(TERRAFORM_IMAGE) -chdir=infra/terraform
 TF_ARGS ?=
+PROD_ENV ?= $(HOME)/.config/streamhouse/prod.env
+DEPLOY_HOST ?=
+GHCR_USER ?= jaisato
+DEPLOY_TAG ?=
 # Imagen de Trivy fijada por digest para `make image-scan`.
 TRIVY_IMAGE := aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
 TRIVY_RUN = docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro \
@@ -64,7 +68,7 @@ PERF_RATES ?= 500,1000,2000
 SOAK ?= 0
 PERF_ARGS = --rates=$(PERF_RATES) --minutes $(MINUTES) --soak $(SOAK) --env-file $(ENV_FILE)
 
-.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf perf-day audit prod-config caddy-validate tf-init tf-fmt tf-validate tf-plan tf-apply tf-output tf-lock cloud-init-check repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
+.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf perf-day audit prod-config caddy-validate tf-init tf-fmt tf-validate tf-plan tf-apply tf-output tf-lock cloud-init-check repo-checks ci clean env env-prod deploy-bootstrap deploy-env deploy-sync deploy-run deploy-status server-check up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -174,7 +178,7 @@ cloud-init-check: ## Renderiza cloud-init sin proveedores y valida el esquema en
 
 repo-checks: hadolint prod-config caddy-validate tf-fmt tf-validate cloud-init-check ## Comprobaciones de ficheros: hadolint, actionlint, shellcheck, compose, Caddyfile, Terraform y cloud-init (gitleaks corre en pre-commit)
 	$(UV) tool run --from 'actionlint-py==1.7.12.25' --with 'shellcheck-py==0.11.0.1' actionlint -no-color
-	$(UV) tool run --from 'shellcheck-py==0.11.0.1' shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh deploy/ssh/*.sh docker/spark/*.sh docker/airflow/*.sh
+	$(UV) tool run --from 'shellcheck-py==0.11.0.1' shellcheck -x -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh deploy/ssh/*.sh deploy/scripts/*.sh docker/spark/*.sh docker/airflow/*.sh
 	$(COMPOSE_DUMMY_ENV) $(COMPOSE) --profile '*' config -q
 
 ci: lint typecheck test test-dags dbt-test audit repo-checks ## Lo que comprueba el CI (aquí la auditoría bloquea; en el CI solo avisa)
@@ -184,6 +188,35 @@ clean: ## Borra cachés y artefactos locales
 
 env: ## Crea .env con secretos aleatorios a partir de .env.example (no sobrescribe uno existente)
 	./scripts/gen-env.sh
+
+env-prod: ## Crea un .env de producción fuera del repositorio (PROD_ENV, DOMAIN, ACME_EMAIL) con permisos 600
+	./scripts/gen-env.sh --production --out "$(PROD_ENV)" \
+		$(if $(DOMAIN),--domain "$(DOMAIN)",) \
+		$(if $(ACME_EMAIL),--acme-email "$(ACME_EMAIL)",)
+
+deploy-bootstrap: ## Sube PROD_ENV a /opt/streamhouse/.env e inicia sesión en GHCR en DEPLOY_HOST (GHCR_USER)
+	@test -n "$(DEPLOY_HOST)" || { echo "uso: make deploy-bootstrap DEPLOY_HOST=<ip> [PROD_ENV=...] [GHCR_USER=...]" >&2; exit 2; }
+	./deploy/scripts/bootstrap.sh "$(DEPLOY_HOST)" "$(PROD_ENV)" "$(GHCR_USER)"
+
+deploy-env: ## Sube únicamente PROD_ENV a /opt/streamhouse/.env en DEPLOY_HOST (sin repetir el login en GHCR)
+	@test -n "$(DEPLOY_HOST)" || { echo "uso: make deploy-env DEPLOY_HOST=<ip> [PROD_ENV=...]" >&2; exit 2; }
+	./deploy/scripts/bootstrap.sh --env-only "$(DEPLOY_HOST)" "$(PROD_ENV)"
+
+deploy-sync: ## Sincroniza el paquete de DEPLOY_TAG=vX.Y.Z en DEPLOY_HOST a través del guardián SSH
+	@test -n "$(DEPLOY_HOST)" -a -n "$(DEPLOY_TAG)" || { echo "uso: make deploy-sync DEPLOY_HOST=<ip> DEPLOY_TAG=vX.Y.Z" >&2; exit 2; }
+	./deploy/scripts/sync.sh "$(DEPLOY_HOST)" "$(DEPLOY_TAG)"
+
+deploy-run: ## Ejecuta el despliegue de DEPLOY_TAG=vX.Y.Z en DEPLOY_HOST a través del guardián SSH
+	@test -n "$(DEPLOY_HOST)" -a -n "$(DEPLOY_TAG)" || { echo "uso: make deploy-run DEPLOY_HOST=<ip> DEPLOY_TAG=vX.Y.Z" >&2; exit 2; }
+	ssh "deploy@$(DEPLOY_HOST)" "/usr/local/lib/streamhouse/ssh-gate deploy $(DEPLOY_TAG)"
+
+deploy-status: ## Consulta el estado operativo en DEPLOY_HOST a través del guardián SSH
+	@test -n "$(DEPLOY_HOST)" || { echo "uso: make deploy-status DEPLOY_HOST=<ip>" >&2; exit 2; }
+	ssh "deploy@$(DEPLOY_HOST)" "/usr/local/lib/streamhouse/ssh-gate status"
+
+server-check: ## Comprueba por SSH el endurecimiento de DEPLOY_HOST tras el aprovisionamiento con cloud-init
+	@test -n "$(DEPLOY_HOST)" || { echo "uso: make server-check DEPLOY_HOST=<ip>" >&2; exit 2; }
+	./deploy/scripts/server-check.sh "$(DEPLOY_HOST)"
 
 up: ## Levanta los perfiles de COMPOSE_PROFILES (por defecto core) y espera a que estén listos
 	$(COMPOSE) up -d --remove-orphans

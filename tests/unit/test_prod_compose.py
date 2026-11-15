@@ -516,3 +516,16 @@ def test_the_e2e_override_isolates_the_stack() -> None:
 
     for name in OWN_IMAGE_SERVICES:
         assert services[name]["pull_policy"] == "never", name
+
+
+def test_every_required_variable_of_production_is_in_the_template() -> None:
+    prod_text = (ROOT / "compose.prod.yaml").read_text(encoding="utf-8")
+    base_text = (ROOT / "compose.yaml").read_text(encoding="utf-8")
+    required_in_compose = set(re.findall(r"\$\{([A-Z0-9_]+):\?", base_text + "\n" + prod_text))
+
+    template_text = (ROOT / "deploy" / "env.production.example").read_text(encoding="utf-8")
+    template_keys = set(re.findall(r"^([A-Z0-9_]+)=", template_text, re.M))
+
+    # IMAGE_TAG is exported dynamically by lib.sh from .deployed-tag, never stored in .env.
+    assert required_in_compose - template_keys == {"IMAGE_TAG"}
+    assert "IMAGE_TAG" not in template_keys

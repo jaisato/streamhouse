@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Fake ``git`` CLI for unit tests of ``deploy/scripts/*.sh``."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+import tarfile
+from pathlib import Path
+from typing import Any
+
+
+def _load_config() -> dict[str, Any]:
+    cfg_path = os.environ.get("FAKE_SCRIPT", "")
+    if cfg_path and Path(cfg_path).is_file():
+        data: dict[str, Any] = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+        return data
+    return {}
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    cfg = _load_config()
+    log_path = os.environ.get("FAKE_LOG", "")
+    if log_path:
+        with Path(log_path).open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"tool": "git", "argv": argv}) + "\n")
+
+    if argv[:2] == ["rev-parse", "--show-toplevel"]:
+        repo_root = cfg.get("git_toplevel", os.getcwd())
+        sys.stdout.write(f"{repo_root}\n")
+        return 0
+
+    if argv and argv[0] == "archive":
+        buf = io.BytesIO()
+        files = {
+            "compose.yaml": b"services: {}\n",
+            "compose.prod.yaml": b"services: {}\n",
+            "deploy/caddy/Caddyfile": b"{}\n",
+            "deploy/scripts/deploy.sh": b"#!/usr/bin/env bash\nexit 0\n",
+            "scripts/wait-for-stack.sh": b"#!/usr/bin/env bash\nexit 0\n",
+        }
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            for name, payload in files.items():
+                info = tarfile.TarInfo(name=name)
+                info.size = len(payload)
+                info.mode = 0o755 if name.endswith(".sh") else 0o644
+                tf.addfile(info, io.BytesIO(payload))
+        sys.stdout.buffer.write(buf.getvalue())
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

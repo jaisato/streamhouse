@@ -126,7 +126,7 @@ jobs:
         run: pipx run --spec 'actionlint-py==1.7.12.25' actionlint -no-color
 
       - name: Scripts (shellcheck)
-        run: shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh deploy/ssh/*.sh docker/spark/*.sh docker/airflow/*.sh
+        run: shellcheck -x -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh deploy/ssh/*.sh deploy/scripts/*.sh docker/spark/*.sh docker/airflow/*.sh
 
       - name: Ficheros compose (local, todos los perfiles)
         env:

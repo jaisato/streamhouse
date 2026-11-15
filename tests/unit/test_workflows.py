@@ -216,7 +216,9 @@ def test_shellcheck_covers_the_scripts_of_the_images_in_ci_and_in_the_makefile()
     steps = _load("ci.yml")["jobs"]["repo-checks"]["steps"]
     step = next(step for step in steps if step.get("name", "").startswith("Scripts"))
     makefile = (ROOT / "Makefile").read_text()
-    in_makefile = next(line for line in makefile.splitlines() if "shellcheck -S warning" in line)
+    in_makefile = next(
+        line for line in makefile.splitlines() if "shellcheck " in line and "-S warning" in line
+    )
 
     for globs in (step["run"], in_makefile):
         assert "docker/spark/*.sh" in globs
@@ -224,6 +226,7 @@ def test_shellcheck_covers_the_scripts_of_the_images_in_ci_and_in_the_makefile()
         assert "deploy/seaweedfs/*.sh" in globs
         assert "deploy/postgres/init/*.sh" in globs
         assert "deploy/ssh/*.sh" in globs
+        assert "deploy/scripts/*.sh" in globs
         assert "scripts/*.sh" in globs
 
 
@@ -639,3 +642,19 @@ def test_terraform_runs_whole_outside_a_pull_request() -> None:
     }
     assert "${{" not in tf_step["run"]
     assert '"$EVENT" = "pull_request"' in tf_step["run"]
+
+
+def test_makefile_defines_production_deploy_and_env_targets() -> None:
+    makefile = (ROOT / "Makefile").read_text()
+
+    for target in (
+        "env-prod",
+        "deploy-bootstrap",
+        "deploy-env",
+        "deploy-sync",
+        "deploy-run",
+        "deploy-status",
+        "server-check",
+    ):
+        assert re.search(rf"^\.PHONY:.* {re.escape(target)}( |$)", makefile, re.M)
+        assert _recipe(target).strip()
