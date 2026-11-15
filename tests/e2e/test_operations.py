@@ -101,6 +101,7 @@ def test_eleventh_export_in_a_day_returns_409_quota_exceeded(e2e_stack: E2EStack
 
             deadline = time.monotonic() + 60.0
             pending = set(ids)
+            time.sleep(2.0)
             while pending and time.monotonic() < deadline:
                 for exp_id in list(pending):
                     poll = api_client.get(f"/me/exports/{exp_id}", headers=headers)
@@ -111,7 +112,7 @@ def test_eleventh_export_in_a_day_returns_409_quota_exceeded(e2e_stack: E2EStack
                     else:
                         assert st in ("pending", "running"), f"unexpected state {st}"
                 if pending:
-                    time.sleep(0.8)
+                    time.sleep(2.0)
             assert not pending, f"exports {pending} did not finish within 60s"
 
         eleventh = api_client.post(
