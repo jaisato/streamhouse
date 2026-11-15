@@ -25,10 +25,12 @@ from structlog.testing import capture_logs
 
 from streamhouse.config import KafkaSettings, S3Settings, StreamingSettings
 from streamhouse.error_text import MAX_OPERATOR_ERROR_TEXT
+from streamhouse.observability.exposition import CONTENT_TYPE, parse
 from streamhouse.streaming import control
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.control import ControlServer, control_plane
 from streamhouse.streaming.maintenance import BackfillResult, MaintenanceBusyError, MaintenanceOps
+from streamhouse.streaming.metrics import JvmMemory
 
 WITHIN = timedelta(seconds=15)
 
@@ -39,6 +41,7 @@ class FakeListener:
     def __init__(self, progress: dict[str, dict[str, Any] | None]) -> None:
         self.progress = progress
         self.windows: list[timedelta | None] = []
+        self.heartbeats_withheld = 0
 
     def last_progress(self, name: str, within: timedelta | None = None) -> dict[str, Any] | None:
         self.windows.append(within)
@@ -189,6 +192,27 @@ def call(
     except urllib.error.HTTPError as error:
         with error:
             return error.code, json.loads(error.read()), error.headers
+
+
+def call_text(
+    plane: Plane,
+    method: str,
+    path: str,
+    *,
+    token: str | None = TOKEN,
+    scheme: str = "Bearer",
+) -> tuple[int, str, Any]:
+    """Send one request; return the status, the UTF-8 text body and the headers."""
+    headers = {} if token is None else {"Authorization": f"{scheme} {token}"}
+    request = urllib.request.Request(  # noqa: S310 - http to the local test server
+        plane.base + path, method=method, headers=headers
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:  # noqa: S310 - local http
+            return response.status, response.read().decode("utf-8"), response.headers
+    except urllib.error.HTTPError as error:
+        with error:
+            return error.code, error.read().decode("utf-8"), error.headers
 
 
 # --- authentication --------------------------------------------------------------------------
@@ -363,7 +387,7 @@ def test_a_read_only_token_equal_to_the_full_one_is_refused(ctx: StreamingContex
 
 
 METHODS = ("GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS")
-READ_ROUTES = ("/health", "/queries")
+READ_ROUTES = ("/health", "/queries", "/metrics")
 OPERATION_ROUTES = (
     "/maintenance/optimize",
     "/maintenance/compact",
@@ -481,6 +505,10 @@ def test_health_is_200_with_each_query_and_the_maintenance_state(plane: Plane) -
             "running": None,
             "last": plane.ops.last,
             "last_by_op": plane.ops.last_by_op,
+        },
+        "driver": {
+            "jvm_heap_used_bytes": None,
+            "jvm_heap_max_bytes": None,
         },
     }
     assert set(plane.listener.windows) == {WITHIN}
@@ -987,3 +1015,140 @@ def test_an_error_outside_an_operation_is_a_json_500(plane: Plane) -> None:
     assert (status, body) == (500, {"error": "internal_error"})
     assert any(e["event"] == "control_request_failed" for e in logs)
     assert any(e["event"] == "control_request" and e["status"] == 500 for e in logs)
+
+
+# --- /metrics and driver JVM heap ------------------------------------------------------------
+
+
+def test_metrics_answers_the_text_format_with_the_read_only_token(read_plane: Plane) -> None:
+    read_plane.listener.heartbeats_withheld = 4
+    status, text, headers = call_text(read_plane, "GET", "/metrics", token=READ_TOKEN)
+
+    assert status == 200
+    assert headers["Content-Type"] == CONTENT_TYPE
+    parsed = parse(text)
+    assert parsed["streamhouse_query_healthy"] == [
+        ({"query": "bronze"}, 1.0),
+        ({"query": "silver"}, 1.0),
+    ]
+    assert parsed["streamhouse_driver_heartbeat_withheld_total"] == [({}, 4.0)]
+    assert parsed["streamhouse_sessions_merge_lock_waits_total"] == [({}, 0.0)]
+    assert parsed["streamhouse_maintenance_last_failed"] == [
+        ({"op": "vacuum"}, 0.0),
+        ({"op": "backfill"}, 1.0),
+    ]
+
+
+def test_metrics_needs_a_token(plane: Plane) -> None:
+    status, body, headers = call(plane, "GET", "/metrics", token=None)
+
+    assert status == 401
+    assert body == {"error": "unauthorized"}
+    assert headers["WWW-Authenticate"] == "Bearer"
+
+
+def test_metrics_is_get_only(read_plane: Plane) -> None:
+    for token in (TOKEN, READ_TOKEN):
+        status, body, headers = call(read_plane, "POST", "/metrics", token=token)
+        assert status == 405
+        assert body == {"error": "method_not_allowed", "allowed": ["GET"]}
+        assert headers["Allow"] == "GET"
+
+
+def test_the_read_only_token_still_cannot_run_an_operation(read_plane: Plane) -> None:
+    for path in ("/maintenance/optimize", "/maintenance/compact"):
+        status, body, _ = call(read_plane, "POST", path, token=READ_TOKEN)
+        assert status == 403
+        assert body["error"] == "forbidden"
+    assert read_plane.ops.calls == []
+
+
+def test_metrics_answers_200_while_health_is_503(plane: Plane) -> None:
+    plane.listener.progress["silver"] = progress(healthy=False)
+
+    assert call(plane, "GET", "/health")[0] == 503
+    status, text, headers = call_text(plane, "GET", "/metrics")
+    assert status == 200
+    assert headers["Content-Type"] == CONTENT_TYPE
+    assert parse(text)["streamhouse_query_healthy"] == [
+        ({"query": "bronze"}, 1.0),
+        ({"query": "silver"}, 0.0),
+    ]
+
+
+def test_metrics_without_a_jvm_leaves_the_heap_out(ctx: StreamingContext) -> None:
+    def broken_jvm() -> JvmMemory | None:
+        raise RuntimeError("py4j gateway gone")
+
+    listener = FakeListener({"bronze": progress()})
+    handles: dict[str, Any] = {"bronze": SimpleNamespace(isActive=True)}
+    server = ControlServer(
+        ctx,
+        cast(Any, listener),
+        cast(Any, handles),
+        cast(Any, FakeOps()),
+        TOKEN,
+        WITHIN,
+        jvm=broken_jvm,
+        host="127.0.0.1",
+        port=0,
+    )
+    server.start()
+    try:
+        plane = Plane(server, FakeOps(), listener, handles)
+        status, text, _ = call_text(plane, "GET", "/metrics")
+        assert status == 200
+        parsed = parse(text)
+        assert "streamhouse_driver_jvm_heap_used_bytes" not in parsed
+        assert "streamhouse_driver_jvm_heap_max_bytes" not in parsed
+        _, health, _ = call(plane, "GET", "/health")
+        assert health["driver"] == {
+            "jvm_heap_used_bytes": None,
+            "jvm_heap_max_bytes": None,
+        }
+    finally:
+        server.stop()
+
+
+def test_health_reports_the_driver_heap(ctx: StreamingContext) -> None:
+    listener = FakeListener({"bronze": progress()})
+    handles: dict[str, Any] = {"bronze": SimpleNamespace(isActive=True)}
+    server = ControlServer(
+        ctx,
+        cast(Any, listener),
+        cast(Any, handles),
+        cast(Any, FakeOps()),
+        TOKEN,
+        WITHIN,
+        jvm=lambda: JvmMemory(used_bytes=120_000_000, max_bytes=512_000_000),
+        merge_lock_waits=lambda: 7,
+        host="127.0.0.1",
+        port=0,
+    )
+    server.start()
+    try:
+        plane = Plane(server, FakeOps(), listener, handles)
+        status, health, _ = call(plane, "GET", "/health")
+        assert status == 200
+        assert health["driver"] == {
+            "jvm_heap_used_bytes": 120_000_000,
+            "jvm_heap_max_bytes": 512_000_000,
+        }
+        _, text, _ = call_text(plane, "GET", "/metrics")
+        parsed = parse(text)
+        assert parsed["streamhouse_driver_jvm_heap_used_bytes"] == [({}, 120_000_000.0)]
+        assert parsed["streamhouse_driver_jvm_heap_max_bytes"] == [({}, 512_000_000.0)]
+        assert parsed["streamhouse_sessions_merge_lock_waits_total"] == [({}, 7.0)]
+    finally:
+        server.stop()
+
+
+def test_the_log_line_of_metrics_carries_no_header(read_plane: Plane) -> None:
+    with capture_logs() as logs:
+        status, _, _ = call_text(read_plane, "GET", "/metrics", token=READ_TOKEN)
+
+    assert status == 200
+    lines = [entry for entry in logs if entry["event"] == "control_request"]
+    assert [(e["method"], e["path"], e["status"]) for e in lines] == [("GET", "/metrics", 200)]
+    assert TOKEN not in repr(logs)
+    assert READ_TOKEN not in repr(logs)

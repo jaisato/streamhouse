@@ -126,6 +126,7 @@ class ControlAction(StrEnum):
     backfill = "backfill"
     health = "health"
     queries = "queries"
+    metrics = "metrics"
 
 
 #: The client call behind each action, given the ``--hours`` and ``--retain-hours`` options.
@@ -147,7 +148,7 @@ def control(
         typer.Argument(
             help=(
                 "optimize, compact, vacuum, retention or backfill run maintenance; "
-                "health, queries read."
+                "health, queries, metrics read."
             ),
             show_default=False,
         ),
@@ -198,6 +199,10 @@ def control(
         typer.echo(f"--url: {error}", err=True)
         raise typer.Exit(code=1) from None
     try:
+        if action is ControlAction.metrics:
+            text = client.metrics()
+            typer.echo(text, nl=not text.endswith("\n"))
+            return
         response = _CALLS[action](client, hours, retain_hours)
     except ControlPlaneError as error:
         _report_failure(error)

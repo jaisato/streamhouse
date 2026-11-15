@@ -29,6 +29,23 @@ def test_settings_defaults_without_environment() -> None:
     assert settings.env == "local"
     assert settings.log_level == "INFO"
     assert settings.log_json is True
+    assert settings.service == "cli"
+
+
+def test_settings_rejects_an_invalid_service_name_naming_the_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from streamhouse.config import describe_settings_error
+
+    monkeypatch.setenv("STREAMHOUSE_SERVICE", "API!")
+
+    with pytest.raises(ValidationError) as excinfo:
+        Settings()
+
+    lines = describe_settings_error(excinfo.value, Settings)
+    assert len(lines) == 1
+    assert "STREAMHOUSE_SERVICE" in lines[0]
+    assert "API!" not in lines[0]
 
 
 def test_settings_reads_prefixed_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -193,3 +210,28 @@ def test_both_settings_share_the_reference_prefix_default_and_pattern() -> None:
         == pattern(StreamingSettings, "silver_checkpoint_name")
         == PATH_SEGMENT_PATTERN
     )
+
+
+def test_api_metrics_token_is_optional_and_header_safe(monkeypatch: pytest.MonkeyPatch) -> None:
+    from streamhouse.config import ApiSettings, describe_settings_error
+
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", "a" * 32)
+    monkeypatch.delenv("STREAMHOUSE_API_METRICS_TOKEN", raising=False)
+    assert ApiSettings().metrics_token is None
+
+    monkeypatch.setenv("STREAMHOUSE_API_METRICS_TOKEN", "   ")
+    assert ApiSettings().metrics_token is None
+    assert ApiSettings(metrics_token=SecretStr("")).metrics_token is None
+
+    monkeypatch.setenv("STREAMHOUSE_API_METRICS_TOKEN", "tok-1234")
+    token = ApiSettings().metrics_token
+    assert token is not None
+    assert token.get_secret_value() == "tok-1234"
+
+    for invalid in (" tok-1234", "tok-1234\n", "café"):
+        monkeypatch.setenv("STREAMHOUSE_API_METRICS_TOKEN", invalid)
+        with pytest.raises(ValidationError) as excinfo:
+            ApiSettings()
+        lines = describe_settings_error(excinfo.value, ApiSettings)
+        assert any("STREAMHOUSE_API_METRICS_TOKEN" in line for line in lines)
+        assert all(invalid.strip() not in line for line in lines)

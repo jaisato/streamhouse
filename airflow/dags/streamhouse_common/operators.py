@@ -98,7 +98,11 @@ class StreamhouseDockerOperator(DockerOperator):
             task_id=task_id,
             command=command,
             image=UNRESOLVED_IMAGE,
-            environment={"HOME": TASK_HOME, **environment},
+            environment={
+                "HOME": TASK_HOME,
+                **environment,
+                "STREAMHOUSE_SERVICE": "airflow-task",
+            },
             user=TASK_USER,
             mem_limit=TASK_MEMORY_LIMIT,
             mounts=[],

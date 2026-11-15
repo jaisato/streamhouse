@@ -32,14 +32,21 @@ def _load(name: str, path: Path) -> ModuleType:
 
 @contextmanager
 def script(name: str) -> Iterator[ModuleType]:
-    """``scripts/<name>.py`` as the module ``<name>_script``, with ``_stack`` loaded for it."""
-    names = ["_stack", f"{name}_script"]
+    """``scripts/<name>.py`` as a module, with ``_stack`` (and ``perf`` for ``_perf_day``)
+    loaded for it."""
+    names = ["_stack"]
     try:
         stack = _load("_stack", SCRIPTS / "_stack.py")
         if name == "_stack":
             yield stack
+        elif name in ("perf", "_perf_day"):
+            names += ["perf", "_perf_day"]
+            perf = _load("perf", SCRIPTS / "perf.py")
+            day = _load("_perf_day", SCRIPTS / "_perf_day.py")
+            yield perf if name == "perf" else day
         else:
-            yield _load(names[1], SCRIPTS / f"{name}.py")
+            names.append(f"{name}_script")
+            yield _load(names[-1], SCRIPTS / f"{name}.py")
     finally:
         for loaded in names:
             sys.modules.pop(loaded, None)

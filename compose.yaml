@@ -12,6 +12,14 @@ name: streamhouse
 x-restart: &restart
   restart: unless-stopped
 
+# Umbrales comunes de alerta compartidos por `airflow-scheduler` (DAG `streaming_health`) y `dashboard`
+# (página Salud), para que ambos evalúen exactamente las mismas reglas.
+x-alert-thresholds: &alert-thresholds
+  STREAMHOUSE_ALERTS_MAX_OFFSETS_BEHIND: ${STREAMHOUSE_ALERTS_MAX_OFFSETS_BEHIND:-100000}
+  STREAMHOUSE_ALERTS_MAX_IDLE_S: ${STREAMHOUSE_ALERTS_MAX_IDLE_S:-1800}
+  STREAMHOUSE_ALERTS_MAX_EXPORT_WAIT_S: ${STREAMHOUSE_ALERTS_MAX_EXPORT_WAIT_S:-1800}
+  STREAMHOUSE_ALERTS_MAX_ANCHOR_AGE_S: ${STREAMHOUSE_ALERTS_MAX_ANCHOR_AGE_S:-7200}
+
 # Imagen de Spark (docker/spark/Dockerfile) común a spark-master, spark-worker y streaming; el
 # entrypoint elige el papel por el primer argumento. `make docker-build-spark` la construye, y
 # `compose up` también si no existe. Los argumentos son los de docker/versions.env (lo comprueba
@@ -163,6 +171,7 @@ services:
     profiles: [core]
     command: ["topics", "init"]
     environment:
+      STREAMHOUSE_SERVICE: topics-init
       STREAMHOUSE_KAFKA_BOOTSTRAP_SERVERS: kafka:19092
     depends_on:
       kafka:
@@ -198,6 +207,7 @@ services:
       - --reference
       - s3://${STREAMHOUSE_S3_LAKEHOUSE_BUCKET:-lakehouse}/${STREAMHOUSE_STREAMING_REFERENCE_PREFIX:-reference}
     environment:
+      STREAMHOUSE_SERVICE: producer
       STREAMHOUSE_KAFKA_BOOTSTRAP_SERVERS: kafka:19092
       # Cambiarlo cambia todos los seudónimos de conductor: ver docs/local-dev.md.
       STREAMHOUSE_PRODUCER_PEPPER: ${STREAMHOUSE_PRODUCER_PEPPER:?define STREAMHOUSE_PRODUCER_PEPPER en .env (make env)}
@@ -234,6 +244,7 @@ services:
     profiles: [streaming]
     command: ["master"]
     environment:
+      STREAMHOUSE_SERVICE: spark-master
       SPARK_DAEMON_MEMORY: 512m
     read_only: true
     tmpfs: ["/tmp"]
@@ -260,6 +271,7 @@ services:
     profiles: [streaming]
     command: ["worker"]
     environment:
+      STREAMHOUSE_SERVICE: spark-worker
       SPARK_MASTER_URL: spark://spark-master:7077
       SPARK_WORKER_CORES: 2
       SPARK_WORKER_MEMORY: 2g
@@ -298,6 +310,7 @@ services:
     command:
       ["driver", "streaming", "run", "--queries", "bronze,silver,cp_metrics_1m,site_power_15m,charging_sessions"]
     environment:
+      STREAMHOUSE_SERVICE: streaming
       STREAMHOUSE_STREAMING_MASTER: spark://spark-master:7077
       STREAMHOUSE_STREAMING_DRIVER_HOST: streaming
       STREAMHOUSE_STREAMING_CONTROL_TOKEN: ${STREAMHOUSE_STREAMING_CONTROL_TOKEN:?define STREAMHOUSE_STREAMING_CONTROL_TOKEN en .env (make env)}
@@ -382,6 +395,7 @@ services:
     profiles: [serving]
     command: ["api", "migrate"]
     environment:
+      STREAMHOUSE_SERVICE: api-migrate
       STREAMHOUSE_DB_HOST: postgres
       STREAMHOUSE_DB_PASSWORD: ${STREAMHOUSE_DB_PASSWORD:?define STREAMHOUSE_DB_PASSWORD en .env (make env)}
       STREAMHOUSE_LOG_LEVEL: ${STREAMHOUSE_LOG_LEVEL:-INFO}
@@ -415,9 +429,11 @@ services:
     profiles: [serving]
     command: ["api", "serve"]
     environment:
+      STREAMHOUSE_SERVICE: api
       STREAMHOUSE_API_BIND_HOST: 0.0.0.0
       # Las claves se guardan como HMAC con él: cambiarlo invalida todas las emitidas.
       STREAMHOUSE_API_KEY_PEPPER: ${STREAMHOUSE_API_KEY_PEPPER:?define STREAMHOUSE_API_KEY_PEPPER en .env (make env)}
+      STREAMHOUSE_API_METRICS_TOKEN: ${STREAMHOUSE_API_METRICS_TOKEN:-}
       STREAMHOUSE_API_PUBLIC_S3_ENDPOINT: ${STREAMHOUSE_API_PUBLIC_S3_ENDPOINT:-http://localhost:8333}
       STREAMHOUSE_DB_HOST: postgres
       STREAMHOUSE_DB_PASSWORD: ${STREAMHOUSE_DB_PASSWORD:?define STREAMHOUSE_DB_PASSWORD en .env (make env)}
@@ -502,6 +518,8 @@ services:
     profiles: [serving]
     command: ["dashboard", "serve"]
     environment:
+      <<: *alert-thresholds
+      STREAMHOUSE_SERVICE: dashboard
       STREAMHOUSE_DASHBOARD_BIND_HOST: 0.0.0.0
       # Consultas que corren a la vez en su DuckDB, sean cuantas sean las sesiones del navegador (las demás
       # esperan su turno), y la memoria de ese DuckDB. En 256MB caben cinco consultas de la tabla de sesiones con
@@ -515,6 +533,7 @@ services:
       STREAMHOUSE_DASHBOARD_DEMO_API_KEY: ${STREAMHOUSE_DASHBOARD_DEMO_API_KEY:-}
       STREAMHOUSE_ORCHESTRATION_CONTROL_URL: http://streaming:8090
       STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN: ${STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN:-}
+      STREAMHOUSE_API_METRICS_TOKEN: ${STREAMHOUSE_API_METRICS_TOKEN:-}
       STREAMHOUSE_S3_ENDPOINT: http://objectstore:8333
       STREAMHOUSE_S3_ACCESS_KEY: ${STREAMHOUSE_S3_ACCESS_KEY:?define STREAMHOUSE_S3_ACCESS_KEY en .env (make env)}
       STREAMHOUSE_S3_SECRET_KEY: ${STREAMHOUSE_S3_SECRET_KEY:?define STREAMHOUSE_S3_SECRET_KEY en .env (make env)}
@@ -653,9 +672,13 @@ services:
     <<: *airflow
     command: ["scheduler"]
     environment:
-      <<: *airflow-env
+      <<: [*airflow-env, *alert-thresholds]
       STREAMHOUSE_STREAMING_CONTROL_TOKEN: ${STREAMHOUSE_STREAMING_CONTROL_TOKEN:?define STREAMHOUSE_STREAMING_CONTROL_TOKEN en .env (make env)}
       STREAMHOUSE_ORCHESTRATION_CONTROL_URL: http://streaming:8090
+      STREAMHOUSE_ALERTS_API_URL: ${STREAMHOUSE_ALERTS_API_URL-http://api:8000}
+      STREAMHOUSE_API_METRICS_TOKEN: ${STREAMHOUSE_API_METRICS_TOKEN:-}
+      STREAMHOUSE_ALERTS_WEBHOOK_URL: ${STREAMHOUSE_ALERTS_WEBHOOK_URL:-}
+      STREAMHOUSE_ALERTS_WEBHOOK_SECRET: ${STREAMHOUSE_ALERTS_WEBHOOK_SECRET:-}
       STREAMHOUSE_APP_IMAGE: ${STREAMHOUSE_IMAGE:-streamhouse-app}:${IMAGE_TAG:-local}
       STREAMHOUSE_DOCKER_URL: tcp://docker-socket-proxy:2375
       STREAMHOUSE_DOCKER_NETWORK: streamhouse

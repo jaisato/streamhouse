@@ -63,6 +63,8 @@ from streamhouse.streaming.maintenance import (
     MaintenanceBusyError,
     MaintenanceOps,
     SilverPosition,
+    nightly_zorder_scope,
+    older_partitions,
     read_silver_position,
 )
 from streamhouse.streaming.silver.decode import decode_arrow_batches, decoded_schema
@@ -191,8 +193,11 @@ def append(spark: SparkSession, ctx: FakeContext, spec: TableSpec, rows: DataFra
     rows.write.format("delta").mode("append").save(ctx.uri(spec))
 
 
-def event(event_type: EventType) -> Event:
-    return BY_TYPE[event_type].model_copy(update={"event_id": uuid.uuid4()})
+def event(event_type: EventType, *, event_time: datetime | None = None) -> Event:
+    updates: dict[str, Any] = {"event_id": uuid.uuid4()}
+    if event_time is not None:
+        updates |= {"event_time": event_time, "produced_at": event_time}
+    return BY_TYPE[event_type].model_copy(update=updates)
 
 
 # --- retention -------------------------------------------------------------------------------
@@ -829,13 +834,16 @@ def decoded_frame(spark: SparkSession, rows: list[tuple[Any, ...]]) -> DataFrame
     return spark.createDataFrame(decoded, decoded_schema())
 
 
-def typed_rows(spark: SparkSession, event_type: EventType) -> DataFrame:
-    """One event of ``event_type`` as its Silver table stores it (``EVENT_TIME``'s date).
+def typed_rows(
+    spark: SparkSession, event_type: EventType, *, event_time: datetime | None = None
+) -> DataFrame:
+    """One event of ``event_type`` as its Silver table stores it.
 
     Decoded in this process and then held as local rows, so that each small append needs no
     Python worker.
     """
-    rows = [bronze_row(encode_event(event(event_type)), NOW - timedelta(hours=1))]
+    encoded = encode_event(event(event_type, event_time=event_time))
+    rows = [bronze_row(encoded, NOW - timedelta(hours=1))]
     typed = typed_payload(decoded_frame(spark, rows), event_type)
     return spark.createDataFrame(typed.collect(), typed.schema)
 
@@ -862,7 +870,7 @@ def test_optimize_compacts_small_files_zorders_where_set_and_spares_the_live_ses
     spark: SparkSession, ctx: FakeContext
 ) -> None:
     heartbeat = typed_rows(spark, EventType.Heartbeat)
-    started = typed_rows(spark, EventType.SessionStarted)
+    started = typed_rows(spark, EventType.SessionStarted, event_time=NOW - timedelta(days=1))
     small_appends(spark, ctx, SILVER_HEARTBEATS, lambda: heartbeat, 2)
     small_appends(spark, ctx, SILVER_SESSION_STARTED, lambda: started, 2)
     yesterday = TODAY - timedelta(days=1)  # TODAY is the date of the ops' clock (FakeClock)
@@ -1098,14 +1106,14 @@ def test_each_table_takes_its_own_duration_from_the_monotonic_clock(
     spark: SparkSession, ctx: FakeContext
 ) -> None:
     clock = FakeClock()  # its wall clock stands still: only the monotonic one moves
-    # charging_sessions: 0.25 s, a conflict, the 1 s wait and 0.5 s more; silver_heartbeats: 1.5 s
-    table = TimedOptimize([conflict()], clock, [0.25, 0.5, 1.5])
+    # charging_sessions: 0.25 s, a conflict, the 1 s wait and 0.3 + 0.2 s; silver_heartbeats: 1.5 s
+    table = TimedOptimize([conflict()], clock, [0.25, 0.3, 0.2, 1.5])
     ops = ops_for(spark, ctx, clock, delta_table=FakeDeltaTable(table))
 
     result = ops.optimize((CHARGING_SESSIONS, SILVER_HEARTBEATS))
 
     assert result == {
-        "charging_sessions": {"files_added": 1, "files_removed": 2, "duration_ms": 1750},
+        "charging_sessions": {"files_added": 2, "files_removed": 4, "duration_ms": 1750},
         "silver_heartbeats": {"files_added": 1, "files_removed": 2, "duration_ms": 1500},
     }
     assert ops.last is not None
@@ -1523,3 +1531,192 @@ def test_compact_is_busy_while_another_operation_runs(
 
     assert excinfo.value.running == "optimize"
     assert not worker.is_alive()
+
+
+# --- nightly optimize ------------------------------------------------------------------------
+
+
+def _files_by_partition(files: dict[str, int]) -> dict[str, set[str]]:
+    grouped: dict[str, set[str]] = {}
+    for path in files:
+        grouped.setdefault(Path(path).parent.name, set()).add(path)
+    return grouped
+
+
+def _table_properties(spark: SparkSession, uri: str) -> dict[str, str]:
+    detail = spark.sql(f"DESCRIBE DETAIL delta.`{uri}`").first()
+    assert detail is not None
+    return dict(detail["properties"])
+
+
+def test_the_nightly_zorder_rewrites_yesterday_only_and_compacts_older_small_files(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    yesterday = TODAY - timedelta(days=1)
+    assert nightly_zorder_scope(SILVER_SESSION_STARTED, TODAY) == (
+        f"event_date >= DATE'{yesterday}' AND event_date < DATE'{TODAY}'"
+    )
+    assert nightly_zorder_scope(CHARGING_SESSIONS, TODAY) == (
+        f"start_date >= DATE'{yesterday}' AND start_date < DATE'{TODAY}'"
+    )
+    assert older_partitions(SILVER_SESSION_STARTED, TODAY) == f"event_date < DATE'{yesterday}'"
+    assert older_partitions(CHARGING_SESSIONS, TODAY) == f"start_date < DATE'{yesterday}'"
+    assert not hasattr(maintenance, "OPTIMIZE_WHERE")
+
+    d3, d2 = TODAY - timedelta(days=3), TODAY - timedelta(days=2)
+    plan = ((d3, 1), (d2, 2), (yesterday, 3), (TODAY, 2))
+    for day, appends in plan:
+        rows = partial(dated_rows, spark, SILVER_SESSION_STARTED, day)
+        small_appends(spark, ctx, SILVER_SESSION_STARTED, rows, appends)
+    uri = ctx.uri(SILVER_SESSION_STARTED)
+    before = _files_by_partition(live_files(spark, uri))
+    ops = ops_for(spark, ctx)
+    spark.conf.unset(MIN_FILE_SIZE_CONF)
+    spark.conf.unset(MAX_FILE_SIZE_CONF)
+
+    first = ops.optimize((SILVER_SESSION_STARTED,))
+
+    # Z-order removes the 3 of yesterday and adds 1; older compaction removes the 2 of TODAY-2
+    # and adds 1; TODAY-3 (already 1 file) and TODAY (left to hourly compaction) stay untouched.
+    expected_first = {"files_added": 2, "files_removed": 5, "duration_ms": 0}
+    assert first == {"silver_session_started": expected_first}
+    after = _files_by_partition(live_files(spark, uri))
+    assert after[f"event_date={d3}"] == before[f"event_date={d3}"]
+    assert after[f"event_date={TODAY}"] == before[f"event_date={TODAY}"]
+    assert len(after[f"event_date={d2}"]) == 1
+    assert len(after[f"event_date={yesterday}"]) == 1
+    assert file_size_confs(spark) == (None, None)
+
+    commits = [row.asDict() for row in DeltaTable.forPath(spark, uri).history(2).collect()]
+    compacted, zordered = commits[0], commits[1]
+    assert zordered["operation"] == "OPTIMIZE"
+    assert zordered["operationParameters"]["zOrderBy"] == '["driver_pseudo_id"]'
+    assert zordered["operationMetrics"]["numRemovedFiles"] == "3"
+    assert zordered["operationMetrics"]["numAddedFiles"] == "1"
+    assert compacted["operation"] == "OPTIMIZE"
+    assert compacted["operationParameters"]["zOrderBy"] == "[]"
+    assert compacted["operationMetrics"]["numRemovedFiles"] == "2"
+    assert compacted["operationMetrics"]["numAddedFiles"] == "1"
+
+    version_after_first = version(spark, uri)
+    second = ops.optimize((SILVER_SESSION_STARTED,))
+
+    # Second pass: Z-order rewrites yesterday (1 -> 1); older compaction finds only 1-file
+    # partitions and makes no commit.
+    expected_second = {"files_added": 1, "files_removed": 1, "duration_ms": 0}
+    assert second == {"silver_session_started": expected_second}
+    assert version(spark, uri) == version_after_first + 1
+    after_second = _files_by_partition(live_files(spark, uri))
+    assert after_second[f"event_date={d2}"] == after[f"event_date={d2}"]
+    assert after_second[f"event_date={TODAY}"] == before[f"event_date={TODAY}"]
+
+
+def test_tables_without_zorder_are_compacted_as_before(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    for offset in range(3):
+        day = TODAY - timedelta(days=offset)
+        small_appends(
+            spark, ctx, SILVER_HEARTBEATS, partial(dated_rows, spark, SILVER_HEARTBEATS, day), 2
+        )
+    uri = ctx.uri(SILVER_HEARTBEATS)
+    ops = ops_for(spark, ctx)
+
+    first = ops.optimize((SILVER_HEARTBEATS,))
+    second = ops.optimize((SILVER_HEARTBEATS,))
+
+    assert first == {"silver_heartbeats": {"files_added": 3, "files_removed": 6, "duration_ms": 0}}
+    assert second == {"silver_heartbeats": {"files_added": 0, "files_removed": 0, "duration_ms": 0}}
+    commit = last_commit(spark, uri)
+    assert commit["operation"] == "OPTIMIZE"
+    assert commit["operationParameters"]["zOrderBy"] == "[]"
+    assert commit["operationParameters"].get("predicate") in (None, "[]")
+
+
+def test_the_nightly_optimize_of_sessions_takes_the_merge_lock(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    merge_lock = threading.Lock()
+    entered = threading.Event()
+
+    class SignallingDelta(FakeDeltaTable):
+        def forPath(self, _spark: Any, uri: str) -> Any:
+            if uri.endswith(CHARGING_SESSIONS.name):
+                entered.set()
+            return super().forPath(_spark, uri)
+
+    ops = ops_for(
+        spark,
+        ctx,
+        delta_table=SignallingDelta(ConflictingOptimize([])),
+        sessions_lock=merge_lock,
+    )
+
+    merge_lock.acquire()
+    worker: threading.Thread | None = None
+    try:
+        # Neither a non-Z-order table nor another Z-order table waits on the sessions lock.
+        other = ops.optimize((SILVER_HEARTBEATS, SILVER_SESSION_STARTED))
+        assert other == {
+            "silver_heartbeats": {"files_added": 1, "files_removed": 2, "duration_ms": 0},
+            "silver_session_started": {"files_added": 2, "files_removed": 4, "duration_ms": 0},
+        }
+
+        worker = threading.Thread(target=ops.optimize, args=((CHARGING_SESSIONS,),), daemon=True)
+        worker.start()
+        assert entered.wait(10)
+        worker.join(0.05)
+        assert worker.is_alive()
+    finally:
+        merge_lock.release()
+    assert worker is not None
+    worker.join(10)
+    assert not worker.is_alive()
+    assert not merge_lock.locked()
+
+    # And just like compact, optimize lets go of the lock before sleeping on retry and on failure.
+    refusing = RefusingLock()
+    clock = LockWatchingClock(refusing)
+    table = LockRecordingOptimize([conflict()], refusing)
+    retry_ops = ops_for(
+        spark, ctx, clock, delta_table=FakeDeltaTable(table), sessions_lock=refusing
+    )
+
+    retried = retry_ops.optimize((CHARGING_SESSIONS,))
+
+    assert retried == {
+        "charging_sessions": {"files_added": 2, "files_removed": 4, "duration_ms": 1000}
+    }
+    assert table.held == [True, True, True]
+    assert clock.watched == [(1.0, False)]
+    assert not refusing.locked()
+
+
+def test_the_nightly_optimize_touches_neither_protocol_nor_properties(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    specs = (SILVER_SESSION_STARTED, CHARGING_SESSIONS, SILVER_HEARTBEATS)
+    for spec in specs:
+        for offset in (2, 1):
+            rows = partial(dated_rows, spark, spec, TODAY - timedelta(days=offset))
+            small_appends(spark, ctx, spec, rows, 2)
+    null_session = session_rows(spark, cast(date, None))
+    today_session = session_rows(spark, TODAY)
+    small_appends(spark, ctx, CHARGING_SESSIONS, lambda: null_session, 2)
+    small_appends(spark, ctx, CHARGING_SESSIONS, lambda: today_session, 2)
+    sessions_uri = ctx.uri(CHARGING_SESSIONS)
+    sessions_before = _files_by_partition(live_files(spark, sessions_uri))
+    before_props = {spec.name: _table_properties(spark, ctx.uri(spec)) for spec in specs}
+
+    ops_for(spark, ctx).optimize(specs)
+
+    for spec in specs:
+        uri = ctx.uri(spec)
+        assert_compatible(spark, uri)
+        assert _table_properties(spark, uri) == before_props[spec.name]
+    sessions_after = _files_by_partition(live_files(spark, sessions_uri))
+    assert sessions_after[f"start_date={TODAY}"] == sessions_before[f"start_date={TODAY}"]
+    assert (
+        sessions_after["start_date=__HIVE_DEFAULT_PARTITION__"]
+        == sessions_before["start_date=__HIVE_DEFAULT_PARTITION__"]
+    )

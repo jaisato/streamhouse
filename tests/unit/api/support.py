@@ -116,6 +116,7 @@ def api_context(
     monotonic: Callable[[], float] = time.monotonic,
     export_pool: DuckPool | None = None,
     anchors: AnchorSource | None = None,
+    metrics_token: str | SecretStr | None = None,
 ) -> Iterator[ApiContext]:
     """A context assembled as the service's is, on test doubles; its engine and pool closed after.
 
@@ -137,10 +138,12 @@ def api_context(
         )
         if size is not None
     }
+    token = SecretStr(metrics_token) if isinstance(metrics_token, str) else metrics_token
     # Also made by module fixtures, before the test's own isolation.
     settings = isolated_settings(
         ApiSettings,
         key_pepper=SecretStr(secrets.token_hex(24)),
+        metrics_token=token,
         rate_limit_per_minute=per_minute,
         rate_limit_burst=burst,
         request_threads=request_threads,

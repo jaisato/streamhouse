@@ -29,7 +29,7 @@ PERF_RATES ?= 500,1000,2000
 SOAK ?= 0
 PERF_ARGS = --rates=$(PERF_RATES) --minutes $(MINUTES) --soak $(SOAK) --env-file $(ENV_FILE)
 
-.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf perf-day audit repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
+.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf perf-day audit repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -190,6 +190,9 @@ backfill: ## Rellena Silver con los eventos tardíos de las últimas HOURS=<hora
 
 streaming-health: ## Salud de cada query del driver de streaming y último mantenimiento (sale con 1 si alguna no está sana)
 	$(UV) run streamhouse streaming control health
+
+streaming-metrics: ## Métricas Prometheus (/metrics) del driver de streaming
+	$(UV) run streamhouse streaming control metrics
 
 # Proyecto de compose aislado (streamhouse-chaos), volúmenes nuevos y sin puertos en el host: no toca el stack local.
 chaos: docker-build docker-build-spark ## Caos reproducible: tumba worker, driver y broker, rellena y reconcilia (unos 12 min; informe en chaos-report.json)

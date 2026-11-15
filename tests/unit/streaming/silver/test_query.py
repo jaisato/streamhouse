@@ -50,7 +50,7 @@ from streamhouse.streaming.silver.query import (
     write_silver_batch,
 )
 from tests.unit.contracts.factories import ALL_EVENTS, EVENT_TIME
-from tests.unit.streaming.test_writes import files_added
+from tests.unit.streaming.support import files_added
 
 INGESTED = datetime(2026, 11, 3, 10, 15, 31, tzinfo=UTC)
 BY_TYPE: dict[EventType, Event] = {event.event_type: event for event in ALL_EVENTS}

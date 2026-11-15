@@ -81,7 +81,7 @@ def test_the_command_line_runs_the_app_headless_without_statistics_watcher_nor_e
     assert streamlit_argv(_settings(), log_level="INFO") == [
         sys.executable,
         "-m",
-        "streamlit",
+        "streamhouse.dashboard.launch",
         "run",
         str(APP_PATH),
         "--server.address",
@@ -270,6 +270,7 @@ def test_serve_with_a_memory_limit_that_duckdb_refuses_says_so_without_it_and_st
         "cause": type(refused.value).__name__,
         "level": "error",
         "logger": "streamhouse.dashboard.cli",
+        "service": "cli",
         "timestamp": None,
     }
     for value in ("99999999999", *store):
@@ -434,19 +435,28 @@ def test_serve_becomes_the_streamlit_server_which_answers_its_health_and_stops_o
     process, port, credentials = served
 
     assert _health(port, process) == 200
-    # The same process, now Streamlit's: what compose and docker signal is the server itself.
+    # The same process, now the project's Streamlit launcher: what compose and docker signal is
+    # the server itself.
     command_line = Path(f"/proc/{process.pid}/cmdline").read_bytes().split(b"\0")
-    assert command_line[1:5] == [b"-m", b"streamlit", b"run", str(APP_PATH).encode()]
+    assert command_line[1:5] == [
+        b"-m",
+        b"streamhouse.dashboard.launch",
+        b"run",
+        str(APP_PATH).encode(),
+    ]
     process.send_signal(signal.SIGTERM)
     output, _ = process.communicate(timeout=30)
 
     assert process.returncode == 0, output
     for value in credentials:
         assert value not in output
+    records = [json.loads(line) for line in output.splitlines() if line.strip()]
+    assert records, output
+    for record in records:
+        assert {"timestamp", "level", "logger", "event", "service"} <= record.keys()
     # One address, the one given: Streamlit looks up the machine's public address on the internet
     # for its banner otherwise (when it listens on every interface, as in the container).
-    urls = [line.strip() for line in output.splitlines() if "URL:" in line]
-    assert urls == [f"URL: http://localhost:{port}"], output
+    assert _log(output, "dashboard_listening")["url"] == f"http://localhost:{port}"
 
 
 # --- the app's logging ---------------------------------------------------------------------------
@@ -481,6 +491,7 @@ def test_the_app_sets_up_the_logging_of_the_project_on_its_first_run(
         "page": "Red",
         "level": "warning",
         "logger": "streamhouse.dashboard",
+        "service": "cli",
         "timestamp": None,
     }
 

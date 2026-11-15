@@ -281,10 +281,12 @@ def test_streaming_logs_finds_the_driver_whatever_compose_profiles_says() -> Non
     ("target", "command"),
     [
         ("optimize", "streamhouse streaming control optimize"),
+        ("compact", "streamhouse streaming control compact"),
         ("vacuum", "streamhouse streaming control vacuum"),
         ("retention", "streamhouse streaming control retention"),
         ("backfill", "streamhouse streaming control backfill --hours $(HOURS)"),
         ("streaming-health", "streamhouse streaming control health"),
+        ("streaming-metrics", "streamhouse streaming control metrics"),
     ],
 )
 def test_the_maintenance_targets_call_the_control_plane_through_the_cli(

@@ -12,18 +12,25 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import pytest
+from pydantic import SecretStr
 from structlog.testing import capture_logs
 
+from streamhouse.dashboard.api_client import ApiUnreachable
 from streamhouse.dashboard.health import (
     NOT_CONFIGURED,
     STATUS_PHRASES,
     UNKNOWN_NAME,
     UNREACHABLE,
+    ApiOverview,
     HealthSnapshot,
     QueryRow,
+    api_overview,
+    metrics_token,
+    platform_alerts,
     platform_health,
     read_only_client,
 )
+from streamhouse.orchestration.alerts import API_METRICS_TOKEN_ENV, AlertThresholds
 from streamhouse.orchestration.control_client import (
     CONTROL_READ_TOKEN_ENV,
     CONTROL_TOKEN_ENV,
@@ -32,6 +39,7 @@ from streamhouse.orchestration.control_client import (
     ControlPlaneError,
     ControlResponse,
 )
+from tests.unit.orchestration.stub_server import Stub
 
 TOKEN = secrets.token_hex(16)  # runtime-generated: no credential-shaped literal in the repository
 
@@ -454,3 +462,230 @@ def test_the_client_reads_the_process_environment_by_default(
 
     assert client is not None
     assert TOKEN not in repr(client)
+
+
+# --- progress age, state, Kafka lag, JVM heap, API overview and alerts -----------------------
+
+
+def test_platform_health_reads_age_state_kafka_lag_jvm_heap_and_keeps_the_body() -> None:
+    body = {
+        "status": "ok",
+        "queries": {
+            "bronze": {
+                "healthy": True,
+                "active": True,
+                "last_progress": {
+                    "at": "2026-11-12T10:00:05.250000+00:00",
+                    "age_s": 2.5,
+                    "batch_id": 41,
+                    "input_rows": 120,
+                    "batch_duration_ms": 950,
+                    "max_offsets_behind_latest": 25,
+                    "offsets_behind_by_topic": {
+                        "ev.telemetry.meter_values": 20,
+                        "ev.sessions.started": 5,
+                        "bad **topic** [x](http://evil.example)": 2,
+                        "ev.ignored.negative": -1,
+                        "ev.ignored.boolean": True,
+                    },
+                    "state_memory_bytes": None,
+                    "state_rows": None,
+                    "healthy": True,
+                },
+                "status": {"message": "Waiting for next trigger"},
+            },
+            "silver": {
+                "healthy": True,
+                "active": True,
+                "last_progress": {
+                    "at": "2026-11-12T10:00:06+00:00",
+                    "age_s": 1,
+                    "batch_id": 19,
+                    "input_rows": 80,
+                    "batch_duration_ms": 400,
+                    "max_offsets_behind_latest": None,
+                    "state_memory_bytes": 10_485_760,
+                    "state_rows": 4200,
+                    "healthy": True,
+                },
+                "status": {"message": "Waiting for next trigger"},
+            },
+        },
+        "maintenance": {"running": None, "last_by_op": {}},
+        "driver": {
+            "jvm_heap_used_bytes": 536_870_912,
+            "jvm_heap_max_bytes": 1_073_741_824,
+        },
+    }
+
+    snapshot = _health(FakeClient(ControlResponse(200, body)))
+
+    assert snapshot.body == body
+    bronze, silver = snapshot.queries
+    assert (bronze.age_s, bronze.state_memory_bytes, bronze.state_rows) == (2.5, None, None)
+    assert (silver.age_s, silver.state_memory_bytes, silver.state_rows) == (1.0, 10_485_760, 4200)
+    assert snapshot.kafka_lag == (
+        (UNKNOWN_NAME, 2),
+        ("ev.sessions.started", 5),
+        ("ev.telemetry.meter_values", 20),
+    )
+    assert snapshot.jvm_heap == (536_870_912, 1_073_741_824)
+
+
+def test_metrics_token_reads_and_validates_the_env_variable_without_logging_the_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = secrets.token_hex(16)
+
+    with capture_logs() as missing_logs:
+        assert metrics_token({}) is None
+    assert [entry["missing"] for entry in missing_logs] == [API_METRICS_TOKEN_ENV]
+
+    with capture_logs() as invalid_logs:
+        assert metrics_token({API_METRICS_TOKEN_ENV: f"{secret}\n"}) is None
+    assert [entry["invalid"] for entry in invalid_logs] == [API_METRICS_TOKEN_ENV]
+    assert secret not in repr(invalid_logs)
+
+    monkeypatch.setenv(API_METRICS_TOKEN_ENV, secret)
+    found = metrics_token()
+    assert found is not None
+    assert found.get_secret_value() == secret
+    assert secret not in repr(found)
+
+
+FIXED_API_METRICS = """\
+# TYPE streamhouse_api_requests_total counter
+streamhouse_api_requests_total{method="GET",route="/me",status="200"} 58
+streamhouse_api_requests_total{method="GET",route="/me/sessions",status="200"} 37
+streamhouse_api_requests_total{method="GET",route="/me/sessions",status="503"} 5
+# TYPE streamhouse_api_request_duration_seconds histogram
+streamhouse_api_request_duration_seconds_bucket{le="0.1",route="/me"} 30
+streamhouse_api_request_duration_seconds_bucket{le="0.5",route="/me"} 55
+streamhouse_api_request_duration_seconds_bucket{le="1.0",route="/me"} 60
+streamhouse_api_request_duration_seconds_bucket{le="+Inf",route="/me"} 60
+streamhouse_api_request_duration_seconds_bucket{le="0.1",route="/me/sessions"} 20
+streamhouse_api_request_duration_seconds_bucket{le="0.5",route="/me/sessions"} 35
+streamhouse_api_request_duration_seconds_bucket{le="1.0",route="/me/sessions"} 40
+streamhouse_api_request_duration_seconds_bucket{le="+Inf",route="/me/sessions"} 40
+# TYPE streamhouse_api_auth_failures_total counter
+streamhouse_api_auth_failures_total{reason="missing"} 4
+streamhouse_api_auth_failures_total{reason="revoked"} 1
+# TYPE streamhouse_api_export_jobs gauge
+streamhouse_api_export_jobs{status="pending"} 2
+streamhouse_api_export_jobs{status="running"} 1
+# TYPE streamhouse_api_export_oldest_pending_age_seconds gauge
+streamhouse_api_export_oldest_pending_age_seconds 145.5
+# TYPE streamhouse_api_audit_anchor_age_seconds gauge
+streamhouse_api_audit_anchor_age_seconds 612.0
+# TYPE streamhouse_api_audit_anchor_readable gauge
+streamhouse_api_audit_anchor_readable 1
+"""
+
+
+def test_api_overview_computes_requests_5xx_ratio_p95_750ms_401s_exports_and_anchor(
+    stub: Stub, closed_url: str
+) -> None:
+    api_token = secrets.token_hex(16)
+    stub.routes = {
+        "/ready": (200, {"status": "ok"}),
+        "/metrics": (200, FIXED_API_METRICS),
+    }
+
+    overview = api_overview(stub.url, SecretStr(api_token))
+
+    assert overview.error is None
+    assert overview.ready_status == 200
+    assert overview.requests == 100
+    assert overview.error_ratio == pytest.approx(0.05)
+    assert overview.p95_ms == pytest.approx(750.0)
+    assert dict(overview.auth_failures) == {"missing": 4, "revoked": 1}
+    assert overview.exports_pending == 2
+    assert overview.oldest_pending_s == pytest.approx(145.5)
+    assert overview.anchor_age_s == pytest.approx(612.0)
+    assert overview.parsed is not None
+
+    # Zero requests and non-finite/negative or non-pending samples are ignored cleanly.
+    stub.routes["/metrics"] = (
+        200,
+        'streamhouse_api_requests_total{status="200"} NaN\n'
+        'streamhouse_api_auth_failures_total{reason="missing"} -1\n'
+        'streamhouse_api_export_jobs{status="completed"} 7\n'
+        "streamhouse_api_audit_anchor_readable 1\n",
+    )
+    empty = api_overview(stub.url, SecretStr(api_token))
+    assert (empty.requests, empty.error_ratio, empty.p95_ms) == (0, None, None)
+    assert empty.auth_failures == {}
+    assert empty.exports_pending is None
+
+    # API down -> fixed error text and empty fields.
+    down = api_overview(closed_url, SecretStr(api_token))
+    assert down == ApiOverview(
+        requests=0,
+        error_ratio=None,
+        p95_ms=None,
+        auth_failures={},
+        exports_pending=None,
+        oldest_pending_s=None,
+        anchor_age_s=None,
+        ready_status=None,
+        parsed=None,
+        error=ApiUnreachable.MESSAGE,
+    )
+
+
+def test_platform_alerts_evaluates_rules_and_sanitizes_every_label_with_plain(
+    stub: Stub,
+) -> None:
+    thresholds = AlertThresholds()
+    # Unconfigured sources produce no alerts.
+    assert platform_alerts(None, None, thresholds) == ()
+
+    # Unreachable driver produces driver_unreachable.
+    down_health = HealthSnapshot(ok=False, queries=(), maintenance_running=None, error=UNREACHABLE)
+    assert [a.rule for a in platform_alerts(down_health, None, thresholds)] == [
+        "driver_unreachable"
+    ]
+
+    # Malicious names in queries, topics, running maintenance and last_by_op are sanitized.
+    marker = secrets.token_hex(6)
+    hostile_body = {
+        "status": "unhealthy",
+        "queries": {
+            "bronze": {
+                "healthy": True,
+                "active": True,
+                "last_progress": {
+                    "offsets_behind_by_topic": {
+                        f"ev.bad **{marker}**": 250_000,
+                        "ev.telemetry.meter_values": 150_000,
+                    }
+                },
+            },
+            f"silver [{marker}](http://evil.example)": {"healthy": False},
+        },
+        "maintenance": {
+            "running": f"optimize **{marker}**",
+            "last_by_op": {
+                f"backfill **{marker}**": {
+                    "error": f"Py4JJavaError: s3a://lakehouse/{marker} objectstore:8333"
+                }
+            },
+        },
+    }
+    hostile_health = _health(FakeClient(ControlResponse(503, hostile_body)))
+    stub.routes = {"/ready": (503, {"status": "down"}), "/metrics": (200, FIXED_API_METRICS)}
+    api = api_overview(stub.url, SecretStr(secrets.token_hex(16)))
+
+    alerts = platform_alerts(hostile_health, api, thresholds)
+    assert [(a.rule, dict(a.labels)) for a in alerts] == [
+        ("api_not_ready", {}),
+        ("query_unhealthy", {"maintenance": UNKNOWN_NAME, "query": UNKNOWN_NAME}),
+        ("kafka_lag_high", {"topic": UNKNOWN_NAME}),
+        ("kafka_lag_high", {"topic": "ev.telemetry.meter_values"}),
+        ("maintenance_failed", {"op": UNKNOWN_NAME}),
+    ]
+    for alert in alerts:
+        assert marker not in alert.summary
+        assert marker not in alert.tag()
+        assert "s3a" not in alert.summary
+        assert "objectstore" not in alert.summary

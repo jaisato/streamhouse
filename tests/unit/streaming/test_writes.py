@@ -8,8 +8,6 @@ the day before, to local Delta tables, and read what the newest commit of the lo
 
 from __future__ import annotations
 
-import json
-from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -25,6 +23,7 @@ from streamhouse.lakehouse.tables import assert_compatible, ensure_table
 from streamhouse.streaming.aggregations import cp_metrics_1m, write_closed_windows
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.writes import append_idempotent
+from tests.unit.streaming.support import files_added, last_commit
 
 TODAY = date(2026, 11, 12)
 YESTERDAY = TODAY - timedelta(days=1)
@@ -57,22 +56,6 @@ def ctx(tmp_path: Path) -> FakeContext:
 
 
 # --- the Delta log ---------------------------------------------------------------------------
-
-
-def last_commit(uri: str) -> list[dict[str, Any]]:
-    """The actions of the newest commit of the Delta table at ``uri``, one per line of its file."""
-    log = sorted((Path(uri) / "_delta_log").glob("*.json"))[-1]
-    return [json.loads(line) for line in log.read_text().splitlines()]
-
-
-def files_added(uri: str) -> dict[str | None, int]:
-    """How many files the newest commit at ``uri`` added to each value of its partition column."""
-    added: Counter[str | None] = Counter()
-    for action in last_commit(uri):
-        if "add" in action:
-            (value,) = action["add"]["partitionValues"].values()  # the table's one column
-            added[value] += 1
-    return dict(added)
 
 
 def version(spark: SparkSession, uri: str) -> int:

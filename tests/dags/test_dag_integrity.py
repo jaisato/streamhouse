@@ -46,6 +46,11 @@ READ_ONLY_TASKS = {
     ("lakehouse_maintenance_daily", "wait_for_driver"),
     ("lakehouse_vacuum_weekly", "wait_for_driver"),
     ("streaming_health", "check_health"),
+    ("streaming_health", "notify_if_unhealthy"),
+}
+#: Leaf markers that execute in-process in the scheduler without a worker or pool slot.
+EMPTY_TASKS = {
+    ("streaming_health", "health_ok"),
 }
 #: The tasks that start a container in the application image.
 DOCKER_TASKS = {
@@ -74,7 +79,10 @@ LAYERS = {
 
 #: Expected ``upstream → downstream`` edges of each DAG.
 EDGES = {
-    "streaming_health": set(),
+    "streaming_health": {
+        ("check_health", "notify_if_unhealthy"),
+        ("check_health", "health_ok"),
+    },
     "streaming_backfill": {("wait_for_driver", "backfill_late_events")},
     "lakehouse_compaction_hourly": {("wait_for_driver", "compact_recent_partitions")},
     "lakehouse_maintenance_daily": {
@@ -208,7 +216,9 @@ def test_each_dag_has_the_agreed_tasks_and_order(dagbag: Any, dag_id: str) -> No
 
 
 def test_every_task_is_classified(dagbag: Any) -> None:
-    assert set(_all_tasks(dagbag)) == set(CONTROL_TASKS) | READ_ONLY_TASKS | DOCKER_TASKS
+    assert set(_all_tasks(dagbag)) == (
+        set(CONTROL_TASKS) | READ_ONLY_TASKS | EMPTY_TASKS | DOCKER_TASKS
+    )
 
 
 # --- Tasks -------------------------------------------------------------------------------------
@@ -248,12 +258,62 @@ def test_the_driver_sensors_reschedule_every_minute_for_fifteen_minutes(
 
 
 def test_the_health_check_retries_twice_quickly(dagbag: Any) -> None:
+    dag = _dag(dagbag, "streaming_health")
     task = _all_tasks(dagbag)[("streaming_health", "check_health")]
+    notify = _all_tasks(dagbag)[("streaming_health", "notify_if_unhealthy")]
+    ok = _all_tasks(dagbag)[("streaming_health", "health_ok")]
 
     assert task.retries == 2
     assert task.retry_delay == timedelta(minutes=2)
     assert task.execution_timeout == timedelta(minutes=1)
     assert task.pool != CONTROL_PLANE_POOL
+    assert notify.trigger_rule == "one_failed"
+    assert notify.retries == 0
+    assert notify.execution_timeout == timedelta(minutes=1)
+    assert notify.pool != CONTROL_PLANE_POOL
+    assert ok.inherits_from_empty_operator is True
+    assert ok.trigger_rule == "all_success"
+    assert ok.retries == 0
+    assert ok.pool != CONTROL_PLANE_POOL
+    assert "API" in dag.doc_md
+
+
+def test_streaming_health_preserves_failed_dagrun_state_when_notifier_succeeds(
+    dagbag: Any,
+) -> None:
+    from typing import NamedTuple
+
+    from airflow.models.dagrun import DagRun
+    from airflow.utils.state import State, TaskInstanceState
+
+    class _FakeTI(NamedTuple):
+        task_id: str
+        state: object
+
+    dag = _dag(dagbag, "streaming_health")
+    dagrun = DagRun()
+
+    healthy_leaves = dagrun._tis_for_dagrun_state(
+        dag=dag,
+        tis=[
+            _FakeTI("check_health", TaskInstanceState.SUCCESS),
+            _FakeTI("notify_if_unhealthy", TaskInstanceState.SKIPPED),
+            _FakeTI("health_ok", TaskInstanceState.SUCCESS),
+        ],
+    )
+    assert healthy_leaves
+    assert all(ti.state in State.success_states for ti in healthy_leaves)
+    assert not any(ti.state in State.failed_states for ti in healthy_leaves)
+
+    unhealthy_leaves = dagrun._tis_for_dagrun_state(
+        dag=dag,
+        tis=[
+            _FakeTI("check_health", TaskInstanceState.FAILED),
+            _FakeTI("notify_if_unhealthy", TaskInstanceState.SUCCESS),
+            _FakeTI("health_ok", TaskInstanceState.UPSTREAM_FAILED),
+        ],
+    )
+    assert any(ti.state in State.failed_states for ti in unhealthy_leaves)
 
 
 def test_every_docker_task_is_the_restricted_operator_in_its_pool(

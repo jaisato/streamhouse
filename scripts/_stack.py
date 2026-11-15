@@ -272,6 +272,8 @@ class Runner(Protocol):
 class Background(Protocol):
     """A command left running: the producer."""
 
+    def stop(self) -> None: ...
+
     def poll(self) -> int | None: ...
 
     def wait(self, timeout_s: float) -> int | None: ...
@@ -329,6 +331,11 @@ class BackgroundProcess:
             list(argv), stdout=self._log, stderr=subprocess.STDOUT, text=True
         )
 
+    def stop(self) -> None:
+        """Asks the process to stop cleanly (SIGTERM); :meth:`wait` collects its exit code."""
+        if self._process.poll() is None:
+            self._process.terminate()
+
     def poll(self) -> int | None:
         return self._process.poll()
 
@@ -354,6 +361,14 @@ class BackgroundProcess:
 def popen_spawner(argv: Sequence[str], log: Path) -> Background:
     """Starts ``argv`` in the background."""
     return BackgroundProcess(argv, log)
+
+
+class ClockSampling(Protocol):
+    """What the simulated day needs of :class:`ClockSampler`."""
+
+    def start(self) -> None: ...
+
+    def stop(self) -> list[tuple[float, float]]: ...
 
 
 class ClockSampler:

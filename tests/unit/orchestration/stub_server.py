@@ -7,6 +7,7 @@ import secrets
 import threading
 import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -22,16 +23,18 @@ class Stub:
 
     url: str
     requests: list[dict[str, Any]] = field(default_factory=list)
+    request_headers: list[dict[str, str]] = field(default_factory=list)
     status: int = 200
     body: Any = field(default_factory=lambda: {"op": "optimize", "result": {}, "duration_ms": 5})
+    routes: dict[str, tuple[int, Any]] = field(default_factory=dict)
     headers: dict[str, str] = field(default_factory=dict)
     delay_s: float = 0.0
     # Bytes written as the whole answer, then the connection closes: a broken HTTP reply.
     raw_reply: bytes | None = None
 
 
-@pytest.fixture
-def stub() -> Iterator[Stub]:
+@contextmanager
+def running_stub() -> Iterator[Stub]:
     state = Stub(url="")
 
     class Handler(BaseHTTPRequestHandler):
@@ -43,17 +46,27 @@ def stub() -> Iterator[Stub]:
                     "authorization": self.headers.get("Authorization"),
                 }
             )
+            state.request_headers.append({k.lower(): v for k, v in self.headers.items()})
             if state.delay_s:
                 time.sleep(state.delay_s)
             if state.raw_reply is not None:
                 self.wfile.write(state.raw_reply)
                 self.close_connection = True
                 return
-            raw = state.body if isinstance(state.body, bytes) else None
-            payload = raw if raw is not None else json.dumps(state.body).encode()
+            status, body = state.routes.get(self.path, (state.status, state.body))
+            if isinstance(body, bytes):
+                payload = body
+                default_type = "application/json"
+            elif isinstance(body, str):
+                payload = body.encode("utf-8")
+                default_type = "text/plain; charset=utf-8"
+            else:
+                payload = json.dumps(body).encode()
+                default_type = "application/json"
             try:
-                self.send_response(state.status)
-                self.send_header("Content-Type", "application/json")
+                self.send_response(status)
+                if "Content-Type" not in state.headers:
+                    self.send_header("Content-Type", default_type)
                 self.send_header("Content-Length", str(len(payload)))
                 for key, value in state.headers.items():
                     self.send_header(key, value)
@@ -74,9 +87,17 @@ def stub() -> Iterator[Stub]:
     # A short poll interval: shutdown() waits up to one interval, after every test.
     thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
     thread.start()
-    yield state
-    server.shutdown()
-    server.server_close()
+    try:
+        yield state
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.fixture
+def stub() -> Iterator[Stub]:
+    with running_stub() as state:
+        yield state
 
 
 @pytest.fixture

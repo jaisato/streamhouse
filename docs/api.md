@@ -93,6 +93,7 @@ Postgres si la necesita, su instantánea (el test que falla imprime lo que hay q
 | Variable | Valor | Para qué |
 |---|---|---|
 | `STREAMHOUSE_API_KEY_PEPPER` | obligatoria, al menos 16 caracteres; `make env` genera 48 hexadecimales | El secreto de los HMAC de las claves ([Claves](#claves-y-roles)). Solo la recibe `api`. Cambiarlo invalida todas las claves emitidas ([runbook](#el-pepper-perdido-o-cambiado)). |
+| `STREAMHOUSE_API_METRICS_TOKEN` | opcional (ASCII imprimible sin espacios alrededor); `make env` genera 48 hexadecimales | El token de `GET /metrics` ([Métricas](#métricas)). Sin él (o vacío), `/metrics` responde 404 `not_found`. En compose es opcional (`${STREAMHOUSE_API_METRICS_TOKEN:-}`): a un `.env` anterior, añádelo con `openssl rand -hex 24`. |
 | `STREAMHOUSE_API_BIND_HOST`, `STREAMHOUSE_API_PORT` | `127.0.0.1` y 8000; en compose, `0.0.0.0` | Dónde escucha uvicorn. Dentro del contenedor, en todas sus interfaces; el host solo lo ve en `127.0.0.1`. |
 | `STREAMHOUSE_API_PUBLIC_S3_ENDPOINT` | opcional; en compose, `http://localhost:8333` | La dirección del almacén que ve el cliente en los enlaces de descarga de las exportaciones: la firma incluye el host, así que un enlace firmado para otra dirección no vale. Sin ella, la del almacén (`STREAMHOUSE_S3_ENDPOINT`). |
 | `STREAMHOUSE_API_RATE_LIMIT_PER_MINUTE`, `STREAMHOUSE_API_RATE_LIMIT_BURST` | 120 y 30 | El [límite de peticiones](#límite-de-peticiones). Compose no las pasa al contenedor: allí valen siempre los valores por defecto. |
@@ -108,9 +109,9 @@ Postgres si la necesita, su instantánea (el test que falla imprime lo que hay q
 | `STREAMHOUSE_API_EXPORT_URL_TTL_SECONDS` | 900 (de 1 a 604 800) | Cuánto vale un enlace firmado de una exportación; nunca más que lo que le queda a la exportación. |
 | `DUCKDB_JE_MALLOC_CONF` | en compose, `narenas:4` | La configuración del jemalloc que lleva dentro DuckDB: cuatro arenas en vez de una por CPU de la máquina, que retienen menos memoria en el pico. No arranca el hilo de purga ([qué hace cada pieza](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)). |
 
-Compose solo pasa al contenedor `STREAMHOUSE_API_BIND_HOST`, el pepper y el endpoint público: los demás
-`STREAMHOUSE_API_*` valen siempre su valor por defecto. Un valor fuera de su rango detiene el arranque con un error que
-nombra la variable, en vez de fallar cada petición. Compose fija además la base (`postgres`), el almacén
+Compose solo pasa al contenedor `STREAMHOUSE_API_BIND_HOST`, el pepper, el token de métricas y el endpoint público: los
+demás `STREAMHOUSE_API_*` valen siempre su valor por defecto. Un valor fuera de su rango detiene el arranque con un
+error que nombra la variable, en vez de fallar cada petición. Compose fija además la base (`postgres`), el almacén
 (`http://objectstore:8333` con las claves de `.env`), los tres buckets (`STREAMHOUSE_S3_LAKEHOUSE_BUCKET`,
 `STREAMHOUSE_S3_EXPORTS_BUCKET` y `STREAMHOUSE_S3_QUALITY_BUCKET`) y `STREAMHOUSE_STREAMING_BUCKET`, porque Silver y los
 agregados viven en el bucket de streaming. `api` recibe el bucket de calidad con la misma variable que el scheduler de
@@ -131,6 +132,7 @@ anclar (`no anchor yet`) ([El ancla diaria](#el-ancla-diaria)).
 |---|---|---|
 | `GET /health`, `HEAD /health` | no | `{"status": "ok", "version": …}` (con `HEAD`, solo el 200). No pregunta nada a la base ni al almacén y no ocupa un hilo del pool de las rutas síncronas: responde aunque `/ready` y las rutas de datos los tengan todos esperando. |
 | `GET /ready` | no | 200 `{"status": "ready", "checks": {"postgres": …, "lakehouse": …}}` si todas las sondas pasan en 3 s, o 503 `not_ready` con las mismas comprobaciones en `detail.checks`. |
+| `GET /metrics` | `STREAMHOUSE_API_METRICS_TOKEN` | Las métricas Prometheus de la API ([Métricas](#métricas)), fuera de `openapi.json`. Sin token configurado responde 404 `not_found`; no usa claves de API ni gasta su límite. |
 | `GET /docs`, `GET /openapi.json` | no | El Swagger UI de FastAPI y el documento OpenAPI. Swagger UI carga sus recursos de `cdn.jsdelivr.net` y el favicon de `fastapi.tiangolo.com` (los dos cuentan para una CSP): sin Internet, la página sale en blanco, pero `/openapi.json` funciona. |
 | `GET /me` | cualquier rol | `{"key_id", "role", "subject", "rate_limit": {"per_minute", "burst"}}`: cada clave ve su propio sujeto, nunca el de otra. |
 | `GET /me/data?type=…` | `holder` | Una página de los registros del titular de un tipo ([Los datos del titular](#los-datos-del-titular)). |
@@ -177,6 +179,31 @@ Cada sonda corre en su hilo con un plazo de 3 s, y como mucho hay una ejecución
 llegan mientras corre esperan su resultado. Una sonda que agota el plazo da `timeout`; una que falla da el tipo del
 error (su texto va solo al log, porque puede nombrar servidores o buckets). Desde la PR 14, el resultado de cada sonda
 se guarda 2 s desde que acaba: las llamadas de ese rato no la repiten, también si falló.
+
+### Métricas
+
+`GET /metrics` expone un registro propio de `prometheus-client` (sin series `*_created` y con `ProcessCollector` para la
+memoria residente y los descriptores abiertos del proceso). Está fuera de `openapi.json` (`include_in_schema=False`),
+exige `Authorization: Bearer <STREAMHOUSE_API_METRICS_TOKEN>` comparado en tiempo constante (`hmac.compare_digest`),
+responde 404 `not_found` si `STREAMHOUSE_API_METRICS_TOKEN` no está definida y 401 `unauthorized` si falta o no
+coincide, y nunca pasa por `authenticate` ni gasta fichas del limitador de ninguna clave de API.
+
+| Familia | Tipo | Etiquetas y significado |
+|---|---|---|
+| `streamhouse_api_requests_total` | counter | `method` (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS` u `other`), `route` (plantilla o `unmatched`), `status`: peticiones servidas, sin rutas en bruto, cursores ni seudónimos. |
+| `streamhouse_api_request_duration_seconds` | histogram | `route`; cubos de 5 ms a 10 s (`perf_counter`). |
+| `streamhouse_api_errors_total` | counter | `code` (códigos públicos de la tabla de [Errores](#errores), u `other` para `method_not_allowed` e `internal_error`). |
+| `streamhouse_api_auth_failures_total` | counter | `reason` ∈ {`missing`, `malformed`, `unknown`, `bad_secret`, `revoked`, `expired`}: negativas de claves de API. |
+| `streamhouse_api_audit_append_seconds`, `streamhouse_api_audit_lock_wait_seconds` | histogram | Duración total de `AuditLog.append` y espera de las sentencias del cerrojo asesor de la cadena; cubos de 1 ms a 5 s. |
+| `streamhouse_api_audit_verifications_total` | counter | `result` ∈ {`ok`, `broken`, `anchor_mismatch`, `anchor_unreadable`, `anchor_unconsulted`} en `POST /admin/audit/verify`. |
+| `streamhouse_api_duckdb_slots`, `streamhouse_api_duckdb_slots_in_use`, `streamhouse_api_duckdb_busy_total` | gauge, gauge, counter | `pool` ∈ {`queries`, `exports`}: capacidad, cursores en vuelo y rechazos por `PoolBusy`. |
+| `streamhouse_api_arrow_allocated_bytes` | gauge | Bytes reservados en el pool por defecto de PyArrow. |
+| `streamhouse_api_export_jobs`, `streamhouse_api_export_oldest_pending_age_seconds`, `streamhouse_api_export_worker_up` | gauge | Cola en Postgres (`status` ∈ {`pending`, `running`} y edad en segundos de la pendiente más antigua, `0` sin pendientes; consulta guardada 15 s) y `1`/`0` según viva el hilo del trabajador (ausente si el trabajador está apagado). |
+| `streamhouse_api_audit_anchor_age_seconds`, `streamhouse_api_audit_anchor_readable` | gauge | Edad desde `written_at` del ancla más reciente y `1`/`0` según responda y sea legible el almacén; un hilo demonio la recarga en segundo plano cada 5 minutos para que una lectura de `/metrics` nunca espere al almacén. |
+
+Si una fuente falla al recolectar (por ejemplo, la base caída al leer la cola de exportaciones), su familia se omite, se
+registra un aviso `api_metrics_source_failed` con `source` y el tipo del error, y `/metrics` sigue respondiendo 200 con
+el resto.
 
 ## Claves y roles
 
@@ -822,8 +849,13 @@ Cada petición deja una sola línea JSON, `api_request`, con `method`, `path`, `
 `key_id` (el de la clave que se autenticó, si alguna lo hizo):
 
 - `path` es la plantilla de la ruta (`/admin/audit`), nunca lo que envió el cliente. Si ninguna ruta casa, es `null`.
+- En un 401 de una ruta con clave de API, la respuesta HTTP es idéntica sea cual sea el problema, pero `api_request`
+  añade `auth` (`missing`, `malformed`, `unknown`, `bad_secret`, `revoked` o `expired`) y, cuando lo recibido tenía la
+  forma de una clave (`unknown`, `bad_secret`, `revoked` y `expired`), `presented_key_id` (sus 16 hexadecimales
+  públicos, nunca el secreto; `key_id` sigue siendo `null`). Cada intento cuesta igualmente una búsqueda y un HMAC.
 - Nunca se registran cabeceras ni la query string. El log de acceso de uvicorn está apagado, y sus propias líneas
   salen por el mismo manejador JSON.
+- `api_metrics_source_failed` avisa con `source` y el tipo del error (`error`) cuando falla un colector de `/metrics`.
 - Otras líneas: `api_internal_error`, `api_database_unavailable`, `audit_append_failed` y `audited_change_failed`
   llevan el `request_id` o la acción y el tipo del error, nunca su texto. Las tres últimas añaden el tipo del error del
   driver (`cause`) y su SQLSTATE (`sqlstate`), si los hay, porque al cliente le llega el mismo 503 por causas

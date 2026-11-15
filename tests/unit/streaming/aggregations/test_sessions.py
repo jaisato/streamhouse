@@ -68,7 +68,7 @@ from streamhouse.streaming.aggregations.site_power_15m import MissingReferenceEr
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.maintenance import MaintenanceOps
 from streamhouse.streaming.writes import txn_app_id
-from tests.unit.streaming.test_writes import files_added
+from tests.unit.streaming.support import files_added
 
 T0 = datetime(2026, 11, 6, 10, 0, tzinfo=UTC)
 DAY = date(2026, 11, 6)
@@ -834,6 +834,7 @@ def test_a_merge_waits_while_the_sessions_lock_is_held(
     lock, clock = SignallingLock(), SteppingClock()
     reference = reference_frame(spark)
     lock.hold()  # a compaction of the table is running
+    before_waits = sessions.merge_lock_waits()
     worker = threading.Thread(
         target=merge_sessions,
         args=(one_session, 5, ctx, reference),
@@ -858,6 +859,7 @@ def test_a_merge_waits_while_the_sessions_lock_is_held(
 
     assert MERGE_WAIT_LOG_S == 1.0
     assert waits_logged(logs) == [("info", "charging_sessions", 5, ms) for ms in logged_ms]
+    assert sessions.merge_lock_waits() - before_waits == len(logged_ms)
 
 
 def test_the_sessions_lock_is_released_when_the_merge_fails(

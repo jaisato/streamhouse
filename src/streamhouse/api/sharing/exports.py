@@ -140,6 +140,15 @@ class ExportJob:
     files_deleted_at: datetime | None
 
 
+@dataclass(frozen=True, slots=True)
+class QueueState:
+    """Snapshot of the export queue for metrics: open counts and oldest pending creation time."""
+
+    pending: int
+    running: int
+    oldest_pending_created_at: datetime | None
+
+
 class ExportJobStore:
     """The queue of exports in the ``export_jobs`` table: requested, claimed, finished, expired.
 
@@ -264,6 +273,26 @@ class ExportJobStore:
         with self._engine.connect() as conn:
             pending = select(exists().where(export_jobs.c.status == "pending"))
             return bool(conn.execute(pending).scalar())
+
+    def queue_state(self) -> QueueState:
+        """Return pending and running export counts and when the oldest pending was created."""
+        with self._engine.connect() as conn:
+            pending_count, oldest_created = conn.execute(
+                select(func.count(), func.min(export_jobs.c.created_at)).where(
+                    export_jobs.c.status == "pending"
+                )
+            ).one()
+            running_count = conn.execute(
+                select(func.count())
+                .select_from(export_jobs)
+                .where(export_jobs.c.status == "running")
+            ).scalar_one()
+        oldest = None if oldest_created is None else as_utc(oldest_created)
+        return QueueState(
+            pending=int(pending_count),
+            running=int(running_count),
+            oldest_pending_created_at=oldest,
+        )
 
     def claim_next(self) -> ExportJob | None:
         """Take the oldest pending export: mark it running, one attempt more; ``None`` if none.

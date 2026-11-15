@@ -30,7 +30,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import urlencode
 
 from streamhouse.error_text import describe, strip_url_credentials
@@ -162,6 +162,19 @@ class ControlClient:
         """``GET /queries``: the last progress and status of each started query."""
         return self._call("GET", "/queries", None, timeout_s)
 
+    def metrics(self, *, timeout_s: float | None = None) -> str:
+        """``GET /metrics``: Prometheus text exposition 0.0.4 of the driver."""
+        status, raw, where = self._send("GET", "/metrics", None, timeout_s)
+        if not 200 <= status < 300:
+            self._raise_error("GET", where, status, _json_object(raw))
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ControlPlaneError(
+                f"the control plane answered {status} to GET {where} without valid UTF-8 text",
+                status=status,
+            ) from None
+
     def optimize(self, *, timeout_s: float | None = None) -> ControlResponse:
         """``POST /maintenance/optimize``."""
         return self._call("POST", "/maintenance/optimize", None, timeout_s)
@@ -184,16 +197,13 @@ class ControlClient:
         """``POST /backfill?hours=<hours>``."""
         return self._call("POST", "/backfill", {"hours": hours}, timeout_s)
 
-    def _call(
+    def _send(
         self,
         method: str,
         path: str,
         params: Mapping[str, int] | None,
         timeout_s: float | None,
-        *,
-        accept: Collection[int] = (),
-    ) -> ControlResponse:
-        """Send one request; return the answer if it is 2xx or in ``accept``, raise otherwise."""
+    ) -> tuple[int, bytes, str]:
         if timeout_s is None:
             timeout_s = self._read_timeout_s if method == "GET" else self._operation_timeout_s
         where = path + (f"?{urlencode(params)}" if params else "")
@@ -210,15 +220,11 @@ class ControlClient:
                 f"cannot reach the control plane at {strip_url_credentials(self._base_url)} "
                 f"({method} {where}): {describe(reason)}"
             ) from None
-        body = _json_object(raw)
-        if 200 <= status < 300 or status in accept:
-            if body is None:
-                raise ControlPlaneError(
-                    f"the control plane answered {status} to {method} {where} without a JSON "
-                    "object",
-                    status=status,
-                )
-            return ControlResponse(status=status, body=body)
+        return status, raw, where
+
+    def _raise_error(
+        self, method: str, where: str, status: int, body: dict[str, Any] | None
+    ) -> NoReturn:
         if status == 409:
             running = (body or {}).get("running")
             which = "another operation" if running is None else f"another operation ({running})"
@@ -234,6 +240,28 @@ class ControlClient:
             status=status,
             body=body,
         )
+
+    def _call(
+        self,
+        method: str,
+        path: str,
+        params: Mapping[str, int] | None,
+        timeout_s: float | None,
+        *,
+        accept: Collection[int] = (),
+    ) -> ControlResponse:
+        """Send one request; return the answer if it is 2xx or in ``accept``, raise otherwise."""
+        status, raw, where = self._send(method, path, params, timeout_s)
+        body = _json_object(raw)
+        if 200 <= status < 300 or status in accept:
+            if body is None:
+                raise ControlPlaneError(
+                    f"the control plane answered {status} to {method} {where} without a JSON "
+                    "object",
+                    status=status,
+                )
+            return ControlResponse(status=status, body=body)
+        self._raise_error(method, where, status, body)
 
 
 def _json_object(raw: bytes) -> dict[str, Any] | None:

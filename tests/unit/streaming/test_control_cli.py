@@ -51,10 +51,17 @@ def stub() -> Iterator[Stub]:
                     "authorization": self.headers.get("Authorization"),
                 }
             )
-            raw = state.body if isinstance(state.body, bytes) else None
-            payload = raw if raw is not None else json.dumps(state.body).encode()
+            if isinstance(state.body, bytes):
+                payload = state.body
+                content_type = "application/json"
+            elif isinstance(state.body, str):
+                payload = state.body.encode("utf-8")
+                content_type = "text/plain; version=0.0.4; charset=utf-8"
+            else:
+                payload = json.dumps(state.body).encode()
+                content_type = "application/json"
             self.send_response(state.status)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(payload)))
             for key, value in state.headers.items():
                 self.send_header(key, value)
@@ -247,10 +254,30 @@ def test_every_option_and_the_action_have_help() -> None:
         "backfill",
         "health",
         "queries",
+        "metrics",
     }
     assert getattr(params["action"], "help", None) == (
-        "optimize, compact, vacuum, retention or backfill run maintenance; health, queries read."
+        "optimize, compact, vacuum, retention or backfill run maintenance; "
+        "health, queries, metrics read."
     )
+
+
+def test_metrics_prints_the_text_without_the_token(token_env: None, stub: Stub) -> None:
+    sample = (
+        "# HELP streamhouse_query_up Up.\n"
+        "# TYPE streamhouse_query_up gauge\n"
+        'streamhouse_query_up{query="bronze"} 1\n'
+    )
+    stub.body = sample
+
+    result = control("metrics", "--url", stub.url)
+
+    assert result.exit_code == 0, result.output
+    assert stub.requests == [
+        {"method": "GET", "path": "/metrics", "authorization": f"Bearer {TOKEN}"}
+    ]
+    assert result.stdout == sample
+    assert TOKEN not in result.output
 
 
 def test_the_control_command_imports_neither_pyspark_nor_delta() -> None:

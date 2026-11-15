@@ -62,6 +62,7 @@ serving = [
   "sqlalchemy>=2.1.8,<2.2",
   "alembic==1.20.1",
   "duckdb>=1.5.6,<2",
+  "prometheus-client==0.26.0",
   "pyarrow>=26,<27",
 ]
 # The Streamlit dashboard: DuckDB over the gold Parquet, and pandas for the frames of its pages.
@@ -135,6 +136,7 @@ warn_unreachable = true
 files = [
   "src",
   "scripts/_stack.py",
+  "scripts/_perf_day.py",
   "scripts/chaos.py",
   "scripts/perf.py",
   "scripts/bench_compare.py",

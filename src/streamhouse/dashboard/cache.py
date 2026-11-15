@@ -11,11 +11,10 @@ not on every run of a page.
 
 Each read keeps its answers for the time of its source (``st.cache_data``, at most
 :data:`MAX_ENTRIES` answers each): Gold, rebuilt every hour, for :data:`GOLD_TTL_S`; the control
-plane's health for :data:`HEALTH_TTL_S`; the quality results, written once a day, for
-:data:`QUALITY_TTL_S`. A read of Gold or of the quality results that fails is not kept, nor is
-finding no quality results: the next run of the page asks again. The health's answer is kept
-whatever it says, a failure to ask the control plane among it (:func:`platform_health` does not
-raise). The
+plane's health and the API's metrics for :data:`HEALTH_TTL_S`; the quality results, written once a
+day, for :data:`QUALITY_TTL_S`. A read of Gold, of the quality results, of the control plane's
+health or of the API's metrics that fails is not kept, nor is finding no quality results: the next
+run of the page asks again. The
 reads that depend on the time take it from :func:`now` when they run instead of as an argument, so
 an answer is kept for its whole time: a window of the network ends when it was computed, and its
 KPIs and its regions come from one read, with one ``now``.
@@ -29,15 +28,26 @@ from datetime import UTC, date, datetime, timedelta
 import duckdb
 import pandas as pd  # type: ignore[import-untyped]  # no stubs in the dev group
 import streamlit as st
+from pydantic import SecretStr
 
 from streamhouse.api.error_text import log_fields
 from streamhouse.config import DashboardSettings, S3Settings
 from streamhouse.dashboard import duck
 from streamhouse.dashboard.data import GoldReader, NetworkKpis
-from streamhouse.dashboard.health import HealthSnapshot, platform_health, read_only_client
+from streamhouse.dashboard.health import (
+    ApiOverview,
+    HealthSnapshot,
+    metrics_token,
+    platform_health,
+    read_only_client,
+)
+from streamhouse.dashboard.health import (
+    api_overview as read_api_overview,
+)
 from streamhouse.dashboard.quality import QualitySnapshot, QualityUnreadable, latest_run
 from streamhouse.lakehouse.duck import DuckDBSetupError
 from streamhouse.logging import get_logger
+from streamhouse.orchestration.alerts import AlertThresholds
 from streamhouse.orchestration.control_client import ControlClient
 
 _log = get_logger(__name__)
@@ -98,6 +108,18 @@ def control_client() -> ControlClient | None:
     """The control plane's read-only client, or ``None`` if it is not configured (see
     :func:`~streamhouse.dashboard.health.read_only_client`, which says so in the log)."""
     return read_only_client()
+
+
+@st.cache_resource(show_spinner=False)
+def api_metrics_token() -> SecretStr | None:
+    """The API's ``/metrics`` bearer token, read and validated once per process."""
+    return metrics_token()
+
+
+@st.cache_resource(show_spinner=False)
+def alert_thresholds() -> AlertThresholds:
+    """The alert thresholds shared with the ``streaming_health`` DAG, read once per process."""
+    return AlertThresholds.from_env()
 
 
 def _gold() -> GoldReader:
@@ -225,12 +247,67 @@ def quality_snapshot(today: date) -> QualitySnapshot | None:
         return None
 
 
+class _ControlPlaneFailed(Exception):
+    """Raised so ``st.cache_data`` never caches a failed ``/health`` call."""
+
+    def __init__(self, snapshot: HealthSnapshot) -> None:
+        super().__init__()
+        self.snapshot = snapshot
+
+
 @st.cache_data(
     ttl=HEALTH_TTL_S,
     max_entries=MAX_ENTRIES,
     show_spinner="Consultando el plano de control…",
 )
 def control_plane_health() -> HealthSnapshot | None:
-    """``GET /health`` of the control plane; ``None`` if its client is not configured."""
+    """``GET /health`` of the control plane; raises :class:`_ControlPlaneFailed` on failure so it is
+    not kept in ``st.cache_data``."""
     client = control_client()
-    return None if client is None else platform_health(client)
+    if client is None:
+        return None
+    snapshot = platform_health(client)
+    if snapshot.error is not None:
+        raise _ControlPlaneFailed(snapshot)
+    return snapshot
+
+
+def health_snapshot() -> HealthSnapshot | None:
+    """:func:`control_plane_health`, kept for :data:`HEALTH_TTL_S` when reachable; failures are not
+    cached."""
+    try:
+        return control_plane_health()
+    except _ControlPlaneFailed as failed:
+        return failed.snapshot
+
+
+class _ApiOverviewFailed(Exception):
+    """Raised so ``st.cache_data`` never caches a failed API ``/metrics`` call."""
+
+    def __init__(self, overview: ApiOverview) -> None:
+        super().__init__()
+        self.overview = overview
+
+
+@st.cache_data(
+    ttl=HEALTH_TTL_S,
+    max_entries=MAX_ENTRIES,
+    show_spinner="Consultando las métricas de la API…",
+)
+def api_overview() -> ApiOverview | None:
+    """API ``/ready`` and ``/metrics``; ``None`` without token; raises on failure."""
+    token = api_metrics_token()
+    if token is None:
+        return None
+    overview = read_api_overview(dashboard_settings().api_url, token)
+    if overview.error is not None:
+        raise _ApiOverviewFailed(overview)
+    return overview
+
+
+def api_snapshot() -> ApiOverview | None:
+    """:func:`api_overview`, kept for :data:`HEALTH_TTL_S` when readable; failures are uncached."""
+    try:
+        return api_overview()
+    except _ApiOverviewFailed as failed:
+        return failed.overview

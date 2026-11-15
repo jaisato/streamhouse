@@ -178,6 +178,9 @@ _ERRORS: dict[str, _ErrorDoc] = {
     ),
 }
 
+#: Stable error codes declared in :data:`_ERRORS` (anything else is counted as ``other``).
+KNOWN_ERROR_CODES: frozenset[str] = frozenset(_ERRORS)
+
 _HEADERS: dict[str, dict[str, Any]] = {
     "WWW-Authenticate": {"description": "Siempre `Bearer`.", "schema": {"type": "string"}},
     "Retry-After": {
@@ -251,12 +254,18 @@ def install_error_handlers(app: FastAPI) -> None:
     app.exception_handler(Exception)(_internal_error)
 
 
+def _count_error(request: Request, code: str) -> None:
+    request.app.state.ctx.metrics.error(code)
+
+
 async def _api_error(request: Request, error: ApiError) -> JSONResponse:
+    _count_error(request, error.code)
     return error_response(error.status, error.code, error.detail, error.headers)
 
 
 async def _invalid_request(request: Request, error: RequestValidationError) -> JSONResponse:
     """422 with Pydantic's list of problems, without the ``input`` of each: no value echoed."""
+    _count_error(request, "invalid_request")
     problems = [
         {key: value for key, value in problem.items() if key != "input"}
         for problem in error.errors()
@@ -268,6 +277,7 @@ async def _http_error(request: Request, error: StarletteHTTPException) -> JSONRe
     """The reason phrase in snake case as the code; the detail only if it says more than that."""
     phrase = HTTPStatus(error.status_code).phrase
     code = phrase.lower().replace(" ", "_").replace("-", "_")
+    _count_error(request, code)
     detail = None if error.detail == phrase else error.detail
     return error_response(error.status_code, code, detail, error.headers)
 
@@ -277,6 +287,7 @@ async def _database_unavailable(request: Request, error: SQLAlchemyError) -> JSO
 
     The log gets what tells the causes apart (:func:`database_error_fields`), not the text.
     """
+    _count_error(request, "database_unavailable")
     _log.error(
         "api_database_unavailable",
         request_id=request_id_of(request),
@@ -296,6 +307,7 @@ async def _internal_error(request: Request, error: Exception) -> JSONResponse:
     Starlette raises the error again once this answer is sent, so the server logs its traceback;
     this line ties the request id to the type of the error.
     """
+    _count_error(request, "internal_error")
     request_id = request_id_of(request)
     _log.error("api_internal_error", request_id=request_id, error=type(error).__name__)
     headers = None if request_id is None else {REQUEST_ID_HEADER: request_id}

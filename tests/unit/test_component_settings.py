@@ -751,9 +751,28 @@ def test_api_settings_defaults_and_a_pepper_kept_out_of_the_repr(
         "export_poll_seconds": 5.0,
         "export_duckdb_memory_limit": "256MB",
         "public_s3_endpoint": None,
+        "metrics_token": None,
     }
     assert pepper not in repr(settings)
     assert pepper not in str(settings)
+
+
+def test_api_metrics_token_is_kept_out_of_the_repr_and_blank_counts_as_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pepper = secrets.token_hex(24)
+    token = secrets.token_hex(24)
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", pepper)
+    monkeypatch.setenv("STREAMHOUSE_API_METRICS_TOKEN", token)
+
+    settings = ApiSettings()
+    assert settings.metrics_token is not None
+    assert settings.metrics_token.get_secret_value() == token
+    assert token not in repr(settings)
+    assert token not in str(settings)
+
+    monkeypatch.setenv("STREAMHOUSE_API_METRICS_TOKEN", "   ")
+    assert ApiSettings().metrics_token is None
 
 
 def test_api_settings_read_the_prefixed_variables(monkeypatch: pytest.MonkeyPatch) -> None:

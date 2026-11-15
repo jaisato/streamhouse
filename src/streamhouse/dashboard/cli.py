@@ -12,9 +12,10 @@ and closes it: a memory limit that fits the settings' pattern and that DuckDB re
 extension that will not load or an S3 secret that cannot be made fail here, with a fixed text
 (the log names the type of DuckDB's error). Setting it up asks the store nothing. The key of the
 portability demo and the control plane's read-only token are optional: without them the dashboard
-starts, and their pages say they are not configured. Then the process becomes Streamlit's
-(``os.execv``): the signals a container gets reach the server itself, and ``app.py`` sets up the
-project's logging in it.
+starts, and their pages say they are not configured. Then the process becomes the dashboard
+launcher (:mod:`streamhouse.dashboard.launch`, via ``os.execv``), which sets up the project's JSON
+logging, folds Streamlit's own loggers and startup banner into it, and hands over to Streamlit
+(``app.py`` keeps its own logging guard for a direct ``streamlit run``).
 
 Exit codes: none of its own once Streamlit runs; 1 a setting is missing or not valid, or DuckDB's
 connection cannot be set up with them; 2 a usage error.
@@ -72,7 +73,7 @@ def streamlit_argv(settings: DashboardSettings, *, log_level: LogLevel) -> list[
     return [
         sys.executable,
         "-m",
-        "streamlit",
+        "streamhouse.dashboard.launch",
         "run",
         str(APP_PATH),
         "--server.address",

@@ -24,20 +24,21 @@ id as the version, and unsets them afterwards, also on failure, so no other writ
 inherits them. A micro-batch replayed after a failure is merged at most once.
 
 Concurrent maintenance. The maintenance operations run from another thread of the same driver while
-the query merges. The compaction of the recent partitions
-(:meth:`~streamhouse.streaming.maintenance.MaintenanceOps.compact`) rewrites the files the merges
-read and rewrite: left to Delta's conflict checks, it would lose, and be skipped, whenever it took
-longer than the time between two merges, and each time it won, a merge would lose and retry. So the
-two exclude each other: every merge holds :data:`SESSIONS_MERGE_LOCK`, taken once the confs are set
-and held across the retries, and so does the compaction of this table; they never commit at once.
-A merge that waited :data:`MERGE_WAIT_LOG_S` or longer for the lock logs
-``merge_waited_for_compaction``. The ``optimize`` operation takes no lock: it only rewrites the
-partitions before today. When it rewrites files a merge read, Delta rejects the merge's commit with
-one of its conflict exceptions (:data:`CONFLICTS`). The merge is then retried, up to
-:data:`MERGE_ATTEMPTS` times with the waits of :data:`MERGE_RETRY_WAITS_S`, the confs still set
-(nothing was committed, so the retry is as safe as a replay); any other error fails at once. A
-``ConcurrentTransactionException`` (another writer with the same ``txnAppId``) is logged as an
-error and raised without a retry, which would be skipped as already committed.
+the query merges. Both the hourly compaction
+(:meth:`~streamhouse.streaming.maintenance.MaintenanceOps.compact`) and the nightly ``optimize``
+(:meth:`~streamhouse.streaming.maintenance.MaintenanceOps.optimize`) rewrite partitions of this
+table that the merges also read and rewrite: left to Delta's conflict checks, maintenance would
+lose, and be skipped, whenever it took longer than the time between two merges, and each time it
+won, a merge would lose and retry. So they exclude each other: every merge holds
+:data:`SESSIONS_MERGE_LOCK`, taken once the confs are set and held across the retries, and so do
+``compact`` and ``optimize`` on this table; they never commit at once. A merge that waited
+:data:`MERGE_WAIT_LOG_S` or longer for the lock logs ``merge_waited_for_compaction`` (for both
+operations; the event name stays fixed). If a commit still hits one of Delta's conflict exceptions
+(:data:`CONFLICTS`), the merge is retried up to :data:`MERGE_ATTEMPTS` times with the waits of
+:data:`MERGE_RETRY_WAITS_S`, the confs still set (nothing was committed, so the retry is as safe as
+a replay); any other error fails at once. A ``ConcurrentTransactionException`` (another writer with
+the same ``txnAppId``) is logged as an error and raised without a retry, which would be skipped as
+already committed.
 
 The site of each charge point comes from the ``charge_points`` reference, read once per non-empty
 micro-batch (the producer re-exports it when it starts); a charge point it lacks gives a NULL
@@ -99,13 +100,22 @@ CONFLICTS: tuple[type[Exception], ...] = (
 #: Seconds to wait before each retry of a merge that hit a conflict: three attempts, two waits.
 MERGE_RETRY_WAITS_S: tuple[float, ...] = (1, 2)
 MERGE_ATTEMPTS = len(MERGE_RETRY_WAITS_S) + 1
-#: Held by every merge of the query, and by the compaction of this table, so that the two never
-#: commit at once (see the module). A lock of the process is enough: ``foreachBatch`` calls the
-#: merges back from the JVM into the driver's Python process, where the control plane's request
-#: threads run the compaction.
+#: Held by every merge of the query, and by ``compact`` and ``optimize`` on this table, so that
+#: they never commit at once (see the module). A lock of the process is enough: ``foreachBatch``
+#: calls the merges back from the JVM into the driver's Python process, where the control plane's
+#: request threads run the maintenance operations.
 SESSIONS_MERGE_LOCK = threading.Lock()
 #: A merge that waited at least this many seconds for :data:`SESSIONS_MERGE_LOCK` logs it.
 MERGE_WAIT_LOG_S = 1.0
+_merge_lock_waits_lock = threading.Lock()
+_merge_lock_waits = [0]
+
+
+def merge_lock_waits() -> int:
+    """How many merges waited at least :data:`MERGE_WAIT_LOG_S` for :data:`SESSIONS_MERGE_LOCK`."""
+    with _merge_lock_waits_lock:
+        return _merge_lock_waits[0]
+
 
 STARTED, ENDED, RECEIPT = "started", "ended", "receipt"
 #: Columns an update does not fill: the key, and ``updated_at``, which every update sets. The
@@ -248,6 +258,8 @@ def merge_sessions(
             with lock:
                 waited = clock() - asked
                 if waited >= MERGE_WAIT_LOG_S:
+                    with _merge_lock_waits_lock:
+                        _merge_lock_waits[0] += 1
                     _log.info(
                         "merge_waited_for_compaction",
                         query=QUERY_NAME,

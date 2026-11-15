@@ -80,7 +80,7 @@ def main(
         for line in describe_settings_error(error, Settings):
             typer.echo(line, err=True)
         raise typer.Exit(code=1) from None
-    configure_logging(settings.log_level, settings.log_json)
+    configure_logging(settings.log_level, settings.log_json, settings.service)
 
 
 @config_app.command("show")

@@ -694,6 +694,18 @@ PROXY_FLAGS = {
     "ALLOW_STOP": "1",
     "EVENTS": "0",
 }
+ALERT_THRESHOLD_DEFAULTS = {
+    "STREAMHOUSE_ALERTS_MAX_OFFSETS_BEHIND": "100000",
+    "STREAMHOUSE_ALERTS_MAX_IDLE_S": "1800",
+    "STREAMHOUSE_ALERTS_MAX_EXPORT_WAIT_S": "1800",
+    "STREAMHOUSE_ALERTS_MAX_ANCHOR_AGE_S": "7200",
+}
+SCHEDULER_ALERT_ONLY = (
+    "STREAMHOUSE_ALERTS_API_URL",
+    "STREAMHOUSE_API_METRICS_TOKEN",
+    "STREAMHOUSE_ALERTS_WEBHOOK_URL",
+    "STREAMHOUSE_ALERTS_WEBHOOK_SECRET",
+)
 #: What only the scheduler's task runner needs: the control plane and the task containers.
 SCHEDULER_ONLY = (
     "STREAMHOUSE_STREAMING_CONTROL_TOKEN",
@@ -701,6 +713,8 @@ SCHEDULER_ONLY = (
     "STREAMHOUSE_DOCKER_URL",
     "STREAMHOUSE_DOCKER_NETWORK",
     "STREAMHOUSE_ORCHESTRATION_CONTROL_URL",
+    *ALERT_THRESHOLD_DEFAULTS,
+    *SCHEDULER_ALERT_ONLY,
     *schedules.FORWARDED_ENV,
 )
 #: What the scheduler forwards of the application database besides its host and password: the
@@ -1103,6 +1117,7 @@ def test_api_migrate_gets_the_database_and_nothing_else() -> None:
         "STREAMHOUSE_DB_HOST",
         "STREAMHOUSE_DB_PASSWORD",
         "STREAMHOUSE_LOG_LEVEL",
+        "STREAMHOUSE_SERVICE",
     }
     assert environment["STREAMHOUSE_DB_HOST"] == "postgres"
     assert environment["STREAMHOUSE_DB_PASSWORD"].startswith("${STREAMHOUSE_DB_PASSWORD:?")
@@ -1341,6 +1356,7 @@ def test_env_example_documents_the_public_address_of_the_store_commented_out() -
 
 FULL_TOKEN = "STREAMHOUSE_STREAMING_CONTROL_TOKEN"
 READ_TOKEN = "STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN"
+API_METRICS_TOKEN = "STREAMHOUSE_API_METRICS_TOKEN"
 DEMO_KEY = "STREAMHOUSE_DASHBOARD_DEMO_API_KEY"
 DASHBOARD_ENVIRONMENT = {
     "STREAMHOUSE_DASHBOARD_BIND_HOST",
@@ -1350,6 +1366,8 @@ DASHBOARD_ENVIRONMENT = {
     DEMO_KEY,
     "STREAMHOUSE_ORCHESTRATION_CONTROL_URL",
     READ_TOKEN,
+    API_METRICS_TOKEN,
+    *ALERT_THRESHOLD_DEFAULTS,
     "STREAMHOUSE_S3_ENDPOINT",
     "STREAMHOUSE_S3_ACCESS_KEY",
     "STREAMHOUSE_S3_SECRET_KEY",
@@ -1357,6 +1375,7 @@ DASHBOARD_ENVIRONMENT = {
     "STREAMHOUSE_S3_LAKEHOUSE_BUCKET",
     "STREAMHOUSE_S3_QUALITY_BUCKET",
     "STREAMHOUSE_LOG_LEVEL",
+    "STREAMHOUSE_SERVICE",
     "HOME",
 }
 #: The two settings of the dashboard's DuckDB that compose forwards, with their defaults.
@@ -1384,12 +1403,52 @@ def test_only_the_driver_and_the_scheduler_get_the_full_token_of_the_control_pla
     assert holders == {"streaming", "airflow-scheduler"}
 
 
+def test_only_the_api_and_its_metrics_readers_get_the_api_metrics_token() -> None:
+    holders = {name for name in _services() if API_METRICS_TOKEN in _environment(name)}
+
+    assert holders == {"api", "dashboard", "airflow-scheduler"}
+    for name in holders:
+        assert _environment(name)[API_METRICS_TOKEN] == f"${{{API_METRICS_TOKEN}:-}}"
+
+
+def test_scheduler_and_dashboard_share_alert_thresholds_and_only_scheduler_gets_webhook() -> None:
+    compose = _load("compose.yaml")
+    expected_anchor = {
+        name: f"${{{name}:-{default}}}" for name, default in ALERT_THRESHOLD_DEFAULTS.items()
+    }
+    assert compose["x-alert-thresholds"] == expected_anchor
+
+    scheduler_env = _environment("airflow-scheduler")
+    dashboard_env = _environment("dashboard")
+    for name, value in expected_anchor.items():
+        assert scheduler_env[name] == value
+        assert dashboard_env[name] == value
+
+    # `-` (not `:-`) so setting `STREAMHOUSE_ALERTS_API_URL=` in `.env` passes an empty string and
+    # disables API monitoring for streaming-only runs, while leaving it unset defaults to api:8000.
+    assert (
+        scheduler_env["STREAMHOUSE_ALERTS_API_URL"]
+        == "${STREAMHOUSE_ALERTS_API_URL-http://api:8000}"
+    )
+    for webhook_var in ("STREAMHOUSE_ALERTS_WEBHOOK_URL", "STREAMHOUSE_ALERTS_WEBHOOK_SECRET"):
+        assert scheduler_env[webhook_var] == f"${{{webhook_var}:-}}"
+        holders = {svc for svc in _services() if webhook_var in _environment(svc)}
+        assert holders == {"airflow-scheduler"}
+
+    example = (ROOT / ".env.example").read_text()
+    for name, default in ALERT_THRESHOLD_DEFAULTS.items():
+        assert re.search(rf"^# {name}={default}$", example, re.M), name
+    assert re.search(r"^# STREAMHOUSE_ALERTS_API_URL=http://api:8000$", example, re.M)
+    for webhook_var in ("STREAMHOUSE_ALERTS_WEBHOOK_URL", "STREAMHOUSE_ALERTS_WEBHOOK_SECRET"):
+        assert re.search(rf"^# {webhook_var}=$", example, re.M), webhook_var
+
+
 def test_the_demo_key_and_the_read_only_token_are_optional_for_the_dashboard() -> None:
     # Unset, compose passes them empty, which the dashboard takes as not configured: it starts,
     # and the portability and health pages say so.
     environment = _environment("dashboard")
 
-    for variable in (DEMO_KEY, READ_TOKEN):
+    for variable in (DEMO_KEY, READ_TOKEN, API_METRICS_TOKEN):
         assert environment[variable] == f"${{{variable}:-}}", variable
 
 
@@ -1509,3 +1568,26 @@ def test_env_example_documents_the_demo_key_commented_out_with_the_command_that_
     # made by the API and shown once.
     assert any("make api-keys" in line for line in comments), comments
     assert index > lines.index("# --- Opcionales ---")
+
+
+OWN_SERVICES = (
+    "topics-init",
+    "producer",
+    "spark-master",
+    "spark-worker",
+    "streaming",
+    "api-migrate",
+    "api",
+    "dashboard",
+)
+
+
+def test_every_own_service_sets_its_service_name_for_the_logs() -> None:
+    expected = {name: name for name in OWN_SERVICES}
+    actual = {
+        name: _environment(name)["STREAMHOUSE_SERVICE"]
+        for name in _services()
+        if "STREAMHOUSE_SERVICE" in _environment(name)
+    }
+
+    assert actual == expected

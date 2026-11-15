@@ -18,7 +18,7 @@ from streamhouse.logging import configure_logging
 
 if not structlog.is_configured():
     _settings = get_settings()
-    configure_logging(_settings.log_level, _settings.log_json)
+    configure_logging(_settings.log_level, _settings.log_json, _settings.service)
 
 # An emoji as the favicon: the browser draws it as a `data:` URI. Without one it takes each page's
 # icon, and a `:material/…:` one becomes an address of fonts.gstatic.com, asked on every visit.

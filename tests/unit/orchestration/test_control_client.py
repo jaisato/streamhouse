@@ -390,3 +390,48 @@ def test_the_variable_names() -> None:
     assert CONTROL_URL_ENV == "STREAMHOUSE_ORCHESTRATION_CONTROL_URL"
     assert CONTROL_TOKEN_ENV == "STREAMHOUSE_STREAMING_CONTROL_TOKEN"
     assert CONTROL_READ_TOKEN_ENV == "STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN"
+
+
+def test_metrics_returns_the_text_and_follows_no_redirect(stub: Stub) -> None:
+    sample = (
+        "# HELP streamhouse_query_up Up.\n"
+        "# TYPE streamhouse_query_up gauge\n"
+        'streamhouse_query_up{query="bronze"} 1\n'
+    )
+    stub.body = sample
+
+    assert client_for(stub).metrics() == sample
+    assert stub.requests == [
+        {"method": "GET", "path": "/metrics", "authorization": f"Bearer {TOKEN}"}
+    ]
+
+    stub.requests.clear()
+    stub.status, stub.body = 302, {"error": "moved"}
+    stub.headers = {"Location": f"{stub.url}/elsewhere"}
+    with pytest.raises(ControlPlaneError) as redirected:
+        client_for(stub).metrics()
+    assert redirected.value.status == 302
+    assert [r["path"] for r in stub.requests] == ["/metrics"]
+
+    stub.headers = {}
+    stub.status, stub.body = 503, {"status": "unhealthy"}
+    with pytest.raises(ControlPlaneError) as unavailable:
+        client_for(stub).metrics()
+    assert unavailable.value.status == 503
+
+    stub.status, stub.body = 200, b"\xff\xfe"
+    with pytest.raises(ControlPlaneError) as bad_utf8:
+        client_for(stub).metrics()
+    assert bad_utf8.value.status == 200
+
+
+def test_metrics_uses_the_read_timeout(stub: Stub) -> None:
+    stub.delay_s = 1.0
+    client = client_for(stub, read_timeout_s=0.1, operation_timeout_s=30.0)
+
+    with pytest.raises(ControlPlaneError) as caught:
+        client.metrics()
+    assert caught.value.status is None
+
+    with pytest.raises(ControlPlaneError):
+        client_for(stub, read_timeout_s=30.0).metrics(timeout_s=0.1)

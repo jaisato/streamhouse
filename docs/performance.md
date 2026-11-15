@@ -193,8 +193,10 @@ El [día simulado](#la-memoria-en-el-día-simulado) midió esa pregunta, abierta
 más de una hora, a 500 ev/s, con el estado de cada query registrado (`stateOperators[].memoryUsedBytes` y
 `numRowsTotal`). **Lo que declara Spark del estado no explica el crecimiento del worker**: Silver llegó a unos 3,6
 millones de filas hacia el minuto 120 y se quedó ahí, con unos 42 MiB declarados (93 de pico), mientras el worker
-crecía unos 3 GiB, pasaba de 3,5 GB y tenía cuatro OOM. Qué ocupa el worker sigue abierto, y la PR 17 dimensiona los
-límites con esas cifras; aquí no se tocan ni los límites ni la configuración de RocksDB.
+crecía unos 3 GiB, pasaba de 3,5 GB y tenía cuatro OOM. El cálculo de los límites propuestos desde esas cifras y su
+comparación con el presupuesto de producción están en
+[Dimensionamiento para producción](#dimensionamiento-para-producción); aquí no se tocan ni los límites de
+`compose.yaml` ni la configuración de RocksDB.
 
 ## La compactación horaria: un día simulado
 
@@ -274,7 +276,9 @@ ventana con millones de registros podía acabar igual. La PR 17 acotó su memori
 registros, ficheros compactados de un grupo de filas de hasta 128 MiB): la causa era la caché en el heap de la lectura
 decodificada (`persist()`), que moría también sin compactar y con una ventana de 1 hora. La compactación no lo causa,
 aunque sus ficheros de un solo grupo de filas suben lo que pide la lectura. El backfill cachea ahora en el disco local
-y termina con 768 MB de heap ([El backfill](streaming.md#el-backfill), «La memoria»); falta repetir esta medición.
+y termina con 768 MB de heap ([El backfill](streaming.md#el-backfill), «La memoria»); en la verificación de 40 minutos
+a 500 ev/s leyó 1 244 270 filas en 27,3 s y respondió 200 ([abajo](#esta-pr-frente-al-día-simulado)), a falta de
+repetir el día entero.
 
 Lo que mide la compactación (los ficheros, la API, las pasadas, las esperas del candado y los conflictos) sí quedó
 medido, y es lo que sigue. La memoria tampoco salió limpia
@@ -493,8 +497,14 @@ ejecución, 14,5. Eso deja tres cosas:
   todas las muestras).
 - **La memoria de `api`.** Tras su escalón del minuto 115 sube unos 5 MiB por minuto: en línea recta llegaría a su
   límite de 1 536 MiB hacia el minuto 300 ([La memoria en el día simulado](#la-memoria-en-el-día-simulado)).
-- **Los lotes de sesiones.** En línea recta sobre las tres horas completas, la mediana crece 0,29 s por hora: pasaría de
-  los 5 s del disparador hacia la octava hora del día y rondaría 9,5 s en la última.
+- **Los lotes de sesiones.** En línea recta sobre las tres horas completas a 500 ev/s, la mediana crece 0,29 s por hora:
+  pasaría de los 5 s del disparador hacia la octava hora del día y rondaría 9,5 s en la última. La hipótesis es que la
+  compactación horaria deja la partición de hoy en pocos ficheros grandes que cada `MERGE` reescribe enteros. A los
+  **50 ev/s** de producción entran unas diez veces menos sesiones al día, así que ese encarecimiento rondaría **+0,03 s
+  por hora (~+0,7 s al cabo de 24 horas)**: la métrica
+  `streamhouse_query_batch_duration_seconds{query="charging_sessions"}` de `/metrics` lo vigila en vivo
+  ([observability.md](observability.md#catálogo-de-métricas-del-driver)), y la decisión se toma sobre la medida a 50
+  ev/s de la PR 18.
 - **Las pasadas.** Cada una junta sobre todo lo de la última hora, así que su duración no debería crecer con la hora del
   día; tres pasadas, de las que solo la primera es limpia con carga, no bastan para comprobarlo.
 
@@ -551,8 +561,9 @@ da la fórmula de la regla:
   mediana de `/me/data` pasaba de 52 a 91 ms, y desde ahí subió unos 5,2 MiB por minuto (mínimos cuadrados entre los
   minutos 115 y 190) hasta 964. La pendiente de la tabla, 6,05 MiB por minuto, es la de la regla (minutos 90–190) y
   lleva dentro ese escalón. En línea recta sobre el tramo del 115 al 190 llegaría a su límite de 1 536 MiB hacia el
-  minuto 300. El informe no dice qué crece (937 MiB de pico de memoria anónima); el escalón y su coincidencia con la
-  latencia quedan para la PR 17.
+  minuto 300. El informe no dice qué crece (937 MiB de pico de memoria anónima); desde la PR 17, `GET /metrics` de la
+  API expone `process_resident_memory_bytes` y `streamhouse_api_arrow_allocated_bytes` para observarlo en caliente, y se
+  medirá a 50 ev/s en la PR 18.
 - **`objectstore`**, sin límite, llegó a 4 834 MiB en `docker stats` y 6 578 en el cgroup, casi todo caché de páginas
   (1 043 de memoria anónima).
 - Las pendientes del worker y del driver salen negativas, pero no dicen nada: los minutos 90–190 incluyen los
@@ -577,12 +588,15 @@ crece el worker, unos 3 GiB desde el arranque, no es ese estado, al menos tal co
 Veredicto: **`stop: "invalid"`**, por los cuatro `oom_kill` del worker. Los límites propuestos de la tabla son los que
 da la fórmula con esos picos, solo como información.
 
-**La compactación horaria no cambia ningún límite de memoria.** La PR 17 (observabilidad) toma de aquí el
-dimensionamiento de los límites para la PR 18, y tiene que mirar también el pico de memoria al empezar una pasada: dos
-de los cuatro OOM fueron ahí. Las cifras son a 500 ev/s, diez veces el volumen normal de 50 ev/s.
+**La compactación horaria no cambia ningún límite de memoria.** Abajo queda el dimensionamiento de todos los servicios
+para la PR 18 ([Dimensionamiento para producción](#dimensionamiento-para-producción)) y la comparación con el código de
+la PR 17, que mide también el pico al empezar una pasada y el desglose por proceso del worker
+([Esta PR frente al día simulado](#esta-pr-frente-al-día-simulado)). Las cifras son a 500 ev/s, diez veces el volumen
+normal de 50 ev/s.
 
-**Las dos pasadas nocturnas**, seguidas y tras la reconciliación: el `OPTIMIZE` de cada noche, que hace Z-order de todas
-las particiones, sobre un día con un solo «hoy». Son la línea de base con la que la PR 17 limitará ese Z-order:
+**Las dos pasadas nocturnas**, seguidas y tras la reconciliación: el `OPTIMIZE` de entonces, que hacía Z-order de todas
+las particiones, sobre un día con un solo «hoy». Son la línea de base frente a la que la PR 17 limita el Z-order a ayer
+([abajo](#esta-pr-frente-al-día-simulado)):
 
 | Tabla | Primera (69,2 s) | Segunda (32,5 s) |
 |---|---:|---:|
@@ -595,8 +609,154 @@ las particiones, sobre un día con un solo «hoy». Son la línea de base con la
 | `silver_status_notifications`, `silver_quarantine`, `cp_metrics_1m`, `site_power_15m` y `charging_sessions` | 0 → 0 | 0 → 0 |
 
 La segunda no tenía nada nuevo y aun así reescribió la partición de las cuatro tablas de Silver con Z-order: es lo que
-cuesta hoy ordenar todo cada noche. `charging_sessions` no hace nada en ninguna, porque todas sus sesiones son de hoy
-y el `OPTIMIZE` solo compacta las de antes.
+costaba ordenar todo cada noche. `charging_sessions` no hace nada en ninguna, porque todas sus sesiones son de hoy y el
+`OPTIMIZE` solo compacta las de antes.
+
+### Dimensionamiento para producción
+
+Lectura completa de [`perf/perf-day.json`](perf/perf-day.json) para el dimensionamiento de la PR 18
+([ADR-0016](adr/0016-observabilidad-y-memoria-del-worker.md)), aplicando `máx(actual, ceil64(1,25 × pico))` con mínimo
+de 128 MiB. En los tres servicios de infraestructura sin límite hoy (`kafka`, `objectstore` y `postgres`, más
+`producer`), `docker stats` incluye la caché de páginas que el núcleo retiene porque nadie le fija techo, así que se
+calcula también la variante sobre su **pico de memoria anónima**:
+
+| Servicio | Pico `docker stats` [0, 190] (MiB) | Pico [60, 190] (MiB) | Pico cgroup (MiB) | Pico anónima (MiB) | Pendiente 90–190 (MiB/min) | Límite actual (MiB) | Propuesto `docker stats` (MiB) | Propuesto anónima (MiB) | Estado |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `spark-worker` | 4 584,4 | 4 584,4 | 4 608,7 | 4 470,6 | −4,82 | 3 584 | 5 760 | — | suelo (censurado; 4 OOM) |
+| `streaming` | 2 938,9 | 2 938,9 | 3 031,2 | 2 870,4 | −2,13 | 3 072 | 3 712 | — | meseta |
+| `spark-master` | 300,4 | 300,4 | 310,6 | 286,4 | +0,06 | 768 | 768 | — | meseta |
+| `api` | 965,5 | 954,9 | 1 129,3 | 936,9 | +6,05 | 1 536 | 1 536 | — | sin meseta |
+| `kafka` | 1 341,4 | 1 341,4 | 1 755,3 | 747,4 | +0,78 | — | 1 728 | 960 | caché |
+| `objectstore` | 4 834,3 | 3 767,3 | 6 578,0 | 1 042,8 | +15,05 | — | 4 736 (6 080 en [0, 190]) | 1 344 | caché |
+| `postgres` | 78,9 | 78,9 | 132,1 | 18,6 | −0,02 | — | 128 | 128 | meseta |
+| `producer` | 216,8 | 216,8 | 220,7 | 205,9 | +0,08 | — | 320 | 320 | meseta |
+
+Servicios de larga duración que `perf.py --day` no levanta (conservan su límite actual de `compose.yaml`, **3 648 MiB**
+en total):
+
+| Servicio | Perfil | Límite actual (MiB) |
+|---|---|---:|
+| `dashboard` | `serving` | 768 |
+| `docker-socket-proxy` | `orchestration` | 64 |
+| `airflow-apiserver` | `orchestration` | 1 024 |
+| `airflow-scheduler` | `orchestration` | 1 024 |
+| `airflow-dag-processor` | `orchestration` | 768 |
+
+(Los trabajos puntuales de arranque — `api-migrate` 256 MiB, `airflow-init` 512 MiB, `topics-init` y `objectstore-init`
+— terminan antes de que corra el resto, y `kafka-ui`, del perfil `ui`, no se despliega en producción.)
+
+- **Veredicto del día**: `stop: "invalid"` (4 `oom_kill` de ejecutores en `spark-worker`), y
+  `worker_over_production_limit: true` (`spark-worker` superó los 3 584 MiB de `compose.yaml` hacia el minuto 43).
+- **Comprobación del presupuesto de producción (`≤ 13 GiB = 13 312 MiB`**, sumando todos los servicios de larga
+  duración más **1 536 MiB** de una tarea Docker de Airflow, con `memswap_limit` igual al límite):
+  - **Variante 1 (`docker stats` en `[60, 190]`)**: `18 688 + 3 648 + 1 536 = 23 872 MiB` (**23,31 GiB**) → **no cabe**,
+    se pasa en **+10 560 MiB (+10,31 GiB)** (con el pico de `[0, 190]` de `objectstore`, 6 080 MiB, serían 25 216 MiB /
+    24,63 GiB, +11 904 MiB; sin `producer`, 23 552 MiB / 23,00 GiB, +10 240 MiB).
+  - **Variante 2 (memoria anónima en los servicios hoy sin límite: `kafka` 960, `objectstore` 1 344, `postgres` 128 y
+    `producer` 320 MiB)**: `14 528 + 3 648 + 1 536 = 19 712 MiB` (**19,25 GiB**) → **no cabe**, se pasa en
+    **+6 400 MiB (+6,25 GiB)** (sin `producer`, 19 392 MiB / 18,94 GiB, +6 080 MiB).
+- **Qué queda abierto y pasa a la PR 18** (ningún límite cambia en `compose.yaml` en esta PR):
+  1. Qué subsistema nativo dentro del ejecutor (`CoarseGrainedExecutorBackend`) retiene memoria fuera del heap en
+     `spark-worker` — el desglose `worker_processes` de [abajo](#esta-pr-frente-al-día-simulado) descarta ya al demonio
+     y a los trabajadores Python — y cuánto ocupa realmente a los **50 ev/s** de producción.
+  2. El origen del escalón y la rampa de `api` bajo lectura sostenida, ahora visible en `/metrics` (`ProcessCollector` y
+     `streamhouse_api_arrow_allocated_bytes`), medido también a 50 ev/s.
+  3. El recorte conjunto de montones JVM, cachés y límites de contenedores para cumplir `≤ 13 GiB` con `memswap_limit`
+     igual al límite en el servidor de 16 GB.
+
+### Esta PR frente al día simulado
+
+Verificación aislada con los cambios de observabilidad, el reloj único del guion, el `backfill` en disco y el `OPTIMIZE`
+nocturno limitado (`perf-day-20261114T210615Z`, 14-11-2026,
+[`perf/perf-verify-observability.json`](perf/perf-verify-observability.json)): 40 minutos monótonos a 500 ev/s con el
+mismo override de medida (`spark-worker` a 4,5 GB y sin swap), carga de la API cada 5 minutos, una pasada de
+compactación en el minuto 40 (`--compact-every 40`) y `--baseline docs/perf/perf-day.json`.
+
+- **Resultado global (`ok: true`, código de salida 0, `failures: []`):** el productor corrió 2 400 s monótonos exactos
+  y entregó 1 244 221 de 1 244 221 eventos (518,4 ev/s, 0 fallos); ningún contenedor se reinició (los siete
+  `RestartCount`, a 0); las 8 muestras × 200 peticiones de la API (1 600 lecturas a 10 req/s) dieron **0 `busy`**, con
+  `/me/data` en 46–52 ms de p50 (61–90 ms p95) y `/me/sessions` en 56–72 ms de p50 (90–102 ms p95); la pasada del
+  minuto 40 tardó **49,4 s** (`0` `tables_skipped`, `0` `merge_conflict_retry`, `0` `merge_waited_for_compaction`;
+  `bronze_events` `1 783 → 6`, `silver_meter_values` `327 → 2`, las demás de Silver y la cuarentena `326–328 → 1`,
+  `cp_metrics_1m` `32 → 1`, `site_power_15m` `6 → 1` y `charging_sessions` `63 → 2`); el `backfill` final de 4 horas
+  leyó **1 244 270 filas en 27,3 s** y respondió **200** (frente al 500 por `OutOfMemoryError` del 13-11); y la
+  reconciliación estricta cerró con **0 perdidos, 0 duplicados, 0 `pending_late` y 6 340 / 6 340 en cuarentena**.
+
+**Comparación de memoria frente a la base** (`memory_drift`, ventana monótona `[10, 39]` min, margen
+`máx(10 %, 64 MiB)`):
+
+| Servicio | Métrica | ¿Juzga? | Mediana base (MiB) | Mediana actual (MiB) | Delta (MiB) | Margen (MiB) | `max` nuevos | OOM nuevos | ¿Deriva? |
+|---|---|---|---:|---:|---:|---:|---:|---:|---|
+| `streaming` | `usage_mib` | sí | 2 488,3 | 2 426,9 | −61,4 | 248,8 | 0 | 0 | no |
+| `api` | `usage_mib` | sí | 261,0 | 248,6 | −12,4 | 64,0 | 0 | 0 | no |
+| `spark-master` | `usage_mib` | sí | 284,2 | 389,9 | +105,7 | 64,0 | 0 | 0 | sí (caché JAR) |
+| `spark-worker` | `usage_mib` | sí | 3 244,0 | 3 596,3 | +352,3 | 324,4 | 0 | 0 | sí (+0,9 puntos) |
+| `kafka` | `anon_mib` | informa | 612,5 | 613,0 | +0,5 | 64,0 | 0 | 0 | no |
+| `objectstore` | `anon_mib` | informa | 546,0 | 533,5 | −12,5 | 64,0 | 0 | 0 | no |
+| `postgres` | `anon_mib` | informa | 14,8 | 12,8 | −2,0 | 64,0 | 0 | 0 | no |
+| `producer` | `usage_mib` | informa | 177,4 | 171,2 | −6,2 | 64,0 | 0 | 0 | no |
+
+- **`streaming` (−61,4 MiB) y `api` (−12,4 MiB)**, los dos procesos donde esta PR añade `/metrics`, colectores y logs
+  estructurados, consumen ligeramente menos memoria que en la referencia, con 0 eventos `max` y 0 OOM.
+- **`spark-master` (+105,7 MiB en `usage_mib`) es caché de páginas de ficheros de la imagen recién construida, no
+  proceso:** en el cgroup, su `anon_mib` pasó de **274,7 a 278,2 MiB (+3,5 MiB)**, mientras `file_mib` pasó de 11,3 a
+  174,0 MiB (+162,7 MiB) porque `spark-master` fue el primer contenedor en leer `/opt/spark/jars/*` sobre las capas
+  nuevas de overlayfs.
+- **`spark-worker` (+352,3 MiB, +10,86 % frente al 10,0 % permitido, +27,9 MiB sobre la banda)** no tuvo **ningún
+  evento `max` ni `oom_kill`** en `[10, 39]` (`anon_mib` de 3 115,2 a 3 461,1 MiB). La PR no toca el camino de datos
+  del ejecutor (solo `log4j2.properties` a nivel `warn` y el filtro del `OPTIMIZE` nocturno, que aún no había corrido):
+  la diferencia refleja la varianza de la memoria nativa del ejecutor con un caudal sostenido real ligeramente mayor
+  (518,4 ev/s sin saltos de reloj frente a 502,5 ev/s con 321 saltos hacia delante el 13-11).
+
+**Qué ocupa `spark-worker` (`worker_processes`, RSS por árbol de procesos dentro del contenedor):**
+
+| Instante | `daemon_mib` | `executor_mib` | `python_mib` | `other_mib` | Lectura |
+|---|---:|---:|---:|---:|---|
+| Arranque con lotes (`t = 0,0 min`) | 316,4 | 1 148,2 | 360,2 | 0,0 | Primeros lotes de las cinco queries |
+| Inicio de ventana (`t = 10,8 min`) | 324,3 | 2 611,0 | 418,9 | 0,0 | `daemon` y `python` ya estables |
+| Fin de ventana (`t = 37,1 min`) | 327,8 | 3 412,3 | 427,1 | 0,0 | Todo el crecimiento está en `executor` |
+| Pasada de compactación (`t = 41,6 min`) | 328,3 | 3 797,0 | 431,3 | 0,0 | Pico del contenedor: 4 379,6 MiB (2 180 `max`, 0 OOM) |
+| `backfill` tras relevar ejecutor (`t = 42,7 min`) | 329,0 | 1 982,8 | 553,1 | 0,0 | Ejecutor 1 fresco leyendo y escribiendo en disco |
+
+El desglose despeja dos de los tres sospechosos: el demonio del worker (~328 MiB) y los dos trabajadores Python de
+`mapInArrow` (~427 MiB en streaming, 553 MiB durante el `backfill`) permanecen planos; **el 100 % de la subida de
+~2,3 GiB vive en `CoarseGrainedExecutorBackend`**, cuyo heap Java está fijado en `-Xmx1500m` mientras el estado
+declarado por Spark se queda en ~62 MiB (`34,0 MiB` y `1 232 016` filas en `silver`). Lo que crece es memoria nativa
+fuera del heap dentro del proceso ejecutor (instancias nativas de RocksDB, arenas de `glibc` / Netty o búferes directos
+de Parquet y S3A). Dos segundos después de arrancar el `backfill` de 4 h sobre ese ejecutor ya en 3 797 MiB, el cgroup
+cortó el ejecutor 0 en el techo de 4,5 GB (`oom_kill = 1`); Spark levantó el ejecutor 1 (1 982,8 MiB), reintentó la
+etapa y completó las 1 244 270 filas en 27,3 s. A continuación, con ese ejecutor limpio y las cinco queries en marcha,
+un segundo `backfill --hours 2` con tres ráfagas tardías sembradas (94 740 eventos descartados por la marca de agua de
+Silver) escaneó **1 339 010 filas e insertó 93 312 válidas y 414 en cuarentena en 43,3 s**, con **0 eventos `max`, 0
+OOM, 0 `Full GC`** en el `stderr` del ejecutor y `/tmp` de `spark-worker` bajando de 224,3 a 177,2 MB al liberar los
+bloques `DISK_ONLY`.
+
+**Las dos pasadas nocturnas con el Z-order limitado a ayer:**
+
+| Escenario | 1.ª pasada | 2.ª pasada seguida | Qué reescribe la 2.ª pasada |
+|---|---:|---:|---|
+| Día simulado del 13-11 (Z-order sin filtro, solo `hoy`) | 69,2 s | 32,5 s | Reescribe `hoy` (`1 → 1`) en las 4 tablas de Silver con Z-order |
+| Esta PR tras los 40 min (solo existe `hoy`) | 13,0 s | **1,8 s** | **`0 → 0` en las 11 tablas** (`bronze_events` `16 → 5` en la 1.ª; `hoy` queda para la compactación horaria) |
+| Esta PR tras sembrar `hoy − 3`, `hoy − 2` y `ayer` (4 particiones vivas) | 16,4 s | **7,1 s** | **`1 → 1` solo en `ayer`** en las 5 tablas con Z-order (`silver_meter_values`, `started`, `ended`, `receipts` y `charging_sessions`); `0 → 0` en las otras 6 |
+
+En el ensayo con cuatro fechas vivas (`2026-11-11` a `2026-11-14`), las tablas de Silver tenían `4, 4, 4, 3` ficheros
+por partición antes de optimizar (`silver_meter_values`). La primera pasada compactó `hoy − 3` y `hoy − 2` (`4 → 1` sin
+Z-order), ordenó `ayer` (`4 → 1` con Z-order) y no tocó `hoy` (`12 → 3` en total por tabla de Silver, `25 → 5` en
+Bronze, `5 → 1` en cuarentena y `1 → 1` en `charging_sessions`). La segunda pasada reescribió únicamente el fichero de
+`ayer` en las cinco tablas con Z-order (`files_removed: 1, files_added: 1`): `delta_scan(..., filename = true)` en
+DuckDB comprobó que los nombres de fichero Parquet de `2026-11-11`, `2026-11-12`, `2026-11-14` y `start_date IS NULL`
+fueron idénticos antes y después.
+
+**Espera del cerrojo de auditoría y reloj del anfitrión:**
+
+- **Cerrojo de `audit_log` en `api`:** tras las 1 600 lecturas autenticadas de la carga (1 600 entradas encadenadas en
+  Postgres), `streamhouse_api_audit_lock_wait_seconds` midió un **p95 de 2,2 ms** (`0,00219 s`) y
+  `streamhouse_api_audit_append_seconds` un **p95 de 4,4 ms** (`0,00438 s`), muy por debajo del umbral de 100 ms a
+  partir del cual haría falta desacoplar el bloqueo consultivo.
+- **Saltos del reloj (`clock`):** en esta ejecución hubo **0 saltos hacia atrás y 0 hacia delante** (`steps_back: 0`,
+  `steps_forward: 0`), frente a los 2 hacia atrás y 321 hacia delante del 13-11. Además, el guion y el productor usan ya
+  reloj monótono para sus plazos, igual que `ProgressListener` para `age_s`, `last_input_age_s` y `healthy`
+  ([observability.md](observability.md#higiene-de-relojes)).
 
 ## Proyección a ×10 (20 000 ev/s)
 

@@ -5,10 +5,22 @@ from __future__ import annotations
 import subprocess
 import sys
 
-MODULES = ("versions", "control_client", "schedules", "tasks")
+MODULES = ("versions", "control_client", "schedules", "tasks", "alerts")
 #: Modules outside orchestration that it imports: they are stdlib only too.
-SHARED = ("streamhouse.http", "streamhouse.error_text")
-THIRD_PARTY = ("pydantic", "pydantic_settings", "typer", "structlog", "pyspark", "duckdb")
+SHARED = (
+    "streamhouse.http",
+    "streamhouse.error_text",
+    "streamhouse.observability.exposition",
+)
+THIRD_PARTY = (
+    "pydantic",
+    "pydantic_settings",
+    "typer",
+    "structlog",
+    "pyspark",
+    "duckdb",
+    "prometheus_client",
+)
 
 
 def test_importing_orchestration_loads_no_third_party_package() -> None:

@@ -1060,3 +1060,22 @@ def test_the_dashboard_help_imports_neither_streamlit_duckdb_nor_pandas() -> Non
     )
 
     subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
+
+
+def test_the_cli_configures_logging_with_the_service_of_the_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from streamhouse import cli as cli_module
+
+    calls: list[tuple[str, bool, str]] = []
+    monkeypatch.setenv("STREAMHOUSE_SERVICE", "topics-init")
+    monkeypatch.setattr(
+        cli_module,
+        "configure_logging",
+        lambda level, json_output, service="cli": calls.append((level, json_output, service)),
+    )
+
+    result = runner.invoke(app, ["config", "show"])
+
+    assert result.exit_code == 0, result.output
+    assert calls == [("INFO", True, "topics-init")]
