@@ -94,7 +94,7 @@ cada magnitud usa el reloj que corresponde a su naturaleza:
 | `age_s`, `last_input_age_s` y la ventana `healthy` de cada query en el driver | Monótono (`time.monotonic`) | Un salto atrás o adelante del reloj del anfitrión no vuelve negativa la edad ni marca como caída una query sana |
 | Duración de las operaciones de mantenimiento (`duration_ms`) y esperas de `SESSIONS_MERGE_LOCK` | Monótono (`time.monotonic`) | Cronometradas dentro del mismo proceso del driver |
 | Duración de petición HTTP, de `AuditLog.append` y de espera del cerrojo de auditoría en la API | Monótono (`time.perf_counter`) | Latencias de milisegundos dentro del proceso de `api` |
-| Caché de la cola de exportaciones (15 s) y refresco del ancla en segundo plano (300 s) en la API | Monótono (`time.monotonic`) | Intervalos internos de refresco inmunes a cambios de hora |
+| Caché de la cola de exportaciones (15 s) y refresco del ancla y del bucket de exportaciones en segundo plano (300 s) en la API | Monótono (`time.monotonic`) | Intervalos internos de refresco inmunes a cambios de hora |
 | Edad de la exportación pendiente más antigua y edad del ancla de auditoría | Pared UTC (`Clock.now()`) | Comparan con marcas guardadas fuera del proceso (`created_at` en Postgres y `written_at` en S3), sobre umbrales de 30 min y 2 h |
 | `batch_duration_ms` (`streamhouse_query_batch_duration_seconds`) y latencia de extremo a extremo | Pared (de Spark / entre procesos) | Los calcula Spark o restan marcas de dos procesos; en rendimiento se comparan medianas |
 | `at` en `/health` y «Último progreso (UTC)» en la página Salud | Pared UTC | Es una marca horaria para leer, no un intervalo |
@@ -181,12 +181,13 @@ titular, un `key_id`, un `export_id`, una query string ni una ruta literal sin c
 | `streamhouse_api_export_worker_up` | `gauge` | — | `1` si el hilo `ExportWorker` está vivo y `0` si murió (ausente si el trabajador está deshabilitado) | — |
 | `streamhouse_api_audit_anchor_readable` | `gauge` | — | `1` si el almacén del ancla contestó con un ancla válida o vacía, `0` si falló o es ilegible (`AnchorWatch`, hilo cada 300 s) | `monotonic` (refresco) |
 | `streamhouse_api_audit_anchor_age_seconds` | `gauge` | — | Segundos desde `written_at` del ancla más reciente (ausente hasta que exista un ancla legible) | pared (`written_at`) |
+| `streamhouse_api_export_bucket_bytes` | `gauge` | — | Suma de bytes de los objetos en el bucket de exportaciones mediante `ListObjectsV2` paginado (`ExportBucketWatch`, hilo cada 300 s; ausente antes del primer refresco o si el almacén falla) | `monotonic` (refresco) |
 | `process_resident_memory_bytes`, `process_virtual_memory_bytes`, `process_cpu_seconds_total`, `process_open_fds`, `process_max_fds`, `process_start_time_seconds` | `gauge` / `counter` | — | `ProcessCollector` de `prometheus-client` sobre el propio proceso uvicorn (sin abrir conexiones a DuckDB) | SO (`/proc/self`) |
 
 Cada colector externo va envuelto en `_SafeCollector`: si Postgres o PyArrow fallan durante un raspado, `api` registra
 un aviso `api_metrics_source_failed` con el nombre de la fuente y el tipo de excepción, omite solo las familias de ese
-colector y responde **200** con el resto. `AnchorWatch` refresca el ancla en un hilo demonio como máximo cada 5 minutos
-para que una lectura de `/metrics` nunca espere a S3.
+colector y responde **200** con el resto. `AnchorWatch` y `ExportBucketWatch` refrescan sus lecturas de S3 en hilos
+demonio como máximo cada 5 minutos para que una petición a `/metrics` nunca espere al almacén.
 
 ## Reglas de alerta y webhook firmado
 
@@ -209,8 +210,9 @@ fijas en castellano con cifras o nombres saneados, nunca el texto de una excepci
 | `export_queue_stalled` | `warning` | `cause` (`wait` o `worker`) | `oldest_pending_age_seconds` supera el umbral (`cause=wait`), o `export_worker_up` vale `0` (`cause=worker`) | `STREAMHOUSE_ALERTS_MAX_EXPORT_WAIT_S` (`1800`) |
 | `sweep_stale` | `warning` | — | `audit_anchor_age_seconds` supera el umbral (el barrido escribe el ancla en cada pasada horaria) | `STREAMHOUSE_ALERTS_MAX_ANCHOR_AGE_S` (`7200`) |
 | `audit_anchor_unreadable` | `critical` | — | `streamhouse_api_audit_anchor_readable` vale `0` (el almacén del ancla no responde o el objeto es inválido) | — |
+| `export_bucket_large` | `warning` | — | `streamhouse_api_export_bucket_bytes` supera el umbral | `STREAMHOUSE_ALERTS_MAX_EXPORT_BUCKET_BYTES` (`10737418240`, 10 GiB) |
 
-`compose.yaml` declara los cuatro umbrales numéricos una sola vez en el ancla `x-alert-thresholds` y los inyecta tanto
+`compose.yaml` declara los cinco umbrales numéricos una sola vez en el ancla `x-alert-thresholds` y los inyecta tanto
 en `airflow-scheduler` como en `dashboard`, para que el DAG y la página enseñen exactamente lo mismo.
 
 ### Evaluación en `streaming_health`

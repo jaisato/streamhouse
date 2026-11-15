@@ -152,6 +152,7 @@ class ExportJob:
     manifest: dict[str, Any] | None
     error: str | None
     files_deleted_at: datetime | None
+    heartbeat_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -358,10 +359,19 @@ class ExportJobStore:
                     status="running",
                     attempts=export_jobs.c.attempts + 1,
                     started_at=self._clock.now(),
+                    heartbeat_at=None,
                 )
                 .returning(*export_jobs.c)
             ).one()
         return _job(row)
+
+    def heartbeat(self, claimed: ExportJob) -> bool:
+        """Record that the worker of ``claimed`` is still alive; ``False`` if no longer running."""
+        with self._engine.begin() as conn:
+            updated = conn.execute(
+                update(export_jobs).where(*_running(claimed)).values(heartbeat_at=self._clock.now())
+            ).rowcount
+        return bool(updated)
 
     def complete(
         self, claimed: ExportJob, prefix: str, manifest: Mapping[str, Any], expires_at: datetime
@@ -419,13 +429,14 @@ class ExportJobStore:
         """
         stale = (
             export_jobs.c.status == "running",
-            export_jobs.c.started_at < as_utc(now) - older_than,
+            func.coalesce(export_jobs.c.heartbeat_at, export_jobs.c.started_at)
+            < as_utc(now) - older_than,
         )
         with self._engine.begin() as conn:
             requeued = conn.execute(
                 update(export_jobs)
                 .where(*stale, export_jobs.c.attempts < max_attempts)
-                .values(status="pending", started_at=None)
+                .values(status="pending", started_at=None, heartbeat_at=None)
             ).rowcount
         with self._engine.begin() as conn:
             failed = self._fail(conn, GAVE_UP, *stale, export_jobs.c.attempts >= max_attempts)
@@ -552,4 +563,5 @@ def _job(row: Row[Any]) -> ExportJob:
         manifest=row.manifest,
         error=row.error,
         files_deleted_at=None if row.files_deleted_at is None else as_utc(row.files_deleted_at),
+        heartbeat_at=None if row.heartbeat_at is None else as_utc(row.heartbeat_at),
     )

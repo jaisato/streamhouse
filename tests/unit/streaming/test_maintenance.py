@@ -276,6 +276,201 @@ def test_retention_follows_the_configured_days_and_skips_a_missing_table(
     }
 
 
+def _silver_rows_for_days(
+    spark: SparkSession, event_type: EventType, day_offsets: tuple[int, ...]
+) -> DataFrame:
+    rows = []
+    for day_offset in day_offsets:
+        when = NOW - timedelta(days=day_offset)
+        ev = event(event_type, event_time=when)
+        if event_type is EventType.SessionEnded:
+            ev = ev.model_copy(
+                update={
+                    "payload": ev.payload.model_copy(
+                        update={"started_at": when - timedelta(minutes=10)}
+                    )
+                }
+            )
+        rows.append(bronze_row(encode_event(ev), when))
+    decoded = bronze_frame(spark, rows).mapInArrow(decode_arrow_batches, decoded_schema())
+    return typed_payload(decoded, event_type)
+
+
+def _silver_row_for_day(spark: SparkSession, event_type: EventType, day_offset: int) -> DataFrame:
+    return _silver_rows_for_days(spark, event_type, (day_offset,))
+
+
+def test_silver_retention_is_off_by_default(spark: SparkSession, ctx: FakeContext) -> None:
+    assert ctx.settings.silver_retention_days == 0
+    for spec in (BRONZE_EVENTS, SILVER_QUARANTINE, SILVER_METER_VALUES, CHARGING_SESSIONS):
+        ensure_table(spark, ctx.uri(spec), spec)
+    append(spark, ctx, SILVER_METER_VALUES, _silver_row_for_day(spark, EventType.MeterValues, 120))
+    mv_version_before = version(spark, ctx.uri(SILVER_METER_VALUES))
+
+    result = ops_for(spark, ctx).retention()
+
+    assert set(result) == {"bronze_events", "silver_quarantine"}
+    assert version(spark, ctx.uri(SILVER_METER_VALUES)) == mv_version_before
+    assert spark.read.format("delta").load(ctx.uri(SILVER_METER_VALUES)).count() == 1
+
+
+def test_silver_retention_deletes_whole_partitions_older_than_its_days(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    from streamhouse.lakehouse.specs import CP_METRICS_1M, SITE_POWER_15M
+
+    settings = ctx.settings.model_copy(update={"silver_retention_days": 90})
+    ctx90 = FakeContext(ctx.root, settings)
+    for spec in KNOWN_TABLES:
+        ensure_table(spark, ctx90.uri(spec), spec)
+
+    offsets = (95, 91, 89, 0)
+    expected_kept = [TODAY - timedelta(days=89), TODAY]
+
+    for ev_type, spec in SILVER_BY_TYPE.items():
+        append(spark, ctx90, spec, _silver_rows_for_days(spark, ev_type, offsets))
+
+    cp_schema = cast(StructType, StructType.fromDDL(CP_METRICS_1M.schema_ddl))
+    sp_schema = cast(StructType, StructType.fromDDL(SITE_POWER_15M.schema_ddl))
+    sess_schema = cast(StructType, StructType.fromDDL(CHARGING_SESSIONS.schema_ddl))
+
+    cp_rows = [
+        (
+            "CP-1",
+            1,
+            NOW - timedelta(days=d),
+            NOW - timedelta(days=d) + timedelta(minutes=1),
+            6,
+            100,
+            200,
+            100,
+            7000.0,
+            7200.0,
+            50.0,
+            TODAY - timedelta(days=d),
+        )
+        for d in offsets
+    ]
+    append(spark, ctx90, CP_METRICS_1M, spark.createDataFrame(cp_rows, cp_schema))
+
+    sp_rows = [
+        (
+            "SITE-1",
+            "MAD",
+            NOW - timedelta(days=d),
+            NOW - timedelta(days=d) + timedelta(minutes=15),
+            1,
+            7000.0,
+            100,
+            TODAY - timedelta(days=d),
+        )
+        for d in offsets
+    ]
+    append(spark, ctx90, SITE_POWER_15M, spark.createDataFrame(sp_rows, sp_schema))
+
+    sess_rows = [
+        (
+            f"sess-{d}",
+            "CP-1",
+            1,
+            "MAD",
+            "SITE-1",
+            "driver-1",
+            1,
+            "RFID",
+            "TARIFF-1",
+            None if d is None else NOW - timedelta(days=d),
+            None,
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            NOW,
+            None if d is None else TODAY - timedelta(days=d),
+        )
+        for d in (*offsets, None)
+    ]
+    append(spark, ctx90, CHARGING_SESSIONS, spark.createDataFrame(sess_rows, sess_schema))
+
+    result = ops_for(spark, ctx90).retention()
+
+    for spec in (*SILVER_TABLES, CP_METRICS_1M, SITE_POWER_15M):
+        assert result[spec.name] == {"rows_deleted": 2, "duration_ms": 0}, spec.name
+        kept = [
+            r.event_date
+            for r in spark.read.format("delta").load(ctx90.uri(spec)).select("event_date").collect()
+        ]
+        assert sorted(kept) == expected_kept, spec.name
+
+    assert result[CHARGING_SESSIONS.name] == {"rows_deleted": 2, "duration_ms": 0}
+    sess_kept = [
+        r.start_date
+        for r in spark.read.format("delta")
+        .load(ctx90.uri(CHARGING_SESSIONS))
+        .select("start_date")
+        .collect()
+    ]
+    assert sess_kept.count(None) == 1
+    assert sorted(d for d in sess_kept if d is not None) == expected_kept
+
+
+def test_silver_retention_takes_the_sessions_merge_lock(
+    spark: SparkSession, ctx: FakeContext
+) -> None:
+    settings = ctx.settings.model_copy(update={"silver_retention_days": 90})
+    ctx90 = FakeContext(ctx.root, settings)
+    ensure_table(spark, ctx90.uri(CHARGING_SESSIONS), CHARGING_SESSIONS)
+
+    events: list[str] = []
+
+    class RecordingLock:
+        def __enter__(self) -> None:
+            events.append("enter")
+
+        def __exit__(self, *_: object) -> None:
+            events.append("exit")
+
+    ops = ops_for(spark, ctx90, sessions_lock=RecordingLock())
+    result = ops.retention()
+
+    assert result[CHARGING_SESSIONS.name] == {"rows_deleted": 0, "duration_ms": 0}
+    assert events == ["enter", "exit"]
+
+
+def test_a_stream_over_silver_survives_the_retention(spark: SparkSession, ctx: FakeContext) -> None:
+    from streamhouse.lakehouse.specs import CP_METRICS_1M
+    from streamhouse.streaming.aggregations.cp_metrics_1m import start_cp_metrics
+
+    settings = ctx.settings.model_copy(update={"silver_retention_days": 90})
+    ctx90 = FakeContext(ctx.root, settings)
+    ensure_table(spark, ctx90.uri(SILVER_METER_VALUES), SILVER_METER_VALUES)
+    ensure_table(spark, ctx90.uri(CP_METRICS_1M), CP_METRICS_1M)
+
+    append(spark, ctx90, SILVER_METER_VALUES, _silver_row_for_day(spark, EventType.MeterValues, 95))
+    append(spark, ctx90, SILVER_METER_VALUES, _silver_row_for_day(spark, EventType.MeterValues, 1))
+
+    query = start_cp_metrics(spark, as_context(ctx90))
+    try:
+        query.processAllAvailable()
+        deleted = ops_for(spark, ctx90).retention()
+        assert deleted[SILVER_METER_VALUES.name]["rows_deleted"] == 1
+
+        append(
+            spark, ctx90, SILVER_METER_VALUES, _silver_row_for_day(spark, EventType.MeterValues, 0)
+        )
+        query.processAllAvailable()
+        assert query.exception() is None
+    finally:
+        query.stop()
+
+
 # --- backfill --------------------------------------------------------------------------------
 
 

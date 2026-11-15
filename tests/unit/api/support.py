@@ -123,6 +123,9 @@ def api_context(
     forwarded_allow_ips: str = "127.0.0.1",
     auth_failures_per_minute: int = 20,
     auth_failures_burst: int = 10,
+    quality_objects: Any = None,
+    quality_max_concurrent: int = 4,
+    quality_max_object_bytes: int = 10_485_760,
 ) -> Iterator[ApiContext]:
     """A context assembled as the service's is, on test doubles; its engine and pool closed after.
 
@@ -159,10 +162,15 @@ def api_context(
         forwarded_allow_ips=forwarded_allow_ips,
         auth_failures_per_minute=auth_failures_per_minute,
         auth_failures_burst=auth_failures_burst,
+        quality_max_concurrent=quality_max_concurrent,
+        quality_max_object_bytes=quality_max_object_bytes,
         **sizes,
     )
     database = engine if engine is not None else thread_safe_engine()
     queries = pool if pool is not None else DuckPool(duck.connect, settings.max_concurrent_queries)
+    extra: dict[str, Any] = {}
+    if quality_objects is not None:
+        extra["quality_objects"] = quality_objects
     try:
         yield assemble_context(
             settings,
@@ -176,6 +184,7 @@ def api_context(
             anchors=anchors,
             probe_timeout_s=probe_timeout_s,
             monotonic=monotonic,
+            **extra,
         )
     finally:
         queries.close()

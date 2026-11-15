@@ -49,7 +49,7 @@ El perfil `serving` levanta dos servicios con la imagen `streamhouse-app:local`:
 | Servicio | Qué hace | Límite de memoria |
 |---|---|---|
 | `api-migrate` | Trabajo de un solo uso: `streamhouse api migrate` lleva la base `streamhouse` a la última revisión de Alembic de su código (`migrate.HEAD`), imprime `API database at revision <NNNN>` con ella y termina con 0. Repetirlo no cambia nada. Con la base en una revisión posterior a la de su código (una imagen anterior sobre una base que ya migró otra más nueva), no la toca: avisa en stderr y termina con 0 ([Volver a una imagen anterior](#volver-a-una-imagen-anterior)). Solo recibe la base: nunca ve el pepper. | 256 MiB |
-| `api` | `streamhouse api serve`: FastAPI en un único proceso de uvicorn (sin cabecera `Server`, `timeout_keep_alive=5`, `limit_concurrency=48` y `forwarded_allow_ips` validado), en el puerto 8000 (en local, `127.0.0.1:8000`, `compose.override.yaml`), con el hilo que escribe las exportaciones en el mismo proceso. Arranca cuando `api-migrate` y `objectstore-init` han terminado bien. Su healthcheck pide `/health`. De solo lectura salvo `/tmp`. Lleva además `ARROW_DEFAULT_MEMORY_POOL=jemalloc`, `DUCKDB_JE_MALLOC_CONF=narenas:4`, sus `sysctls` de red y un intento de 1 s para resolver nombres ([por qué](#memoria-y-rendimiento)). | 1 536 MiB (512 en la PR 13, 1 024 en la PR 14; [por qué](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)) |
+| `api` | `streamhouse api serve`: FastAPI en un único proceso de uvicorn (sin cabecera `Server`, `timeout_keep_alive=5`, `limit_concurrency=48` y `forwarded_allow_ips` validado), en el puerto 8000 (en local, `127.0.0.1:8000`, `compose.override.yaml`), con el hilo que escribe las exportaciones en el mismo proceso. Arranca cuando `api-migrate` y `objectstore-init` han terminado bien. Su healthcheck pide `/health`. De solo lectura salvo `/tmp` y el volumen `api-spill` (`/var/lib/streamhouse/spill`). Lleva además `ARROW_DEFAULT_MEMORY_POOL=jemalloc`, `DUCKDB_JE_MALLOC_CONF=narenas:4`, sus `sysctls` de red y un intento de 1 s para resolver nombres ([por qué](#memoria-y-rendimiento)). | 1 536 MiB (512 en la PR 13, 1 024 en la PR 14; [por qué](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)) |
 
 - **Desde el host**, sin contenedores: `make api-migrate`, `make api-serve` (en `127.0.0.1:8000`, así que con el perfil
   `serving` parado) y `make api-audit-verify`. Los tres leen `.env` y necesitan `make up`.
@@ -74,7 +74,8 @@ Las revisiones de Alembic viven en el paquete (`src/streamhouse/api/migrations/v
 - **Una revisión publicada no se cambia.** Las bases que migró guardan lo que ejecutó entonces: si cambiara, las bases
   nuevas y las antiguas serían distintas sin nada que lo dijera. Las tablas de cada revisión van escritas en su script,
   no sacadas de los metadatos. Lo que solo entiende Postgres (los disparadores de la `0001`, el `CHECK` de 90 días de
-  la `0002`) va en una función propia de cada revisión, en `streamhouse.api.migrate` (`postgres_ddl_<NNNN>`), que no
+  la `0002`, la revocación de privilegios de escritura sobre `audit_log` y `alembic_version` al rol `streamhouse_app`
+  en la `0003`) va en una función propia de cada revisión, en `streamhouse.api.migrate` (`postgres_ddl_<NNNN>`), que no
   se vuelve a tocar. Un test renderiza con Alembic, sin base, lo que cada revisión ejecuta en Postgres, y lo compara
   con su instantánea (`tests/unit/api/revision_snapshots/<NNNN>.sql`). Si cambias lo que ejecuta una revisión
   publicada, el test falla diciendo que se añade otra.
@@ -95,13 +96,14 @@ Postgres si la necesita, su instantánea (el test que falla imprime lo que hay q
 | `STREAMHOUSE_API_KEY_PEPPER` | obligatoria, al menos 16 caracteres; `make env` genera 48 hexadecimales | El secreto de los HMAC de las claves ([Claves](#claves-y-roles)). Solo la recibe `api`. Cambiarlo invalida todas las claves emitidas ([runbook](#el-pepper-perdido-o-cambiado)). |
 | `STREAMHOUSE_API_METRICS_TOKEN` | opcional (ASCII imprimible sin espacios alrededor); `make env` genera 48 hexadecimales | El token de `GET /metrics` ([Métricas](#métricas)). Sin él (o vacío), `/metrics` responde 404 `not_found`. En compose es opcional (`${STREAMHOUSE_API_METRICS_TOKEN:-}`): a un `.env` anterior, añádelo con `openssl rand -hex 24`. |
 | `STREAMHOUSE_API_BIND_HOST`, `STREAMHOUSE_API_PORT` | `127.0.0.1` y 8000; en compose, `0.0.0.0` | Dónde escucha uvicorn. Dentro del contenedor, en todas sus interfaces; el host solo lo ve en `127.0.0.1`. |
-| `STREAMHOUSE_API_PUBLIC_S3_ENDPOINT` | opcional; en compose, `http://localhost:8333` | La dirección del almacén que ve el cliente en los enlaces de descarga de las exportaciones: la firma incluye el host, así que un enlace firmado para otra dirección no vale. Sin ella, la del almacén (`STREAMHOUSE_S3_ENDPOINT`). |
+| `STREAMHOUSE_API_PUBLIC_S3_ENDPOINT` | opcional; en `compose.yaml`, `http://localhost:8333`; en `compose.prod.yaml`, `https://files.<STREAMHOUSE_DOMAIN>` | La dirección del almacén que ve el cliente en los enlaces de descarga de las exportaciones: la firma incluye el host, así que un enlace firmado para otra dirección no vale. Sin ella, la del almacén (`STREAMHOUSE_S3_ENDPOINT`). |
+| `STREAMHOUSE_API_SIGNING_ACCESS_KEY`, `STREAMHOUSE_API_SIGNING_SECRET_KEY` | opcionales (las dos o ninguna); obligatorias en `compose.prod.yaml` | La identidad S3 dedicada que firma los enlaces de descarga de las exportaciones (`signer`, con solo `Read:exports` en producción). Sin ellas se firma con `STREAMHOUSE_S3_ACCESS_KEY` y `STREAMHOUSE_S3_SECRET_KEY`. Definir solo una detiene el arranque nombrando la que falta. |
 | `STREAMHOUSE_API_RATE_LIMIT_PER_MINUTE`, `STREAMHOUSE_API_RATE_LIMIT_BURST` | 120 y 30 | El [límite de peticiones](#límite-de-peticiones) por clave autenticada. Compose no las pasa al contenedor: allí valen siempre los valores por defecto. |
 | `STREAMHOUSE_API_AUTH_FAILURES_PER_MINUTE`, `STREAMHOUSE_API_AUTH_FAILURES_BURST` | 20 y 10 (más de 0) | El cubo de fallos de autenticación por dirección IP ([Límite de peticiones](#límite-de-peticiones)). |
 | `STREAMHOUSE_API_MAX_IN_FLIGHT_PER_KEY` | 2 (de 1 a `STREAMHOUSE_API_MAX_CONCURRENT_QUERIES`) | Las peticiones que una misma clave puede mantener en vuelo a la vez ([Límite de peticiones](#límite-de-peticiones)). |
 | `STREAMHOUSE_API_LIMIT_CONCURRENCY` | 48 (al menos 8) | El tope de peticiones concurrentes de uvicorn para todo el proceso antes de rechazar con 503. |
-| `STREAMHOUSE_API_FORWARDED_ALLOW_IPS` | `127.0.0.1` | Lista separada por comas de direcciones IP o redes CIDR de confianza cuyos encabezados `X-Forwarded-For` y `X-Forwarded-Proto` se aceptan; cualquier valor mal formado o red con bits de host detiene el arranque. |
-| `STREAMHOUSE_API_DUCKDB_MEMORY_LIMIT`, `STREAMHOUSE_API_DUCKDB_THREADS` | `256MB` y 2 | La instancia de DuckDB de las consultas y la sonda del lakehouse; los hilos valen también para la del trabajador de exportaciones. |
+| `STREAMHOUSE_API_FORWARDED_ALLOW_IPS` | `127.0.0.1` (`10.231.18.0/24` en `compose.prod.yaml`) | Lista separada por comas de direcciones IP o redes CIDR de confianza cuyos encabezados `X-Forwarded-For` y `X-Forwarded-Proto` se aceptan; cualquier valor mal formado o red con bits de host detiene el arranque. |
+| `STREAMHOUSE_API_DUCKDB_MEMORY_LIMIT`, `STREAMHOUSE_API_DUCKDB_THREADS` | `256MB` y 2 | La instancia de DuckDB de las consultas y la sonda del lakehouse; los hilos valen también para la del trabajador de exportaciones. Las consultas nunca derraman a disco. |
 | `STREAMHOUSE_API_MAX_CONCURRENT_QUERIES` | 4 | Los huecos del semáforo: las páginas que se leen y se escriben a la vez ([Los datos del titular](#los-datos-del-titular)). |
 | `STREAMHOUSE_API_REQUEST_THREADS` | 16 (de 4 a 64) | Los hilos en los que corren las rutas síncronas; los de anyio eran 40. |
 | `STREAMHOUSE_API_DEFAULT_PAGE_SIZE`, `STREAMHOUSE_API_MAX_PAGE_SIZE` | 1 000 y 4 000; el máximo admite hasta 4 999 | El tamaño de una página sin `limit` y el máximo de `limit`. Con más de 4 999, la API no arranca: DuckDB dejaría de leer la página con un Top-N ([por qué](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)). Hasta la PR 14, el máximo era 10 000. |
@@ -109,22 +111,27 @@ Postgres si la necesita, su instantánea (el test que falla imprime lo que hay q
 | `STREAMHOUSE_API_MAX_GRANTS_PER_DAY` | 20 (al menos 1) | Las concesiones que puede crear un titular en una ventana móvil de 24 horas ([Las concesiones](#las-concesiones)). |
 | `STREAMHOUSE_API_EXPORT_WORKER_ENABLED` | `true` | Si el proceso corre el hilo que escribe las exportaciones. |
 | `STREAMHOUSE_API_EXPORT_POLL_SECONDS` | 5 (más de 0) | Cada cuánto busca el hilo una exportación nueva mientras no hay ninguna. |
-| `STREAMHOUSE_API_EXPORT_DUCKDB_MEMORY_LIMIT` | `256MB` | La instancia de DuckDB propia del hilo de exportaciones, que no derrama a disco: es lo que fija el [límite de filas de una exportación](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15). |
+| `STREAMHOUSE_API_EXPORT_DUCKDB_MEMORY_LIMIT` | `256MB` | La memoria de la instancia de DuckDB propia del hilo de exportaciones ([Las exportaciones](#las-exportaciones)). |
+| `STREAMHOUSE_API_EXPORT_DUCKDB_TEMP_DIRECTORY`, `STREAMHOUSE_API_EXPORT_DUCKDB_MAX_TEMP_DIRECTORY_SIZE` | `""` (en `compose.yaml`, `/var/lib/streamhouse/spill/exports`) y `8GB` | El directorio de derrame a disco y su tope para el DuckDB del trabajador de exportaciones, en el volumen `api-spill`; vacío desactiva el derrame. Al arrancar el trabajador se borran los restos temporales (`*.tmp` y `duckdb_temp*`) de ese directorio. |
 | `STREAMHOUSE_API_MAX_OPEN_EXPORTS`, `STREAMHOUSE_API_MAX_EXPORTS_PER_DAY`, `STREAMHOUSE_API_EXPORT_RETENTION_DAYS` | 3, 10 y 7 (al menos 1) | Las exportaciones pendientes o en curso que puede tener un titular, las que puede pedir en 24 horas y los días que se guarda una exportación terminada. |
 | `STREAMHOUSE_API_EXPORT_URL_TTL_SECONDS` | 900 (de 1 a 604 800) | Cuánto vale un enlace firmado de una exportación; nunca más que lo que le queda a la exportación. |
+| `STREAMHOUSE_API_QUALITY_MAX_CONCURRENT`, `STREAMHOUSE_API_QUALITY_MAX_OBJECT_BYTES` | 4 (al menos 1) y `10485760` (10 MiB) | Los huecos simultáneos y el tamaño máximo por objeto de la ruta de solo lectura `/quality/` ([Las rutas](#las-rutas)). |
 | `DUCKDB_JE_MALLOC_CONF` | en compose, `narenas:4` | La configuración del jemalloc que lleva dentro DuckDB: cuatro arenas en vez de una por CPU de la máquina, que retienen menos memoria en el pico. No arranca el hilo de purga ([qué hace cada pieza](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)). |
 
-Compose solo pasa al contenedor `STREAMHOUSE_API_BIND_HOST`, el pepper, el token de métricas y el endpoint público: los
-demás `STREAMHOUSE_API_*` valen siempre su valor por defecto. Un valor fuera de su rango detiene el arranque con un
-error que nombra la variable, en vez de fallar cada petición. Compose fija además la base (`postgres`), el almacén
-(`http://objectstore:8333` con las claves de `.env`), los tres buckets (`STREAMHOUSE_S3_LAKEHOUSE_BUCKET`,
-`STREAMHOUSE_S3_EXPORTS_BUCKET` y `STREAMHOUSE_S3_QUALITY_BUCKET`) y `STREAMHOUSE_STREAMING_BUCKET`, porque Silver y los
-agregados viven en el bucket de streaming. `api` recibe el bucket de calidad con la misma variable que el scheduler de
-Airflow, que la copia al contenedor del barrido: el barrido escribe ahí el ancla de la auditoría, y
-`POST /admin/audit/verify` la busca ahí. Si el barrido anclara en un bucket y la API buscara en otro, la comprobación
-del final de la cadena se apagaría. La verificación lo dice (`anchor_consulted: false`, `anchor not consulted`) cuando
-el bucket donde busca no responde, por ejemplo porque no existe; uno que existe y está vacío pasa por una cadena aún sin
-anclar (`no anchor yet`) ([El ancla diaria](#el-ancla-diaria)).
+`compose.yaml` pasa al contenedor `STREAMHOUSE_API_BIND_HOST`, el pepper, el token de métricas, el endpoint público y
+el directorio de derrame (`STREAMHOUSE_API_EXPORT_DUCKDB_TEMP_DIRECTORY=/var/lib/streamhouse/spill/exports`, sobre el
+volumen `api-spill`); `compose.prod.yaml` añade las claves de firma (`STREAMHOUSE_API_SIGNING_*`) y la subred del proxy
+(`STREAMHOUSE_API_FORWARDED_ALLOW_IPS`). Los demás `STREAMHOUSE_API_*` valen su valor por defecto. Un valor fuera
+de su rango detiene el arranque con un error que nombra la variable, en vez de fallar cada petición. Compose fija además
+la base (`postgres`), el almacén (`http://objectstore:8333` con las claves de `.env`, o con la identidad `api` en
+producción), los tres buckets (`STREAMHOUSE_S3_LAKEHOUSE_BUCKET`, `STREAMHOUSE_S3_EXPORTS_BUCKET` y
+`STREAMHOUSE_S3_QUALITY_BUCKET`) y `STREAMHOUSE_STREAMING_BUCKET`, porque Silver y los agregados viven en el bucket de
+streaming. `api` recibe el bucket de calidad con la misma variable que el scheduler de Airflow, que la copia al
+contenedor del barrido: el barrido escribe ahí el ancla de la auditoría, y `POST /admin/audit/verify` la busca ahí. Si
+el barrido anclara en un bucket y la API buscara en otro, la comprobación del final de la cadena se apagaría. La
+verificación lo dice (`anchor_consulted: false`, `anchor not consulted`) cuando el bucket donde busca no responde, por
+ejemplo porque no existe; uno que existe y está vacío pasa por una cadena aún sin anclar (`no anchor yet`)
+([El ancla diaria](#el-ancla-diaria)).
 
 **Un `.env` anterior a la PR 13 no tiene `STREAMHOUSE_API_KEY_PEPPER`, y entonces no arranca ningún perfil**, no solo
 `serving`: compose interpola todos los servicios de `compose.yaml` y se para con
@@ -139,6 +146,7 @@ anclar (`no anchor yet`) ([El ancla diaria](#el-ancla-diaria)).
 | `GET /ready` | no | 200 `{"status": "ready", "checks": {"postgres": …, "lakehouse": …}}` si todas las sondas pasan en 3 s, o 503 `not_ready` con las mismas comprobaciones en `detail.checks`. |
 | `GET /metrics` | `STREAMHOUSE_API_METRICS_TOKEN` | Las métricas Prometheus de la API ([Métricas](#métricas)), fuera de `openapi.json`. Sin token configurado responde 404 `not_found`; no usa claves de API ni gasta su límite. |
 | `GET /docs`, `GET /openapi.json` | no | La interfaz Swagger UI (fijada a `swagger-ui-dist@5.34.1` con SRI, fuera de `openapi.json`) y el documento OpenAPI. Sin Internet, `/docs` sale en blanco, pero `/openapi.json` funciona. |
+| `GET /quality/`, `GET /quality/{path}` | no | Redirección 307 a `/quality/data_docs/index.html` y lectura estática acotada de Data Docs (`data_docs/`) e informes del Art. 10 (`art10/`) del bucket `quality` (fuera de `openapi.json`, abajo). |
 | `GET /me` | cualquier rol | `{"key_id", "role", "subject", "rate_limit": {"per_minute", "burst"}}`: cada clave ve su propio sujeto, nunca el de otra. |
 | `GET /me/data?type=…` | `holder` | Una página de los registros del titular de un tipo ([Los datos del titular](#los-datos-del-titular)). |
 | `GET /me/sessions` | `holder` | Una página de las sesiones de carga del titular. |
@@ -154,10 +162,10 @@ anclar (`no anchor yet`) ([El ancla diaria](#el-ancla-diaria)).
 | `GET /admin/audit?limit=N` | `operator` | Las `N` filas más nuevas de la auditoría (1 a 500; 100 por defecto), con los hashes en hexadecimal. `actor_key_id`, `holder` y `action` dejan las filas iguales a cada uno que se dé, todos a la vez, y `before_id` (el `id` de la última fila de una página) da la página siguiente hacia atrás. |
 | `POST /admin/audit/verify` | `operator` | El resultado de recorrer la cadena entera ([Verificar la cadena](#verificar-la-cadena)), en lotes de 1 000 filas y una verificación a la vez: otra pedida mientras tanto recibe 503 `busy`. |
 
-`/health`, `/ready`, `/docs` y `/openapi.json` no piden clave y no gastan límite. Una ruta con barra final (`/me/`) no
-se redirige a la que no la tiene: es un 404 `not_found` como cualquier ruta desconocida. Una redirección llegaría antes
-de autenticar, sin el cuerpo de error de la API y, detrás de un proxy mal configurado, mandaría al cliente a repetir su
-clave por HTTP.
+`/health`, `/ready`, `/docs`, `/openapi.json` y `/quality/*` no piden clave y no gastan límite. Salvo la raíz exacta
+`/quality/` (307 a `/quality/data_docs/index.html`), una ruta con barra final (`/me/`) no se redirige a la que no la
+tiene: es un 404 `not_found` como cualquier ruta desconocida. Una redirección llegaría antes de autenticar, sin cuerpo
+de error de la API y, detrás de un proxy mal configurado, mandaría al cliente a repetir su clave por HTTP.
 
 **`/docs` fijado con SRI y su propia CSP**: en vez de la página por defecto de FastAPI (`swagger-ui-dist@5` sin hash y
 favicon en `fastapi.tiangolo.com`), `/docs` sirve una página propia fuera de `openapi.json` que fija
@@ -165,6 +173,26 @@ favicon en `fastapi.tiangolo.com`), `/docs` sirve una página propia fuera de `o
 script, lleva su propio icono en `data:image/svg+xml` y envía `Content-Security-Policy: default-src 'none'; script-src
 https://cdn.jsdelivr.net 'sha256-…'; style-src https://cdn.jsdelivr.net; img-src 'self' data:; connect-src 'self';
 frame-ancestors 'none'; base-uri 'none'`, con el SHA-256 exacto del único script en línea.
+
+**`/quality/` pública, de solo lectura y por lista blanca**: el cuadro de mando enlaza las Data Docs de Great
+Expectations y los informes del Art. 10 en `/quality/` (`STREAMHOUSE_DASHBOARD_DATA_DOCS_URL` en producción), que Caddy
+encamina a `api:8000` bajo el nombre principal sin abrir el bucket `quality`:
+
+- `GET /quality/` redirige (307) a `/quality/data_docs/index.html`; `GET /quality/{path}` solo lee claves que empiecen
+  por `data_docs/` o `art10/`, sin `..`, `//`, `\` ni `%2e`/`%2f`/`%5c`/`%00` en la ruta cruda, con extensión en
+  `QUALITY_TYPES` (`.html`, `.css`, `.js`, `.json`, `.md`, `.png`, `.svg`, `.ico`, `.woff2`) y de hasta 10 MiB
+  (`STREAMHOUSE_API_QUALITY_MAX_OBJECT_BYTES`). Cualquier otro prefijo (`gx/results/…`, `audit/anchors/…`), recorrido,
+  extensión u objeto mayor responde 404 `not_found` sin revelar si existe ni listar nada.
+- Tiene su propio semáforo de 4 huecos (`STREAMHOUSE_API_QUALITY_MAX_CONCURRENT`, sin bloqueo: la quinta lectura a la
+  vez recibe 503 `busy` con `Retry-After: 2`) y un cliente S3 con plazos cortos (2 s de conexión, 5 s de lectura, 0
+  reintentos; 503 `lakehouse_unavailable` si el almacén falla, con `quality_store_unavailable` en el log).
+- Sirve `Cache-Control: public, max-age=60`, `X-Content-Type-Options: nosniff` y la `Content-Security-Policy` medida
+  sobre las Data Docs de GX 1.15.x: `default-src 'none'`, `script-src` con `'self'`, `'unsafe-inline'`,
+  `https://cdn.jsdelivr.net`, `https://cdnjs.cloudflare.com`, `https://code.jquery.com`,
+  `https://stackpath.bootstrapcdn.com` y `https://unpkg.com`, `style-src` con `'self'`, `'unsafe-inline'`,
+  `https://cdn.jsdelivr.net`, `https://cdnjs.cloudflare.com`, `https://maxcdn.bootstrapcdn.com` y `https://unpkg.com`,
+  `font-src` con `'self'`, `data:` y `https://cdnjs.cloudflare.com`, `img-src` con `'self'`, `data:` y
+  `https://great-expectations-web-assets.s3.us-east-2.amazonaws.com`, `frame-ancestors 'none'` y `base-uri 'none'`.
 
 Las sondas de `/ready` son dos:
 
@@ -207,6 +235,7 @@ coincide, y nunca pasa por `authenticate` ni gasta fichas del limitador de ningu
 | `streamhouse_api_arrow_allocated_bytes` | gauge | Bytes reservados en el pool por defecto de PyArrow. |
 | `streamhouse_api_export_jobs`, `streamhouse_api_export_oldest_pending_age_seconds`, `streamhouse_api_export_worker_up` | gauge | Cola en Postgres (`status` ∈ {`pending`, `running`} y edad en segundos de la pendiente más antigua, `0` sin pendientes; consulta guardada 15 s) y `1`/`0` según viva el hilo del trabajador (ausente si el trabajador está apagado). |
 | `streamhouse_api_audit_anchor_age_seconds`, `streamhouse_api_audit_anchor_readable` | gauge | Edad desde `written_at` del ancla más reciente y `1`/`0` según responda y sea legible el almacén; un hilo demonio la recarga en segundo plano cada 5 minutos para que una lectura de `/metrics` nunca espere al almacén. |
+| `streamhouse_api_export_bucket_bytes` | gauge | Suma en bytes de todos los objetos del bucket `exports` (`ListObjectsV2` paginado con los plazos del ancla), recargada en segundo plano cada 5 minutos por `ExportBucketWatch`; alimenta la alerta `export_bucket_large` ([observability.md](observability.md)). |
 
 Si una fuente falla al recolectar (por ejemplo, la base caída al leer la cola de exportaciones), su familia se omite, se
 registra un aviso `api_metrics_source_failed` con `source` y el tipo del error, y `/metrics` sigue respondiendo 200 con
@@ -286,7 +315,9 @@ La página Portabilidad del [cuadro de mando](dashboard.md) es un cliente más d
 (`STREAMHOUSE_DASHBOARD_DEMO_API_KEY`, la línea `holder` de `make api-keys`):
 
 - llama a `/me`, `/me/sessions?limit=10` y `/me/data?type=<tipo>&limit=10`, muy por debajo del máximo de una página
-  (4 000), y enseña cada respuesta con su `curl` equivalente, con la clave enmascarada (`shk_…****`);
+  (4 000), por la red interna (`STREAMHOUSE_DASHBOARD_API_URL`, `http://api:8000`), y enseña cada respuesta con su
+  `curl` equivalente hacia `STREAMHOUSE_DASHBOARD_PUBLIC_API_URL` (vacía en local, `https://api.<dominio>` en
+  producción) y la clave enmascarada (`shk_…****`);
 - un estado que no es 200 (un 401 de una clave revocada, un 429 del límite, un 503 sin lakehouse) se enseña con su
   código y su cuerpo; si la API no responde, la página dice «No se ha podido llamar a la API de portabilidad.»;
 - el cliente no sigue redirecciones y espera 5 s como mucho; no tiene caché, así que cada repintado de la página son
@@ -294,9 +325,11 @@ La página Portabilidad del [cuadro de mando](dashboard.md) es un cliente más d
   auditoría (`sessions.read` y `data.read`, del titular de la demostración; `/me` no se audita).
 
 El cuadro de mando no lee nada más a través de la API: lo agregado de la red lo lee de Gold con DuckDB
-([ADR-0014](adr/0014-cuadro-de-mando-streamlit-sobre-gold.md)). En el stack de verificación, sus peticiones con la
-clave de demostración fueron todas 200 (`/me`, `/me/sessions` y `/me/data`), con 2 sesiones y 10 lecturas del
-titular, y con `api` parada la página dio su texto fijo en 1,0 s.
+([ADR-0014](adr/0014-cuadro-de-mando-streamlit-sobre-gold.md)), con su directorio temporal en el volumen
+`dashboard-spill` (`STREAMHOUSE_DASHBOARD_DUCKDB_TEMP_DIRECTORY=/var/lib/streamhouse/spill/dashboard`, tope de `2GB`,
+para que un derrame nunca cuente como `tmpfs` contra la memoria del contenedor). En el stack de verificación, sus
+peticiones con la clave de demostración fueron todas 200 (`/me`, `/me/sessions` y `/me/data`), con 2 sesiones y 10
+lecturas del titular, y con `api` parada la página dio su texto fijo en 1,0 s.
 
 ## Los datos del titular
 
@@ -519,27 +552,40 @@ curl -s -H "Authorization: Bearer $HOLDER" http://127.0.0.1:8000/me/exports/$EXP
     (`STREAMHOUSE_API_EXPORT_URL_TTL_SECONDS`) y nunca más que lo que le queda a la exportación (`url_expires_at`);
   - caducada: 410 `export_expired`; ajena o inexistente: 404.
 - **Los enlaces se auditan antes de existir** (`export.url_issued`, con cuántos ficheros y hasta cuándo valen) y no se
-  guardan en ningún sitio: cada consulta firma otros. Sin auditoría no hay enlaces. Un enlace firmado lo puede usar
-  quien lo tenga mientras vale: es un límite ([data-act-compliance.md](data-act-compliance.md#límites-conocidos)).
+  guardan en ningún sitio: cada consulta firma otros. Sin auditoría no hay enlaces. Si se configuran
+  `STREAMHOUSE_API_SIGNING_ACCESS_KEY` y `STREAMHOUSE_API_SIGNING_SECRET_KEY` (en producción, la identidad `signer`, con
+  permiso exclusivo `Read:exports`), `X-Amz-Credential` expone solo esa clave de lectura y nunca la identidad de trabajo
+  de `api`. Un enlace firmado lo puede usar quien lo tenga mientras vale: es un límite
+  ([data-act-compliance.md](data-act-compliance.md#límites-conocidos)).
 - **Caducan a los 7 días** (`STREAMHOUSE_API_EXPORT_RETENTION_DAYS`) y el barrido borra sus ficheros
   ([El barrido](#el-barrido)).
 
 **El trabajador.** Un hilo del propio proceso de la API escribe las exportaciones, una a una (por qué ahí y no en
 Airflow: [ADR-0013](adr/0013-concesiones-exportaciones-y-barrido.md)).
 
+- **Al arrancar limpia su directorio de derrame** (`clear_spill` sobre `STREAMHOUSE_API_EXPORT_DUCKDB_TEMP_DIRECTORY`):
+  borra cualquier `*.tmp` o subdirectorio `duckdb_temp*` que dejara un proceso interrumpido, sin tocar nada fuera de él.
 - **Busca trabajo cada 5 s** (`STREAMHOUSE_API_EXPORT_POLL_SECONDS`). Antes de reclamar pregunta a la base si hay
   pendientes y al almacén si responde: **con el almacén caído no reclama**, y las exportaciones esperan en la cola.
   Medido con el almacén parado: tres exportaciones siguieron `pending` 40 s (log `export_store_unavailable` cada 7–10 s,
   sin el nombre del almacén) y terminaron solas 30 s después de volver a arrancarlo, con un solo intento.
+- **Late cada 60 s mientras escribe** (`HEARTBEAT_INTERVAL_S = 60`, columna `export_jobs.heartbeat_at` añadida en la
+  revisión `0003`): un hilo auxiliar actualiza el latido solo si el trabajo sigue `running` en ese intento (un fallo del
+  latido registra `export_heartbeat_failed` sin abortar la escritura), y el barrido mide los 30 min de abandono sobre
+  `coalesce(heartbeat_at, started_at)`, de modo que una exportación larga con su trabajador vivo no vuelve a la cola.
 - **Su propia instancia de DuckDB**, de 256 MB (`STREAMHOUSE_API_EXPORT_DUCKDB_MEMORY_LIMIT`), salida de la misma
-  fábrica de conexiones que la de las consultas: los mismos plazos cortos de httpfs, sin derrame a disco y con subidas
-  en partes de unos 5 MiB, cuatro a la vez. Escribe cada fichero con un `COPY (SELECT …) TO …` directo al almacén, en
+  fábrica de conexiones que la de las consultas: los mismos plazos cortos de httpfs, con derrame a disco en el volumen
+  `api-spill` (`STREAMHOUSE_API_EXPORT_DUCKDB_TEMP_DIRECTORY=/var/lib/streamhouse/spill/exports`, acotado a `8GB` por
+  `STREAMHOUSE_API_EXPORT_DUCKDB_MAX_TEMP_DIRECTORY_SIZE`; las consultas siguen sin derrame) y con subidas en partes de
+  unos 5 MiB, cuatro a la vez. Escribe cada fichero con un `COPY (SELECT …) TO …` directo al almacén, en
   `s3://<exports>/holders/<titular>/<trabajo>/<intento>/<tipo>.<formato>`: un directorio por intento, para que dos
   intentos nunca escriban los mismos objetos.
 - **Cuánto tarda**: en el stack, de 4,8 a 5,5 s desde el 202 hasta `succeeded` (peor caso visto, 5,46 s, en seis
   exportaciones Parquet y CSV de un titular del simulador), casi todo la espera del sondeo; la escritura, menos de un
-  segundo. Con la máquina cargada por otras pruebas.
-- **El límite de tamaño**: una exportación que no cabe en la memoria de su DuckDB falla limpia, con el texto
+  segundo. Con 450 000 lecturas de un titular y derrame activo, la escritura tardó 1,06 s en Parquet y 1,52 s en CSV
+  ([abajo](#el-derrame-a-disco-del-trabajador-de-exportaciones)).
+- **El límite de tamaño**: una exportación que supere tanto los 256 MB de RAM como el tope de derrame (`8GB` en compose,
+  o sin directorio de derrame) falla limpia, con el texto
   `ExportTooLarge: the export does not fit in the memory of the service: ask for it with fewer types, or in CSV`, sin
   ficheros ni subidas a medias. Las cifras medidas, en [Memoria y
   límites](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15).
@@ -579,7 +625,7 @@ decidir según ellos.
 | `too_many_in_flight` | 429 | La clave ya mantiene en vuelo el máximo de peticiones simultáneas (2 por defecto), incluido el envío completo del cuerpo en streaming. | `Retry-After: 1` |
 | `audit_unavailable` | 503 | No se pudo escribir la fila de auditoría de un acceso, así que el acceso no se hace (no se entregan datos ni enlaces): la base no responde, otra transacción retiene el bloqueo de la cadena más de 5 s o la cadena rechaza la fila. También un cambio auditado en su misma transacción que no se pudo hacer: crear o revocar una concesión, pedir una exportación. | `Retry-After: 5` |
 | `database_unavailable` | 503 | La base no responde en cualquier paso, también al autenticar: no conecta en 5 s (`connect_timeout`) o el pool no da una conexión en 5 s (`pool_timeout`). | `Retry-After: 5` |
-| `busy` | 503 | `POST /admin/audit/verify` mientras corre otra verificación: va una a la vez. En las rutas de datos (`/me/data`, `/me/sessions` y las del tercero, `/grants/{grant_id}/data` y `/grants/{grant_id}/sessions`), ningún hueco del semáforo de DuckDB se liberó en 2 s. | `Retry-After: 5` (verificación) o `Retry-After: 2` (datos) |
+| `busy` | 503 | `POST /admin/audit/verify` mientras corre otra verificación: va una a la vez. En las rutas de datos (`/me/data`, `/me/sessions` y las del tercero, `/grants/{grant_id}/data` y `/grants/{grant_id}/sessions`), ningún hueco del semáforo de DuckDB se liberó en 2 s. En `/quality/{path}`, los 4 huecos de lectura de calidad están ocupados. | `Retry-After: 5` (verificación) o `Retry-After: 2` (datos y `/quality/`) |
 | `lakehouse_unavailable` | 503 | El almacén no respondió, o la tabla que hay que leer aún no existe. Nunca es una página vacía: no dice que el titular no tenga datos. No se audita. | `Retry-After: 5` |
 | `not_ready` | 503 | Lo devuelve `/ready` cuando falla una sonda; `detail.checks` dice cuál. | `Retry-After: 5` |
 | `internal_error` | 500 | Cualquier otro error. `detail` es solo `{"request_id": …}`: el texto del error va al log, nunca al cliente. | `X-Request-ID` |
@@ -795,11 +841,13 @@ la adelanta. El DAG no se solapa consigo mismo; dos a la vez solo llegan con un 
 **Qué protege el ancla y qué no.** Solo delata el recorte hecho por quien puede escribir en la base **y no** en
 `audit/anchors/` del bucket de calidad. No ve:
 
-- **el recorte de quien también puede reescribirla.** Hoy, en el stack, `api` y el barrido usan la misma identidad del
-  almacén, y el contenedor `api` lleva a la vez la contraseña de la base y la clave del almacén: en local, el ancla no
-  separa nada. Para que separe hacen falta identidades distintas: la de `api`, que solo liste y lea ese prefijo; la del
-  barrido, que además escriba en él y, en el bucket de exportaciones, liste, aborte subidas multiparte y borre. Y, si el
-  almacén lo admite, versionado del prefijo de las anclas. Es trabajo del despliegue de producción, no está hecho;
+- **el recorte de quien también puede reescribirla.** En local (`compose.yaml`), `api` y el barrido comparten la única
+  identidad del almacén y el rol dueño de la base, así que allí el ancla no separa privilegios. En producción
+  (`compose.prod.yaml` + `deploy/seaweedfs/entrypoint.sh`), cada servicio recibe su identidad S3: `api` solo tiene
+  `Read:quality` y `List:quality` (no puede escribir ni borrar en `quality/audit/anchors/` ni en `lakehouse`), `signer`
+  solo `Read:exports`, y la escritura de anclas y la limpieza del barrido quedan en la identidad `tasks` del scheduler
+  (no expuesto a Internet). El prefijo de las anclas no está versionado: es un límite aceptado frente a quien posea las
+  credenciales administrativas del almacén;
 - **la cola escrita desde la última ancla**, que no cubre ninguna. Con el barrido de cada hora, hasta una hora de filas.
   **Mientras el paso del ancla falla no se escribe ninguna**, así que esa cola crece sin límite hasta que alguien
   resuelva el fallo ([El barrido no escribe el ancla](#el-barrido-no-escribe-el-ancla));
@@ -813,14 +861,15 @@ la adelanta. El DAG no se solapa consigo mismo; dos a la vez solo llegan con un 
   la fila 56 deja `audit chain whole: 55 rows` con la cabeza que había antes de esa fila. Desde dentro de la cadena
   solo lo delata comparar `rows` y `head_hash` con una copia anterior guardada fuera de la base: es lo que hace
   [el ancla diaria](#el-ancla-diaria), salvo con la cola escrita desde la última.
-- **El dueño de la tabla puede quitar los disparadores.** `audit_log` es del rol `streamhouse`, el mismo que migra y
-  que usa la API. Comprobado: `ALTER TABLE audit_log DISABLE TRIGGER USER` funciona con ese rol. Los disparadores
-  paran un `UPDATE` o un `DELETE` por error, de una persona o del código, no a quien quiere saltárselos. Una fila
-  editada a propósito la delata la cadena. Pero quien escribe en la tabla y quita los disparadores puede reescribir la
-  cadena desde una fila hasta el final, recalculando los hashes, y solo lo delata una cabeza guardada fuera (el ancla,
-  si lo reescrito llega hasta su cabeza). Separar
-  el rol que migra (el dueño) del rol de la aplicación (con solo `INSERT` y `SELECT` sobre `audit_log`) lo
-  endurecería; no está hecho.
+- **El dueño de la tabla puede quitar los disparadores.** `audit_log` pertenece al rol `streamhouse` (`api-migrate`). En
+  local, `api` usa también ese rol, y `ALTER TABLE audit_log DISABLE TRIGGER USER` funciona con él: los disparadores
+  paran un `UPDATE` o un `DELETE` por error, no a quien posea `STREAMHOUSE_DB_PASSWORD`. En producción
+  (`compose.prod.yaml`), `deploy/postgres/init/02-app-role.sh` crea el rol sin privilegios de dueño `streamhouse_app` y
+  la revisión `0003` le revoca `UPDATE`, `DELETE` y `TRUNCATE` sobre `audit_log` e `INSERT`, `UPDATE` y `DELETE` sobre
+  `alembic_version`: `api` y el scheduler corren como `streamhouse_app`, que solo puede insertar y leer en `audit_log` y
+  no puede quitar ni alterar los disparadores (`must be owner of table audit_log`). Quien tenga las credenciales del
+  dueño (`streamhouse` o `postgres`) sigue pudiendo reescribir la cadena, y frente a él protege el ancla diaria en el
+  almacén.
 
 ## El barrido
 
@@ -924,10 +973,11 @@ Cada petición deja una sola línea JSON, `api_request`, con `method`, `path`, `
   titular, el directorio, el bucket ni una URL**: `export_succeeded` (con las filas), `export_failed` (el tipo del
   error y su primera línea sin ubicaciones), `export_overtaken` (otro intento se le adelantó y borra lo suyo),
   `export_completion_retried`, `export_left_running`, `export_not_completed`, `export_failure_not_recorded`,
-  `export_outcome_unknown`, `export_cleanup_failed`, `export_store_unavailable` (el almacén no contestó: no reclama),
-  `export_worker_round_failed` y `export_worker_still_running` (al parar la API, el trabajo seguía en curso pasados los
-  5 s de espera: queda `running` hasta que el barrido lo devuelve a la cola). Los enlaces firmados no van nunca a un
-  log.
+  `export_outcome_unknown`, `export_cleanup_failed`, `export_heartbeat_failed` (un latido que la base no pudo anotar; el
+  trabajo sigue), `export_store_unavailable` (el almacén no contestó: no reclama), `export_worker_round_failed` y
+  `export_worker_still_running` (al parar la API, el trabajo seguía en curso pasados los 5 s de espera: queda `running`
+  hasta que el barrido lo devuelve a la cola). En `/quality/`, un fallo del almacén registra `quality_store_unavailable`
+  sin el nombre del bucket. Los enlaces firmados no van nunca a un log.
 - Un error de SQL nunca muestra los parámetros de su sentencia (`hide_parameters` en el motor): una traza que llegue
   al log del servidor dice `[SQL parameters hidden due to hide_parameters=True]`.
 
@@ -980,9 +1030,9 @@ persistente:
   queda), pero tampoco sigue creciendo: 26 180 peticiones en 45 s la dejaron en la misma meseta.
 - **El vuelo único funciona en el stack real**: 76 567 llamadas a `/ready` ejecutaron la sonda de Postgres 4 408 veces,
   unas 17 llamadas por ejecución.
-- `/ready` es público y no tiene límite: si se publica fuera de la máquina, conviene limitarlo en el proxy (PR 18). En
-  la PR 14, la sonda del lakehouse usa la conexión DuckDB compartida y guarda su resultado 2 s: las cifras nuevas,
-  abajo.
+- `/ready` es público en el contenedor y no tiene límite propio: en producción, Caddy bloquea `/ready` con 404 en el
+  nombre público `api.` (solo se consulta por `docker compose exec` durante el despliegue). En la PR 14, la sonda del
+  lakehouse usa la conexión DuckDB compartida y guarda su resultado 2 s: las cifras nuevas, abajo.
 
 ### Memoria y rendimiento del acceso a los datos (PR 14)
 
@@ -1244,20 +1294,38 @@ Las alternativas medidas y descartadas:
 | 1 hilo de DuckDB en vez de 2 | 1 069 / 1 103 y 1 246 / 1 287 MiB | Peor, y la exportación tarda 6,8 s en vez de 3,7 |
 | Purga inmediata (`dirty_decay_ms:0,muzzy_decay_ms:0` en `DUCKDB_JE_MALLOC_CONF`) | 560 / 625 y 609 / 661 MiB con páginas de 10 000 | Un 30 % más de latencia, las exportaciones hasta 3 veces más lentas con páginas de 4 000, y no arregla la ordenación: el titular de 250 000 siguió con 154 de 200 páginas en 503 |
 
-**El límite de filas de una exportación**, un tipo por titular, sin cambios antes y después del arreglo:
+**El límite de filas de una exportación sin derrame (PR 15)**, un tipo por titular:
 
-- **Parquet**: 300 000 filas bien (15,3 MiB); 350 000 fallan.
-- **CSV**: 350 000 bien (105,7 MiB); 400 000 fallan.
+- **Parquet**: 300 000 filas bien (15,3 MiB); 350 000 fallaban sin `temp_directory`.
+- **CSV**: 350 000 bien (105,7 MiB); 400 000 fallaban sin `temp_directory`.
 - El límite es por fichero (un tipo), porque cada tipo se escribe aparte: pedir menos tipos no ayuda si uno solo no
   cabe; en CSV caben más filas.
 - **Cómo falla**: con el texto que ve el titular (`ExportTooLarge: the export does not fit in the memory of the
   service: ask for it with fewer types, or in CSV`), sin objetos del trabajo en el bucket, sin subidas multiparte a
   medias, sin reiniciar `api`, y la exportación siguiente sale bien.
 - **Para comparar**, un conductor que carga a diario genera del orden de 40 000 lecturas al año.
-- **Levantar el límite** pide un volumen de disco propio para que el DuckDB del trabajador derrame (`temp_directory` y
-  `max_temp_directory_size`), y medirlo: es trabajo de la PR 18.
 - **Los plazos cortos de red** del trabajador (`http_timeout` de 3 s y un reintento) no hicieron fallar ninguna: la
-  mayor, un CSV de 105,7 MiB, unas 22 partes de 5 MiB.
+  mayor entonces, un CSV de 105,7 MiB, unas 22 partes de 5 MiB.
+
+#### El derrame a disco del trabajador de exportaciones
+
+Con `STREAMHOUSE_API_EXPORT_DUCKDB_TEMP_DIRECTORY=/var/lib/streamhouse/spill/exports` y
+`STREAMHOUSE_API_EXPORT_DUCKDB_MAX_TEMP_DIRECTORY_SIZE=8GB` sobre el volumen `api-spill` (mientras la instancia de las
+consultas sigue con `temp_directory = ''`), el DuckDB del trabajador mantiene `memory_limit = '256MB'` y vuelca a disco
+los bloques de ordenación que exceden su memoria. Medido el 15-11-2026 en el mismo portátil, en un proyecto aislado
+(`streamhouse-measure-spill`) con `memswap_limit: 1536M` (cero swap permitido en el cgroup), muestreo del cgroup v2 y
+del directorio de derrame cada 20 ms desde el host (sin `docker exec` durante la medida) y una tabla Delta sintética de
+450 000 lecturas desordenadas de `meter_values` de un único titular (135,8 MiB de memoria anónima en reposo tras el
+primer `/ready`):
+
+| Formato (450 000 filas) | Estado | Escritura / total | Fichero escrito | Derrame pico en `api-spill` | Anónima pico / `memory.peak` | Eventos `max` / swap / `oom_kill` |
+|---|---|---:|---:|---:|---:|---|
+| Parquet (zstd) | `succeeded` | 1,06 s / 1,59 s | 35,31 MiB | 39,41 MiB (`0` al terminar) | 523,9 / 576,8 MiB (37,6 % de 1 536) | 0 / 0 / 0 |
+| CSV | `succeeded` | 1,52 s / 2,04 s | 135,81 MiB | 29,97 MiB (`0` al terminar) | 556,3 / 590,5 MiB (38,4 % de 1 536) | 0 / 0 / 0 |
+
+Ambas exportaciones —por encima de los techos de 350 000 (Parquet) y 400 000 (CSV) que fallaban sin derrame— terminan
+limpias en menos de 2 s de escritura, borran sus ficheros temporales al acabar `COPY` (`0` bytes restantes en
+`api-spill`), y dejan el pico del contenedor por debajo del 39 % de los 1 536 MiB sin tocar swap.
 
 **Lo que no se midió:**
 
@@ -1266,22 +1334,24 @@ Las alternativas medidas y descartadas:
 - el comportamiento del hilo de purga durante horas y su coste exacto de CPU;
 - el umbral de Top-N sobre Silver real. Se midió en tablas sintéticas; la cota de 5 000 no depende de la estimación,
   pero lo que pasa por encima sí;
-- un host sin swap;
 - el reparto del presupuesto entre el trabajador y las consultas.
 
 **Límites que quedan:**
 
 - **El umbral de Top-N y el asignador son los de DuckDB 1.5.6.** Un test vigila el plan; el estado del hilo de purga,
   otro. **Una subida de versión de DuckDB obliga a repetir estas medidas.**
-- **Las exportaciones siguen acotadas por la memoria de su DuckDB:** el límite de filas de arriba.
-- **El contenedor usa swap si no se le prohíbe.** Compose solo fija el límite de memoria, y Docker le da entonces tanto
-  swap como memoria (`memory.swap.max` = el límite). Fue lo que escondió el problema en la primera verificación: ningún
-  `oom_kill`, y hasta 292 MiB en swap. La política de swap de los servicios es trabajo de la infraestructura de
-  producción (PR 18).
+- **Las exportaciones quedan acotadas por los 8 GB de `api-spill`**
+  (`STREAMHOUSE_API_EXPORT_DUCKDB_MAX_TEMP_DIRECTORY_SIZE`), además de los 256 MB de RAM del trabajador: si una
+  ordenación supera ese tope en disco, falla igual con `ExportTooLarge`.
+- **El contenedor usa swap en local si no se le prohíbe.** `compose.yaml` solo fija `deploy.resources.limits.memory`, y
+  Docker concede entonces tanto swap como memoria (`memory.swap.max` = el límite). En `compose.prod.yaml` todos los
+  servicios de larga duración llevan `memswap_limit` igual a su límite de memoria (cero swap para contenedores), y las
+  tareas de `DockerOperator` fijan también `memswap_limit = mem_limit`.
 - **Cuotas por titular, disco compartido entre titulares.** Un titular puede pedir como mucho 10 exportaciones cada 24
   horas (`STREAMHOUSE_API_MAX_EXPORTS_PER_DAY`, además de las 3 abiertas) y crear 20 concesiones cada 24 horas
   (`STREAMHOUSE_API_MAX_GRANTS_PER_DAY`). Muchos titulares distintos exportando la misma semana siguen sumando espacio
-  en el bucket de exportaciones durante los 7 días de retención.
+  en el bucket de exportaciones durante los 7 días de retención; `streamhouse_api_export_bucket_bytes` y la alerta
+  `export_bucket_large` (10 GiB por defecto) avisan antes de llenar el disco.
 - **Las listas no paginan.** `GET /me/grants`, `GET /grants` y `GET /me/exports` devuelven todas las filas de una vez,
   y crecen con el tiempo.
 
@@ -1509,11 +1579,11 @@ No borres las apartadas ni escribas un ancla a mano: el barrido es el único que
 `GET /me/exports/{export_id}` da `failed`, y `error` dice por qué (lo mismo que la línea `export_failed` del log, con
 su `export_id` y su intento):
 
-- **`ExportTooLarge: …`**: un tipo no cabe en la memoria del DuckDB del trabajador. Pasa con más de unas 300 000 filas
-  de un tipo en Parquet, o 350 000 en CSV ([el
-  límite](#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)). El log dice `OutOfMemoryException`. El
-  titular puede pedirla en CSV o sin el tipo que no cabe; un tipo no se puede partir. Levantar el límite (un volumen de
-  disco para que el trabajador derrame) es trabajo de la PR 18.
+- **`ExportTooLarge: …`**: un tipo supera los 256 MB de RAM más el tope de derrame en disco del trabajador
+  (`STREAMHOUSE_API_EXPORT_DUCKDB_MAX_TEMP_DIRECTORY_SIZE`, `8GB` en `api-spill`; o los 256 MB solos si se desactivó
+  `STREAMHOUSE_API_EXPORT_DUCKDB_TEMP_DIRECTORY`, en cuyo caso falla desde unas 350 000 filas en Parquet o 400 000 en
+  CSV: [el derrame](#el-derrame-a-disco-del-trabajador-de-exportaciones)). El log dice `OutOfMemoryException`. El
+  titular puede pedirla en CSV o sin el tipo que no cabe; un tipo no se puede partir.
 - **`the export did not finish in any of its attempts`**: se dio por perdida en su tercer intento, porque cada uno se
   quedó en curso más de 30 minutos ([Un trabajo abandonado](#un-trabajo-abandonado)).
 - **Otro error** (`IOException`, `OperationalError`…): el tipo y su primera línea, sin ubicaciones. El almacén que deja
@@ -1550,13 +1620,15 @@ Una exportación que se queda `running` tiene dos causas: su trabajador murió (
 kernel), o no pudo anotar el final (`export_left_running` en el log: la base o el cerrojo de la cadena no respondieron
 en sus reintentos). No hace falta tocar nada:
 
-- el barrido la devuelve a la cola cuando lleva más de 30 minutos en curso (`requeued` en su resumen);
+- el barrido la devuelve a la cola cuando lleva más de 30 minutos sin latido (`coalesce(heartbeat_at, started_at)`,
+  `requeued` en su resumen; un trabajador vivo actualiza `heartbeat_at` cada 60 s);
 - el trabajador la escribe otra vez, en un directorio de intento nuevo, y en el stack de verificación la terminó en su
   segundo intento;
 - en el tercer intento se da por fallida (`export.failed`).
 
 Los ficheros de los intentos anteriores se borran con el directorio entero del trabajo cuando la exportación caduca o
-falla. Para verlas: `SELECT id, attempts, started_at FROM export_jobs WHERE status = 'running' ORDER BY started_at`.
+falla. Para verlas:
+`SELECT id, attempts, started_at, heartbeat_at FROM export_jobs WHERE status = 'running' ORDER BY started_at`.
 
 ### La API no arranca o no está lista
 
@@ -1629,13 +1701,13 @@ Cada cambio de esquema solo añade: tablas, columnas que admiten nulos o tienen 
 código de una revisión funciona sobre una base que va una revisión por delante, y volver a la versión anterior de la
 API no exige bajar la base. Las revisiones son cuatro cifras y se comparan como números.
 
-**Vale desde esta versión, la de la revisión `0002`.** La imagen de la PR 14, la de la `0001`, no tiene esta política:
-sobre una base en `0002`, su `/ready` da `revision 0002, expected 0001` (en rojo) y su `api migrate` falla, porque
-Alembic no conoce esa revisión. Volver de esta imagen a la de la PR 14 no está cubierto. La primera vuelta atrás
-cubierta será la de una imagen con la `0003` a esta, y es la que sirve de ejemplo:
+**Vale desde la revisión `0002` (el código actual está en la `0003`).** La imagen de la PR 14, la de la `0001`, no
+tiene esta política: sobre una base en `0002` o `0003`, su `/ready` da `revision …, expected 0001` (en rojo) y su
+`api migrate` falla, porque Alembic no conoce esa revisión. Volver a la imagen de la PR 14 no está cubierto. Volver de
+una imagen en la `0003` (`heartbeat_at` nula y privilegios de `streamhouse_app`) a una en la `0002` sí lo está:
 
 1. **Despliega la imagen anterior.** En local: `make docker-build` desde el commit de la versión anterior y
-   `COMPOSE_PROFILES=core,serving make up`.
+   `COMPOSE_PROFILES=core,serving make up` (en producción, `deploy.sh rollback`).
 2. **`api-migrate` ve la base por delante, no la toca y termina con 0.** Escribe en stderr una línea como
    `the API database is at revision 0003, later than this code's 0002: left as it is`, y `api` arranca.
 3. **`/ready` da la base por buena**, con un detalle como `revision 0003 ahead of code 0002`. Las tablas y columnas

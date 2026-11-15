@@ -154,6 +154,7 @@ export_jobs = Table(
     Column("manifest", _JSON),
     Column("error", Text),
     Column("files_deleted_at", DateTime(timezone=True)),
+    Column("heartbeat_at", DateTime(timezone=True)),
     CheckConstraint("format IN ('parquet', 'csv')", name="export_jobs_format_check"),
     CheckConstraint(
         "status IN ('pending', 'running', 'succeeded', 'failed', 'expired')",

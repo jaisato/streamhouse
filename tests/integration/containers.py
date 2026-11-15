@@ -10,6 +10,7 @@ from __future__ import annotations
 import socket
 from collections.abc import Sequence
 from pathlib import Path
+from typing import ClassVar
 
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import (
@@ -140,6 +141,13 @@ class SeaweedFSContainer(DockerContainer):
     # Alphanumeric only: the entrypoint refuses anything else.
     ACCESS_KEY = "accesoDePrueba"
     SECRET_KEY = "claveDePrueba"
+    IDENTITIES: ClassVar[dict[str, tuple[str, str]]] = {
+        "lakehouse": ("accesoLake", "claveLake"),
+        "api": ("accesoApi", "claveApi"),
+        "signer": ("accesoSign", "claveSign"),
+        "dashboard": ("accesoDash", "claveDash"),
+        "tasks": ("accesoTask", "claveTask"),
+    }
     REGION = "us-east-1"
     BUCKETS = ("lakehouse", "exports", "quality")
 
@@ -150,6 +158,10 @@ class SeaweedFSContainer(DockerContainer):
             self.with_command(list(server_args))
         self.with_env("STREAMHOUSE_S3_ACCESS_KEY", self.ACCESS_KEY)
         self.with_env("STREAMHOUSE_S3_SECRET_KEY", self.SECRET_KEY)
+        for role, (role_access, role_secret) in self.IDENTITIES.items():
+            upper = role.upper()
+            self.with_env(f"STREAMHOUSE_S3_{upper}_ACCESS_KEY", role_access)
+            self.with_env(f"STREAMHOUSE_S3_{upper}_SECRET_KEY", role_secret)
         for name, value in SEAWEEDFS_TUNING.items():
             self.with_env(name, value)
         self.with_volume_mapping(
@@ -185,6 +197,17 @@ class SeaweedFSContainer(DockerContainer):
             lakehouse_bucket=lakehouse,
             exports_bucket=exports,
             quality_bucket=quality,
+        )
+
+    def identity_pair(self, name: str) -> tuple[str, str]:
+        """Return ``(access_key, secret_key)`` configured for the scoped S3 identity ``name``."""
+        return self.IDENTITIES[name]
+
+    def identity_settings(self, name: str) -> S3Settings:
+        """Return :class:`S3Settings` bound to the scoped S3 identity ``name``."""
+        access_key, secret_key = self.identity_pair(name)
+        return self.get_settings().model_copy(
+            update={"access_key": access_key, "secret_key": secret_key}
         )
 
     def create_buckets(self, names: Sequence[str]) -> None:

@@ -626,6 +626,56 @@ def test_only_running_exports_are_taken_back(store: ExportJobStore, clock: FakeC
     ]
 
 
+def test_a_long_export_keeps_beating_and_is_not_requeued(
+    store: ExportJobStore, clock: FakeClock
+) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    store.request(OTHER_HOLDER, ExportRequest(), OTHER_ACTOR)
+    beating, silent = claimed(store), claimed(store)
+
+    clock.advance(timedelta(minutes=20))
+    assert store.heartbeat(beating) is True
+    clock.advance(timedelta(minutes=20))
+    assert store.heartbeat(beating) is True  # beat at START + 40 min
+    clock.advance(timedelta(minutes=5))  # now START + 45 min: started 45m ago, beat 5m ago
+
+    assert store.requeue_stale(clock.now(), STALE) == 1
+    still_running = store.get(beating.id, HOLDER)
+    assert still_running == replace(beating, heartbeat_at=START + timedelta(minutes=40))
+    requeued = store.get(silent.id, OTHER_HOLDER)
+    assert requeued is not None
+    assert (requeued.status, requeued.attempts, requeued.heartbeat_at) == ("pending", 1, None)
+
+    # Once the beating worker stops beating past STALE, it is requeued and its heartbeat cleared.
+    clock.advance(STALE + timedelta(seconds=1))
+    assert store.requeue_stale(clock.now(), STALE) == 1
+    taken_back = store.get(beating.id, HOLDER)
+    assert taken_back is not None
+    assert (taken_back.status, taken_back.attempts, taken_back.heartbeat_at) == ("pending", 1, None)
+
+
+def test_a_heartbeat_after_requeue_changes_nothing(store: ExportJobStore, clock: FakeClock) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    first_attempt = claimed(store)
+    clock.advance(timedelta(minutes=5))
+    assert store.heartbeat(first_attempt) is True
+
+    clock.advance(STALE + timedelta(seconds=1))
+    assert store.requeue_stale(clock.now(), STALE) == 1
+    clock.advance(timedelta(minutes=1))
+
+    assert store.heartbeat(first_attempt) is False
+    pending = store.get(first_attempt.id, HOLDER)
+    assert pending is not None
+    assert (pending.status, pending.attempts, pending.heartbeat_at) == ("pending", 1, None)
+
+    second_attempt = claimed(store)
+    assert (second_attempt.attempts, second_attempt.heartbeat_at) == (2, None)
+    assert store.heartbeat(first_attempt) is False
+    still_second = store.get(first_attempt.id, HOLDER)
+    assert still_second == second_attempt
+
+
 # --- expired exports --------------------------------------------------------------------------
 
 

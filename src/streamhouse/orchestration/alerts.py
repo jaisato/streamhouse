@@ -33,6 +33,7 @@ MAX_OFFSETS_BEHIND_ENV = "STREAMHOUSE_ALERTS_MAX_OFFSETS_BEHIND"
 MAX_IDLE_S_ENV = "STREAMHOUSE_ALERTS_MAX_IDLE_S"
 MAX_EXPORT_WAIT_S_ENV = "STREAMHOUSE_ALERTS_MAX_EXPORT_WAIT_S"
 MAX_ANCHOR_AGE_S_ENV = "STREAMHOUSE_ALERTS_MAX_ANCHOR_AGE_S"
+MAX_EXPORT_BUCKET_BYTES_ENV = "STREAMHOUSE_ALERTS_MAX_EXPORT_BUCKET_BYTES"
 ALERTS_API_URL_ENV = "STREAMHOUSE_ALERTS_API_URL"
 API_METRICS_TOKEN_ENV = "STREAMHOUSE_API_METRICS_TOKEN"  # noqa: S105 - env var name
 WEBHOOK_URL_ENV = "STREAMHOUSE_ALERTS_WEBHOOK_URL"
@@ -89,10 +90,13 @@ class AlertThresholds:
     max_idle_s: float = 1800.0
     max_export_wait_s: float = 1800.0
     max_anchor_age_s: float = 7200.0
+    max_export_bucket_bytes: int = 10_737_418_240
 
     def __post_init__(self) -> None:
-        if isinstance(self.max_offsets_behind, bool) or self.max_offsets_behind < 0:
-            raise ValueError("max_offsets_behind must be a non-negative integer")
+        for int_attr in ("max_offsets_behind", "max_export_bucket_bytes"):
+            int_val = getattr(self, int_attr)
+            if isinstance(int_val, bool) or int_val < 0:
+                raise ValueError(f"{int_attr} must be a non-negative integer")
         for attr in ("max_idle_s", "max_export_wait_s", "max_anchor_age_s"):
             val = getattr(self, attr)
             if isinstance(val, bool) or not math.isfinite(val) or val < 0.0:
@@ -112,6 +116,9 @@ class AlertThresholds:
             ),
             max_anchor_age_s=_parse_float_env(
                 environ, MAX_ANCHOR_AGE_S_ENV, defaults.max_anchor_age_s
+            ),
+            max_export_bucket_bytes=_parse_int_env(
+                environ, MAX_EXPORT_BUCKET_BYTES_ENV, defaults.max_export_bucket_bytes
             ),
         )
 
@@ -444,6 +451,20 @@ def _evaluate_api(observation: Observation, thresholds: AlertThresholds, out: li
                 rule="audit_anchor_unreadable",
                 severity="critical",
                 summary="No se ha podido leer o verificar el almacén del ancla de auditoría.",
+            )
+        )
+
+    export_bytes = _gauge_value(observation.api_metrics, "streamhouse_api_export_bucket_bytes")
+    if (
+        thresholds.max_export_bucket_bytes > 0
+        and export_bytes is not None
+        and export_bytes > thresholds.max_export_bucket_bytes
+    ):
+        out.append(
+            Alert(
+                rule="export_bucket_large",
+                severity="warning",
+                summary="El bucket exports supera el umbral configurado de tamaño.",
             )
         )
 

@@ -246,6 +246,9 @@ class StreamingSettings(BaseSettings):
     reference_prefix: str = Field(default=DEFAULT_REFERENCE_PREFIX, pattern=PATH_SEGMENT_PATTERN)
     bronze_retention_days: int = Field(default=30, gt=0)
     quarantine_retention_days: int = Field(default=90, gt=0)
+    # 0 leaves Silver and the aggregates without time-based deletion (local default); positive must
+    # exceed bronze_retention_days so Bronze never outlives the Silver partitions built from it.
+    silver_retention_days: int = Field(default=0, ge=0)
     fail_on_data_loss: bool = True
     control_port: int = Field(default=8090, ge=0, le=65535)
     control_token: SecretStr
@@ -334,6 +337,16 @@ class StreamingSettings(BaseSettings):
     def _empty_driver_host_is_none(cls, value: object) -> object:
         """``STREAMHOUSE_STREAMING_DRIVER_HOST=`` (as ``.env.example`` shows it) means no host."""
         return None if isinstance(value, str) and not value.strip() else value
+
+    @field_validator("silver_retention_days")
+    @classmethod
+    def _silver_retention_exceeds_bronze_or_is_zero(cls, value: int, info: ValidationInfo) -> int:
+        bronze = info.data.get("bronze_retention_days")
+        if value != 0 and bronze is not None and value <= bronze:
+            raise ValueError(
+                f"must be 0 or greater than STREAMHOUSE_STREAMING_BRONZE_RETENTION_DAYS ({bronze})"
+            )
+        return value
 
 
 class StreamingLocationSettings(BaseSettings):
@@ -471,6 +484,12 @@ class ApiSettings(BaseSettings):
     export_worker_enabled: bool = True
     export_poll_seconds: float = Field(default=5.0, gt=0)
     export_duckdb_memory_limit: str = Field(default="256MB", pattern=MEMORY_LIMIT_PATTERN)
+    export_duckdb_temp_directory: str = ""
+    export_duckdb_max_temp_directory_size: str = Field(default="8GB", pattern=MEMORY_LIMIT_PATTERN)
+    signing_access_key: SecretStr | None = None
+    signing_secret_key: SecretStr | None = Field(default=None, validate_default=True)
+    quality_max_concurrent: int = Field(default=4, ge=1)
+    quality_max_object_bytes: int = Field(default=10_485_760, ge=1)
     public_s3_endpoint: str | None = None
     metrics_token: SecretStr | None = None
 
@@ -538,6 +557,33 @@ class ApiSettings(BaseSettings):
             return None
         return _control_token_is_header_safe(value.get_secret_value(), value)
 
+    @field_validator("signing_access_key", "signing_secret_key", mode="before")
+    @classmethod
+    def _empty_signing_credential_is_none(cls, value: object) -> object:
+        text = value.get_secret_value() if isinstance(value, SecretStr) else value
+        return None if isinstance(text, str) and not text.strip() else value
+
+    @field_validator("signing_access_key", "signing_secret_key")
+    @classmethod
+    def _signing_credential_is_header_safe(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        return _control_token_is_header_safe(value.get_secret_value(), value)
+
+    @field_validator("signing_secret_key")
+    @classmethod
+    def _signing_credentials_come_in_a_pair(
+        cls, value: SecretStr | None, info: ValidationInfo
+    ) -> SecretStr | None:
+        if "signing_access_key" not in info.data:
+            return value
+        access = info.data["signing_access_key"]
+        if access is not None and value is None:
+            raise ValueError("must be set together with STREAMHOUSE_API_SIGNING_ACCESS_KEY")
+        if access is None and value is not None:
+            raise ValueError("requires STREAMHOUSE_API_SIGNING_ACCESS_KEY to be set")
+        return value
+
 
 class DashboardSettings(BaseSettings):
     """The Streamlit dashboard (``STREAMHOUSE_DASHBOARD_*``).
@@ -566,12 +612,15 @@ class DashboardSettings(BaseSettings):
     model_config = SettingsConfigDict(**BASE_SETTINGS_CONFIG, env_prefix="STREAMHOUSE_DASHBOARD_")
 
     api_url: str = "http://api:8000"
+    public_api_url: str = ""
     gold_uri: str = ""
     quality_uri: str = ""
     data_docs_url: str = ""
     bind_host: str = "127.0.0.1"
     port: int = Field(default=8501, ge=1, le=65535)
     duckdb_memory_limit: str = Field(default="256MB", pattern=MEMORY_LIMIT_PATTERN)
+    duckdb_temp_directory: str = ""
+    duckdb_max_temp_directory_size: str = Field(default="2GB", pattern=MEMORY_LIMIT_PATTERN)
     max_concurrent_queries: int = Field(default=4, ge=1)
 
     @field_validator("gold_uri", "quality_uri")
@@ -602,6 +651,14 @@ class DashboardSettings(BaseSettings):
                 ) from None
             # The shared text's example is the store's port; the API's is another.
             raise PydanticCustomError("endpoint_url", _API_URL_FORMAT) from None
+
+    @field_validator("public_api_url")
+    @classmethod
+    def _public_api_url_is_empty_or_an_http_url_without_credentials(cls, value: str) -> str:
+        clean = value.strip()
+        if not clean:
+            return ""
+        return cls._api_url_is_an_http_url_without_credentials(clean)
 
     @field_validator("data_docs_url")
     @classmethod

@@ -57,15 +57,19 @@ from streamhouse.api.portability.utc import utc_text
 from streamhouse.api.sharing import export_worker
 from streamhouse.api.sharing.export_worker import (
     COMPLETE_RETRY_WAITS,
+    HEARTBEAT_INTERVAL_S,
     TOO_LARGE,
     ExportWorker,
     RunSummary,
+    clear_spill,
     run_job,
     run_pending,
 )
 from streamhouse.api.sharing.exports import ExportJob, ExportJobStore, ExportRequest
+from streamhouse.config import ApiSettings, S3Settings
 from streamhouse.lakehouse import duck
 from streamhouse.lakehouse.duck import DuckDBSetupError
+from tests.conftest import isolated_settings
 from tests.unit.api.support import (
     HOLDERS,
     LAKEHOUSE_FIXTURES,
@@ -1605,3 +1609,158 @@ def test_an_export_that_does_not_fit_in_memory_fails_with_a_line_the_holder_unde
     assert objects.deleted == [objects.prefix(HOLDER_A, job.id, 1)]
     [line] = [log for log in logs if log["event"] == "export_failed"]
     assert line["error"] == "OutOfMemoryException"
+
+
+def test_the_worker_clears_its_spill_at_start(own_pool: DuckPool, tmp_path: Path) -> None:
+    spill = tmp_path / "spill" / "exports"
+    spill.mkdir(parents=True)
+    outside = tmp_path / "outside.tmp"
+    outside.write_bytes(b"stay")
+    (spill / "duckdb_temp_storage-0.tmp").write_bytes(b"spill-0")
+    (spill / "other.tmp").write_bytes(b"spill-1")
+    nested = spill / "duckdb_temp_dir_1" / "inner"
+    nested.mkdir(parents=True)
+    (nested / "block.bin").write_bytes(b"block")
+    kept = spill / "README.keep"
+    kept.write_text("leave me", encoding="utf-8")
+
+    removed = clear_spill(spill)
+
+    assert removed == 3
+    assert sorted(p.name for p in spill.iterdir()) == ["README.keep"]
+    assert outside.read_bytes() == b"stay"
+    assert clear_spill(tmp_path / "missing-spill") == 0
+
+    # Starting ExportWorker with a spill directory clears any leftover temp artefacts before rounds.
+    (spill / "duckdb_temp_storage-1.tmp").write_bytes(b"leftover")
+    work = Rounds(own_pool)
+    worker = ExportWorker(work, own_pool, poll_seconds=0.01, spill_directory=spill)
+    worker.start()
+    try:
+        assert work.wait_for(1)
+    finally:
+        assert worker.stop() is True
+    assert sorted(p.name for p in spill.iterdir()) == ["README.keep"]
+
+
+def test_the_export_duckdb_spills_to_its_directory_within_its_cap(
+    many_readings: DataSources, clock: FakeClock, tmp_path: Path
+) -> None:
+    from pydantic import SecretStr
+
+    from streamhouse.api.context import duckdb_factory, export_duckdb_factory
+
+    spill = tmp_path / "exports-spill"
+    s3 = isolated_settings(
+        S3Settings,
+        endpoint="http://objectstore:8333",
+        access_key=secrets.token_hex(8),
+        secret_key=secrets.token_hex(16),
+    )
+    settings = ApiSettings(
+        key_pepper=SecretStr(secrets.token_hex(24)),
+        export_duckdb_temp_directory=str(spill),
+        export_duckdb_max_temp_directory_size="8GB",
+        _env_file=None,
+    )
+
+    export_con = export_duckdb_factory(settings, s3)()
+    query_con = duckdb_factory(settings, s3)()
+    try:
+        assert export_con.execute("SELECT current_setting('temp_directory')").fetchone() == (
+            str(spill),
+        )
+        assert export_con.execute(
+            "SELECT current_setting('max_temp_directory_size')"
+        ).fetchone() == ("7.4 GiB",)
+        assert query_con.execute("SELECT current_setting('temp_directory')").fetchone() == ("",)
+    finally:
+        export_con.close()
+        query_con.close()
+
+    # Under 128MB (big enough for a Parquet writer row group, too small to sort MANY_READINGS in
+    # RAM), no-spill fails with ExportTooLarge while spill to disk succeeds.
+    def no_spill_connect() -> duckdb.DuckDBPyConnection:
+        con = duck.connect()
+        con.execute("SET memory_limit = '128MB'")
+        con.execute("SET threads = 1")
+        con.execute("SET temp_directory = ''")
+        return con
+
+    def spilling_tight_connect() -> duckdb.DuckDBPyConnection:
+        con = duck.connect()
+        con.execute("SET memory_limit = '128MB'")
+        con.execute("SET threads = 1")
+        con.execute("SET temp_directory = ?", [str(spill)])
+        con.execute("SET max_temp_directory_size = '512MB'")
+        return con
+
+    no_spill_pool = DuckPool(no_spill_connect, 1)
+    spilling_pool = DuckPool(spilling_tight_connect, 1)
+    engine = thread_safe_engine()
+    store = ExportJobStore(engine, AuditLog(clock), clock)
+    failed_job = requested(store, types=["meter_values"])
+    objects = LocalExportObjects(tmp_path / "written-exports")
+    try:
+        failed_summary = run_pending(
+            store,
+            no_spill_pool,
+            many_readings,
+            objects,
+            clock=clock,
+            settle_seconds=0,
+            retention_days=7,
+            max_jobs=1,
+        )
+        assert failed_summary == RunSummary(claimed=1, succeeded=0, failed=1)
+        failed_done = store.get(failed_job.id, HOLDER_A)
+        assert failed_done is not None
+        assert failed_done.error == f"ExportTooLarge: {TOO_LARGE}"
+
+        job = requested(store, types=["meter_values"])
+        beat_seen = threading.Event()
+        stopped_seen = threading.Event()
+        beat_calls = 0
+        real_heartbeat = store.heartbeat
+
+        def observe_heartbeat(claimed: ExportJob) -> bool:
+            nonlocal beat_calls
+            beat_calls += 1
+            if beat_calls == 1:
+                raise OperationalError("SELECT 1", {}, Exception("transient db blip"))
+            if beat_calls == 2:
+                ok = real_heartbeat(claimed)
+                if ok:
+                    beat_seen.set()
+                return ok
+            stopped_seen.set()
+            return False
+
+        store.heartbeat = observe_heartbeat  # type: ignore[method-assign]
+        assert HEARTBEAT_INTERVAL_S == 60
+        with capture_logs() as logs:
+            summary = run_pending(
+                store,
+                spilling_pool,
+                many_readings,
+                objects,
+                clock=clock,
+                settle_seconds=0,
+                retention_days=7,
+                max_jobs=1,
+                heartbeat_interval_s=0.005,
+            )
+        done = store.get(job.id, HOLDER_A)
+    finally:
+        no_spill_pool.close()
+        spilling_pool.close()
+        engine.dispose()
+
+    assert summary == RunSummary(claimed=1, succeeded=1, failed=0)
+    assert beat_seen.is_set()
+    assert stopped_seen.is_set()
+    assert any(entry["event"] == "export_heartbeat_failed" for entry in logs)
+    assert done is not None
+    assert done.status == "succeeded"
+    assert done.manifest is not None
+    assert done.manifest["types"]["meter_values"]["rows"] == MANY_READINGS

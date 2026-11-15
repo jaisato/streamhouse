@@ -31,10 +31,13 @@ in a thread of the API process.
 from __future__ import annotations
 
 import json
+import shutil
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import duckdb
@@ -79,6 +82,8 @@ _UNAVAILABLE: tuple[type[SQLAlchemyError], ...] = (
 #: Seconds a stopping worker waits for the job under way: well within the 10 s that Docker gives
 #: a container to stop before it kills it.
 STOP_WAIT_S = 5.0
+#: Default interval (s) at which a running export updates ``export_jobs.heartbeat_at``.
+HEARTBEAT_INTERVAL_S = 60
 #: The options of ``COPY`` for each format. CSV as the routes write it (RFC 4180, a header, UTC
 #: times with six digits and ``Z``, ``\r\n``); DuckDB already writes every other value as they do.
 _COPY_OPTIONS: dict[ExportFormat, str] = {
@@ -159,6 +164,49 @@ class RunSummary:
     store_answered: bool = True
 
 
+def clear_spill(directory: Path) -> int:
+    """Delete leftover ``*.tmp`` files and ``duckdb_temp*`` entries inside ``directory``.
+
+    Never leaves ``directory`` or follows symbolic links; returns how many direct children were
+    removed (``0`` when ``directory`` does not exist).
+    """
+    if not directory.exists():
+        return 0
+    removed = 0
+    for entry in directory.iterdir():
+        name = entry.name
+        if entry.is_dir() and not entry.is_symlink() and name.startswith("duckdb_temp"):
+            shutil.rmtree(entry)
+            removed += 1
+        elif name.endswith(".tmp") or name.startswith("duckdb_temp"):
+            entry.unlink()
+            removed += 1
+    return removed
+
+
+@contextmanager
+def _heartbeat_while_running(
+    store: ExportJobStore, job: ExportJob, interval_s: float
+) -> Iterator[None]:
+    stop = threading.Event()
+
+    def beat() -> None:
+        while not stop.wait(interval_s):
+            try:
+                if not store.heartbeat(job):
+                    return
+            except Exception as error:
+                _log.warning("export_heartbeat_failed", **_about(job), **error_fields(error))
+
+    thread = threading.Thread(target=beat, name="export-heartbeat", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=1.0)
+
+
 def run_pending(
     store: ExportJobStore,
     pool: DuckPool,
@@ -170,6 +218,7 @@ def run_pending(
     retention_days: int,
     max_jobs: int,
     complete_waits: Sequence[float] = COMPLETE_RETRY_WAITS,
+    heartbeat_interval_s: float = HEARTBEAT_INTERVAL_S,
 ) -> RunSummary:
     """Claim and write up to ``max_jobs`` exports, one after another, on a cursor of ``pool``.
 
@@ -207,7 +256,7 @@ def run_pending(
         known = (prefix, sources.sessions, *sources.silver.values())
         as_of = clock.now() - timedelta(seconds=settle_seconds)
         try:
-            with pool.cursor() as con:
+            with _heartbeat_while_running(store, job, heartbeat_interval_s), pool.cursor() as con:
                 manifest = run_job(con, job, sources, prefix=prefix, as_of=as_of, objects=objects)
         except Exception as error:
             failed += 1
@@ -273,11 +322,13 @@ class ExportWorker:
         *,
         poll_seconds: float,
         stop_wait_s: float = STOP_WAIT_S,
+        spill_directory: Path | None = None,
     ) -> None:
         self._work = work
         self._pool = pool
         self.poll_seconds = poll_seconds
         self._stop_wait_s = stop_wait_s
+        self._spill_directory = spill_directory
         self._stopping = threading.Event()
         self._thread = threading.Thread(target=self._loop, name="export-worker", daemon=True)
 
@@ -310,6 +361,8 @@ class ExportWorker:
         self._thread.join(timeout)
 
     def _loop(self) -> None:
+        if self._spill_directory is not None:
+            clear_spill(self._spill_directory)
         while not self._stopping.is_set():
             try:
                 summary = self._work()

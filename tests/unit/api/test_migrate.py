@@ -29,6 +29,7 @@ from streamhouse.api.db import (
     metadata,
 )
 from streamhouse.api.migrate import (
+    APP_ROLE,
     HEAD,
     SCRIPT_LOCATION,
     Standing,
@@ -37,6 +38,7 @@ from streamhouse.api.migrate import (
     current_revision,
     postgres_ddl_0001,
     postgres_ddl_0002,
+    postgres_ddl_0003,
     standing,
     upgrade,
 )
@@ -53,7 +55,7 @@ def test_upgrade_brings_an_empty_database_to_the_head_revision() -> None:
 
     upgrade(engine)
 
-    assert HEAD == "0002"
+    assert HEAD == "0003"
     assert current_revision(engine) == HEAD
     assert {"api_keys", "audit_log", "grants", "export_jobs"} <= set(
         inspect(engine).get_table_names()
@@ -67,7 +69,7 @@ def test_upgrading_a_database_at_0001_keeps_its_rows_and_adds_the_tables_of_0002
         conn.execute(text(_KEY_ROW), {"role": "operator", "subject": None})
         conn.execute(text(_AUDIT_ROW), {"prev": bytes(32), "row": b"\x0a" * 32})
 
-    upgrade(engine)
+    upgrade(engine, "0002")
 
     assert current_revision(engine) == "0002"
     assert {"grants", "export_jobs"} <= set(inspect(engine).get_table_names())
@@ -76,6 +78,37 @@ def test_upgrading_a_database_at_0001_keeps_its_rows_and_adds_the_tables_of_0002
             "0123456789abcdef"
         ]
         assert conn.execute(text("SELECT action FROM audit_log")).scalars().all() == ["data.read"]
+
+
+def test_revision_0003_only_adds() -> None:
+    engine = memory_engine()
+    upgrade(engine, "0002")
+    cols_0002 = [col["name"] for col in inspect(engine).get_columns("export_jobs")]
+    assert "heartbeat_at" not in cols_0002
+    with engine.begin() as conn:
+        conn.execute(text(_EXPORT_ROW), {"format": "parquet", "status": "running"})
+
+    upgrade(engine)
+
+    assert current_revision(engine) == "0003"
+    assert standing("0003") is Standing.AT_HEAD
+    cols_0003 = [col["name"] for col in inspect(engine).get_columns("export_jobs")]
+    assert cols_0003 == [*cols_0002, "heartbeat_at"]
+    col_map = {col["name"]: col for col in inspect(engine).get_columns("export_jobs")}
+    assert col_map["heartbeat_at"]["nullable"] is True
+    with engine.connect() as conn:
+        row = (
+            conn.execute(text("SELECT id, holder, format, status, heartbeat_at FROM export_jobs"))
+            .mappings()
+            .one()
+        )
+    assert dict(row) == {
+        "id": "1",
+        "holder": "h",
+        "format": "parquet",
+        "status": "running",
+        "heartbeat_at": None,
+    }
 
 
 def test_the_audit_log_grants_and_exports_are_indexed_by_what_they_are_looked_up_by(
@@ -287,7 +320,15 @@ def test_on_postgres_revision_0002_bounds_a_grant_to_ninety_days_after_it_was_ma
     assert MAX_GRANT_DAYS == 90
 
 
-@pytest.mark.parametrize("ddl", [postgres_ddl_0001, postgres_ddl_0002])
+def test_on_postgres_revision_0003_revokes_audit_and_alembic_mutations() -> None:
+    assert APP_ROLE == "streamhouse_app"
+    [statement] = postgres_ddl_0003("postgresql")
+    assert "IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'streamhouse_app')" in statement
+    assert "REVOKE UPDATE, DELETE, TRUNCATE ON audit_log FROM streamhouse_app;" in statement
+    assert "REVOKE INSERT, UPDATE, DELETE ON alembic_version FROM streamhouse_app;" in statement
+
+
+@pytest.mark.parametrize("ddl", [postgres_ddl_0001, postgres_ddl_0002, postgres_ddl_0003])
 def test_other_databases_get_no_postgres_only_statements(ddl: Any) -> None:
     assert ddl("sqlite") == []
 

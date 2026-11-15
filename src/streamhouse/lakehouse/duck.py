@@ -166,6 +166,7 @@ def store_connections(
         con.execute("SET TimeZone = 'UTC'")
         con.execute("SET memory_limit = ?", [memory_limit])
         con.execute("SET threads = ?", [threads])
+        con.execute("SET temp_directory = ''")
         # GLOBAL: a plain SET is the connection's own, and the pool's cursors would not see it.
         con.execute("SET GLOBAL httpfs_connection_caching = true")
         con.execute("SET GLOBAL http_timeout = ?", [HTTP_TIMEOUT_S])

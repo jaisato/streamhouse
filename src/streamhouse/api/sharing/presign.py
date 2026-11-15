@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+from pydantic import SecretStr
 
 from streamhouse.api.sharing.export_objects import split_uri
 from streamhouse.config import S3Settings
@@ -23,13 +25,27 @@ if TYPE_CHECKING:
 
 class Presigner:
     """Links to objects of the exports bucket of ``s3`` (:attr:`bucket`), never another's, at
-    ``public_endpoint`` if there is one, each good for ``ttl_s`` seconds at most. The client is
-    made on the first link, once."""
+    ``public_endpoint`` if there is one, signed with ``signing`` ``(access_key, secret_key)`` when
+    given, each good for ``ttl_s`` seconds at most. The client is made on the first link, once."""
 
-    def __init__(self, s3: S3Settings, public_endpoint: str | None, ttl_s: int) -> None:
-        self._settings = (
-            s3 if public_endpoint is None else s3.model_copy(update={"endpoint": public_endpoint})
-        )
+    def __init__(
+        self,
+        s3: S3Settings,
+        public_endpoint: str | None,
+        ttl_s: int,
+        *,
+        signing: tuple[str, str] | None = None,
+    ) -> None:
+        updates: dict[str, Any] = {}
+        if public_endpoint is not None:
+            updates["endpoint"] = public_endpoint
+        if signing is not None:
+            access_key, secret_key = signing
+            if not access_key.strip() or not secret_key.strip():
+                raise ValueError("signing credentials must both be non-empty")
+            updates["access_key"] = SecretStr(access_key)
+            updates["secret_key"] = SecretStr(secret_key)
+        self._settings = s3.model_copy(update=updates) if updates else s3
         self.bucket = s3.exports_bucket
         self.ttl_s = ttl_s
         self._client: S3Client | None = None

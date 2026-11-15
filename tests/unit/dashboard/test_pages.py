@@ -1003,6 +1003,34 @@ def test_the_portability_page_calls_the_api_with_the_demo_key_and_never_shows_it
     assert not app.error
 
 
+def test_the_dashboard_curl_shows_the_public_api_url(
+    dashboard: None, stub: Stub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = f"shk_{secrets.token_hex(16)}"
+    monkeypatch.setenv(DEMO_KEY_ENV, key)
+    monkeypatch.setenv(API_URL_ENV, stub.url)
+    monkeypatch.setenv("STREAMHOUSE_DASHBOARD_PUBLIC_API_URL", "https://api.example.test")
+    stub.body = {"key_id": secrets.token_hex(8), "role": "holder", "subject": "pseudo"}
+
+    app = opened(started(), PORTABILITY)
+
+    calls = [
+        ("/me", None),
+        ("/me/sessions", {"limit": "10"}),
+        ("/me/data", {"type": "meter_values", "limit": "10"}),
+    ]
+    assert len(stub.requests) == 3
+    assert app.code.values == [
+        masked_curl("https://api.example.test", path, params) for path, params in calls
+    ]
+    assert app.code.values[0].startswith(
+        f"curl -H 'Authorization: Bearer {MASKED_KEY}' https://api.example.test/me"
+    )
+    assert all("https://api.example.test/me" in cmd for cmd in app.code.values)
+    assert stub.url not in "\n".join(app.code.values)
+    assert key not in page_text(app)
+
+
 # --- sources that fail -------------------------------------------------------------------------
 
 

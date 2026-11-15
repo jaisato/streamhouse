@@ -16,7 +16,8 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Annotated
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated
 
 import duckdb
 from fastapi import Depends, Request
@@ -38,7 +39,10 @@ from streamhouse.api.metrics import (
     ApiMetrics,
     ArrowCollector,
     DuckPoolCollector,
+    ExportBucketSource,
+    ExportBucketWatch,
     ExportQueueCollector,
+    S3ExportBucketSizer,
 )
 from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.portability.sources import DataSources
@@ -52,6 +56,9 @@ from streamhouse.api.sharing.presign import Presigner
 from streamhouse.clock import Clock, SystemClock
 from streamhouse.config import ApiSettings, DatabaseSettings, S3Settings, StreamingLocationSettings
 from streamhouse.lakehouse.duck import store_connections
+
+if TYPE_CHECKING:
+    from streamhouse.api.routes.quality import QualityObjects
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,18 +96,25 @@ class ApiContext:
     sources: DataSources
     export_worker: ExportWorker | None = None
     anchors: AnchorSource | None = None
+    quality_objects: QualityObjects | None = None
     probe_timeout_s: float = PROBE_TIMEOUT_S
     monotonic: Callable[[], float] = field(default=time.monotonic, repr=False, compare=False)
     metrics: ApiMetrics = field(default_factory=ApiMetrics, repr=False, compare=False)
     readiness: ProbeRunner = field(init=False, repr=False, compare=False)
+    quality_slots: threading.BoundedSemaphore = field(init=False, repr=False, compare=False)
     verifying: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False, compare=False
     )
 
     def __post_init__(self) -> None:
-        # Frozen: the field made from the others is set past the dataclass's own __setattr__.
+        # Frozen: the fields made from the others are set past the dataclass's own __setattr__.
         runner = ProbeRunner(self.probes, self.probe_timeout_s, monotonic=self.monotonic)
         object.__setattr__(self, "readiness", runner)
+        object.__setattr__(
+            self,
+            "quality_slots",
+            threading.BoundedSemaphore(self.settings.quality_max_concurrent),
+        )
 
 
 def assemble_context(
@@ -114,6 +128,8 @@ def assemble_context(
     s3: S3Settings,
     export_pool: DuckPool | None = None,
     anchors: AnchorSource | None = None,
+    export_bucket: ExportBucketSource | None = None,
+    quality_objects: QualityObjects | None = None,
     probe_timeout_s: float = PROBE_TIMEOUT_S,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> ApiContext:
@@ -158,7 +174,14 @@ def assemble_context(
             retention_days=settings.export_retention_days,
             max_jobs=1,
         )
-        worker = ExportWorker(work, export_pool, poll_seconds=settings.export_poll_seconds)
+        spill_text = settings.export_duckdb_temp_directory.strip()
+        spill_dir = Path(spill_text) if spill_text else None
+        worker = ExportWorker(
+            work,
+            export_pool,
+            poll_seconds=settings.export_poll_seconds,
+            spill_directory=spill_dir,
+        )
     metrics.register("duckdb", DuckPoolCollector(pools))
     metrics.register("arrow", ArrowCollector())
     metrics.register(
@@ -166,6 +189,16 @@ def assemble_context(
     )
     if anchors is not None:
         metrics.register("audit_anchor", AnchorWatch(anchors, clock, monotonic=monotonic))
+    if export_bucket is not None:
+        metrics.register("export_bucket", ExportBucketWatch(export_bucket, monotonic=monotonic))
+    signing = (
+        (
+            settings.signing_access_key.get_secret_value(),
+            settings.signing_secret_key.get_secret_value(),
+        )
+        if settings.signing_access_key is not None and settings.signing_secret_key is not None
+        else None
+    )
     return ApiContext(
         settings=settings,
         engine=engine,
@@ -175,7 +208,12 @@ def assemble_context(
         audit=audit,
         grants=GrantStore(engine, audit, clock, max_per_day=settings.max_grants_per_day),
         exports=exports,
-        presigner=Presigner(s3, settings.public_s3_endpoint, settings.export_url_ttl_seconds),
+        presigner=Presigner(
+            s3,
+            settings.public_s3_endpoint,
+            settings.export_url_ttl_seconds,
+            signing=signing,
+        ),
         limiter=TokenBucketLimiter(
             settings.rate_limit_per_minute, settings.rate_limit_burst, clock
         ),
@@ -189,6 +227,7 @@ def assemble_context(
         sources=sources,
         export_worker=worker,
         anchors=anchors,
+        quality_objects=quality_objects,
         probe_timeout_s=probe_timeout_s,
         monotonic=monotonic,
         metrics=metrics,
@@ -210,6 +249,8 @@ def build_context(
     audit chain are read from the quality bucket of ``s3``. Nothing connects yet: the engine, the
     pools and the anchors open their connections when first used.
     """
+    from streamhouse.api.routes.quality import S3QualityObjects
+
     engine = make_engine(db)
     pool = DuckPool(duckdb_factory(settings, s3), settings.max_concurrent_queries)
     sources = DataSources.from_settings(location)
@@ -226,6 +267,8 @@ def build_context(
         s3=s3,
         export_pool=export_pool,
         anchors=S3AuditAnchors(s3),
+        export_bucket=S3ExportBucketSizer(s3.exports_bucket, s3=s3),
+        quality_objects=S3QualityObjects(s3),
     )
 
 
@@ -244,9 +287,13 @@ def export_duckdb_factory(
     settings: ApiSettings, s3: S3Settings
 ) -> Callable[[], duckdb.DuckDBPyConnection]:
     """The DuckDB connections of the export worker: :func:`export_connections` within
-    ``export_duckdb_memory_limit`` and ``duckdb_threads``."""
+    ``export_duckdb_memory_limit``, ``duckdb_threads`` and optional bounded disk spill."""
     return export_connections(
-        s3, memory_limit=settings.export_duckdb_memory_limit, threads=settings.duckdb_threads
+        s3,
+        memory_limit=settings.export_duckdb_memory_limit,
+        threads=settings.duckdb_threads,
+        temp_directory=settings.export_duckdb_temp_directory,
+        max_temp_directory_size=settings.export_duckdb_max_temp_directory_size,
     )
 
 
@@ -260,27 +307,33 @@ EXPORT_UPLOAD_THREADS = 4
 
 
 def export_connections(
-    s3: S3Settings, *, memory_limit: str, threads: int
+    s3: S3Settings,
+    *,
+    memory_limit: str,
+    threads: int,
+    temp_directory: str = "",
+    max_temp_directory_size: str = "8GB",
 ) -> Callable[[], duckdb.DuckDBPyConnection]:
     """The connections of :func:`~streamhouse.lakehouse.duck.store_connections` as an export
-    needs them: they never spill to disk and they upload in small parts, a few at a time.
+    needs them: optional bounded spill to a dedicated directory and small, bounded S3 upload parts.
 
-    With nowhere to spill (``temp_directory`` empty), what does not fit in ``memory_limit`` fails
-    with ``OutOfMemoryException``. DuckDB's default directory, ``.tmp`` under the working
-    directory, is on the read-only file system of the ``api`` container, and the one place it
-    could write there, the tmpfs of ``/tmp``, is memory of the same container: spilling there
-    would only move the memory out of DuckDB's limit, and the container could be killed for it.
-    The uploads go in parts of about 5 MiB (:data:`EXPORT_UPLOAD_MAX_FILE`): with DuckDB's own,
-    of 80 MiB, a part took a third of 256MB and an export of 250 000 rows ran out of memory where
-    with these one of 290 000 fits (measured against SeaweedFS). At most
-    :data:`EXPORT_UPLOAD_THREADS` parts are in flight, so the buffers of the uploads stay small
-    however slow the store is.
+    When ``temp_directory`` is blank, ``temp_directory`` stays empty so what does not fit in
+    ``memory_limit`` fails with ``OutOfMemoryException`` instead of spilling into ``/tmp`` tmpfs.
+    When ``temp_directory`` is set (e.g. a dedicated Docker volume outside ``/tmp``), it is created
+    on open and bounded by ``max_temp_directory_size``. The uploads go in parts of about 5 MiB
+    (:data:`EXPORT_UPLOAD_MAX_FILE`) with at most :data:`EXPORT_UPLOAD_THREADS` parts in flight.
     """
     connections = store_connections(s3, memory_limit=memory_limit, threads=threads)
+    temp_dir = temp_directory.strip()
 
     def open_connection() -> duckdb.DuckDBPyConnection:
         con = connections()
-        con.execute("SET temp_directory = ''")  # the database's own: every cursor sees it
+        if temp_dir:
+            Path(temp_dir).mkdir(parents=True, exist_ok=True)
+            con.execute("SET temp_directory = ?", [temp_dir])
+            con.execute("SET max_temp_directory_size = ?", [max_temp_directory_size])
+        else:
+            con.execute("SET temp_directory = ''")
         con.execute("SET GLOBAL s3_uploader_max_filesize = ?", [EXPORT_UPLOAD_MAX_FILE])
         con.execute("SET GLOBAL s3_uploader_thread_limit = ?", [EXPORT_UPLOAD_THREADS])
         return con

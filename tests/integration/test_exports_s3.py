@@ -433,3 +433,53 @@ def test_the_sweep_deletes_an_expired_export_from_the_store_and_anchors_what_ver
     after = CliRunner().invoke(app, ["api", "audit", "verify", "--json"])
     assert after.exit_code == 1
     assert json.loads(after.stdout)["reason"] == "anchor_mismatch"
+
+
+def test_a_presigned_link_of_the_signer_reads_one_export_and_nothing_else(
+    seaweedfs_container: SeaweedFSContainer,
+    s3_settings: S3Settings,
+) -> None:
+    from botocore.exceptions import ClientError
+
+    admin = make_s3_client(s3_settings)
+    export_key = f"holders/{HOLDER_A}/{uuid.uuid4()}/1/sessions.parquet"
+    payload = b"PAR1-signer-test-payload"
+    admin.put_object(Bucket=s3_settings.exports_bucket, Key=export_key, Body=payload)
+    admin.put_object(
+        Bucket=s3_settings.quality_bucket,
+        Key="audit/anchors/signer-probe.json",
+        Body=b"{}",
+    )
+
+    signer_pair = seaweedfs_container.identity_pair("signer")
+    prefix = f"s3://{s3_settings.exports_bucket}/holders/{HOLDER_A}/"
+    subpath = export_key.removeprefix(f"holders/{HOLDER_A}/")
+    url = Presigner(s3_settings, None, 900, signing=signer_pair).urls(prefix, [subpath])[subpath]
+    assert download(url) == payload
+
+    signer_s3 = s3_settings.model_copy(
+        update={
+            "access_key": SecretStr(signer_pair[0]),
+            "secret_key": SecretStr(signer_pair[1]),
+        }
+    )
+    signer_client = make_s3_client(signer_s3)
+
+    with pytest.raises(ClientError) as list_err:
+        signer_client.list_objects_v2(Bucket=s3_settings.exports_bucket)
+    assert list_err.value.response["Error"]["Code"] == "AccessDenied"
+
+    with pytest.raises(ClientError) as put_err:
+        signer_client.put_object(
+            Bucket=s3_settings.exports_bucket,
+            Key=f"holders/{HOLDER_A}/forged.txt",
+            Body=b"nope",
+        )
+    assert put_err.value.response["Error"]["Code"] == "AccessDenied"
+
+    with pytest.raises(ClientError) as quality_err:
+        signer_client.get_object(
+            Bucket=s3_settings.quality_bucket,
+            Key="audit/anchors/signer-probe.json",
+        )
+    assert quality_err.value.response["Error"]["Code"] == "AccessDenied"

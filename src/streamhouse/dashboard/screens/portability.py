@@ -24,7 +24,9 @@ st.caption(
     "equivalente de cada llamada (la clave, enmascarada)."
 )
 try:
-    api_url = cache.dashboard_settings().api_url
+    settings = cache.dashboard_settings()
+    api_url = settings.api_url
+    curl_url = settings.public_api_url or api_url
 except ValidationError:
     views.stop_with_error(views.SETTINGS_INVALID)
 try:
@@ -46,7 +48,7 @@ calls: list[tuple[str, dict[str, str] | None]] = [
 ]
 for path, params in calls:
     st.subheader(f"GET {path}")
-    st.code(masked_curl(api_url, path, params), language="bash")
+    st.code(masked_curl(curl_url, path, params), language="bash")
     try:
         status, body = client.get_json(path, params)
     except ApiUnreachable:

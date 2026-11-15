@@ -719,6 +719,7 @@ ALERT_THRESHOLD_DEFAULTS = {
     "STREAMHOUSE_ALERTS_MAX_IDLE_S": "1800",
     "STREAMHOUSE_ALERTS_MAX_EXPORT_WAIT_S": "1800",
     "STREAMHOUSE_ALERTS_MAX_ANCHOR_AGE_S": "7200",
+    "STREAMHOUSE_ALERTS_MAX_EXPORT_BUCKET_BYTES": "10737418240",
 }
 SCHEDULER_ALERT_ONLY = (
     "STREAMHOUSE_ALERTS_API_URL",
@@ -1209,18 +1210,34 @@ def test_the_export_links_point_by_default_at_the_store_as_the_host_sees_it() ->
 
 
 def test_the_api_gets_what_its_export_worker_needs_and_runs_it() -> None:
-    """The worker runs in the process of the API: it writes to the exports bucket and the links
-    it hands out are signed for the store's public address. Nothing turns it off, and its DuckDB
-    spills nowhere, so the read-only file system and the tmpfs need nothing more."""
+    """The worker runs in the process of the API: it writes to the exports bucket, spills its
+    DuckDB to the dedicated ``api-spill`` volume (never ``/tmp``) and signs links for the store's
+    public address."""
     environment = _environment("api")
 
-    assert {"STREAMHOUSE_S3_EXPORTS_BUCKET", "STREAMHOUSE_API_PUBLIC_S3_ENDPOINT"} <= set(
-        environment
+    assert {
+        "STREAMHOUSE_S3_EXPORTS_BUCKET",
+        "STREAMHOUSE_API_PUBLIC_S3_ENDPOINT",
+        "STREAMHOUSE_API_EXPORT_DUCKDB_TEMP_DIRECTORY",
+    } <= set(environment)
+    assert (
+        environment["STREAMHOUSE_API_EXPORT_DUCKDB_TEMP_DIRECTORY"]
+        == "/var/lib/streamhouse/spill/exports"
     )
     assert "STREAMHOUSE_API_EXPORT_WORKER_ENABLED" not in environment
-    service = _services()["api"]
+    compose = _load("compose.yaml")
+    service = compose["services"]["api"]
     assert service["command"] == ["api", "serve"]
     assert (service["read_only"], service["tmpfs"]) == (True, ["/tmp"])  # noqa: S108
+    assert service["volumes"] == ["api-spill:/var/lib/streamhouse/spill"]
+
+    dashboard = compose["services"]["dashboard"]
+    assert (
+        _environment("dashboard")["STREAMHOUSE_DASHBOARD_DUCKDB_TEMP_DIRECTORY"]
+        == "/var/lib/streamhouse/spill/dashboard"
+    )
+    assert dashboard["volumes"] == ["dashboard-spill:/var/lib/streamhouse/spill"]
+    assert {"api-spill", "dashboard-spill"} <= set(compose["volumes"])
 
 
 #: The bucket knobs each service of the application gets the store's settings for. A knob a
@@ -1385,6 +1402,7 @@ DASHBOARD_ENVIRONMENT = {
     "STREAMHOUSE_DASHBOARD_BIND_HOST",
     "STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES",
     "STREAMHOUSE_DASHBOARD_DUCKDB_MEMORY_LIMIT",
+    "STREAMHOUSE_DASHBOARD_DUCKDB_TEMP_DIRECTORY",
     "STREAMHOUSE_DASHBOARD_DATA_DOCS_URL",
     DEMO_KEY,
     "STREAMHOUSE_ORCHESTRATION_CONTROL_URL",

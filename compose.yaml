@@ -19,6 +19,7 @@ x-alert-thresholds: &alert-thresholds
   STREAMHOUSE_ALERTS_MAX_IDLE_S: ${STREAMHOUSE_ALERTS_MAX_IDLE_S:-1800}
   STREAMHOUSE_ALERTS_MAX_EXPORT_WAIT_S: ${STREAMHOUSE_ALERTS_MAX_EXPORT_WAIT_S:-1800}
   STREAMHOUSE_ALERTS_MAX_ANCHOR_AGE_S: ${STREAMHOUSE_ALERTS_MAX_ANCHOR_AGE_S:-7200}
+  STREAMHOUSE_ALERTS_MAX_EXPORT_BUCKET_BYTES: ${STREAMHOUSE_ALERTS_MAX_EXPORT_BUCKET_BYTES:-10737418240}
 
 # Imagen de Spark (docker/spark/Dockerfile) común a spark-master, spark-worker y streaming; el
 # entrypoint elige el papel por el primer argumento. `make docker-build-spark` la construye, y
@@ -444,6 +445,7 @@ services:
       STREAMHOUSE_API_KEY_PEPPER: ${STREAMHOUSE_API_KEY_PEPPER:?define STREAMHOUSE_API_KEY_PEPPER en .env (make env)}
       STREAMHOUSE_API_METRICS_TOKEN: ${STREAMHOUSE_API_METRICS_TOKEN:-}
       STREAMHOUSE_API_PUBLIC_S3_ENDPOINT: ${STREAMHOUSE_API_PUBLIC_S3_ENDPOINT:-http://localhost:8333}
+      STREAMHOUSE_API_EXPORT_DUCKDB_TEMP_DIRECTORY: /var/lib/streamhouse/spill/exports
       STREAMHOUSE_DB_HOST: postgres
       STREAMHOUSE_DB_PASSWORD: ${STREAMHOUSE_DB_PASSWORD:?define STREAMHOUSE_DB_PASSWORD en .env (make env)}
       STREAMHOUSE_S3_ENDPOINT: http://objectstore:8333
@@ -472,6 +474,8 @@ services:
         condition: service_completed_successfully
       objectstore-init:
         condition: service_completed_successfully
+    volumes:
+      - api-spill:/var/lib/streamhouse/spill
     read_only: true
     tmpfs: ["/tmp"]
     security_opt: ["no-new-privileges:true"]
@@ -536,6 +540,7 @@ services:
       # memoria con ellas, y el límite de memoria del servicio (abajo) con ella.
       STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES: ${STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES:-4}
       STREAMHOUSE_DASHBOARD_DUCKDB_MEMORY_LIMIT: ${STREAMHOUSE_DASHBOARD_DUCKDB_MEMORY_LIMIT:-256MB}
+      STREAMHOUSE_DASHBOARD_DUCKDB_TEMP_DIRECTORY: /var/lib/streamhouse/spill/dashboard
       # Dónde se sirven las Data Docs, para que la página de calidad las enlace; vacía, no enlaza nada.
       STREAMHOUSE_DASHBOARD_DATA_DOCS_URL: ${STREAMHOUSE_DASHBOARD_DATA_DOCS_URL:-}
       # Vacía equivale a no definida: la página de portabilidad dice «sin configurar».
@@ -554,6 +559,8 @@ services:
     depends_on:
       api:
         condition: service_healthy
+    volumes:
+      - dashboard-spill:/var/lib/streamhouse/spill
     read_only: true
     tmpfs: ["/tmp"]
     security_opt: ["no-new-privileges:true"]
@@ -756,5 +763,7 @@ volumes:
   spark-work:
   spark-worker-tmp:
   streaming-tmp:
+  api-spill:
+  dashboard-spill:
   airflow-logs:
   airflow-auth:

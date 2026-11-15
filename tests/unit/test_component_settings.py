@@ -658,6 +658,25 @@ def test_the_hexadecimal_tokens_the_env_script_generates_are_valid(
         assert settings.control_read_token.get_secret_value() == read
 
 
+def test_silver_retention_must_exceed_bronze_s(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+    assert StreamingSettings().silver_retention_days == 0
+
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_BRONZE_RETENTION_DAYS", "30")
+    for bad in ("-1", "15", "30"):
+        monkeypatch.setenv("STREAMHOUSE_STREAMING_SILVER_RETENTION_DAYS", bad)
+        with pytest.raises(ValidationError) as excinfo:
+            StreamingSettings()
+        [line] = describe_settings_error(excinfo.value, StreamingSettings)
+        assert line.startswith("Valor no válido en STREAMHOUSE_STREAMING_SILVER_RETENTION_DAYS: ")
+
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_SILVER_RETENTION_DAYS", "31")
+    assert StreamingSettings().silver_retention_days == 31
+
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_SILVER_RETENTION_DAYS", "0")
+    assert StreamingSettings().silver_retention_days == 0
+
+
 def test_streaming_settings_hide_the_token_in_their_repr(monkeypatch: pytest.MonkeyPatch) -> None:
     token = secrets.token_hex(8)
     monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", token)
@@ -757,7 +776,13 @@ def test_api_settings_defaults_and_a_pepper_kept_out_of_the_repr(
         "export_worker_enabled": True,
         "export_poll_seconds": 5.0,
         "export_duckdb_memory_limit": "256MB",
+        "export_duckdb_temp_directory": "",
+        "export_duckdb_max_temp_directory_size": "8GB",
+        "quality_max_concurrent": 4,
+        "quality_max_object_bytes": 10_485_760,
         "public_s3_endpoint": None,
+        "signing_access_key": None,
+        "signing_secret_key": None,
         "metrics_token": None,
     }
     assert pepper not in repr(settings)
@@ -1085,11 +1110,59 @@ def test_the_export_worker_reads_its_prefixed_variables(monkeypatch: pytest.Monk
     monkeypatch.setenv("STREAMHOUSE_API_EXPORT_WORKER_ENABLED", "false")
     monkeypatch.setenv("STREAMHOUSE_API_EXPORT_POLL_SECONDS", "0.5")
     monkeypatch.setenv("STREAMHOUSE_API_EXPORT_DUCKDB_MEMORY_LIMIT", "512MB")
+    monkeypatch.setenv("STREAMHOUSE_API_EXPORT_DUCKDB_TEMP_DIRECTORY", "/var/lib/streamhouse/spill")
+    monkeypatch.setenv("STREAMHOUSE_API_EXPORT_DUCKDB_MAX_TEMP_DIRECTORY_SIZE", "4GB")
 
     settings = ApiSettings()
 
     assert settings.export_worker_enabled is False
     assert (settings.export_poll_seconds, settings.export_duckdb_memory_limit) == (0.5, "512MB")
+    assert settings.export_duckdb_temp_directory == "/var/lib/streamhouse/spill"
+    assert settings.export_duckdb_max_temp_directory_size == "4GB"
+
+
+def test_signing_needs_both_halves(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STREAMHOUSE_API_KEY_PEPPER", secrets.token_hex(24))
+    access_key = secrets.token_hex(12)
+    secret_key = secrets.token_hex(24)
+
+    defaults = ApiSettings()
+    assert (defaults.signing_access_key, defaults.signing_secret_key) == (None, None)
+    assert defaults.export_duckdb_temp_directory == ""
+    assert defaults.export_duckdb_max_temp_directory_size == "8GB"
+    assert defaults.quality_max_concurrent == 4
+    assert defaults.quality_max_object_bytes == 10_485_760
+
+    monkeypatch.setenv("STREAMHOUSE_API_SIGNING_ACCESS_KEY", access_key)
+    monkeypatch.setenv("STREAMHOUSE_API_SIGNING_SECRET_KEY", "   ")
+    with pytest.raises(ValidationError) as excinfo:
+        ApiSettings()
+    [line] = describe_settings_error(excinfo.value, ApiSettings)
+    assert "STREAMHOUSE_API_SIGNING_SECRET_KEY" in line
+    assert access_key not in f"{line}\n{excinfo.value}\n{excinfo.value!r}"
+
+    monkeypatch.setenv("STREAMHOUSE_API_SIGNING_ACCESS_KEY", "")
+    monkeypatch.setenv("STREAMHOUSE_API_SIGNING_SECRET_KEY", secret_key)
+    with pytest.raises(ValidationError) as excinfo:
+        ApiSettings()
+    [line] = describe_settings_error(excinfo.value, ApiSettings)
+    assert "STREAMHOUSE_API_SIGNING_ACCESS_KEY" in line
+    assert secret_key not in f"{line}\n{excinfo.value}\n{excinfo.value!r}"
+
+    monkeypatch.setenv("STREAMHOUSE_API_SIGNING_ACCESS_KEY", "bad\nkey")
+    monkeypatch.setenv("STREAMHOUSE_API_SIGNING_SECRET_KEY", secret_key)
+    with pytest.raises(ValidationError) as excinfo:
+        ApiSettings()
+    [line] = describe_settings_error(excinfo.value, ApiSettings)
+    assert "STREAMHOUSE_API_SIGNING_ACCESS_KEY" in line
+
+    monkeypatch.setenv("STREAMHOUSE_API_SIGNING_ACCESS_KEY", access_key)
+    monkeypatch.setenv("STREAMHOUSE_API_SIGNING_SECRET_KEY", secret_key)
+    configured = ApiSettings()
+    assert configured.signing_access_key is not None
+    assert configured.signing_secret_key is not None
+    assert configured.signing_access_key.get_secret_value() == access_key
+    assert configured.signing_secret_key.get_secret_value() == secret_key
 
 
 # --- dashboard --------------------------------------------------------------------------------
@@ -1098,12 +1171,15 @@ def test_the_export_worker_reads_its_prefixed_variables(monkeypatch: pytest.Monk
 def test_dashboard_settings_need_no_secret_and_default_to_the_compose_network() -> None:
     assert DashboardSettings().model_dump() == {
         "api_url": "http://api:8000",
+        "public_api_url": "",
         "gold_uri": "",
         "quality_uri": "",
         "data_docs_url": "",
         "bind_host": "127.0.0.1",
         "port": 8501,
         "duckdb_memory_limit": "256MB",
+        "duckdb_temp_directory": "",
+        "duckdb_max_temp_directory_size": "2GB",
         "max_concurrent_queries": 4,
     }
 
@@ -1111,24 +1187,30 @@ def test_dashboard_settings_need_no_secret_and_default_to_the_compose_network() 
 def test_dashboard_settings_read_the_prefixed_variables(monkeypatch: pytest.MonkeyPatch) -> None:
     for variable, value in {
         "API_URL": "http://localhost:8000",
+        "PUBLIC_API_URL": "https://api.example.test",
         "GOLD_URI": "s3://oro/marts",
         "QUALITY_URI": "/srv/calidad",
         "DATA_DOCS_URL": "https://calidad.example.com/",
         "BIND_HOST": "10.0.0.5",
         "PORT": "8600",
         "DUCKDB_MEMORY_LIMIT": "1GB",
+        "DUCKDB_TEMP_DIRECTORY": "/var/lib/streamhouse/spill/dashboard",
+        "DUCKDB_MAX_TEMP_DIRECTORY_SIZE": "4GB",
         "MAX_CONCURRENT_QUERIES": "6",
     }.items():
         monkeypatch.setenv(f"STREAMHOUSE_DASHBOARD_{variable}", value)
 
     assert DashboardSettings().model_dump() == {
         "api_url": "http://localhost:8000",
+        "public_api_url": "https://api.example.test",
         "gold_uri": "s3://oro/marts",
         "quality_uri": "/srv/calidad",
         "data_docs_url": "https://calidad.example.com/",
         "bind_host": "10.0.0.5",
         "port": 8600,
         "duckdb_memory_limit": "1GB",
+        "duckdb_temp_directory": "/var/lib/streamhouse/spill/dashboard",
+        "duckdb_max_temp_directory_size": "4GB",
         "max_concurrent_queries": 6,
     }
 
