@@ -145,6 +145,57 @@ jobs:
           AIRFLOW_DEMO_PASSWORD: x
         run: docker compose --profile '*' config -q
 
+      - name: Ficheros compose (producción)
+        env:
+          POSTGRES_PASSWORD: x
+          STREAMHOUSE_DB_PASSWORD: x
+          STREAMHOUSE_DB_APP_PASSWORD: x
+          AIRFLOW_DB_PASSWORD: x
+          STREAMHOUSE_S3_ACCESS_KEY: x
+          STREAMHOUSE_S3_SECRET_KEY: x
+          STREAMHOUSE_S3_LAKEHOUSE_ACCESS_KEY: x
+          STREAMHOUSE_S3_LAKEHOUSE_SECRET_KEY: x
+          STREAMHOUSE_S3_API_ACCESS_KEY: x
+          STREAMHOUSE_S3_API_SECRET_KEY: x
+          STREAMHOUSE_S3_SIGNER_ACCESS_KEY: x
+          STREAMHOUSE_S3_SIGNER_SECRET_KEY: x
+          STREAMHOUSE_S3_DASHBOARD_ACCESS_KEY: x
+          STREAMHOUSE_S3_DASHBOARD_SECRET_KEY: x
+          STREAMHOUSE_S3_TASKS_ACCESS_KEY: x
+          STREAMHOUSE_S3_TASKS_SECRET_KEY: x
+          STREAMHOUSE_PRODUCER_PEPPER: x
+          STREAMHOUSE_STREAMING_CONTROL_TOKEN: x
+          STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN: x
+          STREAMHOUSE_API_KEY_PEPPER: x
+          STREAMHOUSE_API_METRICS_TOKEN: x
+          AIRFLOW_FERNET_KEY: x
+          AIRFLOW_JWT_SECRET: x
+          AIRFLOW_API_SECRET_KEY: x
+          AIRFLOW_ADMIN_PASSWORD: x
+          AIRFLOW_DEMO_PASSWORD: x
+          STREAMHOUSE_DOMAIN: streamhouse.example.test
+          ACME_EMAIL: ops@streamhouse.example.test
+          STREAMHOUSE_IMAGE: ghcr.io/jaisato/streamhouse-app
+          STREAMHOUSE_SPARK_IMAGE: ghcr.io/jaisato/streamhouse-spark
+          STREAMHOUSE_AIRFLOW_IMAGE: ghcr.io/jaisato/streamhouse-airflow
+          IMAGE_TAG: v0.0.0
+        run: >-
+          docker compose -f compose.yaml -f compose.prod.yaml
+          --profile core --profile streaming --profile orchestration --profile serving
+          config -q
+
+      - name: Caddyfile (caddy validate)
+        run: |
+          image=caddy:2.11.9-alpine@sha256:0bbb055bda6793c999bde78b1b5ce3e89f829fb031af2cf50056ea1246559fee
+          for mode in acme internal; do
+            docker run --rm \
+              -e STREAMHOUSE_DOMAIN=streamhouse.example.test \
+              -e ACME_EMAIL=ops@streamhouse.example.test \
+              -e STREAMHOUSE_TLS_MODE="$mode" \
+              -v "$PWD/deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+              "$image" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+          done
+
       # La misma imagen de hadolint, por digest, que `make hadolint`, sobre los tres Dockerfile. Las PR
       # no construyen imágenes (coste de Actions): la construcción corre en integration.yml, a mano.
       - name: Dockerfiles (hadolint)

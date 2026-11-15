@@ -137,10 +137,10 @@ ${IDENTITIES}
   ]
 }
 EOF
+chmod 600 "$CONFIG_FILE"
 if [ "$(id -u)" -eq 0 ]; then
   chown seaweed:seaweed "$CONFIG_FILE"
 fi
-chmod 600 "$CONFIG_FILE"
 
 if [ -n "${SEAWEEDFS_ENTRYPOINT:-}" ]; then
   SERVER_BIN="$SEAWEEDFS_ENTRYPOINT"

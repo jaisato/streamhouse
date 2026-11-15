@@ -11,8 +11,23 @@ COMPOSE_DUMMY_ENV := POSTGRES_PASSWORD=x STREAMHOUSE_DB_PASSWORD=x AIRFLOW_DB_PA
 	STREAMHOUSE_STREAMING_CONTROL_TOKEN=x STREAMHOUSE_API_KEY_PEPPER=x AIRFLOW_FERNET_KEY=x \
 	AIRFLOW_JWT_SECRET=x AIRFLOW_API_SECRET_KEY=x AIRFLOW_ADMIN_PASSWORD=x AIRFLOW_DEMO_PASSWORD=x
 
+PROD_DUMMY_ENV := $(COMPOSE_DUMMY_ENV) \
+	STREAMHOUSE_DOMAIN=streamhouse.example.test ACME_EMAIL=ops@streamhouse.example.test \
+	STREAMHOUSE_IMAGE=ghcr.io/jaisato/streamhouse-app \
+	STREAMHOUSE_SPARK_IMAGE=ghcr.io/jaisato/streamhouse-spark \
+	STREAMHOUSE_AIRFLOW_IMAGE=ghcr.io/jaisato/streamhouse-airflow IMAGE_TAG=v0.0.0 \
+	STREAMHOUSE_DB_APP_PASSWORD=x \
+	STREAMHOUSE_S3_LAKEHOUSE_ACCESS_KEY=x STREAMHOUSE_S3_LAKEHOUSE_SECRET_KEY=x \
+	STREAMHOUSE_S3_API_ACCESS_KEY=x STREAMHOUSE_S3_API_SECRET_KEY=x \
+	STREAMHOUSE_S3_SIGNER_ACCESS_KEY=x STREAMHOUSE_S3_SIGNER_SECRET_KEY=x \
+	STREAMHOUSE_S3_DASHBOARD_ACCESS_KEY=x STREAMHOUSE_S3_DASHBOARD_SECRET_KEY=x \
+	STREAMHOUSE_S3_TASKS_ACCESS_KEY=x STREAMHOUSE_S3_TASKS_SECRET_KEY=x \
+	STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN=x STREAMHOUSE_API_METRICS_TOKEN=x
+
 # Imagen de hadolint fijada por digest; la usan este Makefile y el job «Repositorio» del CI.
 HADOLINT_IMAGE := hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
+# Imagen de Caddy fijada por digest para validar deploy/caddy/Caddyfile.
+CADDY_IMAGE := caddy:2.11.9-alpine@sha256:0bbb055bda6793c999bde78b1b5ce3e89f829fb031af2cf50056ea1246559fee
 # Imagen de Trivy fijada por digest para `make image-scan`.
 TRIVY_IMAGE := aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
 TRIVY_RUN = docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro \
@@ -43,7 +58,7 @@ PERF_RATES ?= 500,1000,2000
 SOAK ?= 0
 PERF_ARGS = --rates=$(PERF_RATES) --minutes $(MINUTES) --soak $(SOAK) --env-file $(ENV_FILE)
 
-.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf perf-day audit repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
+.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf perf-day audit prod-config caddy-validate repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -96,7 +111,21 @@ audit: ## Auditoría de vulnerabilidades de las dependencias fijadas (pip-audit)
 	$(UV) export --frozen --all-extras --all-groups --no-emit-project --format requirements-txt \
 		| $(UV) run pip-audit --requirement /dev/stdin --disable-pip --progress-spinner off
 
-repo-checks: hadolint ## Comprobaciones de ficheros: hadolint, actionlint, shellcheck y compose (gitleaks corre en pre-commit)
+prod-config: ## Valida la superposición de producción (compose.yaml + compose.prod.yaml) con valores ficticios
+	$(PROD_DUMMY_ENV) $(COMPOSE) -f compose.yaml -f compose.prod.yaml \
+		--profile core --profile streaming --profile orchestration --profile serving config -q
+
+caddy-validate: ## Valida deploy/caddy/Caddyfile con la imagen fijada en los dos modos de TLS (acme e internal)
+	for mode in acme internal; do \
+		docker run --rm \
+			-e STREAMHOUSE_DOMAIN=streamhouse.example.test \
+			-e ACME_EMAIL=ops@streamhouse.example.test \
+			-e STREAMHOUSE_TLS_MODE="$$mode" \
+			-v "$(CURDIR)/deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+			$(CADDY_IMAGE) caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile; \
+	done
+
+repo-checks: hadolint prod-config caddy-validate ## Comprobaciones de ficheros: hadolint, actionlint, shellcheck, compose y Caddyfile (gitleaks corre en pre-commit)
 	$(UV) tool run --from 'actionlint-py==1.7.12.25' --with 'shellcheck-py==0.11.0.1' actionlint -no-color
 	$(UV) tool run --from 'shellcheck-py==0.11.0.1' shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh docker/spark/*.sh docker/airflow/*.sh
 	$(COMPOSE_DUMMY_ENV) $(COMPOSE) --profile '*' config -q
@@ -173,7 +202,7 @@ ifneq ($(filter spark,$(SCAN_IMAGES)),)
 	$(TRIVY_RUN) --severity CRITICAL --exit-code 1 $(IMAGE_PREFIX)-spark:$(TAG)
 endif
 ifeq ($(SCAN_THIRD_PARTY),yes)
-	for img in $$($(UV) run python -c "import pathlib, yaml; files = [pathlib.Path(p) for p in ('compose.yaml', 'compose.prod.yaml') if pathlib.Path(p).is_file()]; imgs = sorted({svc['image'] for f in files for svc in yaml.safe_load(f.read_text()).get('services', {}).values() if 'image' in svc and not str(svc['image']).startswith('\$${')}); print(' '.join(imgs))"); do $(TRIVY_RUN) --severity HIGH,CRITICAL --exit-code 0 "$$img"; done
+	for img in $$($(UV) run python -c "import pathlib, yaml; yaml.SafeLoader.add_multi_constructor('!', lambda l, s, n: None); files = [pathlib.Path(p) for p in ('compose.yaml', 'compose.prod.yaml') if pathlib.Path(p).is_file()]; imgs = sorted({svc['image'] for f in files for svc in yaml.safe_load(f.read_text()).get('services', {}).values() if 'image' in svc and not str(svc['image']).startswith('\$${')}); print(' '.join(imgs))"); do $(TRIVY_RUN) --severity HIGH,CRITICAL --exit-code 0 "$$img"; done
 endif
 
 image-digests: ## Imprime tag -> digest actual en el registro de cada imagen fijada, sin modificar ficheros
@@ -183,7 +212,7 @@ image-digests: ## Imprime tag -> digest actual en el registro de cada imagen fij
 		"apache/spark:$$SPARK_IMAGE_TAG" \
 		"apache/airflow:$$AIRFLOW_IMAGE_TAG" \
 		"tecnativa/docker-socket-proxy:$$DOCKER_SOCKET_PROXY_TAG" \
-		$$($(UV) run python -c "import pathlib, yaml; files = [pathlib.Path(p) for p in ('compose.yaml', 'compose.prod.yaml') if pathlib.Path(p).is_file()]; refs = sorted({str(svc['image']).split('@', 1)[0] for f in files for svc in yaml.safe_load(f.read_text()).get('services', {}).values() if 'image' in svc and not str(svc['image']).startswith('\$${')}); print(' '.join(refs))"); \
+		$$($(UV) run python -c "import pathlib, yaml; yaml.SafeLoader.add_multi_constructor('!', lambda l, s, n: None); files = [pathlib.Path(p) for p in ('compose.yaml', 'compose.prod.yaml') if pathlib.Path(p).is_file()]; refs = sorted({str(svc['image']).split('@', 1)[0] for f in files for svc in yaml.safe_load(f.read_text()).get('services', {}).values() if 'image' in svc and not str(svc['image']).startswith('\$${')}); print(' '.join(refs))"); \
 	do \
 		digest=$$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "$$ref" | tr -d '"'); \
 		printf '%-52s -> %s\n' "$$ref" "$$digest"; \

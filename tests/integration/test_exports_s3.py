@@ -483,3 +483,159 @@ def test_a_presigned_link_of_the_signer_reads_one_export_and_nothing_else(
             Key="audit/anchors/signer-probe.json",
         )
     assert quality_err.value.response["Error"]["Code"] == "AccessDenied"
+
+
+def test_the_api_identity_cannot_write_the_anchors_or_the_lakehouse(
+    seaweedfs_container: SeaweedFSContainer,
+    s3_settings: S3Settings,
+) -> None:
+    from botocore.exceptions import ClientError
+
+    admin = make_s3_client(s3_settings)
+    admin.put_object(
+        Bucket=s3_settings.lakehouse_bucket,
+        Key="silver/meter_values/probe.parquet",
+        Body=b"lakehouse-bytes",
+    )
+    admin.put_object(
+        Bucket=s3_settings.quality_bucket,
+        Key="audit/anchors/2026-11-12.json",
+        Body=b'{"rows": 1}',
+    )
+
+    api_client = make_s3_client(seaweedfs_container.identity_settings("api"))
+    assert (
+        api_client.get_object(
+            Bucket=s3_settings.lakehouse_bucket,
+            Key="silver/meter_values/probe.parquet",
+        )["Body"].read()
+        == b"lakehouse-bytes"
+    )
+    assert (
+        api_client.get_object(
+            Bucket=s3_settings.quality_bucket,
+            Key="audit/anchors/2026-11-12.json",
+        )["Body"].read()
+        == b'{"rows": 1}'
+    )
+
+    export_key = f"holders/{HOLDER_A}/{uuid.uuid4()}/1/manifest.json"
+    api_client.put_object(Bucket=s3_settings.exports_bucket, Key=export_key, Body=b"{}")
+    assert (
+        api_client.get_object(Bucket=s3_settings.exports_bucket, Key=export_key)["Body"].read()
+        == b"{}"
+    )
+
+    with pytest.raises(ClientError) as anchor_write:
+        api_client.put_object(
+            Bucket=s3_settings.quality_bucket,
+            Key="audit/anchors/2026-11-12.json",
+            Body=b'{"forged": true}',
+        )
+    assert anchor_write.value.response["Error"]["Code"] == "AccessDenied"
+
+    with pytest.raises(ClientError) as anchor_delete:
+        api_client.delete_object(
+            Bucket=s3_settings.quality_bucket,
+            Key="audit/anchors/2026-11-12.json",
+        )
+    assert anchor_delete.value.response["Error"]["Code"] == "AccessDenied"
+
+    with pytest.raises(ClientError) as lakehouse_write:
+        api_client.put_object(
+            Bucket=s3_settings.lakehouse_bucket,
+            Key="silver/meter_values/forged.parquet",
+            Body=b"nope",
+        )
+    assert lakehouse_write.value.response["Error"]["Code"] == "AccessDenied"
+
+
+def test_the_dashboard_identity_only_reads(
+    seaweedfs_container: SeaweedFSContainer,
+    s3_settings: S3Settings,
+) -> None:
+    from botocore.exceptions import ClientError
+
+    admin = make_s3_client(s3_settings)
+    admin.put_object(
+        Bucket=s3_settings.lakehouse_bucket,
+        Key="gold/fact_probe.parquet",
+        Body=b"gold-bytes",
+    )
+    admin.put_object(
+        Bucket=s3_settings.quality_bucket,
+        Key="art10/date=2026-11-12/report.json",
+        Body=b'{"ok": true}',
+    )
+    admin.put_object(
+        Bucket=s3_settings.exports_bucket,
+        Key=f"holders/{HOLDER_A}/secret.parquet",
+        Body=b"holder-export",
+    )
+
+    dash_client = make_s3_client(seaweedfs_container.identity_settings("dashboard"))
+    assert (
+        dash_client.get_object(
+            Bucket=s3_settings.lakehouse_bucket,
+            Key="gold/fact_probe.parquet",
+        )["Body"].read()
+        == b"gold-bytes"
+    )
+    assert (
+        dash_client.get_object(
+            Bucket=s3_settings.quality_bucket,
+            Key="art10/date=2026-11-12/report.json",
+        )["Body"].read()
+        == b'{"ok": true}'
+    )
+
+    for bucket, key in (
+        (s3_settings.lakehouse_bucket, "gold/forged.parquet"),
+        (s3_settings.quality_bucket, "art10/forged.json"),
+        (s3_settings.exports_bucket, f"holders/{HOLDER_A}/forged.parquet"),
+    ):
+        with pytest.raises(ClientError) as write_err:
+            dash_client.put_object(Bucket=bucket, Key=key, Body=b"nope")
+        assert write_err.value.response["Error"]["Code"] == "AccessDenied"
+
+    with pytest.raises(ClientError) as exports_read:
+        dash_client.get_object(
+            Bucket=s3_settings.exports_bucket,
+            Key=f"holders/{HOLDER_A}/secret.parquet",
+        )
+    assert exports_read.value.response["Error"]["Code"] == "AccessDenied"
+
+    with pytest.raises(ClientError) as exports_list:
+        dash_client.list_objects_v2(Bucket=s3_settings.exports_bucket)
+    assert exports_list.value.response["Error"]["Code"] == "AccessDenied"
+
+
+def test_the_tasks_identity_writes_the_anchors(
+    seaweedfs_container: SeaweedFSContainer,
+    s3_settings: S3Settings,
+) -> None:
+    tasks_client = make_s3_client(seaweedfs_container.identity_settings("tasks"))
+    anchor_key = f"audit/anchors/tasks-{uuid.uuid4().hex[:8]}.json"
+    tasks_client.put_object(
+        Bucket=s3_settings.quality_bucket,
+        Key=anchor_key,
+        Body=b'{"rows": 42}',
+    )
+    assert (
+        tasks_client.get_object(Bucket=s3_settings.quality_bucket, Key=anchor_key)["Body"].read()
+        == b'{"rows": 42}'
+    )
+
+    lakehouse_key = f"gold/tasks-{uuid.uuid4().hex[:8]}.parquet"
+    tasks_client.put_object(
+        Bucket=s3_settings.lakehouse_bucket,
+        Key=lakehouse_key,
+        Body=b"gold-task",
+    )
+    assert (
+        tasks_client.get_object(
+            Bucket=s3_settings.lakehouse_bucket,
+            Key=lakehouse_key,
+        )["Body"].read()
+        == b"gold-task"
+    )

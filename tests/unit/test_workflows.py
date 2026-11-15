@@ -221,6 +221,8 @@ def test_shellcheck_covers_the_scripts_of_the_images_in_ci_and_in_the_makefile()
     for globs in (step["run"], in_makefile):
         assert "docker/spark/*.sh" in globs
         assert "docker/airflow/*.sh" in globs
+        assert "deploy/seaweedfs/*.sh" in globs
+        assert "deploy/postgres/init/*.sh" in globs
         assert "scripts/*.sh" in globs
 
 
@@ -544,3 +546,43 @@ def test_airflow_logs_follows_the_airflow_components_whatever_compose_profiles_s
         "airflow-dag-processor",
     ]
     assert re.search(r"^\.PHONY:.* airflow-logs( |$)", (ROOT / "Makefile").read_text(), re.M)
+
+
+CADDY_IMAGE = re.compile(r"caddy:2\.11\.9-alpine@sha256:[0-9a-f]{64}")
+
+
+def test_prod_config_and_caddy_validate_run_in_repo_checks_and_ci() -> None:
+    makefile = (ROOT / "Makefile").read_text()
+    repo_checks_header = re.search(r"^repo-checks: ([^#]*)##", makefile, re.M)
+    assert repo_checks_header is not None
+    prereqs = repo_checks_header.group(1).split()
+
+    assert "prod-config" in prereqs
+    assert "caddy-validate" in prereqs
+    assert re.search(r"^\.PHONY:.* prod-config( |$)", makefile, re.M)
+    assert re.search(r"^\.PHONY:.* caddy-validate( |$)", makefile, re.M)
+
+    prod_recipe = _recipe("prod-config")
+    assert "-f compose.yaml -f compose.prod.yaml" in prod_recipe
+    for profile in ("core", "streaming", "orchestration", "serving"):
+        assert f"--profile {profile}" in prod_recipe
+
+    caddy_recipe = _recipe("caddy-validate")
+    in_makefile = CADDY_IMAGE.search(makefile)
+    assert in_makefile is not None
+    assert "caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile" in caddy_recipe
+    assert "acme" in caddy_recipe
+    assert "internal" in caddy_recipe
+
+    steps = _load("ci.yml")["jobs"]["repo-checks"]["steps"]
+    prod_step = next(step for step in steps if step.get("name") == "Ficheros compose (producción)")
+    assert "-f compose.yaml -f compose.prod.yaml" in prod_step["run"]
+    assert prod_step["env"]["STREAMHOUSE_DOMAIN"] == "streamhouse.example.test"
+
+    caddy_step = next(step for step in steps if step.get("name") == "Caddyfile (caddy validate)")
+    in_ci = CADDY_IMAGE.search(caddy_step["run"])
+    assert in_ci is not None
+    assert in_ci.group() == in_makefile.group()
+    assert "caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile" in caddy_step["run"]
+    assert "acme" in caddy_step["run"]
+    assert "internal" in caddy_step["run"]

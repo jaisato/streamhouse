@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import ClassVar
 
+from pydantic import SecretStr
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import (
     CompositeWaitStrategy,
@@ -207,7 +208,10 @@ class SeaweedFSContainer(DockerContainer):
         """Return :class:`S3Settings` bound to the scoped S3 identity ``name``."""
         access_key, secret_key = self.identity_pair(name)
         return self.get_settings().model_copy(
-            update={"access_key": access_key, "secret_key": secret_key}
+            update={
+                "access_key": SecretStr(access_key),
+                "secret_key": SecretStr(secret_key),
+            }
         )
 
     def create_buckets(self, names: Sequence[str]) -> None:
