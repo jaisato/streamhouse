@@ -1,0 +1,232 @@
+"""Unit tests for ``scripts/prod_soak.py`` (no real Docker daemon required)."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+from tests.unit.script_modules import FakeClock, script
+
+
+@pytest.fixture(scope="module")
+def soak() -> Iterator[ModuleType]:
+    with script("prod_soak") as module:
+        yield module
+
+
+@pytest.fixture(scope="module")
+def stack() -> Iterator[ModuleType]:
+    with script("_stack") as module:
+        yield module
+
+
+def _cgroup_text(
+    *,
+    anon_mib: float = 100.0,
+    file_mib: float = 20.0,
+    peak_mib: float = 120.0,
+    limit_mib: float = 512.0,
+    max_events: int = 0,
+    oom_kills: int = 0,
+    swap_mib: float = 0.0,
+) -> str:
+    mib = 1024 * 1024
+    return (
+        "== memory.stat\n"
+        f"anon {int(anon_mib * mib)}\n"
+        f"file {int(file_mib * mib)}\n"
+        "== memory.peak\n"
+        f"{int(peak_mib * mib)}\n"
+        "== memory.events\n"
+        f"max {max_events}\n"
+        f"oom_kill {oom_kills}\n"
+        "== memory.swap.current\n"
+        f"{int(swap_mib * mib)}\n"
+        "== memory.max\n"
+        f"{int(limit_mib * mib)}\n"
+    )
+
+
+def test_proposed_limit_rounds_1000_mib_peak_to_1280_mib(soak: ModuleType) -> None:
+    series = [
+        soak.ServicePoint(
+            t_s=0.0,
+            usage_mib=600.0,
+            anon_mib=550.0,
+            file_mib=50.0,
+            cgroup_peak_mib=620.0,
+            limit_mib=1536.0,
+            max_events=0,
+            oom_kills=0,
+            swap_mib=0.0,
+            cpu_percent=12.0,
+        ),
+        soak.ServicePoint(
+            t_s=60.0,
+            usage_mib=1000.0,
+            anon_mib=920.0,
+            file_mib=80.0,
+            cgroup_peak_mib=1010.0,
+            limit_mib=1536.0,
+            max_events=0,
+            oom_kills=0,
+            swap_mib=0.0,
+            cpu_percent=18.5,
+        ),
+    ]
+    summary = soak.summarize_service(series)
+
+    assert summary["peak_mib"] == 1000.0
+    assert summary["cgroup_peak_mib"] == 1010.0
+    assert summary["proposed_mib"] == 1280
+    assert summary["max_events"] == 0
+    assert summary["oom_kills"] == 0
+    assert summary["swap_peak_mib"] == 0.0
+
+
+def test_proposed_limit_enforces_128_mib_floor_for_90_mib_peak(soak: ModuleType) -> None:
+    series = [
+        soak.ServicePoint(
+            t_s=0.0,
+            usage_mib=90.0,
+            anon_mib=70.0,
+            file_mib=20.0,
+            cgroup_peak_mib=92.0,
+            limit_mib=128.0,
+            max_events=0,
+            oom_kills=0,
+            swap_mib=0.0,
+            cpu_percent=1.2,
+        ),
+    ]
+    summary = soak.summarize_service(series)
+
+    assert summary["peak_mib"] == 90.0
+    assert summary["proposed_mib"] == 128
+    assert soak.propose_limit_mib(40.0) == 128
+
+
+def test_oom_kill_in_series_is_reported_and_fails_verdict(soak: ModuleType) -> None:
+    series = [
+        soak.ServicePoint(
+            t_s=0.0,
+            usage_mib=500.0,
+            anon_mib=480.0,
+            file_mib=20.0,
+            cgroup_peak_mib=512.0,
+            limit_mib=512.0,
+            max_events=0,
+            oom_kills=0,
+            swap_mib=0.0,
+            cpu_percent=25.0,
+        ),
+        soak.ServicePoint(
+            t_s=60.0,
+            usage_mib=490.0,
+            anon_mib=470.0,
+            file_mib=20.0,
+            cgroup_peak_mib=512.0,
+            limit_mib=512.0,
+            max_events=4,
+            oom_kills=1,
+            swap_mib=0.0,
+            cpu_percent=30.0,
+        ),
+    ]
+    summary = soak.summarize_service(series)
+
+    assert summary["oom_kills"] == 1
+    assert summary["max_events"] == 4
+    assert soak.verdict_ok({"api": summary}) is False
+
+
+def test_run_soak_samples_with_monotonic_clock_and_writes_report(
+    soak: ModuleType, stack: ModuleType, tmp_path: Path
+) -> None:
+    clock = FakeClock()
+    calls: list[list[str]] = []
+    step = {"stats": 0}
+
+    def fake_runner(argv: Sequence[str], timeout_s: float) -> Any:
+        calls.append(list(argv))
+        if argv[:2] == ["docker", "ps"]:
+            rows = [
+                {
+                    "ID": "cid-api",
+                    "Names": "streamhouse-e2e-api-1",
+                    "Labels": (
+                        "com.docker.compose.project=streamhouse-e2e,com.docker.compose.service=api"
+                    ),
+                },
+                {
+                    "ID": "cid-caddy",
+                    "Names": "streamhouse-e2e-caddy-1",
+                    "Labels": (
+                        "com.docker.compose.project=streamhouse-e2e,"
+                        "com.docker.compose.service=caddy"
+                    ),
+                },
+            ]
+            return stack.Completed(0, "\n".join(json.dumps(r) for r in rows) + "\n", "")
+        if argv[:2] == ["docker", "stats"]:
+            idx = step["stats"]
+            step["stats"] += 1
+            api_mem = 800.0 if idx == 0 else 1000.0
+            rows = [
+                {
+                    "Name": "streamhouse-e2e-api-1",
+                    "MemUsage": f"{api_mem}MiB / 1536MiB",
+                    "CPUPerc": "15.0%",
+                },
+                {
+                    "Name": "streamhouse-e2e-caddy-1",
+                    "MemUsage": "90MiB / 128MiB",
+                    "CPUPerc": "2.0%",
+                },
+            ]
+            return stack.Completed(0, "\n".join(json.dumps(r) for r in rows) + "\n", "")
+        if argv[:3] == ["docker", "exec", "cid-api"]:
+            return stack.Completed(
+                0,
+                _cgroup_text(anon_mib=900.0, file_mib=100.0, peak_mib=1020.0, limit_mib=1536.0),
+                "",
+            )
+        if argv[:3] == ["docker", "exec", "cid-caddy"]:
+            return stack.Completed(
+                0,
+                _cgroup_text(anon_mib=70.0, file_mib=20.0, peak_mib=94.0, limit_mib=128.0),
+                "",
+            )
+        raise AssertionError(f"unexpected command: {argv}")
+
+    out_path = tmp_path / "perf-prod-local.json"
+    exit_code = soak.main(
+        [
+            "--project",
+            "streamhouse-e2e",
+            "--minutes",
+            "2",
+            "--sample-seconds",
+            "60",
+            "--out",
+            str(out_path),
+        ],
+        runner=fake_runner,
+        clock=clock,
+    )
+
+    assert exit_code == 0
+    report = json.loads(out_path.read_text(encoding="utf-8"))
+    assert report["ok"] is True
+    assert report["project"] == "streamhouse-e2e"
+    assert report["minutes"] == 2.0
+    assert report["sample_count"] == 3  # t = 0, 60, 120
+    assert report["services"]["api"]["peak_mib"] == 1000.0
+    assert report["services"]["api"]["proposed_mib"] == 1280
+    assert report["services"]["caddy"]["peak_mib"] == 90.0
+    assert report["services"]["caddy"]["proposed_mib"] == 128

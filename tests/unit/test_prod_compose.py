@@ -529,3 +529,26 @@ def test_every_required_variable_of_production_is_in_the_template() -> None:
     # IMAGE_TAG is exported dynamically by lib.sh from .deployed-tag, never stored in .env.
     assert required_in_compose - template_keys == {"IMAGE_TAG"}
     assert "IMAGE_TAG" not in template_keys
+
+
+HOST_GIB: dict[str, int] = {"cx43": 16, "cax31": 16, "cx53": 32}
+RESERVED_GIB = 3
+TASK_MEMORY_MIB = 1536
+
+
+def _default_server_type() -> str:
+    variables_tf = (ROOT / "infra" / "terraform" / "variables.tf").read_text(encoding="utf-8")
+    match = re.search(
+        r'variable\s+"server_type"\s*\{[^}]*?\bdefault\s*=\s*"([^"]+)"',
+        variables_tf,
+        re.S,
+    )
+    assert match is not None, "variable server_type sin default en variables.tf"
+    return match.group(1)
+
+
+def test_the_memory_budget_fits_the_default_server_type() -> None:
+    default_type = _default_server_type()
+    assert default_type in HOST_GIB, f"server_type desconocido: {default_type}"
+    cap_mib = (HOST_GIB[default_type] - RESERVED_GIB) * 1024
+    assert memory_budget_mib(prod_config()) + TASK_MEMORY_MIB <= cap_mib

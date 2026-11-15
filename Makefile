@@ -67,8 +67,21 @@ CHAOS_ARGS = --seed $(SEED) --minutes $(MINUTES) --env-file $(ENV_FILE)
 PERF_RATES ?= 500,1000,2000
 SOAK ?= 0
 PERF_ARGS = --rates=$(PERF_RATES) --minutes $(MINUTES) --soak $(SOAK) --env-file $(ENV_FILE)
+# Parámetros del stack de producción aislado en local (`make e2e`, `make prod-soak`, `make history-measure`).
+E2E_PROJECT ?= streamhouse-e2e
+E2E_IMAGE_PREFIX ?= streamhouse-e2e
+E2E_TAG ?= v0.0.2
+E2E_DOMAIN ?= streamhouse.localhost
+E2E_PORT ?= 18443
+E2E_SUBNET ?= 10.231.19.0/24
+E2E_SCRATCH ?= /tmp/streamhouse-e2e
+KEEP ?= 0
+SOAK_MINUTES ?= 60
+SOAK_OUT ?= docs/perf/perf-prod-local.json
+HISTORY_DAYS ?= 30
+HISTORY_UNTIL ?= $(shell date -u +%Y-%m-%d)
 
-.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf perf-day audit prod-config caddy-validate tf-init tf-fmt tf-validate tf-plan tf-apply tf-output tf-lock cloud-init-check repo-checks ci clean env env-prod deploy-bootstrap deploy-env deploy-sync deploy-run deploy-status server-check up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
+.PHONY: help install lock lint format typecheck test test-dags test-integration e2e e2e-down prod-soak history-measure bench bench-save perf perf-day audit prod-config caddy-validate tf-init tf-fmt tf-validate tf-plan tf-apply tf-output tf-lock cloud-init-check repo-checks ci clean env env-prod deploy-bootstrap deploy-env deploy-sync deploy-run deploy-status server-check up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -109,6 +122,104 @@ test-dags: ## Tests de los DAG de Airflow: integridad, horarios, pools y tareas 
 
 test-integration: ## Tests de integración con Kafka, SeaweedFS y Postgres reales en contenedores (requiere Docker)
 	$(UV) run pytest -m integration tests/integration
+
+e2e: ## Levanta el stack de producción aislado por el guardián SSH, ejecuta tests/e2e y lo borra (KEEP=1 lo conserva)
+	@test -z "$$(git status --porcelain)" || { \
+		echo "make e2e requiere el árbol limpio (empaqueta desde git archive HEAD)" >&2; exit 2; }
+	$(MAKE) docker-build docker-build-spark docker-build-airflow \
+		IMAGE_PREFIX="$(E2E_IMAGE_PREFIX)" TAG="$(E2E_TAG)" VERSION="$(patsubst v%,%,$(E2E_TAG))"
+	$(MAKE) e2e-down E2E_SCRATCH="$(E2E_SCRATCH)" E2E_PROJECT="$(E2E_PROJECT)"
+	@set -euo pipefail; \
+	if [[ "$(KEEP)" != "1" ]]; then \
+		trap '$(MAKE) e2e-down E2E_SCRATCH="$(E2E_SCRATCH)" E2E_PROJECT="$(E2E_PROJECT)"' EXIT; \
+	fi; \
+	umask 077; \
+	mkdir -p "$(E2E_SCRATCH)/deploy-root"; \
+	./scripts/gen-env.sh --production \
+		--out "$(E2E_SCRATCH)/deploy-root/.env" \
+		--domain "$(E2E_DOMAIN)" \
+		--acme-email "ops@$(E2E_DOMAIN)" \
+		--tls-mode internal \
+		--images "$(E2E_IMAGE_PREFIX)" \
+		--force; \
+	printf '\nSTREAMHOUSE_PROD_SUBNET=%s\n' "$(E2E_SUBNET)" >> "$(E2E_SCRATCH)/deploy-root/.env"; \
+	git archive --format=tar HEAD compose.yaml compose.prod.yaml deploy scripts/wait-for-stack.sh \
+		| STREAMHOUSE_DEPLOY_ROOT="$(E2E_SCRATCH)/deploy-root" \
+			SSH_ORIGINAL_COMMAND="sync $(E2E_TAG)" \
+			./deploy/ssh/ssh-gate.sh; \
+	STREAMHOUSE_DEPLOY_ROOT="$(E2E_SCRATCH)/deploy-root" \
+		COMPOSE_PROJECT_NAME="$(E2E_PROJECT)" \
+		STREAMHOUSE_COMPOSE_EXTRA="$(CURDIR)/compose.e2e.yaml" \
+		STREAMHOUSE_SKIP_PULL=true \
+		STREAMHOUSE_PRUNE_DANGLING=false \
+		SSH_ORIGINAL_COMMAND="deploy $(E2E_TAG)" \
+		./deploy/ssh/ssh-gate.sh; \
+	for _ in $$(seq 1 20); do \
+		$(UV) run python -c "import socket, ssl; ctx = ssl._create_unverified_context(); s = socket.create_connection(('127.0.0.1', $(E2E_PORT)), timeout=2); w = ctx.wrap_socket(s, server_hostname='$(E2E_DOMAIN)'); w.close()" >/dev/null 2>&1 || true; \
+		if STREAMHOUSE_DEPLOY_ROOT="$(E2E_SCRATCH)/deploy-root" \
+			COMPOSE_PROJECT_NAME="$(E2E_PROJECT)" \
+			STREAMHOUSE_COMPOSE_EXTRA="$(CURDIR)/compose.e2e.yaml" \
+			"$(E2E_SCRATCH)/deploy-root/current/deploy/scripts/compose.sh" \
+			exec -T caddy cat /data/pki/authorities/local/root.crt > "$(E2E_SCRATCH)/caddy-root.crt" 2>/dev/null \
+			&& [[ -s "$(E2E_SCRATCH)/caddy-root.crt" ]]; then \
+			break; \
+		fi; \
+		sleep 1; \
+	done; \
+	chmod 644 "$(E2E_SCRATCH)/caddy-root.crt"; \
+	test -s "$(E2E_SCRATCH)/caddy-root.crt" || { echo "No se pudo exportar la CA interna de Caddy" >&2; exit 1; }; \
+	E2E_SCRATCH="$(E2E_SCRATCH)" \
+	E2E_DEPLOY_ROOT="$(E2E_SCRATCH)/deploy-root" \
+	E2E_ENV_FILE="$(E2E_SCRATCH)/deploy-root/.env" \
+	E2E_CA_CERT="$(E2E_SCRATCH)/caddy-root.crt" \
+	E2E_DOMAIN="$(E2E_DOMAIN)" \
+	E2E_PORT="$(E2E_PORT)" \
+	COMPOSE_PROJECT_NAME="$(E2E_PROJECT)" \
+	E2E_COMPOSE_EXTRA="$(CURDIR)/compose.e2e.yaml" \
+	$(UV) run pytest -m e2e tests/e2e
+
+e2e-down: ## Para y borra los contenedores, redes, volúmenes y el directorio temporal del stack e2e
+	@if [[ -x "$(E2E_SCRATCH)/deploy-root/current/deploy/scripts/compose.sh" ]]; then \
+		STREAMHOUSE_DEPLOY_ROOT="$(E2E_SCRATCH)/deploy-root" \
+		COMPOSE_PROJECT_NAME="$(E2E_PROJECT)" \
+		STREAMHOUSE_COMPOSE_EXTRA="$(CURDIR)/compose.e2e.yaml" \
+		"$(E2E_SCRATCH)/deploy-root/current/deploy/scripts/compose.sh" \
+		--profile '*' down --volumes --remove-orphans >/dev/null 2>&1 || true; \
+	fi
+	@$(PROD_DUMMY_ENV) COMPOSE_PROJECT_NAME="$(E2E_PROJECT)" \
+		$(COMPOSE) -f compose.yaml -f compose.prod.yaml -f compose.e2e.yaml \
+		--profile '*' down --volumes --remove-orphans >/dev/null 2>&1 || true
+	@rm -rf "$(E2E_SCRATCH)"
+
+prod-soak: ## Muestrea durante SOAK_MINUTES (60) la memoria y los cgroups de E2E_PROJECT a 50 ev/s
+	$(UV) run python scripts/prod_soak.py --project "$(E2E_PROJECT)" --minutes "$(SOAK_MINUTES)" --out "$(SOAK_OUT)"
+
+history-measure: ## Siembra HISTORY_DAYS días antes de HISTORY_UNTIL en E2E_PROJECT (con producer y streaming parados) y mide gold build
+	@test -f "$(E2E_SCRATCH)/deploy-root/.env" || { echo "Levanta antes el stack con make e2e KEEP=1" >&2; exit 2; }
+	@set -euo pipefail; \
+	compose_sh="$(E2E_SCRATCH)/deploy-root/current/deploy/scripts/compose.sh"; \
+	STREAMHOUSE_DEPLOY_ROOT="$(E2E_SCRATCH)/deploy-root" \
+		COMPOSE_PROJECT_NAME="$(E2E_PROJECT)" \
+		STREAMHOUSE_COMPOSE_EXTRA="$(CURDIR)/compose.e2e.yaml" \
+		"$$compose_sh" stop producer streaming; \
+	umask 077; \
+	seed_env="$$(mktemp "$(E2E_SCRATCH)/.seed-env.XXXXXX")"; \
+	trap 'rm -f "$$seed_env"' EXIT; \
+	awk -F= '\
+		$$1 == "STREAMHOUSE_S3_LAKEHOUSE_ACCESS_KEY" { print "STREAMHOUSE_S3_ACCESS_KEY=" substr($$0, index($$0, "=")+1) } \
+		$$1 == "STREAMHOUSE_S3_LAKEHOUSE_SECRET_KEY" { print "STREAMHOUSE_S3_SECRET_KEY=" substr($$0, index($$0, "=")+1) } \
+		$$1 == "STREAMHOUSE_PRODUCER_PEPPER" { print $$0 } \
+	' "$(E2E_SCRATCH)/deploy-root/.env" > "$$seed_env"; \
+	printf 'STREAMHOUSE_S3_ENDPOINT=http://objectstore:8333\nSTREAMHOUSE_ORCHESTRATION_CONTROL_URL=http://streaming:8090\n' >> "$$seed_env"; \
+	docker run --rm --network "$(E2E_PROJECT)" --env-file "$$seed_env" \
+		-v "$(CURDIR)/scripts/history_seed.py:/tmp/history_seed.py:ro" \
+		--entrypoint bash "$(E2E_IMAGE_PREFIX)-spark:$(E2E_TAG)" -eu -c \
+		'py4j=(/opt/spark/python/lib/py4j-*-src.zip); export PYTHONPATH="/opt/spark/python/lib/pyspark.zip:$${py4j[0]}"; exec /app/.venv/bin/python /tmp/history_seed.py --days "$(HISTORY_DAYS)" --until "$(HISTORY_UNTIL)" --seed "$(SEED)"'; \
+	docker run --rm --network "$(E2E_PROJECT)" \
+		--cap-drop ALL --security-opt no-new-privileges:true \
+		--memory 1536m --memory-swap 1536m --pids-limit 512 \
+		--env-file "$$seed_env" \
+		"$(E2E_IMAGE_PREFIX)-app:$(E2E_TAG)" gold build --target prod
 
 bench: ## Micro-benchmarks (pytest-benchmark): decodificador, typed_payload, escritura de Silver, hash de la auditoría y página de un titular en 1 M de filas
 	$(UV) run pytest tests/perf --benchmark-only
