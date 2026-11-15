@@ -106,7 +106,7 @@ def _run_gate(
     ssh_original_command: str | None = None,
     args: tuple[str, ...] = (),
     stdin: bytes = b"",
-) -> subprocess.CompletedProcess[str]:
+) -> subprocess.CompletedProcess[bytes]:
     env = {
         "PATH": f"{fake_bin}{os.pathsep}/usr/bin{os.pathsep}/bin",
         "STREAMHOUSE_DEPLOY_ROOT": str(deploy_root),
@@ -348,3 +348,49 @@ def test_sync_never_rewrites_the_release_in_use(tmp_path: Path) -> None:
     assert second.returncode == 2
     compose_file = deploy_root / "releases" / "v1.2.3" / "compose.yaml"
     assert compose_file.read_bytes().endswith(b"active\n")
+
+
+def test_sync_makes_directories_world_readable_regardless_of_umask(tmp_path: Path) -> None:
+    fake_bin, deploy_root, calls_out, logger_out = _setup_fake_root(tmp_path)
+    archive = _make_tar(
+        {
+            "compose.yaml": b"services: {}\n",
+            "compose.prod.yaml": b"services: {}\n",
+            "deploy/": ("dir", ""),
+            "deploy/caddy/Caddyfile": b"{}\n",
+            "deploy/postgres/init/02-app-role.sh": b"#!/bin/sh\nexit 0\n",
+            "deploy/scripts/deploy.sh": b"#!/bin/sh\nexit 0\n",
+            "scripts/wait-for-stack.sh": b"#!/bin/sh\nexit 0\n",
+        }
+    )
+    env = {
+        "PATH": f"{fake_bin}{os.pathsep}/usr/bin{os.pathsep}/bin",
+        "STREAMHOUSE_DEPLOY_ROOT": str(deploy_root),
+        "FAKE_CALLS_OUT": str(calls_out),
+        "FAKE_LOGGER_OUT": str(logger_out),
+        "SSH_ORIGINAL_COMMAND": "sync v1.2.3",
+    }
+    res = subprocess.run(
+        ["/bin/sh", "-c", 'umask 077; exec /bin/bash "$1"', "sh", str(GATE)],
+        input=archive,
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr.decode("utf-8")
+
+    rel_root = deploy_root / "releases" / "v1.2.3"
+    expected_dirs = [
+        rel_root,
+        rel_root / "deploy",
+        rel_root / "deploy" / "caddy",
+        rel_root / "deploy" / "postgres",
+        rel_root / "deploy" / "postgres" / "init",
+        rel_root / "deploy" / "scripts",
+        rel_root / "scripts",
+    ]
+    for directory in expected_dirs:
+        assert directory.is_dir(), f"missing {directory}"
+        assert (directory.stat().st_mode & 0o777) == 0o755, (
+            f"{directory} has mode {oct(directory.stat().st_mode & 0o777)}"
+        )

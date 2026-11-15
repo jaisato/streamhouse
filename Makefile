@@ -133,16 +133,18 @@ e2e: ## Levanta el stack de producción aislado por el guardián SSH, ejecuta te
 	if [[ "$(KEEP)" != "1" ]]; then \
 		trap '$(MAKE) e2e-down E2E_SCRATCH="$(E2E_SCRATCH)" E2E_PROJECT="$(E2E_PROJECT)"' EXIT; \
 	fi; \
-	umask 077; \
 	mkdir -p "$(E2E_SCRATCH)/deploy-root"; \
-	./scripts/gen-env.sh --production \
-		--out "$(E2E_SCRATCH)/deploy-root/.env" \
-		--domain "$(E2E_DOMAIN)" \
-		--acme-email "ops@$(E2E_DOMAIN)" \
-		--tls-mode internal \
-		--images "$(E2E_IMAGE_PREFIX)" \
-		--force; \
-	printf '\nSTREAMHOUSE_PROD_SUBNET=%s\n' "$(E2E_SUBNET)" >> "$(E2E_SCRATCH)/deploy-root/.env"; \
+	( \
+		umask 077; \
+		./scripts/gen-env.sh --production \
+			--out "$(E2E_SCRATCH)/deploy-root/.env" \
+			--domain "$(E2E_DOMAIN)" \
+			--acme-email "ops@$(E2E_DOMAIN)" \
+			--tls-mode internal \
+			--images "$(E2E_IMAGE_PREFIX)" \
+			--force; \
+		printf '\nSTREAMHOUSE_PROD_SUBNET=%s\n' "$(E2E_SUBNET)" >> "$(E2E_SCRATCH)/deploy-root/.env"; \
+	); \
 	git archive --format=tar HEAD compose.yaml compose.prod.yaml deploy scripts/wait-for-stack.sh \
 		| STREAMHOUSE_DEPLOY_ROOT="$(E2E_SCRATCH)/deploy-root" \
 			SSH_ORIGINAL_COMMAND="sync $(E2E_TAG)" \

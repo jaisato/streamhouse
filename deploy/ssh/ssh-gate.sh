@@ -70,6 +70,7 @@ def is_valid_path(name: str, is_dir: bool) -> bool:
 
 
 try:
+    os.umask(0o022)
     with tarfile.open(archive_path, mode="r:*") as tf:
         members = tf.getmembers()
         if not members:
@@ -103,6 +104,10 @@ try:
                 sys.exit(1)
         if seen_files == 0:
             sys.exit(1)
+    os.chmod(out_dir, 0o755)
+    for root, dirs, _ in os.walk(out_dir):
+        for dirname in dirs:
+            os.chmod(os.path.join(root, dirname), 0o755)
 except (OSError, tarfile.TarError):
     sys.exit(1)
 PY
