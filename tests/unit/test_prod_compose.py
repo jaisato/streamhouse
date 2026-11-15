@@ -235,7 +235,7 @@ def test_every_long_running_service_has_a_limit_and_no_swap() -> None:
 
 
 def test_the_budget_is_computed_from_every_long_running_limit() -> None:
-    assert memory_budget_mib(prod_config()) == 15_424
+    assert memory_budget_mib(prod_config()) == 22_976
 
 
 def test_every_service_logs_locally_with_rotation() -> None:

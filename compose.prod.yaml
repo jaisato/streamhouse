@@ -40,11 +40,11 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     logging: *logging
-    memswap_limit: 1024M
+    memswap_limit: 1728M
     deploy:
       resources:
         limits:
-          memory: 1024M
+          memory: 1728M
 
   objectstore:
     # Medido contra chrislusf/seaweedfs:4.51 (arranque inicial y reinicio): el entrypoint propio y
@@ -69,11 +69,11 @@ services:
     cap_add: [CHOWN, FOWNER, SETUID, SETGID]
     security_opt: ["no-new-privileges:true"]
     logging: *logging
-    memswap_limit: 768M
+    memswap_limit: 4736M
     deploy:
       resources:
         limits:
-          memory: 768M
+          memory: 4736M
 
   objectstore-init:
     read_only: true
@@ -109,11 +109,11 @@ services:
 
   spark-worker:
     <<: *prod-spark-image
-    memswap_limit: 3584M
+    memswap_limit: 5760M
     deploy:
       resources:
         limits:
-          memory: 3584M
+          memory: 5760M
 
   streaming:
     <<: *prod-spark-image
@@ -123,11 +123,11 @@ services:
       STREAMHOUSE_S3_SECRET_KEY: ${STREAMHOUSE_S3_LAKEHOUSE_SECRET_KEY:?define STREAMHOUSE_S3_LAKEHOUSE_SECRET_KEY en .env}
       STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN: ${STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN:?define STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN en .env}
       STREAMHOUSE_STREAMING_SILVER_RETENTION_DAYS: ${STREAMHOUSE_STREAMING_SILVER_RETENTION_DAYS:-90}
-    memswap_limit: 3072M
+    memswap_limit: 3712M
     deploy:
       resources:
         limits:
-          memory: 3072M
+          memory: 3712M
 
   postgres:
     # Medido contra postgres:17-alpine (inicialización con 02-app-role.sh y reinicio): el entrypoint
@@ -192,11 +192,11 @@ services:
   docker-socket-proxy:
     cap_drop: [ALL]
     logging: *logging
-    memswap_limit: 64M
+    memswap_limit: 128M
     deploy:
       resources:
         limits:
-          memory: 64M
+          memory: 128M
 
   airflow-init:
     <<: *prod-airflow-image
