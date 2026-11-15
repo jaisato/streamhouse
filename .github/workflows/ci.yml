@@ -113,7 +113,7 @@ jobs:
   repo-checks:
     name: Repositorio
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -126,7 +126,7 @@ jobs:
         run: pipx run --spec 'actionlint-py==1.7.12.25' actionlint -no-color
 
       - name: Scripts (shellcheck)
-        run: shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh docker/spark/*.sh docker/airflow/*.sh
+        run: shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh deploy/ssh/*.sh docker/spark/*.sh docker/airflow/*.sh
 
       - name: Ficheros compose (local, todos los perfiles)
         env:
@@ -195,6 +195,21 @@ jobs:
               -v "$PWD/deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" \
               "$image" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
           done
+
+      - name: Terraform y cloud-init
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT" = "pull_request" ] && ! git diff --name-only "origin/$BASE_REF...HEAD" | grep -Eq '^(infra/|deploy/systemd/|deploy/ssh/|\.github/workflows/ci\.yml$)'; then
+            echo "La PR no toca infra/, deploy/systemd/, deploy/ssh/ ni ci.yml: se omite Terraform y cloud-init"
+            exit 0
+          fi
+          tf_image=hashicorp/terraform:1.17.1@sha256:a5d5a5a892c98f60fcbfa81eac2a40fc19e7b3fa7719bccae10ff6111d22524a
+          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/work" -w /work "$tf_image" -chdir=infra/terraform fmt -check -recursive
+          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/work" -w /work "$tf_image" -chdir=infra/terraform init -backend=false -lockfile=readonly -input=false
+          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/work" -w /work "$tf_image" -chdir=infra/terraform validate
+          make cloud-init-check
 
       # La misma imagen de hadolint, por digest, que `make hadolint`, sobre los tres Dockerfile. Las PR
       # no construyen imágenes (coste de Actions): la construcción corre en integration.yml, a mano.

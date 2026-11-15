@@ -48,8 +48,11 @@ gx/uncommitted/
 .terraform/
 *.tfstate
 *.tfstate.*
+*.tfplan
 terraform.tfvars
 crash.log
+infra/terraform/render/.terraform/
+infra/terraform/render/terraform.tfstate*
 
 # Editores y sistema
 .idea/

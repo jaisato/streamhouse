@@ -223,6 +223,7 @@ def test_shellcheck_covers_the_scripts_of_the_images_in_ci_and_in_the_makefile()
         assert "docker/airflow/*.sh" in globs
         assert "deploy/seaweedfs/*.sh" in globs
         assert "deploy/postgres/init/*.sh" in globs
+        assert "deploy/ssh/*.sh" in globs
         assert "scripts/*.sh" in globs
 
 
@@ -586,3 +587,55 @@ def test_prod_config_and_caddy_validate_run_in_repo_checks_and_ci() -> None:
     assert "caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile" in caddy_step["run"]
     assert "acme" in caddy_step["run"]
     assert "internal" in caddy_step["run"]
+
+
+TERRAFORM_IMAGE = re.compile(r"hashicorp/terraform:1\.17\.1@sha256:[0-9a-f]{64}")
+
+
+def test_terraform_and_cloud_init_targets_and_ci_step() -> None:
+    makefile = (ROOT / "Makefile").read_text()
+    repo_checks_header = re.search(r"^repo-checks: ([^#]*)##", makefile, re.M)
+    assert repo_checks_header is not None
+    prereqs = repo_checks_header.group(1).split()
+
+    for target in ("tf-fmt", "tf-validate", "cloud-init-check"):
+        assert target in prereqs
+    for target in (
+        "tf-init",
+        "tf-fmt",
+        "tf-validate",
+        "tf-plan",
+        "tf-apply",
+        "tf-output",
+        "tf-lock",
+        "cloud-init-check",
+    ):
+        assert re.search(rf"^\.PHONY:.* {re.escape(target)}( |$)", makefile, re.M)
+
+    in_makefile = TERRAFORM_IMAGE.search(makefile)
+    assert in_makefile is not None
+
+    steps = _load("ci.yml")["jobs"]["repo-checks"]["steps"]
+    tf_step = next(step for step in steps if step.get("name") == "Terraform y cloud-init")
+    in_ci = TERRAFORM_IMAGE.search(tf_step["run"])
+    assert in_ci is not None
+    assert in_ci.group() == in_makefile.group()
+
+    assert "fmt -check -recursive" in tf_step["run"]
+    assert "init -backend=false -lockfile=readonly" in tf_step["run"]
+    assert "validate" in tf_step["run"]
+    assert "make cloud-init-check" in tf_step["run"]
+    for watched_path in ("infra/", "deploy/systemd/", "deploy/ssh/"):
+        assert watched_path in tf_step["run"]
+
+
+def test_terraform_runs_whole_outside_a_pull_request() -> None:
+    steps = _load("ci.yml")["jobs"]["repo-checks"]["steps"]
+    tf_step = next(step for step in steps if step.get("name") == "Terraform y cloud-init")
+
+    assert tf_step["env"] == {
+        "EVENT": "${{ github.event_name }}",
+        "BASE_REF": "${{ github.base_ref }}",
+    }
+    assert "${{" not in tf_step["run"]
+    assert '"$EVENT" = "pull_request"' in tf_step["run"]

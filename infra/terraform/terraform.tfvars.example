@@ -1,0 +1,15 @@
+# Copia este fichero a infra/terraform/terraform.tfvars (ignorado por git) antes de `make tf-plan`.
+# El token de Hetzner NO va aquí: expórtalo en tu shell con `export HCLOUD_TOKEN=...`.
+
+name                = "streamhouse"
+server_type         = "cx53"
+location            = "nbg1"
+ssh_public_key_path = "~/.ssh/streamhouse_admin_ed25519.pub"
+
+# Clave pública dedicada al despliegue automatizado (acotada por ssh-gate). Déjala vacía si aún no la has creado.
+ci_ssh_public_key_path = ""
+
+# Opcional: restringe el acceso con la clave del administrador a tus bloques IP fijos.
+ssh_allowed_cidrs = []
+
+enable_backups = true

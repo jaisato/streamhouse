@@ -28,6 +28,12 @@ PROD_DUMMY_ENV := $(COMPOSE_DUMMY_ENV) \
 HADOLINT_IMAGE := hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
 # Imagen de Caddy fijada por digest para validar deploy/caddy/Caddyfile.
 CADDY_IMAGE := caddy:2.11.9-alpine@sha256:0bbb055bda6793c999bde78b1b5ce3e89f829fb031af2cf50056ea1246559fee
+# Imagen de Terraform fijada por digest para `make tf-*` y el job «Repositorio» del CI.
+TERRAFORM_IMAGE := hashicorp/terraform:1.17.1@sha256:a5d5a5a892c98f60fcbfa81eac2a40fc19e7b3fa7719bccae10ff6111d22524a
+# Imagen base de Ubuntu 24.04 fijada por digest para validar el esquema de cloud-init.
+CLOUD_INIT_IMAGE := ubuntu:24.04@sha256:2198e4c65076e9cb0b3d695219df667c0e3b0072da64ca3c2648aca17dcecaf5
+TF_RUN = docker run --rm -u "$$(id -u):$$(id -g)" -e HOME=/tmp -v "$(CURDIR):/work" -w /work $(TERRAFORM_IMAGE) -chdir=infra/terraform
+TF_ARGS ?=
 # Imagen de Trivy fijada por digest para `make image-scan`.
 TRIVY_IMAGE := aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
 TRIVY_RUN = docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro \
@@ -58,7 +64,7 @@ PERF_RATES ?= 500,1000,2000
 SOAK ?= 0
 PERF_ARGS = --rates=$(PERF_RATES) --minutes $(MINUTES) --soak $(SOAK) --env-file $(ENV_FILE)
 
-.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf perf-day audit prod-config caddy-validate repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
+.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf perf-day audit prod-config caddy-validate tf-init tf-fmt tf-validate tf-plan tf-apply tf-output tf-lock cloud-init-check repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -125,9 +131,50 @@ caddy-validate: ## Valida deploy/caddy/Caddyfile con la imagen fijada en los dos
 			$(CADDY_IMAGE) caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile; \
 	done
 
-repo-checks: hadolint prod-config caddy-validate ## Comprobaciones de ficheros: hadolint, actionlint, shellcheck, compose y Caddyfile (gitleaks corre en pre-commit)
+tf-init: ## Inicializa infra/terraform verificando .terraform.lock.hcl
+	$(TF_RUN) init -lockfile=readonly
+
+tf-lock: ## Regenera infra/terraform/.terraform.lock.hcl para linux_amd64, linux_arm64 y darwin_arm64
+	$(TF_RUN) providers lock -platform=linux_amd64 -platform=linux_arm64 -platform=darwin_arm64
+
+tf-fmt: ## Comprueba el formato de todos los ficheros de infra/terraform
+	$(TF_RUN) fmt -check -recursive
+
+tf-validate: ## Valida infra/terraform sin backend ni credenciales de Hetzner
+	$(TF_RUN) init -backend=false -lockfile=readonly -input=false
+	$(TF_RUN) validate
+
+tf-plan: ## Calcula el plan de Terraform (requiere HCLOUD_TOKEN exportado en tu shell)
+	docker run --rm -u "$$(id -u):$$(id -g)" -e HOME=/tmp -e HCLOUD_TOKEN \
+		-v "$$HOME/.ssh:/tmp/.ssh:ro" -v "$(CURDIR):/work" -w /work \
+		$(TERRAFORM_IMAGE) -chdir=infra/terraform plan $(TF_ARGS)
+
+tf-apply: ## Aplica los cambios de Terraform en Hetzner (requiere HCLOUD_TOKEN exportado en tu shell)
+	docker run --rm -it -u "$$(id -u):$$(id -g)" -e HOME=/tmp -e HCLOUD_TOKEN \
+		-v "$$HOME/.ssh:/tmp/.ssh:ro" -v "$(CURDIR):/work" -w /work \
+		$(TERRAFORM_IMAGE) -chdir=infra/terraform apply $(TF_ARGS)
+
+tf-output: ## Muestra las salidas del estado local de Terraform (IP, SSH y registros DNS)
+	$(TF_RUN) output $(TF_ARGS)
+
+cloud-init-check: ## Renderiza cloud-init sin proveedores y valida el esquema en Ubuntu 24.04
+	@tmp="$$(mktemp -d)" && trap 'rm -rf "$$tmp"' EXIT && \
+		docker run --rm --network none -u "$$(id -u):$$(id -g)" -e HOME=/tmp \
+			-v "$(CURDIR):/work" -v "$$tmp:/out" -w /work \
+			$(TERRAFORM_IMAGE) -chdir=infra/terraform/render init -backend=false -input=false >/dev/null && \
+		docker run --rm --network none -u "$$(id -u):$$(id -g)" -e HOME=/tmp \
+			-v "$(CURDIR):/work" -v "$$tmp:/out" -w /work \
+			$(TERRAFORM_IMAGE) -chdir=infra/terraform/render apply -auto-approve -input=false -state=/out/terraform.tfstate >/dev/null && \
+		docker run --rm --network none -u "$$(id -u):$$(id -g)" -e HOME=/tmp \
+			-v "$(CURDIR):/work" -v "$$tmp:/out" -w /work \
+			$(TERRAFORM_IMAGE) -chdir=infra/terraform/render output -state=/out/terraform.tfstate -raw user_data > "$$tmp/cloud-init.yaml" && \
+		chmod 644 "$$tmp/cloud-init.yaml" && \
+		docker run --rm -v "$$tmp/cloud-init.yaml:/tmp/cloud-init.yaml:ro" \
+			$(CLOUD_INIT_IMAGE) sh -eu -c 'export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq --no-install-recommends cloud-init >/dev/null && cloud-init schema --config-file /tmp/cloud-init.yaml --annotate'
+
+repo-checks: hadolint prod-config caddy-validate tf-fmt tf-validate cloud-init-check ## Comprobaciones de ficheros: hadolint, actionlint, shellcheck, compose, Caddyfile, Terraform y cloud-init (gitleaks corre en pre-commit)
 	$(UV) tool run --from 'actionlint-py==1.7.12.25' --with 'shellcheck-py==0.11.0.1' actionlint -no-color
-	$(UV) tool run --from 'shellcheck-py==0.11.0.1' shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh docker/spark/*.sh docker/airflow/*.sh
+	$(UV) tool run --from 'shellcheck-py==0.11.0.1' shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh deploy/ssh/*.sh docker/spark/*.sh docker/airflow/*.sh
 	$(COMPOSE_DUMMY_ENV) $(COMPOSE) --profile '*' config -q
 
 ci: lint typecheck test test-dags dbt-test audit repo-checks ## Lo que comprueba el CI (aquí la auditoría bloquea; en el CI solo avisa)
