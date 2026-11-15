@@ -108,6 +108,10 @@ def test_root_site_protects_websocket_origin_blocks_metrics_routes_quality_and_s
     assert "/quality/*" in root_site
     assert "reverse_proxy api:8000" in root_site
     assert "reverse_proxy dashboard:8501" in root_site
+    assert "'wasm-unsafe-eval'" in root_site
+    assert "'sha256-THxz9J9+wf7rhwR2YkXJoSZ13UCmYyC+3lNDv2+8ugA='" in root_site
+    assert "'unsafe-eval'" not in root_site
+    assert "blob:" not in root_site
     assert "connect-src 'self' wss://{http.request.hostport}" in root_site
     assert "frame-ancestors 'none'" in root_site
 

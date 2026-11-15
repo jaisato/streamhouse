@@ -33,7 +33,7 @@
 		Strict-Transport-Security "max-age=31536000"
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
-		Referrer-Policy "strict-origin-when-cross-origin"
+		?Referrer-Policy "strict-origin-when-cross-origin"
 		Permissions-Policy "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()"
 		Cross-Origin-Opener-Policy "same-origin"
 		-Server
@@ -66,7 +66,7 @@
 		}
 
 		handle {
-			header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' wss://{http.request.hostport}; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+			header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-THxz9J9+wf7rhwR2YkXJoSZ13UCmYyC+3lNDv2+8ugA='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' wss://{http.request.hostport}; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
 			reverse_proxy dashboard:8501
 		}
 	}
@@ -104,7 +104,10 @@ airflow.{$STREAMHOUSE_DOMAIN} {
 files.{$STREAMHOUSE_DOMAIN} {
 	import common
 	route {
-		header Referrer-Policy "no-referrer"
+		header {
+			Referrer-Policy "no-referrer"
+			defer
+		}
 		header ?Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
 		@not_read not method GET HEAD
 		respond @not_read 405

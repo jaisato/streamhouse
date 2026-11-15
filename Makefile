@@ -162,7 +162,7 @@ e2e: ## Levanta el stack de producción aislado por el guardián SSH, ejecuta te
 			COMPOSE_PROJECT_NAME="$(E2E_PROJECT)" \
 			STREAMHOUSE_COMPOSE_EXTRA="$(CURDIR)/compose.e2e.yaml" \
 			"$(E2E_SCRATCH)/deploy-root/current/deploy/scripts/compose.sh" \
-			exec -T caddy cat /data/pki/authorities/local/root.crt > "$(E2E_SCRATCH)/caddy-root.crt" 2>/dev/null \
+			exec -T caddy cat /data/caddy/pki/authorities/local/root.crt > "$(E2E_SCRATCH)/caddy-root.crt" 2>/dev/null \
 			&& [[ -s "$(E2E_SCRATCH)/caddy-root.crt" ]]; then \
 			break; \
 		fi; \

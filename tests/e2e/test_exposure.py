@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import ssl
 import time
 from typing import Any
@@ -91,6 +92,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 import botocore.auth
+import botocore.signers
 from streamhouse.config import ApiSettings, S3Settings, load_settings
 from streamhouse.storage.s3 import make_s3_client
 from streamhouse.api.sharing.presign import Presigner
@@ -122,7 +124,10 @@ class _PastDatetime(datetime):
     def utcnow(cls):
         return past_now.replace(tzinfo=None)
 
-with patch.object(botocore.auth, "datetime", _PastDatetime):
+with (
+    patch.object(botocore.signers.datetime, "datetime", _PastDatetime),
+    patch.object(botocore.auth.datetime, "datetime", _PastDatetime),
+):
     expired_url = presigner.urls(
         "s3://exports/e2e-probe/", ["check.txt"], expires_in=900
     )["check.txt"]
@@ -210,6 +215,10 @@ def test_security_headers_and_csp_on_all_four_hosts(e2e_stack: E2EStack) -> None
         _assert_common_security_headers(r_root.headers)
         root_csp = r_root.headers.get("content-security-policy", "")
         assert "default-src 'self'" in root_csp
+        assert "'wasm-unsafe-eval'" in root_csp
+        assert "'sha256-THxz9J9+wf7rhwR2YkXJoSZ13UCmYyC+3lNDv2+8ugA='" in root_csp
+        assert "'unsafe-eval'" not in root_csp
+        assert "blob:" not in root_csp
         assert f"wss://{e2e_stack.domain}" in root_csp
         assert "frame-ancestors 'none'" in root_csp
 
@@ -246,16 +255,17 @@ def test_security_headers_and_csp_on_all_four_hosts(e2e_stack: E2EStack) -> None
 
 def test_foreign_websocket_origin_is_rejected_with_403(e2e_stack: E2EStack) -> None:
     ssl_ctx = ssl.create_default_context(cafile=str(e2e_stack.ca_cert))
-    ws_uri = f"wss://127.0.0.1:{e2e_stack.port}/_stcore/stream"
+    ws_uri = f"wss://{e2e_stack.domain}:{e2e_stack.port}/_stcore/stream"
+    sock = socket.create_connection(("127.0.0.1", e2e_stack.port), timeout=10.0)
 
     with (
         pytest.raises(websockets.exceptions.InvalidStatus) as exc_info,
         websockets.sync.client.connect(
             ws_uri,
+            sock=sock,
             ssl=ssl_ctx,
             server_hostname=e2e_stack.domain,
             origin=websockets.Origin("https://evil.example"),
-            additional_headers={"Host": e2e_stack.domain},
             open_timeout=10.0,
         ),
     ):

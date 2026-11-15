@@ -82,11 +82,10 @@ def _wait_batches_advanced(
 def _pick_driver_with_sessions(stack: E2EStack) -> str:
     """Return a driver_pseudo_id present in aggregates/charging_sessions."""
     code = (
-        "import os, duckdb\n"
         "from streamhouse.config import S3Settings, load_settings\n"
         "from streamhouse.lakehouse.duck import connect\n"
         "s3 = load_settings(S3Settings, [])\n"
-        "con = connect(s3, memory_limit='128MB', threads=1)\n"
+        "con = connect(s3)\n"
         "row = con.execute(\n"
         '    "SELECT driver_pseudo_id, count(*) AS n "\n'
         "    \"FROM delta_scan('s3://lakehouse/aggregates/charging_sessions') \"\n"
@@ -106,7 +105,7 @@ def _gold_session_rows(stack: E2EStack) -> int:
         "from streamhouse.config import S3Settings, load_settings\n"
         "from streamhouse.lakehouse.duck import connect\n"
         "s3 = load_settings(S3Settings, [])\n"
-        "con = connect(s3, memory_limit='128MB', threads=1)\n"
+        "con = connect(s3)\n"
         "row = con.execute(\n"
         "    \"SELECT count(*) FROM read_parquet('s3://lakehouse/gold/fact_charging_session.parquet')\"\n"
         ").fetchone()\n"
