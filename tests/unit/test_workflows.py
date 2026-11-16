@@ -793,3 +793,19 @@ def test_image_smoke_runs_what_integration_runs() -> None:
     assert [line.strip() for line in smoke_spark if line.strip()] == expected_spark_runs
     assert any("streamhouse-airflow:ci" in line and "version" in line for line in smoke_airflow)
     assert any("import streamhouse.orchestration.schedules" in line for line in smoke_airflow)
+
+
+def test_deploy_check_reads_the_key_from_the_environment_by_name() -> None:
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+    for target in ("deploy-check", "deploy-check-e2e"):
+        assert re.search(rf"^\.PHONY:.* {re.escape(target)}( |$)", makefile, re.M)
+
+    recipe = _recipe("deploy-check")
+    assert "scripts/deploy_check.py" in recipe
+    assert "--export-key-env" in recipe
+    assert "--export-key " not in recipe
+
+    e2e_recipe = _recipe("deploy-check-e2e")
+    assert "scripts/deploy_check.py" in e2e_recipe
+    assert "--connect 127.0.0.1:$(E2E_PORT)" in e2e_recipe
+    assert "--ca $(E2E_SCRATCH)/caddy-root.crt" in e2e_recipe

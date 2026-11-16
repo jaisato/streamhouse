@@ -42,6 +42,8 @@ DEPLOY_HOST ?=
 GHCR_USER ?= jaisato
 DEPLOY_TAG ?=
 IMAGES ?=
+DOMAIN ?=
+EXPORT_KEY_ENV ?=
 SSH_OPTS ?=
 # Imagen de Trivy fijada por digest para `make image-scan`.
 TRIVY_IMAGE := aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
@@ -92,7 +94,7 @@ SOAK_OUT ?= docs/perf/perf-prod-local.json
 HISTORY_DAYS ?= 30
 HISTORY_UNTIL ?= $(shell date -u +%Y-%m-%d)
 
-.PHONY: help install lock lint format typecheck test test-dags test-integration e2e e2e-down prod-soak history-measure bench bench-save perf perf-day audit prod-config caddy-validate tf-init tf-fmt tf-validate tf-plan tf-apply tf-output tf-lock cloud-init-check repo-checks ci clean env env-prod deploy-bootstrap deploy-env deploy-sync deploy-run deploy-status server-check release-check release-notes release-prepare up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-smoke image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
+.PHONY: help install lock lint format typecheck test test-dags test-integration e2e e2e-down prod-soak history-measure bench bench-save perf perf-day audit prod-config caddy-validate tf-init tf-fmt tf-validate tf-plan tf-apply tf-output tf-lock cloud-init-check repo-checks ci clean env env-prod deploy-bootstrap deploy-env deploy-sync deploy-run deploy-status deploy-check deploy-check-e2e server-check release-check release-notes release-prepare up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-smoke image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -355,6 +357,15 @@ deploy-run: ## Ejecuta el despliegue de DEPLOY_TAG=vX.Y.Z en DEPLOY_HOST a trav�
 deploy-status: ## Consulta el estado operativo en DEPLOY_HOST a través del guardián SSH
 	@test -n "$(DEPLOY_HOST)" || { echo "uso: make deploy-status DEPLOY_HOST=<ip>" >&2; exit 2; }
 	ssh $(SSH_OPTS) "deploy@$(DEPLOY_HOST)" "/usr/local/lib/streamhouse/ssh-gate status"
+
+deploy-check: ## Verifica desde fuera los cuatro nombres HTTPS de DOMAIN, cabeceras, certificados y (con EXPORT_KEY_ENV) una descarga firmada
+	@test -n "$(DOMAIN)" || { echo "uso: make deploy-check DOMAIN=<dominio> [VERSION=X.Y.Z] [EXPORT_KEY_ENV=NOMBRE]" >&2; exit 2; }
+	python3 scripts/deploy_check.py --domain "$(DOMAIN)" \
+		$(if $(filter-out dev,$(VERSION)),--expect-version "$(VERSION)",) \
+		$(if $(EXPORT_KEY_ENV),--export-key-env "$(EXPORT_KEY_ENV)",)
+
+deploy-check-e2e: ## Ejecuta deploy-check contra el stack de producción aislado en loopback ($(E2E_DOMAIN))
+	python3 scripts/deploy_check.py --domain $(E2E_DOMAIN) --connect 127.0.0.1:$(E2E_PORT) --ca $(E2E_SCRATCH)/caddy-root.crt --min-cert-days 0 $(if $(filter-out dev,$(VERSION)),--expect-version "$(VERSION)",) $(if $(EXPORT_KEY_ENV),--export-key-env "$(EXPORT_KEY_ENV)",)
 
 server-check: ## Comprueba por SSH el endurecimiento de DEPLOY_HOST tras el aprovisionamiento con cloud-init
 	@test -n "$(DEPLOY_HOST)" || { echo "uso: make server-check DEPLOY_HOST=<ip>" >&2; exit 2; }
