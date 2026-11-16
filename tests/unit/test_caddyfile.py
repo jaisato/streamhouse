@@ -147,3 +147,17 @@ def test_files_site_allows_only_get_and_head_on_exports_bucket_without_referrer(
     assert "/{$STREAMHOUSE_S3_EXPORTS_BUCKET:exports}/*" in files_site
     assert re.search(r"respond\s+@\w+\s+404", files_site)
     assert "reverse_proxy objectstore:8333" in files_site
+
+
+def test_internal_webhook_relay_accepts_only_signed_posts_and_redacts_uri() -> None:
+    relay_site = _extract_top_block(_read_caddyfile(), "http://:8099")
+
+    assert "max_size 64KB" in relay_site
+    assert "REDACTED" in relay_site
+    assert "not method POST" in relay_site
+    assert re.search(r"respond\s+@\w+\s+405", relay_site)
+    assert "X-Streamhouse-Signature sha256=*" in relay_site
+    assert re.search(r"respond\s+@\w+\s+403", relay_site)
+    assert "STREAMHOUSE_ALERTS_WEBHOOK_UPSTREAM" in relay_site
+    assert re.search(r"respond\s+@\w+\s+503", relay_site)
+    assert "header_up Host {upstream_hostport}" in relay_site

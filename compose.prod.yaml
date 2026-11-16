@@ -13,21 +13,18 @@ x-logging: &logging
 
 x-prod-app-image: &prod-app-image
   image: ${STREAMHOUSE_IMAGE:?define STREAMHOUSE_IMAGE en .env}:${IMAGE_TAG:?define IMAGE_TAG}
-  build: !reset null
   pull_policy: missing
   cap_drop: [ALL]
   logging: *logging
 
 x-prod-spark-image: &prod-spark-image
   image: ${STREAMHOUSE_SPARK_IMAGE:?define STREAMHOUSE_SPARK_IMAGE en .env}:${IMAGE_TAG:?define IMAGE_TAG}
-  build: !reset null
   pull_policy: missing
   cap_drop: [ALL]
   logging: *logging
 
 x-prod-airflow-image: &prod-airflow-image
   image: ${STREAMHOUSE_AIRFLOW_IMAGE:?define STREAMHOUSE_AIRFLOW_IMAGE en .env}:${IMAGE_TAG:?define IMAGE_TAG}
-  build: !reset null
   pull_policy: missing
   cap_drop: [ALL]
   logging: *logging
@@ -84,11 +81,13 @@ services:
 
   topics-init:
     <<: *prod-app-image
+    build: !reset null
     environment:
       STREAMHOUSE_ENV: production
 
   producer:
     <<: *prod-app-image
+    build: !reset null
     environment:
       STREAMHOUSE_ENV: production
       STREAMHOUSE_S3_ACCESS_KEY: ${STREAMHOUSE_S3_LAKEHOUSE_ACCESS_KEY:?define STREAMHOUSE_S3_LAKEHOUSE_ACCESS_KEY en .env}
@@ -101,6 +100,7 @@ services:
 
   spark-master:
     <<: *prod-spark-image
+    build: !reset null
     memswap_limit: 768M
     deploy:
       resources:
@@ -109,6 +109,7 @@ services:
 
   spark-worker:
     <<: *prod-spark-image
+    build: !reset null
     memswap_limit: 5760M
     deploy:
       resources:
@@ -117,6 +118,7 @@ services:
 
   streaming:
     <<: *prod-spark-image
+    build: !reset null
     environment:
       STREAMHOUSE_ENV: production
       STREAMHOUSE_S3_ACCESS_KEY: ${STREAMHOUSE_S3_LAKEHOUSE_ACCESS_KEY:?define STREAMHOUSE_S3_LAKEHOUSE_ACCESS_KEY en .env}
@@ -150,12 +152,14 @@ services:
 
   api-migrate:
     <<: *prod-app-image
+    build: !reset null
     environment:
       STREAMHOUSE_ENV: production
     memswap_limit: 256M
 
   api:
     <<: *prod-app-image
+    build: !reset null
     environment:
       STREAMHOUSE_ENV: production
       STREAMHOUSE_API_PUBLIC_S3_ENDPOINT: https://files.${STREAMHOUSE_DOMAIN:?define STREAMHOUSE_DOMAIN en .env}
@@ -175,6 +179,7 @@ services:
 
   dashboard:
     <<: *prod-app-image
+    build: !reset null
     environment:
       STREAMHOUSE_ENV: production
       STREAMHOUSE_S3_ACCESS_KEY: ${STREAMHOUSE_S3_DASHBOARD_ACCESS_KEY:?define STREAMHOUSE_S3_DASHBOARD_ACCESS_KEY en .env}
@@ -200,12 +205,14 @@ services:
 
   airflow-init:
     <<: *prod-airflow-image
+    build: !reset null
     environment:
       AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: ${AIRFLOW_DAGS_PAUSED:-false}
     memswap_limit: 512M
 
   airflow-apiserver:
     <<: *prod-airflow-image
+    build: !reset null
     command: ["api-server", "--proxy-headers"]
     environment:
       AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: ${AIRFLOW_DAGS_PAUSED:-false}
@@ -220,6 +227,7 @@ services:
 
   airflow-scheduler:
     <<: *prod-airflow-image
+    build: !reset null
     environment:
       STREAMHOUSE_ENV: production
       AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: ${AIRFLOW_DAGS_PAUSED:-false}
@@ -229,6 +237,7 @@ services:
       STREAMHOUSE_S3_SECRET_KEY: ${STREAMHOUSE_S3_TASKS_SECRET_KEY:?define STREAMHOUSE_S3_TASKS_SECRET_KEY en .env}
       STREAMHOUSE_DB_USER: streamhouse_app
       STREAMHOUSE_DB_PASSWORD: ${STREAMHOUSE_DB_APP_PASSWORD:?define STREAMHOUSE_DB_APP_PASSWORD en .env}
+      STREAMHOUSE_ALERTS_WEBHOOK_RELAY: http://caddy:8099
     memswap_limit: 1024M
     deploy:
       resources:
@@ -237,6 +246,7 @@ services:
 
   airflow-dag-processor:
     <<: *prod-airflow-image
+    build: !reset null
     environment:
       AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: ${AIRFLOW_DAGS_PAUSED:-false}
     memswap_limit: 768M
@@ -249,6 +259,8 @@ services:
     restart: unless-stopped
     image: caddy:2.11.9-alpine@sha256:0bbb055bda6793c999bde78b1b5ce3e89f829fb031af2cf50056ea1246559fee
     profiles: [serving]
+    entrypoint: ["/bin/sh", "/opt/streamhouse/caddy-entrypoint.sh"]
+    command: ["run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
     ports:
       - "80:80"
       - "443:443"
@@ -258,10 +270,12 @@ services:
       ACME_EMAIL: ${ACME_EMAIL:?define ACME_EMAIL en .env}
       STREAMHOUSE_TLS_MODE: ${STREAMHOUSE_TLS_MODE:-acme}
       STREAMHOUSE_S3_EXPORTS_BUCKET: ${STREAMHOUSE_S3_EXPORTS_BUCKET:-exports}
+      STREAMHOUSE_ALERTS_WEBHOOK_URL: ${STREAMHOUSE_ALERTS_WEBHOOK_URL:-}
     volumes:
       - caddy-data:/data
       - caddy-config:/config
       - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./deploy/caddy/entrypoint.sh:/opt/streamhouse/caddy-entrypoint.sh:ro
     depends_on:
       api:
         condition: service_healthy

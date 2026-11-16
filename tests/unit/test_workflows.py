@@ -223,6 +223,7 @@ def test_shellcheck_covers_the_scripts_of_the_images_in_ci_and_in_the_makefile()
     for globs in (step["run"], in_makefile):
         assert "docker/spark/*.sh" in globs
         assert "docker/airflow/*.sh" in globs
+        assert "deploy/caddy/*.sh" in globs
         assert "deploy/seaweedfs/*.sh" in globs
         assert "deploy/postgres/init/*.sh" in globs
         assert "deploy/ssh/*.sh" in globs

@@ -8,11 +8,12 @@ están en el [ADR-0017](adr/0017-infraestructura-de-produccion-en-un-servidor.md
 
 ## Componentes y redes
 
-En producción ningún contenedor de aplicación, base de datos, broker ni clúster de Spark tiene salida a Internet ni
-publica puertos en el host. Solo `caddy` toca a la vez la red exterior (`edge`, para publicar `80/tcp` y `443/tcp` y
-renovar certificados ACME) y la red interna (`streamhouse`, `internal: true`, subred fija `10.231.18.0/24`). El proxy
-del socket de Docker vive en una tercera red interna dedicada (`docker-api`, `internal: true`), compartida únicamente
-con `airflow-scheduler`.
+En producción ningún contenedor de aplicación, base de datos, broker ni clúster de Spark tiene salida directa a
+Internet ni publica puertos en el host. Solo `caddy` toca a la vez la red exterior (`edge`, para publicar `80/tcp` y
+`443/tcp`, renovar certificados ACME y reenviar únicamente al origen HTTPS de `STREAMHOUSE_ALERTS_WEBHOOK_URL` las
+entregas firmadas `POST` que recibe de `airflow-scheduler` por su puerto interno `:8099`) y la red interna (`streamhouse`,
+`internal: true`, subred fija `10.231.18.0/24`). El proxy del socket de Docker vive en una tercera red interna dedicada
+(`docker-api`, `internal: true`), compartida únicamente con `airflow-scheduler`.
 
 ```mermaid
 flowchart TB

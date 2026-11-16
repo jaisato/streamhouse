@@ -479,7 +479,7 @@ Para comprobar `/ready` de la API (que Caddy bloquea con `404` desde fuera):
 ### Desplegar y volver atrás
 
 Tanto la automatización de CI como los despliegues desde la máquina del propietario entran por el guardián
-`/usr/local/libexec/streamhouse-ssh-gate`, que solo admite cuatro órdenes sobre etiquetas `vMAJOR.MINOR.PATCH`:
+`/usr/local/lib/streamhouse/ssh-gate`, que solo admite cuatro órdenes sobre etiquetas `vMAJOR.MINOR.PATCH`:
 
 - `sync vX.Y.Z`: recibe por `stdin` el archivo tar de la versión (`compose.yaml`, `compose.prod.yaml`, `deploy/` y
   `scripts/wait-for-stack.sh`) y lo deja de forma atómica e idempotente en `/opt/streamhouse/releases/vX.Y.Z` (si ya
@@ -617,7 +617,7 @@ PROD_ENV=~/.config/streamhouse/prod.env`** (`bootstrap.sh --env-only`) y recrea 
 | Las 6 parejas `STREAMHOUSE_S3_*_{ACCESS_KEY,SECRET_KEY}` (`S3_`, `S3_LAKEHOUSE_`, `S3_API_`, `S3_SIGNER_`, `S3_DASHBOARD_`, `S3_TASKS_`) | `objectstore` regenera `/tmp/s3.json` al arrancar; al rotar `S3_SIGNER_*`, los enlaces firmados `https://files.<dominio>/exports/...` ya entregados caducan en el acto. | `objectstore`, `streaming`, `producer`, `api`, `dashboard`, `airflow-scheduler` |
 | `STREAMHOUSE_STREAMING_CONTROL_TOKEN` / `_READ_TOKEN` y `STREAMHOUSE_API_METRICS_TOKEN` | Ningún dato persistido; deben coincidir entre emisor y lector para no disparar `driver_unreachable` ni `api_metrics_unreadable`. | `streaming`, `api`, `dashboard`, `airflow-scheduler` |
 | `AIRFLOW_ADMIN_PASSWORD`, `AIRFLOW_DEMO_PASSWORD`, `AIRFLOW_JWT_SECRET`, `AIRFLOW_API_SECRET_KEY`, `AIRFLOW_FERNET_KEY` | Sesiones web activas de Airflow (y variables cifradas con Fernet si las hubiera; los DAG de este repositorio no guardan secretos en Airflow). Para cambiar contraseñas de `SimpleAuthManager`, ejecuta `airflow-init` de nuevo (`compose.sh run --rm airflow-init`). | `airflow-apiserver`, `airflow-scheduler`, `airflow-dag-processor` |
-| `STREAMHOUSE_ALERTS_WEBHOOK_SECRET` | Solo la firma HMAC-SHA256 de entregas futuras al receptor del webhook. | `airflow-scheduler` (`disk-check.sh` y `backup.sh` leen `.env` en cada ejecución) |
+| `STREAMHOUSE_ALERTS_WEBHOOK_SECRET` / `STREAMHOUSE_ALERTS_WEBHOOK_URL` | Solo la firma HMAC-SHA256 y el origen HTTPS del relé interno `caddy:8099` para entregas futuras al receptor del webhook. | `airflow-scheduler`, `caddy` (`disk-check.sh` lee `.env` en cada ejecución) |
 | Token PAT de GHCR (`/home/deploy/.docker/config.json`) | Solo futuras descargas `docker compose pull`; renuévalo antes de los 90 días con `make deploy-bootstrap`. | Ninguno en caliente |
 
 ### Reinicio automático tras actualizaciones de seguridad (`05:45 UTC`)

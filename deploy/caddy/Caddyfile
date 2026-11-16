@@ -116,3 +116,31 @@ files.{$STREAMHOUSE_DOMAIN} {
 		reverse_proxy objectstore:8333
 	}
 }
+
+# Relé interno para entregas firmadas de alertas desde airflow-scheduler (red `streamhouse` sin
+# salida directa a Internet; puerto 8099 nunca publicado en el anfitrión).
+http://:8099 {
+	request_body {
+		max_size 64KB
+	}
+	log {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				request>uri replace "/REDACTED"
+			}
+		}
+	}
+	route {
+		@not_post not method POST
+		respond @not_post 405
+		@unsigned not header X-Streamhouse-Signature sha256=*
+		respond @unsigned 403
+		@disabled expression `{env.STREAMHOUSE_ALERTS_WEBHOOK_UPSTREAM} == ""`
+		respond @disabled 503
+		reverse_proxy {$STREAMHOUSE_ALERTS_WEBHOOK_UPSTREAM:127.0.0.1:9} {
+			header_up Host {upstream_hostport}
+		}
+	}
+}

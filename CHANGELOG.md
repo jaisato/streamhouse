@@ -183,7 +183,7 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   - `infra/terraform/` para Hetzner Cloud (`cx53` en `nbg1`/`hel1`/`fsn1`, IPv4 e IPv6 primarias con `prevent_destroy`,
     cortafuegos en `22/80/443`, `cloud-init` sin secretos con Docker CE fijado, `swapoff -a`, `auditd`,
     `unattended-upgrades` con reinicio a las `05:45 UTC`, temporizadores de copia nocturna a las `04:50 UTC` y umbral de
-    disco al 85 %, y clave SSH de CI restringida al guardián `/usr/local/libexec/streamhouse-ssh-gate`).
+    disco al 85 %, y clave SSH de CI restringida al guardián `/usr/local/lib/streamhouse/ssh-gate`).
   - `deploy/{deploy,rollback,backup,restore,bootstrap,disk-check,compose,lib,ssh-gate}.sh` y `scripts/gen-env.sh
     --production`: despliegue por directorio inmutable `/opt/streamhouse/releases/<tag>` con cerrojo compartido (salida
     `6` ante solape), migración hacia delante compatible con vuelta atrás (`.previous-tag`), poda de imágenes por ID y

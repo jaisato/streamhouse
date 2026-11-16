@@ -7,6 +7,7 @@
 set -euo pipefail
 
 DEPLOY_ROOT="${STREAMHOUSE_DEPLOY_ROOT:-/opt/streamhouse}"
+GATE_PATH="/usr/local/lib/streamhouse/ssh-gate"
 
 reject() {
   local reason="$1"
@@ -19,6 +20,12 @@ if [[ "${SSH_ORIGINAL_COMMAND+x}" == "x" ]]; then
   raw_cmd="$SSH_ORIGINAL_COMMAND"
 else
   raw_cmd="$*"
+fi
+
+if [[ "$raw_cmd" == "$GATE_PATH" ]]; then
+  raw_cmd=""
+elif [[ "$raw_cmd" == "${GATE_PATH} "* ]]; then
+  raw_cmd="${raw_cmd#"${GATE_PATH} "}"
 fi
 
 if [[ -z "$raw_cmd" ]]; then

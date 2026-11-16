@@ -796,6 +796,59 @@ def test_notifier_from_env() -> None:
     )
     assert isinstance(built, WebhookNotifier)
 
+    relayed = notifier_from_env(
+        {
+            WEBHOOK_URL_ENV: "https://hooks.example.test/v1/streamhouse?team=ops",
+            WEBHOOK_SECRET_ENV: SECRET,
+            "STREAMHOUSE_ALERTS_WEBHOOK_RELAY": "http://caddy:8099",
+        }
+    )
+    assert isinstance(relayed, WebhookNotifier)
+    assert "hooks.example.test" not in repr(relayed)
+    assert "caddy" not in repr(relayed)
+
+
+def test_webhook_notifier_routes_through_internal_relay_preserving_path_and_query(
+    receiver: WebhookReceiver,
+) -> None:
+    from urllib.parse import urlsplit
+
+    relay_origin = f"http://{urlsplit(receiver.url).netloc}"
+    notifier = WebhookNotifier(
+        "https://hooks.example.test/v1/notify?channel=ops",
+        SECRET,
+        relay_url=relay_origin,
+    )
+    sample = Alert(rule="api_not_ready", severity="critical", summary="La API no responde.")
+
+    assert notifier.send([sample], now=NOW) == 1
+    assert len(receiver.deliveries) == 1
+    assert receiver.deliveries[0].path == "/v1/notify?channel=ops"
+
+    root_notifier = WebhookNotifier(
+        "https://hooks.example.test",
+        SECRET,
+        relay_url=relay_origin + "/",
+    )
+    assert root_notifier.send([sample], now=NOW) == 1
+    assert receiver.deliveries[1].path == "/"
+
+    for bad_relay in (
+        "http://caddy-\u00f1:8099",
+        "ftp://caddy:8099",
+        "http:///missing-host",
+        "http://user:pw@caddy:8099",
+        "http://caddy:8099/extra",
+        "http://caddy:8099?q=1",
+        "http://caddy:8099#frag",
+    ):
+        with pytest.raises(ValueError, match="relay"):
+            WebhookNotifier(
+                "https://hooks.example.test/alerts",
+                SECRET,
+                relay_url=bad_relay,
+            )
+
 
 # --- Task entry points: check_platform & notify -------------------------------------------------
 

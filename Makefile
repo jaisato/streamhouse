@@ -293,7 +293,7 @@ cloud-init-check: ## Renderiza cloud-init sin proveedores y valida el esquema en
 
 repo-checks: hadolint prod-config caddy-validate tf-fmt tf-validate cloud-init-check ## Comprobaciones de ficheros: hadolint, actionlint, shellcheck, compose, Caddyfile, Terraform y cloud-init (gitleaks corre en pre-commit)
 	$(UV) tool run --from 'actionlint-py==1.7.12.25' --with 'shellcheck-py==0.11.0.1' actionlint -no-color
-	$(UV) tool run --from 'shellcheck-py==0.11.0.1' shellcheck -x -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh deploy/ssh/*.sh deploy/scripts/*.sh docker/spark/*.sh docker/airflow/*.sh
+	$(UV) tool run --from 'shellcheck-py==0.11.0.1' shellcheck -x -S warning scripts/*.sh deploy/caddy/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh deploy/ssh/*.sh deploy/scripts/*.sh docker/spark/*.sh docker/airflow/*.sh
 	$(COMPOSE_DUMMY_ENV) $(COMPOSE) --profile '*' config -q
 
 ci: lint typecheck test test-dags dbt-test audit repo-checks ## Lo que comprueba el CI (aquí la auditoría bloquea; en el CI solo avisa)

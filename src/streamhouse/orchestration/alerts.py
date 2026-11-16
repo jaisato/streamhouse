@@ -38,6 +38,7 @@ ALERTS_API_URL_ENV = "STREAMHOUSE_ALERTS_API_URL"
 API_METRICS_TOKEN_ENV = "STREAMHOUSE_API_METRICS_TOKEN"  # noqa: S105 - env var name
 WEBHOOK_URL_ENV = "STREAMHOUSE_ALERTS_WEBHOOK_URL"
 WEBHOOK_SECRET_ENV = "STREAMHOUSE_ALERTS_WEBHOOK_SECRET"  # noqa: S105 - env var name
+WEBHOOK_RELAY_ENV = "STREAMHOUSE_ALERTS_WEBHOOK_RELAY"
 
 MIN_WEBHOOK_SECRET_LEN = 32
 
@@ -506,6 +507,7 @@ class WebhookNotifier:
         *,
         timeout_s: float = 10.0,
         allow_http: bool = False,
+        relay_url: str | None = None,
     ) -> None:
         if not url.isascii():
             raise ValueError("the alert webhook URL must be ASCII")
@@ -522,7 +524,7 @@ class WebhookNotifier:
             )
         if not math.isfinite(timeout_s) or timeout_s <= 0.0:
             raise ValueError("timeout_s must be positive")
-        self._url = url
+        self._url = _build_delivery_url(url, parts, relay_url)
         self._secret = secret
         self._timeout_s = timeout_s
 
@@ -569,6 +571,28 @@ class WebhookNotifier:
         return len(alerts)
 
 
+def _build_delivery_url(url: str, url_parts: Any, relay_url: str | None) -> str:
+    """Return ``url`` or rewrite its scheme+authority onto an internal ``relay_url`` origin."""
+    if relay_url is None:
+        return url
+    if not relay_url.isascii():
+        raise ValueError("the alert webhook relay URL must be ASCII")
+    relay_parts = urlsplit(relay_url)
+    if relay_parts.scheme not in ("http", "https") or not relay_parts.hostname:
+        raise ValueError("the alert webhook relay URL must use http:// or https://")
+    if (
+        relay_parts.username is not None
+        or relay_parts.password is not None
+        or "@" in relay_parts.netloc
+    ):
+        raise ValueError("the alert webhook relay URL must not carry credentials")
+    if relay_parts.path not in ("", "/") or relay_parts.query or relay_parts.fragment:
+        raise ValueError("the alert webhook relay URL must be a bare origin without path or query")
+    path = url_parts.path or "/"
+    suffix = f"{path}?{url_parts.query}" if url_parts.query else path
+    return f"{relay_parts.scheme}://{relay_parts.netloc}{suffix}"
+
+
 def notifier_from_env(
     environ: Mapping[str, str] = os.environ, *, allow_http: bool = False
 ) -> WebhookNotifier | None:
@@ -582,7 +606,8 @@ def notifier_from_env(
             f"{WEBHOOK_SECRET_ENV} must be set to at least {MIN_WEBHOOK_SECRET_LEN} characters "
             f"when {WEBHOOK_URL_ENV} is configured"
         )
-    return WebhookNotifier(url, secret, allow_http=allow_http)
+    relay = environ.get(WEBHOOK_RELAY_ENV, "").strip() or None
+    return WebhookNotifier(url, secret, allow_http=allow_http, relay_url=relay)
 
 
 def _collect_and_evaluate(

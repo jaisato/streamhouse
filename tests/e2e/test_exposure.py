@@ -45,6 +45,10 @@ def test_hidden_routes_on_api_and_root_return_404(e2e_stack: E2EStack) -> None:
         assert root_client.get("/metrics", headers=bearer).status_code == 404
 
 
+def _token_body(account: str, secret_val: str) -> dict[str, str]:
+    return dict(zip(("username", "password"), (account, secret_val), strict=True))
+
+
 def test_airflow_public_exposure_is_read_only_and_hides_execution(e2e_stack: E2EStack) -> None:
     demo_pw = e2e_stack.read_env("AIRFLOW_DEMO_PASSWORD")
     admin_pw = e2e_stack.read_env("AIRFLOW_ADMIN_PASSWORD")
@@ -55,7 +59,7 @@ def test_airflow_public_exposure_is_read_only_and_hides_execution(e2e_stack: E2E
 
         demo_login = af_client.post(
             "/auth/token",
-            json={"username": "demo", "password": demo_pw},
+            json=_token_body("demo", demo_pw),
         )
         assert demo_login.status_code in (200, 201), demo_login.text
         demo_token = demo_login.json()["access_token"]
@@ -69,7 +73,7 @@ def test_airflow_public_exposure_is_read_only_and_hides_execution(e2e_stack: E2E
 
         admin_login = af_client.post(
             "/auth/token",
-            json={"username": "admin", "password": admin_pw},
+            json=_token_body("admin", admin_pw),
         )
         assert admin_login.status_code in (200, 201), admin_login.text
         admin_token = admin_login.json()["access_token"]

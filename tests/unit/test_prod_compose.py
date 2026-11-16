@@ -213,11 +213,28 @@ def test_every_own_image_comes_from_ghcr_with_the_release_tag_and_is_never_built
         if name not in OWN_IMAGE_SERVICES:
             assert PINNED_THIRD_PARTY.fullmatch(svc["image"]), f"{name}: {svc['image']}"
 
+    # Compose 2.38 strips `!reset` tags placed inside `<<:` merge anchors, so every own-image
+    # service must carry `build: !reset null` directly on its service block.
+    raw = (ROOT / "compose.prod.yaml").read_text(encoding="utf-8")
+    before_services, _, services_section = raw.partition("\nservices:\n")
+    assert "!reset" not in before_services
+    assert len(re.findall(r"^\s+build:\s+!reset\s+null\s*$", services_section, re.M)) == 12
+
 
 def test_the_task_image_is_the_app_image_of_the_release() -> None:
     scheduler = prod_config()["services"]["airflow-scheduler"]["environment"]
 
     assert scheduler["STREAMHOUSE_APP_IMAGE"] == "ghcr.io/jaisato/streamhouse-app:v0.0.0"
+    assert scheduler["STREAMHOUSE_ALERTS_WEBHOOK_RELAY"] == "http://caddy:8099"
+
+
+def test_caddy_mounts_the_webhook_relay_entrypoint_without_exposing_relay_port() -> None:
+    caddy = prod_config()["services"]["caddy"]
+
+    assert caddy["entrypoint"] == ["/bin/sh", "/opt/streamhouse/caddy-entrypoint.sh"]
+    targets = {vol["target"]: vol for vol in caddy["volumes"]}
+    assert targets["/opt/streamhouse/caddy-entrypoint.sh"]["read_only"] is True
+    assert "STREAMHOUSE_ALERTS_WEBHOOK_URL" in caddy["environment"]
 
 
 def test_every_long_running_service_has_a_limit_and_no_swap() -> None:

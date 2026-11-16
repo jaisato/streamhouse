@@ -394,3 +394,54 @@ def test_sync_makes_directories_world_readable_regardless_of_umask(tmp_path: Pat
         assert (directory.stat().st_mode & 0o777) == 0o755, (
             f"{directory} has mode {oct(directory.stat().st_mode & 0o777)}"
         )
+
+
+def test_forced_command_accepts_the_absolute_gate_path_sent_by_the_wrappers(tmp_path: Path) -> None:
+    fake_bin, deploy_root, calls_out, logger_out = _setup_fake_root(tmp_path)
+
+    sync_res = _run_gate(
+        fake_bin,
+        deploy_root,
+        calls_out,
+        logger_out,
+        ssh_original_command="/usr/local/lib/streamhouse/ssh-gate sync v1.2.3",
+        stdin=_valid_release_tar(),
+    )
+    assert sync_res.returncode == 0, sync_res.stderr.decode("utf-8")
+    assert (deploy_root / "releases" / "v1.2.3" / "compose.yaml").is_file()
+
+    _install_fake_release(deploy_root, "v1.2.3", make_current=True)
+
+    for subcmd, expected_call in (
+        ("deploy v1.2.3", "DEPLOY@v1.2.3 v1.2.3"),
+        ("rollback", "DEPLOY@v1.2.3 rollback"),
+        ("status", "STATUS@v1.2.3 "),
+    ):
+        calls_out.write_text("", encoding="utf-8")
+        res = _run_gate(
+            fake_bin,
+            deploy_root,
+            calls_out,
+            logger_out,
+            ssh_original_command=f"/usr/local/lib/streamhouse/ssh-gate {subcmd}",
+        )
+        assert res.returncode == 0, res.stderr.decode("utf-8")
+        assert calls_out.read_text(encoding="utf-8") == f"{expected_call}\n"
+
+    bare = _run_gate(
+        fake_bin,
+        deploy_root,
+        calls_out,
+        logger_out,
+        ssh_original_command="/usr/local/lib/streamhouse/ssh-gate",
+    )
+    assert bare.returncode == 2
+
+    other = _run_gate(
+        fake_bin,
+        deploy_root,
+        calls_out,
+        logger_out,
+        ssh_original_command="/usr/local/lib/streamhouse/ssh-gate-other status",
+    )
+    assert other.returncode == 2
