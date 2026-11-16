@@ -1,5 +1,6 @@
-# CI de cada PR. Un solo job instala PySpark y el resto de dependencias una vez
-# (ADR-0002); las comprobaciones de ficheros del repo van en un job ligero aparte.
+# CI de cada PR (~21–23 min facturados por ejecución en ubuntu-24.04); también lo llama `release.yml`
+# sobre el commit exacto de cada etiqueta antes de publicar imágenes. Un solo job instala PySpark y el
+# resto de dependencias una vez (ADR-0002); las comprobaciones de ficheros del repo van en un job ligero.
 name: CI
 
 # El CI de la PR es la puerta: la protección de main (`strict` en .github/branch-protection.json) hace que
@@ -10,6 +11,7 @@ name: CI
 # (`gh workflow run integration.yml`).
 on:
   pull_request:
+  workflow_call:
 
 permissions: {}
 
@@ -87,6 +89,7 @@ jobs:
       # avisa; otro modelo de CPU se compara igual (CONTRIBUTING.md).
       - name: Micro-benchmarks (umbral 3x de la referencia)
         id: bench
+        if: ${{ github.event_name == 'pull_request' }}
         run: |
           uv run pytest tests/perf --benchmark-only --benchmark-json=benchmark.json -q
           uv run python scripts/bench_compare.py benchmark.json tests/perf/baseline.json --max-ratio 3.0

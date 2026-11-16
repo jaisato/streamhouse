@@ -1,12 +1,24 @@
-# Tests de integración contra Kafka, SeaweedFS y Postgres reales (Testcontainers). Solo corre a mano
-# (`gh workflow run integration.yml --ref <rama>`): en un repositorio privado cada minuto de Actions se paga,
-# así que ni las PR ni la fusión en main lo ejecutan (ADR-0002); se ejecuta en local con
-# `make test-integration` antes de subir. Ejecuta lo mismo que `make test-integration` y construye las
-# imágenes de la aplicación y de Spark (lo que `make docker-build` y `make docker-build-spark`).
+# Tests de integración contra Kafka, SeaweedFS y Postgres reales (Testcontainers). Minutos facturados en
+# ubuntu-24.04: ~8 min con imágenes y ~5–6 min sin ellas. Solo corre a mano
+# (`gh workflow run integration.yml --ref <rama>`) y también lo llama `release.yml` (sin construir
+# imágenes, que el release construye y escanea aparte): en un repositorio privado cada minuto de Actions
+# se paga, así que ni las PR ni la fusión en main lo ejecutan (ADR-0002); se ejecuta en local con
+# `make test-integration` antes de subir.
 name: Integración
 
 on:
   workflow_dispatch:
+    inputs:
+      build-images:
+        description: "Construir y arrancar las imágenes de la aplicación y de Spark"
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      build-images:
+        description: "Construir y arrancar las imágenes de la aplicación y de Spark"
+        type: boolean
+        default: true
 
 permissions: {}
 
@@ -69,6 +81,7 @@ jobs:
       # que el binario arranca (--version no necesita Kafka ni secretos). `api openapi` tampoco los
       # necesita y, en unos 2 s, importa dentro de la imagen FastAPI, SQLAlchemy, Alembic y DuckDB.
       - name: Imagen de la aplicación (construir y arrancar)
+        if: ${{ inputs.build-images }}
         run: |
           docker build -t streamhouse-app:ci .
           docker run --rm streamhouse-app:ci --version
@@ -77,6 +90,7 @@ jobs:
       # Los jars de Kafka, S3A y Delta se hornean al construir (Ivy); dentro, la CLI arranca con el
       # Python del entorno virtual y spark-submit dice la versión de la distribución.
       - name: Imagen de Spark (construir y arrancar)
+        if: ${{ inputs.build-images }}
         run: |
           . docker/versions.env
           docker build -f docker/spark/Dockerfile \
