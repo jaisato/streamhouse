@@ -58,6 +58,25 @@ previous_tag() {
   fi
 }
 
+hash_release_files() {
+  local release_dir="$1"
+  shift
+  local rel_path
+  local existing=()
+  for rel_path in "$@"; do
+    if [[ -f "${release_dir}/${rel_path}" ]]; then
+      existing+=("$rel_path")
+    fi
+  done
+  if ((${#existing[@]} == 0)); then
+    printf '%s' ""
+    return 0
+  fi
+  (
+    cd "$release_dir" && sha256sum "${existing[@]}"
+  ) | sha256sum | awk '{print $1}'
+}
+
 activate_release_env() {
   local release_dir="$1"
   local tag="$2"
@@ -65,6 +84,20 @@ activate_release_env() {
   export COMPOSE_FILE
   COMPOSE_FILE="$(compose_files_for_dir "$release_dir")"
   export COMPOSE_ENV_FILES="$STREAMHOUSE_ENV_FILE"
+  # Propaga a Compose el resumen de los ficheros montados desde `current/` para que `up -d`
+  # recree Caddy o SeaweedFS cuando una subida o vuelta atrás cambie su configuración o entrypoint.
+  export STREAMHOUSE_CADDY_CONFIG_SHA256
+  STREAMHOUSE_CADDY_CONFIG_SHA256="$(
+    hash_release_files "$release_dir" deploy/caddy/Caddyfile deploy/caddy/entrypoint.sh
+  )"
+  export STREAMHOUSE_SEAWEEDFS_CONFIG_SHA256
+  STREAMHOUSE_SEAWEEDFS_CONFIG_SHA256="$(
+    hash_release_files "$release_dir" deploy/seaweedfs/entrypoint.sh
+  )"
+  export STREAMHOUSE_SEAWEEDFS_INIT_SHA256
+  STREAMHOUSE_SEAWEEDFS_INIT_SHA256="$(
+    hash_release_files "$release_dir" deploy/seaweedfs/init-buckets.sh
+  )"
   if [[ -z "${COMPOSE_PROFILES:-}" ]]; then
     local profiles
     profiles="$(read_env_var COMPOSE_PROFILES)"

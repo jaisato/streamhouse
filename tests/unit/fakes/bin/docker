@@ -35,6 +35,9 @@ def _record(argv: list[str], stdin_data: str, extra: dict[str, Any] | None = Non
             "STREAMHOUSE_APP_DIGEST",
             "STREAMHOUSE_SPARK_DIGEST",
             "STREAMHOUSE_AIRFLOW_DIGEST",
+            "STREAMHOUSE_CADDY_CONFIG_SHA256",
+            "STREAMHOUSE_SEAWEEDFS_CONFIG_SHA256",
+            "STREAMHOUSE_SEAWEEDFS_INIT_SHA256",
         }
     }
     entry: dict[str, Any] = {

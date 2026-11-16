@@ -88,10 +88,10 @@ Ejecuta estos pasos en orden desde tu estación de trabajo:
    SSH_OPTS="-i ~/.ssh/streamhouse_admin" make server-check DEPLOY_HOST=<ipv4>
    ```
 
-   **Qué se ve al acabar**: nueve líneas `OK` seguidas de `server-check: 9/9 comprobaciones en verde` (Docker 29.9.3,
-   usuario `deploy`, `sshd` sin contraseña ni root, `ufw` con solo 22/80/443 TCP, `fail2ban` en `sshd`, swap del host,
-   `/opt/streamhouse` y `/var/backups/streamhouse`, temporizador `streamhouse-backup.timer` activo y guardián
-   `/usr/local/lib/streamhouse/ssh-gate` propiedad de `root:root`).
+   **Qué se ve al acabar**: nueve líneas `OK` y código de salida `0` (`ssh root@<ipv4> denegado`, `docker 29.9.3`,
+   `swap 2.0G` reservado al anfitrión, `sudo denegado` para `deploy`, `PasswordAuthentication no` en `sshd`, `fail2ban
+   active`, temporizador `streamhouse-backup.timer` habilitado, zona horaria `Etc/UTC` y `/opt/streamhouse` con
+   `deploy:deploy 750`). El cortafuegos perimetral de Hetzner restringe la entrada externa a `22/80/443` TCP e ICMP.
 
 7. **Registros DNS del dominio**: crea en tu proveedor DNS los registros `A` y `AAAA` de los cuatro nombres que muestra
    `make tf-output` (`streamhouse.<dominio>`, `api.streamhouse.<dominio>`, `airflow.streamhouse.<dominio>` y
@@ -136,8 +136,8 @@ Ejecuta estos pasos en orden desde tu estación de trabajo:
 
     El guion pide el token de GHCR sin eco en la terminal.
 
-    **Qué se ve al acabar**: `Login Succeeded` de Docker contra `ghcr.io` y
-    `bootstrap: .env instalado en /opt/streamhouse/.env (600)`.
+    **Qué se ve al acabar**: `Entorno subido a deploy@<ipv4>:/opt/streamhouse/.env (permisos 600)`, `Login Succeeded` de
+    Docker contra `ghcr.io` y `Sesión iniciada en ghcr.io en deploy@<ipv4>`.
 
 11. **Publicación de imágenes y primer despliegue por etiqueta**: a partir de este punto entran los pasos del flujo de
     publicación por etiqueta (`vX.Y.Z`) en GitHub Actions y GHCR: registrar la huella SSH del servidor y el secreto
@@ -155,5 +155,5 @@ Ejecuta estos pasos en orden desde tu estación de trabajo:
   días, cinco despliegues con vuelta atrás por el guardián SSH y ensayo completo de copia y restauración con anclas de
   auditoría.
 - **Requiere el servidor real (pasos 5–11)**: emisión de certificados públicos de Let's Encrypt contra DNS real,
-  comprobación en vivo de `cloud-init` y `ufw` en la VM de Hetzner, holgura de memoria en el anfitrión físico CX53 y
-  primera ejecución programada de `streamhouse-backup.timer`.
+  comprobación en vivo de `cloud-init` y del cortafuegos de Hetzner en la VM, holgura de memoria en el anfitrión físico
+  CX53 y primera ejecución programada de `streamhouse-backup.timer`.

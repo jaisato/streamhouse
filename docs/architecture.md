@@ -11,15 +11,15 @@ están en el [ADR-0017](adr/0017-infraestructura-de-produccion-en-un-servidor.md
 En producción ningún contenedor de aplicación, base de datos, broker ni clúster de Spark tiene salida directa a
 Internet ni publica puertos en el host. Solo `caddy` toca a la vez la red exterior (`edge`, para publicar `80/tcp` y
 `443/tcp`, renovar certificados ACME y reenviar únicamente al origen HTTPS de `STREAMHOUSE_ALERTS_WEBHOOK_URL` las
-entregas firmadas `POST` que recibe de `airflow-scheduler` por su puerto interno `:8099`) y la red interna (`streamhouse`,
-`internal: true`, subred fija `10.231.18.0/24`). El proxy del socket de Docker vive en una tercera red interna dedicada
-(`docker-api`, `internal: true`), compartida únicamente con `airflow-scheduler`.
+entregas firmadas `POST` que recibe de `airflow-scheduler` por su puerto interno `:8099`) y la red interna
+(`streamhouse`, `internal: true`, subred fija `10.231.18.0/24`). El proxy del socket de Docker vive en una tercera red
+interna dedicada (`docker-api`, `internal: true`), compartida únicamente con `airflow-scheduler`.
 
 ```mermaid
 flowchart TB
     Internet["Internet (HTTPS 443 / HTTP 80 TCP)"]
 
-    subgraph Host["Servidor Hetzner CX53 (Ubuntu 24.04, ufw 22/80/443 TCP)"]
+    subgraph Host["Servidor Hetzner CX53 (Ubuntu 24.04, cortafuegos Hetzner 22/80/443 TCP)"]
         subgraph EdgeNet["Red edge (salida ACME)"]
             Caddy["caddy (80, 443)<br/>TLS Let's Encrypt + cabeceras"]
         end
@@ -99,7 +99,7 @@ producción, durante los despliegues y durante las copias nocturnas:
 - **Tablas Delta (`s3://lakehouse/{bronze,silver,quarantine,aggregates}/`)**: **únicamente el driver `streaming`**
   escribe commits Delta (tanto las cinco queries continuas como el backfill, la compactación horaria, el `OPTIMIZE`
   nocturno, el `VACUUM` y la retención de Bronze y Silver invocados por su plano de control). Durante `backup.sh`,
-  `restore.sh` y `deploy.sh`, un cerrojo `flock` común (`/opt/streamhouse/.ops.lock`) garantiza que nunca coexistan dos
+  `restore.sh` y `deploy.sh`, un cerrojo `flock` común (`/opt/streamhouse/.lock`) garantiza que nunca coexistan dos
   instancias de `streaming` ni una copia con el driver escribiendo.
 - **Parquet estático en `s3://lakehouse/`**: `producer` escribe `reference/` y `manifests/`; la tarea efímera
   `silver_to_gold_dbt` reconstruye los marts Parquet en `gold/`. Ninguno toca `_delta_log`.
@@ -125,12 +125,13 @@ arranque. En `compose.prod.yaml`, `deploy/seaweedfs/entrypoint.sh` genera seis i
 | Identidad | Permisos efectivos | Servicios que la reciben |
 |---|---|---|
 | S3 `admin` (`STREAMHOUSE_S3_ACCESS_KEY`) | `Admin`, `Read`, `Write`, `List`, `Tagging` en todos los buckets | `objectstore-init`, `backup.sh`, `restore.sh` |
-| S3 `lakehouse` (`STREAMHOUSE_S3_LAKEHOUSE_*`) | `Read:lakehouse`, `Write:lakehouse`, `List:lakehouse` | `producer`, `streaming`, `spark-worker` |
+| S3 `lakehouse` (`STREAMHOUSE_S3_LAKEHOUSE_*`) | `Read:lakehouse`, `Write:lakehouse`, `List:lakehouse` | `producer` y `streaming` (que propaga la configuración S3A a los ejecutores de `spark-worker`) |
 | S3 `api` (`STREAMHOUSE_S3_API_*`) | Lectura/listado en `lakehouse` y `quality`; lectura/escritura/listado en `exports` | `api` (consultas, trabajador de exportaciones, lector de anclas, `/quality/*`) |
 | S3 `signer` (`STREAMHOUSE_S3_SIGNER_*`) | Solo `Read:exports` | `api` (únicamente en el firmador de URLs prefirmadas de `/me/exports/{id}`) |
 | S3 `dashboard` (`STREAMHOUSE_S3_DASHBOARD_*`) | Lectura/listado en `lakehouse` y `quality` | `dashboard` |
 | S3 `tasks` (`STREAMHOUSE_S3_TASKS_*`) | Lectura/escritura/listado en `lakehouse`, `quality` y `exports` | `airflow-scheduler` y contenedores de tarea lanzados por `DockerOperator` |
-| PG `streamhouse` (`STREAMHOUSE_DB_PASSWORD`) | Propietario del esquema y de los disparadores de `audit_log` | `api-migrate`, `backup.sh`, `restore.sh` |
+| PG `postgres` (`POSTGRES_PASSWORD`) | Superusuario de la instancia PostgreSQL (`streamhouse` y `airflow`) | Inicialización del contenedor `postgres`, `backup.sh` (`pg_dump`) y `restore.sh` (`pg_restore`) |
+| PG `streamhouse` (`STREAMHOUSE_DB_PASSWORD`) | Propietario del esquema y de los disparadores de `audit_log` | `api-migrate` |
 | PG `streamhouse_app` (`STREAMHOUSE_DB_APP_PASSWORD`) | `SELECT`/`INSERT`/`UPDATE`/`DELETE` en tablas operativas; solo `SELECT`/`INSERT` en `audit_log`; solo `SELECT` en `alembic_version` | `api` y tarea `portability_sweep` |
 
 ## Dónde viven los secretos y el estado en el servidor
@@ -143,4 +144,4 @@ arranque. En `compose.prod.yaml`, `deploy/seaweedfs/entrypoint.sh` genera seis i
 | Versiones sincronizadas | `/opt/streamhouse/releases/<tag>/`, puntero `current` y marcas `.deployed-tag` / `.previous-tag` | `deploy:deploy`; cada versión contiene solo `compose.yaml`, `compose.prod.yaml`, `deploy/` y `scripts/wait-for-stack.sh` |
 | Certificados TLS y cuenta ACME | Volumen Docker `caddy-data` | Gestionado automáticamente por Caddy; persistente entre despliegues |
 | Datos vivos y derrames a disco | Volúmenes Docker `kafka-data`, `objectstore-data`, `postgres-data`, `spark-work`, `spark-worker-tmp`, `streaming-tmp`, `api-spill`, `dashboard-spill` | En `/var/lib/docker/volumes/`; los contenedores de larga duración tienen `memswap_limit = memory` (cero swap) |
-| Copias nocturnas locales | `/var/backups/streamhouse/<AAAA-MM-DD>/` y puntero `latest` | `deploy:deploy`, modo `0750`; instantáneas de 7 días con enlaces duros a las 04:50 UTC + Hetzner Backups del disco |
+| Copias nocturnas locales | `/var/backups/streamhouse/{current,snapshots,postgres,logs}/` | `deploy:deploy`, modo `0750`; instantáneas de 7 días con enlaces duros a las 04:50 UTC + Hetzner Backups del disco |

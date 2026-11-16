@@ -15,8 +15,12 @@ if [[ ! "$host" =~ ^[A-Za-z0-9._:-]+$ ]]; then
 fi
 
 failures=0
+ssh_opts=()
+if [[ -n "${SSH_OPTS:-}" ]]; then
+  read -r -a ssh_opts <<< "$SSH_OPTS"
+fi
 
-if ssh -o BatchMode=yes -o ConnectTimeout=10 "root@${host}" true >/dev/null 2>&1; then
+if ssh "${ssh_opts[@]}" -o BatchMode=yes -o ConnectTimeout=10 "root@${host}" true >/dev/null 2>&1; then
   echo "FALLA ssh root@${host} aceptado"
   failures=1
 else
@@ -24,7 +28,7 @@ else
 fi
 
 remote_out=""
-if ! remote_out="$(ssh -o BatchMode=yes -o ConnectTimeout=10 "deploy@${host}" 'bash -s' <<'EOF'
+if ! remote_out="$(ssh "${ssh_opts[@]}" -o BatchMode=yes -o ConnectTimeout=10 "deploy@${host}" 'bash -s' <<'EOF'
 set -u
 rc=0
 check() {

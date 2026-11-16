@@ -595,8 +595,8 @@ abortan con código **`5`** si el uso supera el **85 %**.
 
 ### OOM y memoria sin swap
 
-En producción el anfitrión corre con `swapoff -a` y cada contenedor y tarea efímera lleva `memswap_limit` igual a su
-`memory` (`mem_swappiness: 0`).
+En producción el anfitrión reserva 2 GB de swap para el sistema (`vm.swappiness=10`), mientras que cada contenedor y
+tarea efímera lleva `memswap_limit` igual a su `memory` (cero swap para contenedores).
 
 - Para distinguir presión benigna de caché de páginas frente a muertes por memoria, inspecciona el cgroup v2 del
   contenedor (`/sys/fs/cgroup/system.slice/docker-<id>.scope/memory.events` y `memory.stat`):

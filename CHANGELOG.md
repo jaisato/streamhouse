@@ -12,14 +12,14 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   de ejecutores** (`Dockerfile`, `docker/spark/Dockerfile`, `docker/airflow/Dockerfile`, `docker/versions.env`,
   `compose.yaml`, `.trivyignore.yaml` y `.github/dependabot.yml`;
   [ADR-0017](docs/adr/0017-infraestructura-de-produccion-en-un-servidor.md)): todas las imágenes base
-  (`python:3.12-slim`, `eclipse-temurin:17-jre-jammy`, `apache/airflow:3.1.8-python3.12`) y las de `compose.yaml`
-  (`apache/kafka:4.4.0`, `chrislusf/seaweedfs:4.51`, `postgres:17-alpine`, `tecnativa/docker-socket-proxy:v0.5.0`,
-  `provectuslabs/kafka-ui`) van fijadas por digest SHA-256, `ADD --checksum` verifica `apache-spark` y `uv` en
-  compilación, las tres imágenes propias graban `VERSION` y `REVISION` en etiquetas OCI (`org.opencontainers.image.*`) y
-  preinstalan `delta` y `httpfs` de DuckDB en `/opt/duckdb/extensions`, los contenedores `DockerOperator` de Airflow
-  corren con `cap_drop=["ALL"]`, `security_opt=["no-new-privileges:true"]` y `mem_swappiness=0`, `spark-worker` poda los
-  ficheros de ejecutores tras 7 días y Dependabot agrupa en una sola PR mensual `pip`, `github-actions`, `docker` y
-  `terraform`.
+  (`python:3.12-slim-bookworm`, `apache/spark:4.1.4-scala2.13-java21-ubuntu`, `apache/airflow:slim-3.3.2-python3.12` y
+  `ghcr.io/astral-sh/uv:0.13.7`) y las de `compose.yaml` (`apache/kafka:4.4.0`, `chrislusf/seaweedfs:4.51`,
+  `postgres:17-alpine`, `tecnativa/docker-socket-proxy:v0.5.0`, `ghcr.io/kafbat/kafka-ui:v1.5.0`) van fijadas por digest
+  SHA-256, `ADD --checksum` verifica las constraints de Airflow en compilación, las tres imágenes propias graban
+  `VERSION` y `REVISION` en etiquetas OCI (`org.opencontainers.image.*`) y la de la aplicación preinstala `delta` y
+  `httpfs` de DuckDB en `/app/duckdb-extensions`, los contenedores `DockerOperator` de Airflow corren con
+  `cap_drop=["ALL"]`, `security_opt=["no-new-privileges:true"]`, `memswap_limit = mem_limit` y `pids_limit=512`, Spark
+  rota los logs de ejecutores (`20 MiB × 5`) y Dependabot agrupa en una sola PR mensual `uv` y `github-actions`.
 - **Endurecimiento de la API, derrame y latido de exportaciones, firma con identidad de solo lectura, retención de
   Silver y DuckDB de producción** ([api.md](docs/api.md), [SECURITY.md](SECURITY.md),
   [performance.md](docs/performance.md)): `api` añade cuotas diarias de bytes y de trabajos de exportación por titular,
@@ -179,9 +179,10 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     cuatro nombres (`streamhouse.`, `api.`, `airflow.`, `files.`) con HSTS, CSP por superficie, corte `403` de WebSocket
     de otro origen y `404` en `/metrics*` y `/ready`, seis identidades S3 de mínimo privilegio generadas al vuelo en
     SeaweedFS, memoria y `memswap_limit` iguales en los 14 servicios permanentes (`22 976 MiB` + `1 536 MiB` de tarea =
-    `24 512 MiB <= 29 696 MiB` en `cx53`) y rotación `json-file` (`20m × 5`).
+    `24 512 MiB <= 29 696 MiB` en `cx53`) y rotación local de logs (`driver: local`, `20m × 5`).
   - `infra/terraform/` para Hetzner Cloud (`cx53` en `nbg1`/`hel1`/`fsn1`, IPv4 e IPv6 primarias con `prevent_destroy`,
-    cortafuegos en `22/80/443`, `cloud-init` sin secretos con Docker CE fijado, `swapoff -a`, `auditd`,
+    cortafuegos en `22/80/443`, `cloud-init` sin secretos con Docker CE fijado, 2 GB de swap para el anfitrión
+    (`vm.swappiness=10`), `fail2ban`,
     `unattended-upgrades` con reinicio a las `05:45 UTC`, temporizador de copia nocturna a las `04:50 UTC`, umbral de
     disco al 85 % y clave SSH de CI restringida al guardián `/usr/local/lib/streamhouse/ssh-gate`).
   - `deploy/scripts/{deploy,backup,restore,bootstrap,disk-check,compose,lib,server-check,status,sync}.sh`,

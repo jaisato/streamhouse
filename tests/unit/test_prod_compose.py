@@ -237,6 +237,35 @@ def test_caddy_mounts_the_webhook_relay_entrypoint_without_exposing_relay_port()
     assert "STREAMHOUSE_ALERTS_WEBHOOK_URL" in caddy["environment"]
 
 
+def test_release_bound_mount_digests_flow_into_service_configs() -> None:
+    services = prod_config()["services"]
+    assert services["caddy"]["environment"]["STREAMHOUSE_CADDY_CONFIG_SHA256"] == ""
+    assert services["objectstore"]["environment"]["STREAMHOUSE_SEAWEEDFS_CONFIG_SHA256"] == ""
+    assert services["objectstore-init"]["environment"]["STREAMHOUSE_SEAWEEDFS_INIT_SHA256"] == ""
+
+    caddy_sha = "a" * 64
+    seaweed_sha = "b" * 64
+    init_sha = "c" * 64
+    rendered = _run_compose_config(
+        overrides={
+            "STREAMHOUSE_CADDY_CONFIG_SHA256": caddy_sha,
+            "STREAMHOUSE_SEAWEEDFS_CONFIG_SHA256": seaweed_sha,
+            "STREAMHOUSE_SEAWEEDFS_INIT_SHA256": init_sha,
+        }
+    )
+    assert rendered.returncode == 0, rendered.stderr
+    overridden = json.loads(rendered.stdout)["services"]
+    assert overridden["caddy"]["environment"]["STREAMHOUSE_CADDY_CONFIG_SHA256"] == caddy_sha
+    assert (
+        overridden["objectstore"]["environment"]["STREAMHOUSE_SEAWEEDFS_CONFIG_SHA256"]
+        == seaweed_sha
+    )
+    assert (
+        overridden["objectstore-init"]["environment"]["STREAMHOUSE_SEAWEEDFS_INIT_SHA256"]
+        == init_sha
+    )
+
+
 def test_every_long_running_service_has_a_limit_and_no_swap() -> None:
     services = prod_config()["services"]
     long_running = sorted(name for name, svc in services.items() if svc.get("restart") != "no")

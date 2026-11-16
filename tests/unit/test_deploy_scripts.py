@@ -97,12 +97,26 @@ class Harness:
         make_current: bool = False,
         deployed: bool = False,
         previous: str | None = None,
+        caddyfile: str = "{}\n",
+        seaweed_entrypoint: str = "#!/bin/sh\nexit 0\n",
     ) -> Path:
         rel = self.deploy_root / "releases" / tag
         (rel / "deploy" / "scripts").mkdir(parents=True, exist_ok=True)
+        (rel / "deploy" / "caddy").mkdir(parents=True, exist_ok=True)
+        (rel / "deploy" / "seaweedfs").mkdir(parents=True, exist_ok=True)
         (rel / "scripts").mkdir(parents=True, exist_ok=True)
         (rel / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
         (rel / "compose.prod.yaml").write_text("services: {}\n", encoding="utf-8")
+        (rel / "deploy" / "caddy" / "Caddyfile").write_text(caddyfile, encoding="utf-8")
+        (rel / "deploy" / "caddy" / "entrypoint.sh").write_text(
+            '#!/bin/sh\nexec caddy "$@"\n', encoding="utf-8"
+        )
+        (rel / "deploy" / "seaweedfs" / "entrypoint.sh").write_text(
+            seaweed_entrypoint, encoding="utf-8"
+        )
+        (rel / "deploy" / "seaweedfs" / "init-buckets.sh").write_text(
+            "#!/bin/sh\nexit 0\n", encoding="utf-8"
+        )
         shutil.copy(ROOT / "scripts" / "wait-for-stack.sh", rel / "scripts" / "wait-for-stack.sh")
         (rel / "scripts" / "wait-for-stack.sh").chmod(0o755)
         if DEPLOY_SCRIPTS.is_dir():
@@ -718,3 +732,74 @@ def test_no_output_ever_carries_a_secret(tmp_path: Path) -> None:
 
     for out in h.outputs:
         _assert_no_secret_leaked(out)
+
+
+def test_deploy_and_rollback_refresh_release_bound_config_digests(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.install_release(
+        "v0.1.0",
+        make_current=True,
+        deployed=True,
+        caddyfile="# caddy v0.1.0\n",
+        seaweed_entrypoint="#!/bin/sh\n# seaweed v0.1.0\n",
+    )
+    h.install_release(
+        "v0.2.0",
+        caddyfile="# caddy v0.2.0\n",
+        seaweed_entrypoint="#!/bin/sh\n# seaweed v0.2.0\n",
+    )
+
+    up_res = h.run("deploy.sh", "v0.2.0", from_release="v0.2.0")
+    assert up_res.returncode == 0, up_res.stderr
+
+    ps_res = h.run("compose.sh", "ps", from_release="v0.2.0")
+    assert ps_res.returncode == 0, ps_res.stderr
+
+    rb_res = h.run("deploy.sh", "rollback", from_release="v0.2.0")
+    assert rb_res.returncode == 0, rb_res.stderr
+
+    up_calls = [c for c in h.calls("docker") if c["argv"][:1] == ["compose"] and "up" in c["argv"]]
+    assert len(up_calls) == 2
+    v2_env = up_calls[0]["env"]
+    v1_env = up_calls[1]["env"]
+    assert len(v2_env["STREAMHOUSE_CADDY_CONFIG_SHA256"]) == 64
+    assert len(v1_env["STREAMHOUSE_CADDY_CONFIG_SHA256"]) == 64
+    assert v2_env["STREAMHOUSE_CADDY_CONFIG_SHA256"] != v1_env["STREAMHOUSE_CADDY_CONFIG_SHA256"]
+    assert (
+        v2_env["STREAMHOUSE_SEAWEEDFS_CONFIG_SHA256"]
+        != v1_env["STREAMHOUSE_SEAWEEDFS_CONFIG_SHA256"]
+    )
+
+    ps_call = next(
+        c for c in h.calls("docker") if c["argv"][:1] == ["compose"] and c["argv"][-1:] == ["ps"]
+    )
+    assert (
+        ps_call["env"]["STREAMHOUSE_CADDY_CONFIG_SHA256"]
+        == (v2_env["STREAMHOUSE_CADDY_CONFIG_SHA256"])
+    )
+
+
+def test_ssh_wrappers_forward_ssh_opts_when_set(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    fake_repo = tmp_path / "repo"
+    fake_repo.mkdir()
+    h.set_config(
+        {
+            "git_toplevel": str(fake_repo),
+            "ssh_gate_passthrough": str(ROOT / "deploy" / "ssh" / "ssh-gate.sh"),
+        }
+    )
+    ext_env = h._write_env(tmp_path / "outside.env")
+    key_path = str(tmp_path / "streamhouse_admin")
+    ssh_opts = {"SSH_OPTS": f"-i {key_path} -p 2222"}
+
+    boot = h.run("bootstrap.sh", "--env-only", "203.0.113.10", str(ext_env), extra_env=ssh_opts)
+    assert boot.returncode == 0, boot.stderr
+
+    sync = h.run("sync.sh", "203.0.113.10", "v1.2.3", extra_env=ssh_opts)
+    assert sync.returncode == 0, sync.stderr
+
+    ssh_calls = h.calls("ssh")
+    assert len(ssh_calls) == 2
+    for call in ssh_calls:
+        assert call["argv"][:4] == ["-i", key_path, "-p", "2222"]

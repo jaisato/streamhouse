@@ -38,6 +38,7 @@ PROD_ENV ?= $(HOME)/.config/streamhouse/prod.env
 DEPLOY_HOST ?=
 GHCR_USER ?= jaisato
 DEPLOY_TAG ?=
+SSH_OPTS ?=
 # Imagen de Trivy fijada por digest para `make image-scan`.
 TRIVY_IMAGE := aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
 TRIVY_RUN = docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro \
@@ -323,11 +324,11 @@ deploy-sync: ## Sincroniza el paquete de DEPLOY_TAG=vX.Y.Z en DEPLOY_HOST a trav
 
 deploy-run: ## Ejecuta el despliegue de DEPLOY_TAG=vX.Y.Z en DEPLOY_HOST a través del guardián SSH
 	@test -n "$(DEPLOY_HOST)" -a -n "$(DEPLOY_TAG)" || { echo "uso: make deploy-run DEPLOY_HOST=<ip> DEPLOY_TAG=vX.Y.Z" >&2; exit 2; }
-	ssh "deploy@$(DEPLOY_HOST)" "/usr/local/lib/streamhouse/ssh-gate deploy $(DEPLOY_TAG)"
+	ssh $(SSH_OPTS) "deploy@$(DEPLOY_HOST)" "/usr/local/lib/streamhouse/ssh-gate deploy $(DEPLOY_TAG)"
 
 deploy-status: ## Consulta el estado operativo en DEPLOY_HOST a través del guardián SSH
 	@test -n "$(DEPLOY_HOST)" || { echo "uso: make deploy-status DEPLOY_HOST=<ip>" >&2; exit 2; }
-	ssh "deploy@$(DEPLOY_HOST)" "/usr/local/lib/streamhouse/ssh-gate status"
+	ssh $(SSH_OPTS) "deploy@$(DEPLOY_HOST)" "/usr/local/lib/streamhouse/ssh-gate status"
 
 server-check: ## Comprueba por SSH el endurecimiento de DEPLOY_HOST tras el aprovisionamiento con cloud-init
 	@test -n "$(DEPLOY_HOST)" || { echo "uso: make server-check DEPLOY_HOST=<ip>" >&2; exit 2; }

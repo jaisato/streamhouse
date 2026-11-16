@@ -69,7 +69,12 @@ if [[ -z "$domain" || -z "$acme_email" ]]; then
   exit 2
 fi
 
-ssh "deploy@${host}" 'umask 077 && cat > /opt/streamhouse/.env' < "$env_real"
+ssh_opts=()
+if [[ -n "${SSH_OPTS:-}" ]]; then
+  read -r -a ssh_opts <<< "$SSH_OPTS"
+fi
+
+ssh "${ssh_opts[@]}" "deploy@${host}" 'umask 077 && cat > /opt/streamhouse/.env' < "$env_real"
 echo "Entorno subido a deploy@${host}:/opt/streamhouse/.env (permisos 600)"
 
 if [[ $env_only -eq 1 ]]; then
@@ -89,6 +94,6 @@ if [[ -z "$token" ]]; then
   exit 2
 fi
 
-printf '%s\n' "$token" | ssh "deploy@${host}" "docker login ghcr.io -u '${ghcr_user}' --password-stdin"
+printf '%s\n' "$token" | ssh "${ssh_opts[@]}" "deploy@${host}" "docker login ghcr.io -u '${ghcr_user}' --password-stdin"
 unset token
 echo "Sesión iniciada en ghcr.io en deploy@${host}"

@@ -127,7 +127,7 @@ intervención manual exigía resolver seis problemas a la vez:
 
 - `infra/terraform/` aprovisiona en Hetzner Cloud (`hcloud 1.70.2`, Terraform `1.17.1`) IPv4 e IPv6 primarias fijas,
   cortafuegos (`22/80/443` TCP), servidor Ubuntu 24.04 con copias habilitadas y `cloud-init` sin secretos (Docker
-  `29.9.3`, `ufw`, `fail2ban`, reinicio automático de parches a las `05:45 UTC`, temporizador `streamhouse-backup.timer`
+  `29.9.3`, `fail2ban`, reinicio automático de parches a las `05:45 UTC`, temporizador `streamhouse-backup.timer`
   a las `04:50 UTC`, clave del dueño con `from=` y clave de CI restringida a `/usr/local/lib/streamhouse/ssh-gate`,
   propiedad de `root:root` fuera de `/opt/streamhouse`). No se define una variable `backup_offsite` vacía.
 - El guardián acepta `sync vX.Y.Z` (idempotente si el contenido coincide; código `2` si difiere en la versión activa),

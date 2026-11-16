@@ -20,9 +20,14 @@ if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 2
 fi
 
+ssh_opts=()
+if [[ -n "${SSH_OPTS:-}" ]]; then
+  read -r -a ssh_opts <<< "$SSH_OPTS"
+fi
+
 git archive --format=tar "$tag" \
   compose.yaml \
   compose.prod.yaml \
   deploy \
   scripts/wait-for-stack.sh \
-  | ssh "deploy@${host}" "/usr/local/lib/streamhouse/ssh-gate sync ${tag}"
+  | ssh "${ssh_opts[@]}" "deploy@${host}" "/usr/local/lib/streamhouse/ssh-gate sync ${tag}"
