@@ -185,7 +185,7 @@ def test_history_seed_refuses_to_run_when_control_plane_answers(
 
 
 def test_own_spark_session_respects_jars_baked_without_control_token(
-    seed_mod: ModuleType, monkeypatch: pytest.MonkeyPatch
+    seed_mod: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     captured: dict[str, object] = {}
 
@@ -206,7 +206,8 @@ def test_own_spark_session_respects_jars_baked_without_control_token(
     monkeypatch.delenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", raising=False)
     monkeypatch.setattr(seed_mod, "build_spark_session", _fake_build)
 
-    session, cfg = seed_mod._own_spark_session()
+    session, cfg = seed_mod._own_spark_session(scratch_root=tmp_path)
     assert session == "fake-session"
     assert cfg.jars_baked is True
     assert captured["packages"] == ()
+    assert captured["warehouse"] == tmp_path / "warehouse"

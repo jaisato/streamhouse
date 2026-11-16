@@ -309,7 +309,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def _own_spark_session() -> tuple[SparkSession, StreamingSettings, Path]:
+def _own_spark_session(
+    *, scratch_root: Path | None = None
+) -> tuple[SparkSession, StreamingSettings]:
     errors: list[str] = []
     s3 = load_settings(S3Settings, errors)
     if s3 is None:
@@ -326,8 +328,8 @@ def _own_spark_session() -> tuple[SparkSession, StreamingSettings, Path]:
     os.environ.setdefault("PYSPARK_PYTHON", sys.executable)
     os.environ.setdefault("PYSPARK_DRIVER_PYTHON", sys.executable)
     packages = () if local_settings.jars_baked else SPARK_PACKAGES
-    scratch_root = Path(tempfile.mkdtemp(prefix="streamhouse-history-seed-"))
-    warehouse = scratch_root / "warehouse"
+    base_dir = scratch_root or Path(tempfile.mkdtemp(prefix="streamhouse-history-seed-"))
+    warehouse = base_dir / "warehouse"
     session = build_spark_session(
         local_settings,
         s3,
@@ -335,7 +337,7 @@ def _own_spark_session() -> tuple[SparkSession, StreamingSettings, Path]:
         packages=packages,
         warehouse=warehouse,
     )
-    return session, local_settings, scratch_root
+    return session, local_settings
 
 
 def main(
@@ -357,7 +359,8 @@ def main(
     scratch_root: Path | None = None
     t0 = time.monotonic()
     if spark is None:
-        session, streaming_cfg, scratch_root = _own_spark_session()
+        scratch_root = Path(tempfile.mkdtemp(prefix="streamhouse-history-seed-"))
+        session, streaming_cfg = _own_spark_session(scratch_root=scratch_root)
         default_base = f"s3a://{streaming_cfg.bucket}"
         default_ref = streaming_cfg.reference_prefix
     else:
