@@ -530,6 +530,27 @@ def test_restore_sets_aside_the_anchors_newer_than_the_backup(tmp_path: Path) ->
     assert any("audit/anchors-set-aside/restore-" in line for line in rclone_args)
 
 
+def test_restore_without_snapshot_anchors_still_sets_aside_existing_store_anchors(
+    tmp_path: Path,
+) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0", make_current=True, deployed=True)
+    _prepare_backup_for_restore(h, "2026-11-15")
+    shutil.rmtree(h.backup_root / "snapshots" / "2026-11-15" / "quality" / "audit")
+
+    res = h.run("restore.sh", "2026-11-15", "--yes", from_release="v0.1.0")
+
+    assert res.returncode == 0, res.stderr
+    rclone_args = [
+        " ".join(c["argv"]) for c in h.calls("docker") if "rclone/rclone:" in " ".join(c["argv"])
+    ]
+    assert any(
+        "s3:quality/audit/anchors" in line and "audit/anchors-set-aside/restore-" in line
+        for line in rclone_args
+    )
+    assert not list(h.deploy_root.glob(".empty-anchors.*"))
+
+
 def test_restore_with_fresh_kafka_starts_the_driver_once_without_failing_on_data_loss(
     tmp_path: Path,
 ) -> None:

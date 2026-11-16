@@ -183,9 +183,10 @@ def _handle_rclone_run(argv: list[str], stdin_data: str, cfg: dict[str, Any]) ->
         sys.stderr.write("rclone sync lakehouse failed\n")
         return 1
 
-    # Materialize files on the mounted backup directory when syncing from S3 -> local backup
+    # Materialize files on the mounted backup directory only when syncing S3 -> local RW backup
+    is_ro_backup = any(a.endswith(":/backup:ro") for a in argv)
     backup_mount = mounts.get("/backup")
-    if backup_mount is not None:
+    if backup_mount is not None and not is_ro_backup:
         if "s3:quality" in joined:
             target = backup_mount / "quality" / "audit" / "anchors"
             target.mkdir(parents=True, exist_ok=True)

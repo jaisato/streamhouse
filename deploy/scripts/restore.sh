@@ -59,9 +59,13 @@ if [[ ! -d "$snap_dir" || ! -f "${pg_dir}/streamhouse.dump" || ! -f "${pg_dir}/a
 fi
 
 rclone_env=""
+empty_anchors_dir=""
 cleanup() {
   if [[ -n "$rclone_env" && -f "$rclone_env" ]]; then
     rm -f "$rclone_env"
+  fi
+  if [[ -n "$empty_anchors_dir" && -d "$empty_anchors_dir" ]]; then
+    rmdir "$empty_anchors_dir" 2>/dev/null || rm -rf -- "$empty_anchors_dir"
   fi
 }
 trap cleanup EXIT
@@ -113,6 +117,21 @@ run_rclone sync "/backup/quality" "s3:${quality_bucket}" --exclude "audit/**"
 if [[ -d "${snap_dir}/quality/audit/anchors" ]]; then
   run_rclone sync \
     "/backup/quality/audit/anchors" \
+    "s3:${quality_bucket}/audit/anchors" \
+    --backup-dir "s3:${quality_bucket}/audit/anchors-set-aside/restore-${restore_ts}/"
+else
+  empty_anchors_dir="$(mktemp -d "${STREAMHOUSE_DEPLOY_ROOT}/.empty-anchors.XXXXXX")"
+  chmod 0755 "$empty_anchors_dir"
+  docker run --rm \
+    --network "$docker_net" \
+    --cap-drop ALL \
+    --security-opt no-new-privileges:true \
+    --read-only \
+    --user "$(id -u):$(id -g)" \
+    --env-file "$rclone_env" \
+    -v "${empty_anchors_dir}:/empty:ro" \
+    "$RCLONE_IMAGE" sync \
+    "/empty" \
     "s3:${quality_bucket}/audit/anchors" \
     --backup-dir "s3:${quality_bucket}/audit/anchors-set-aside/restore-${restore_ts}/"
 fi
