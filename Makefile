@@ -41,13 +41,16 @@ DEPLOY_TAG ?=
 SSH_OPTS ?=
 # Imagen de Trivy fijada por digest para `make image-scan`.
 TRIVY_IMAGE := aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+# Registro OCI local fijado por digest para `make e2e` y los ensayos locales de despliegue.
+REGISTRY_IMAGE := registry:3.1.2@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
 TRIVY_RUN = docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro \
 	-v streamhouse-trivy-cache:/root/.cache/ \
 	-v "$(CURDIR)/.trivyignore.yaml:/work/.trivyignore.yaml:ro" -w /work \
 	$(TRIVY_IMAGE) image --scanners vuln --ignore-unfixed --ignorefile .trivyignore.yaml
 
-# Prefijo, etiqueta y metadatos OCI de `make docker-build*` y `make image-scan`.
+# Prefijo, etiqueta y metadatos OCI de `make docker-build*`, `make image-smoke` y `make image-scan`.
 IMAGE_PREFIX ?= streamhouse
+IMAGE ?=
 TAG ?= local
 VERSION ?= dev
 REVISION ?= $(shell git rev-parse --short HEAD)
@@ -82,7 +85,7 @@ SOAK_OUT ?= docs/perf/perf-prod-local.json
 HISTORY_DAYS ?= 30
 HISTORY_UNTIL ?= $(shell date -u +%Y-%m-%d)
 
-.PHONY: help install lock lint format typecheck test test-dags test-integration e2e e2e-down prod-soak history-measure bench bench-save perf perf-day audit prod-config caddy-validate tf-init tf-fmt tf-validate tf-plan tf-apply tf-output tf-lock cloud-init-check repo-checks ci clean env env-prod deploy-bootstrap deploy-env deploy-sync deploy-run deploy-status server-check release-check release-notes release-prepare up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
+.PHONY: help install lock lint format typecheck test test-dags test-integration e2e e2e-down prod-soak history-measure bench bench-save perf perf-day audit prod-config caddy-validate tf-init tf-fmt tf-validate tf-plan tf-apply tf-output tf-lock cloud-init-check repo-checks ci clean env env-prod deploy-bootstrap deploy-env deploy-sync deploy-run deploy-status server-check release-check release-notes release-prepare up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-smoke image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -394,6 +397,21 @@ docker-build-airflow: ## Construye la imagen de Airflow con los DAG horneados ($
 		--build-arg "VERSION=$(VERSION)" --build-arg "REVISION=$(REVISION)" \
 		-t $(IMAGE_PREFIX)-airflow:$(TAG) .
 
+image-smoke: ## Comprueba que la imagen propia ($(IMAGE_PREFIX)-$(IMAGE):$(TAG)) arranca sin servicios externos
+	$(if $(filter-out app spark airflow,$(IMAGE))$(if $(strip $(IMAGE)),,missing),$(error Uso: make image-smoke IMAGE=app|spark|airflow [TAG=...]))
+ifeq ($(IMAGE),app)
+	docker run --rm $(IMAGE_PREFIX)-app:$(TAG) --version
+	docker run --rm $(IMAGE_PREFIX)-app:$(TAG) api openapi --out /tmp/openapi.json
+endif
+ifeq ($(IMAGE),spark)
+	docker run --rm $(IMAGE_PREFIX)-spark:$(TAG) driver --version
+	docker run --rm --entrypoint /opt/spark/bin/spark-submit $(IMAGE_PREFIX)-spark:$(TAG) --version
+endif
+ifeq ($(IMAGE),airflow)
+	docker run --rm $(IMAGE_PREFIX)-airflow:$(TAG) version
+	docker run --rm --entrypoint python $(IMAGE_PREFIX)-airflow:$(TAG) -c "import streamhouse.orchestration.schedules"
+endif
+
 image-scan: ## Escanea con Trivy las imágenes propias (SCAN_IMAGES, TAG) y, en modo informe, las de terceros (SCAN_THIRD_PARTY)
 	$(if $(filter-out app spark airflow,$(SCAN_IMAGES)),$(error SCAN_IMAGES desconocido: $(filter-out app spark airflow,$(SCAN_IMAGES))))
 ifneq ($(filter app,$(SCAN_IMAGES)),)
@@ -417,6 +435,9 @@ image-digests: ## Imprime tag -> digest actual en el registro de cada imagen fij
 		"apache/spark:$$SPARK_IMAGE_TAG" \
 		"apache/airflow:$$AIRFLOW_IMAGE_TAG" \
 		"tecnativa/docker-socket-proxy:$$DOCKER_SOCKET_PROXY_TAG" \
+		"moby/buildkit:v0.34.2" \
+		"docker/buildkit-syft-scanner:1.12.1" \
+		"registry:3.1.2" \
 		$$($(UV) run python -c "import pathlib, yaml; yaml.SafeLoader.add_multi_constructor('!', lambda l, s, n: None); files = [pathlib.Path(p) for p in ('compose.yaml', 'compose.prod.yaml') if pathlib.Path(p).is_file()]; refs = sorted({str(svc['image']).split('@', 1)[0] for f in files for svc in yaml.safe_load(f.read_text()).get('services', {}).values() if 'image' in svc and not str(svc['image']).startswith('\$${')}); print(' '.join(refs))"); \
 	do \
 		digest=$$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "$$ref" | tr -d '"'); \

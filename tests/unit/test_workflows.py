@@ -736,3 +736,52 @@ def test_the_release_targets_call_the_release_script() -> None:
     )
     for target in ("release-check", "release-notes", "release-prepare"):
         assert re.search(rf"^\.PHONY:.* {re.escape(target)}( |$)", makefile, re.M)
+
+
+def test_image_smoke_runs_what_integration_runs() -> None:
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+    assert re.search(r"^\.PHONY:.* image-smoke( |$)", makefile, re.M)
+
+    steps = _load("integration.yml")["jobs"]["integration"]["steps"]
+    app_step = next(
+        s for s in steps if s.get("name") == "Imagen de la aplicación (construir y arrancar)"
+    )
+    spark_step = next(s for s in steps if s.get("name") == "Imagen de Spark (construir y arrancar)")
+
+    expected_app_runs = [
+        line.strip()
+        for line in app_step["run"].splitlines()
+        if line.strip().startswith("docker run ")
+    ]
+    expected_spark_runs = [
+        line.strip()
+        for line in spark_step["run"].splitlines()
+        if line.strip().startswith("docker run ")
+    ]
+
+    smoke_app = subprocess.run(
+        ["make", "-n", "image-smoke", "IMAGE=app", "TAG=ci"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    smoke_spark = subprocess.run(
+        ["make", "-n", "image-smoke", "IMAGE=spark", "TAG=ci"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    smoke_airflow = subprocess.run(
+        ["make", "-n", "image-smoke", "IMAGE=airflow", "TAG=ci"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+
+    assert [line.strip() for line in smoke_app if line.strip()] == expected_app_runs
+    assert [line.strip() for line in smoke_spark if line.strip()] == expected_spark_runs
+    assert any("streamhouse-airflow:ci" in line and "version" in line for line in smoke_airflow)
+    assert any("import streamhouse.orchestration.schedules" in line for line in smoke_airflow)
