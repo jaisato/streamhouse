@@ -6,6 +6,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-16
+
 ### Cambiado
 
 - **Despliegue de producción por digest SHA-256, sesión desacoplada de SSH y reintentos del productor ante caídas breves
