@@ -31,8 +31,9 @@ manifests/
 reference/
 # Salvo las tablas de referencia de los fixtures del lakehouse (scripts/lakehouse_fixtures.py)
 !/tests/fixtures/lakehouse/reference/
-# Informe y ficheros de `make chaos`
+# Informe y ficheros de `make chaos` y `make chaos-store`
 chaos-report*
+chaos-store-report*
 # Informes de `make perf`; los de las cifras publicadas se copian a docs/perf/, que sí va a git
 /perf/
 spark-warehouse/

@@ -72,6 +72,7 @@ ENV_FILE ?= .env
 # Semilla y duración del guion de caos (`make chaos`, `make chaos-plan`).
 SEED ?= 42
 MINUTES ?= 6
+STORE_MINUTES ?= 8
 CHAOS_ARGS = --seed $(SEED) --minutes $(MINUTES) --env-file $(ENV_FILE)
 # Tasas (ev/s) y minutos de prueba de resistencia de `make perf` (0: sin ella).
 PERF_RATES ?= 500,1000,2000
@@ -94,7 +95,7 @@ SOAK_OUT ?= docs/perf/perf-prod-local.json
 HISTORY_DAYS ?= 30
 HISTORY_UNTIL ?= $(shell date -u +%Y-%m-%d)
 
-.PHONY: help install lock lint format typecheck test test-dags test-integration e2e e2e-down prod-soak history-measure bench bench-save perf perf-day audit prod-config caddy-validate tf-init tf-fmt tf-validate tf-plan tf-apply tf-output tf-lock cloud-init-check repo-checks ci clean env env-prod deploy-bootstrap deploy-env deploy-sync deploy-run deploy-status deploy-check deploy-check-e2e server-check release-check release-notes release-prepare up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-smoke image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
+.PHONY: help install lock lint format typecheck test test-dags test-integration e2e e2e-down prod-soak history-measure bench bench-save perf perf-day audit prod-config caddy-validate tf-init tf-fmt tf-validate tf-plan tf-apply tf-output tf-lock cloud-init-check repo-checks ci clean env env-prod deploy-bootstrap deploy-env deploy-sync deploy-run deploy-status deploy-check deploy-check-e2e server-check release-check release-notes release-prepare up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-smoke image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-store chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -539,6 +540,9 @@ streaming-metrics: ## Métricas Prometheus (/metrics) del driver de streaming
 # Proyecto de compose aislado (streamhouse-chaos), volúmenes nuevos y sin puertos en el host: no toca el stack local.
 chaos: docker-build docker-build-spark ## Caos reproducible: tumba worker, driver y broker, rellena y reconcilia (unos 12 min; informe en chaos-report.json)
 	$(UV) run python scripts/chaos.py $(CHAOS_ARGS)
+
+chaos-store: docker-build docker-build-spark ## Caos del almacén S3: detiene objectstore 60 s bajo carga, verifica reintentos del productor y reconcilia (informe en chaos-store-report.json)
+	$(UV) run python scripts/chaos.py --seed $(SEED) --minutes $(STORE_MINUTES) --env-file $(ENV_FILE) --scenario store --project streamhouse-chaos-store --report chaos-store-report.json
 
 # Proyecto aislado (streamhouse-perf), uno nuevo por tasa; informes JSON en perf/ (fuera de git).
 perf: docker-build docker-build-spark ## Rendimiento a PERF_RATES ev/s durante MINUTES (unos 12 min por tasa); SOAK=<min> añade la de resistencia

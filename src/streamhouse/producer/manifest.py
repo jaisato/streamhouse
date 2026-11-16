@@ -6,7 +6,8 @@ loss and zero duplicates against the lakehouse. The schema is fixed (see :data:`
 """
 
 import re
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import urlsplit
@@ -17,7 +18,10 @@ import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 
 from streamhouse.config import S3Settings
+from streamhouse.logging import get_logger
 from streamhouse.producer.faults import FaultKind
+
+S3_MAX_ATTEMPTS = 10
 
 _FIELDS: dict[str, pa.DataType] = {
     "run_id": pa.string(),
@@ -31,6 +35,7 @@ _FIELDS: dict[str, pa.DataType] = {
 _SCHEMA = pa.schema(_FIELDS)
 _PART = re.compile(r"part-.*\.parquet")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+_log = get_logger(__name__)
 
 
 class ManifestExistsError(ValueError):
@@ -71,6 +76,8 @@ class ManifestWriter:
         base_uri: str,
         filesystem: pafs.FileSystem | None = None,
         flush_every: int = 10_000,
+        retry_delays_s: Sequence[float] = (5.0, 15.0, 30.0),
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if flush_every < 1:
             raise ValueError(f"flush_every must be at least 1, got {flush_every}")
@@ -80,6 +87,8 @@ class ManifestWriter:
         self._filesystem = filesystem
         self._directory = f"{base_uri.rstrip('/')}/{run_id}"
         self._flush_every = flush_every
+        self._retry_delays_s = tuple(float(d) for d in retry_delays_s)
+        self._sleep = sleep
         self._buffer: list[ManifestEntry] = []
         self._paths: list[str] = []
         self._checked = False
@@ -114,6 +123,26 @@ class ManifestWriter:
         return list(self._paths)
 
     def _write_part(self) -> None:
+        attempt = 0
+        while True:
+            try:
+                self._write_part_once()
+                return
+            except OSError as error:
+                if attempt >= len(self._retry_delays_s):
+                    raise
+                delay_s = self._retry_delays_s[attempt]
+                attempt += 1
+                _log.warning(
+                    "manifest_part_retry",
+                    run_id=self._run_id,
+                    attempt=attempt,
+                    wait_s=delay_s,
+                    error_type=type(error).__name__,
+                )
+                self._sleep(delay_s)
+
+    def _write_part_once(self) -> None:
         self.ensure_unused()
         columns = {
             "run_id": [e.run_id for e in self._buffer],
@@ -154,4 +183,5 @@ def s3_filesystem(
         region=settings.region,
         allow_bucket_creation=False,
         allow_bucket_deletion=False,
+        retry_strategy=pafs.AwsStandardS3RetryStrategy(max_attempts=S3_MAX_ATTEMPTS),
     )
