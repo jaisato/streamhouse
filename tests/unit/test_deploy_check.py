@@ -275,9 +275,7 @@ def test_missing_hsts_names_the_host() -> None:
     mod = _import_mod()
     certs, now = _healthy_certs(mod)
     bad_airflow_headers = {"x-content-type-options": "nosniff"}
-    transport, _ = _healthy_transport(
-        header_overrides={f"airflow.{DOMAIN}": bad_airflow_headers}
-    )
+    transport, _ = _healthy_transport(header_overrides={f"airflow.{DOMAIN}": bad_airflow_headers})
 
     out = io.StringIO()
     rc = mod.main(
@@ -325,9 +323,7 @@ def test_the_internal_ca_is_accepted_only_with_ca(tmp_path: Path) -> None:
         stderr=io.StringIO(),
     )
     assert rc_no_ca == 1
-    assert any(
-        line.startswith("FALLA certificates") for line in out_no_ca.getvalue().splitlines()
-    )
+    assert any(line.startswith("FALLA certificates") for line in out_no_ca.getvalue().splitlines())
 
     ca_file = tmp_path / "caddy-root.crt"
     ca_file.write_text("-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n")
@@ -428,7 +424,14 @@ def test_the_export_is_requested_finished_and_downloaded(monkeypatch: pytest.Mon
 
     out = io.StringIO()
     rc = mod.main(
-        ["--domain", DOMAIN, "--only", "export-download", "--export-key-env", "STREAMHOUSE_TEST_KEY"],
+        [
+            "--domain",
+            DOMAIN,
+            "--only",
+            "export-download",
+            "--export-key-env",
+            "STREAMHOUSE_TEST_KEY",
+        ],
         transport=transport,
         certs=certs,
         now=lambda: now,
@@ -454,7 +457,14 @@ def test_the_export_key_is_never_printed(monkeypatch: pytest.MonkeyPatch) -> Non
     out = io.StringIO()
     err = io.StringIO()
     rc = mod.main(
-        ["--domain", DOMAIN, "--only", "export-download", "--export-key-env", "STREAMHOUSE_TEST_KEY"],
+        [
+            "--domain",
+            DOMAIN,
+            "--only",
+            "export-download",
+            "--export-key-env",
+            "STREAMHOUSE_TEST_KEY",
+        ],
         transport=transport,
         certs=certs,
         now=lambda: now,

@@ -33,7 +33,6 @@ def _load(name: str) -> dict[str, Any]:
     return workflow
 
 
-@pytest.mark.xfail(strict=True, reason="release.yml is added in the release workflow commit")
 def test_the_workflows_are_found() -> None:
     assert {path.name for path in WORKFLOWS} >= {"ci.yml", "integration.yml", "release.yml"}
 

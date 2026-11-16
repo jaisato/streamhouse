@@ -261,7 +261,7 @@ def _safe_request(
         status, resp_headers, raw = transport(method, url, headers, body)
         norm_headers = {k.lower(): v for k, v in resp_headers.items()}
         return status, norm_headers, raw, None
-    except Exception as exc:  # noqa: BLE001 - network/TLS errors become check failures
+    except Exception as exc:
         return None, {}, b"", type(exc).__name__
 
 
@@ -393,7 +393,7 @@ def _evaluate_single_check(
                 return Check(
                     name,
                     False,
-                    f"{host} (hsts={hsts!r}, x-content-type-options={nosniff!r}, server={has_server})",
+                    f"{host} (hsts={hsts!r}, nosniff={nosniff!r}, server={has_server})",
                 )
         return Check(name, True, "4 nombres con HSTS, nosniff y sin Server")
 
@@ -402,7 +402,7 @@ def _evaluate_single_check(
         for host in hosts:
             try:
                 info = certs(host)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 return Check(name, False, f"{host} ({type(exc).__name__})")
             if not _host_matches_san(host, info.san_dns):
                 return Check(name, False, f"{host} fuera del SAN ({info.san_dns})")
@@ -552,19 +552,31 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Comprueba desde fuera los cuatro nombres HTTPS de streamhouse."
     )
-    parser.add_argument("--domain", required=True, help="Dominio raíz (p. ej. streamhouse.jasato.com)")
-    parser.add_argument("--expect-version", default=None, help="Versión esperada en /health (X.Y.Z)")
-    parser.add_argument("--connect", default=None, help="Dirección TCP HOST:PUERTO (mantiene SNI y Host)")
-    parser.add_argument("--ca", type=Path, default=None, help="CA PEM de confianza (acepta CA interna)")
+    parser.add_argument(
+        "--domain", required=True, help="Dominio raíz (p. ej. streamhouse.jasato.com)"
+    )
+    parser.add_argument(
+        "--expect-version", default=None, help="Versión esperada en /health (X.Y.Z)"
+    )
+    parser.add_argument(
+        "--connect", default=None, help="Dirección TCP HOST:PUERTO (mantiene SNI y Host)"
+    )
+    parser.add_argument(
+        "--ca", type=Path, default=None, help="CA PEM de confianza (acepta CA interna)"
+    )
     parser.add_argument(
         "--export-key-env",
         default=None,
         help="Nombre de la variable de entorno con la clave de API para export-download",
     )
     parser.add_argument("--only", default=None, help="Lista separada por comas de comprobaciones")
-    parser.add_argument("--retry-for", type=float, default=0.0, help="Segundos de reintento (cada 10 s)")
+    parser.add_argument(
+        "--retry-for", type=float, default=0.0, help="Segundos de reintento (cada 10 s)"
+    )
     parser.add_argument("--min-cert-days", type=int, default=14, help="Días mínimos de validez TLS")
-    parser.add_argument("--timeout", type=float, default=10.0, help="Plazo por petición en segundos")
+    parser.add_argument(
+        "--timeout", type=float, default=10.0, help="Plazo por petición en segundos"
+    )
     return parser
 
 
