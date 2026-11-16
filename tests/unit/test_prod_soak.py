@@ -230,3 +230,92 @@ def test_run_soak_samples_with_monotonic_clock_and_writes_report(
     assert report["services"]["api"]["proposed_mib"] == 1280
     assert report["services"]["caddy"]["peak_mib"] == 90.0
     assert report["services"]["caddy"]["proposed_mib"] == 128
+
+
+def test_run_soak_fails_when_a_sampled_service_disappears_mid_run(
+    soak: ModuleType, stack: ModuleType, tmp_path: Path
+) -> None:
+    clock = FakeClock()
+    ps_step = {"count": 0}
+
+    def fake_runner(argv: Sequence[str], timeout_s: float) -> Any:
+        if argv[:2] == ["docker", "ps"]:
+            idx = ps_step["count"]
+            ps_step["count"] += 1
+            rows = [
+                {
+                    "ID": "cid-caddy",
+                    "Names": "streamhouse-e2e-caddy-1",
+                    "Labels": (
+                        "com.docker.compose.project=streamhouse-e2e,"
+                        "com.docker.compose.service=caddy"
+                    ),
+                }
+            ]
+            if idx == 0:
+                rows.append(
+                    {
+                        "ID": "cid-api",
+                        "Names": "streamhouse-e2e-api-1",
+                        "Labels": (
+                            "com.docker.compose.project=streamhouse-e2e,"
+                            "com.docker.compose.service=api"
+                        ),
+                    }
+                )
+            return stack.Completed(0, "\n".join(json.dumps(r) for r in rows) + "\n", "")
+        if argv[:2] == ["docker", "stats"]:
+            rows = [
+                {
+                    "Name": "streamhouse-e2e-caddy-1",
+                    "MemUsage": "90MiB / 128MiB",
+                    "CPUPerc": "2.0%",
+                }
+            ]
+            if "cid-api" in argv:
+                rows.append(
+                    {
+                        "Name": "streamhouse-e2e-api-1",
+                        "MemUsage": "200MiB / 1536MiB",
+                        "CPUPerc": "5.0%",
+                    }
+                )
+            return stack.Completed(0, "\n".join(json.dumps(r) for r in rows) + "\n", "")
+        if argv[:3] == ["docker", "exec", "cid-api"]:
+            return stack.Completed(
+                0,
+                _cgroup_text(anon_mib=180.0, file_mib=20.0, peak_mib=210.0, limit_mib=1536.0),
+                "",
+            )
+        if argv[:3] == ["docker", "exec", "cid-caddy"]:
+            return stack.Completed(
+                0,
+                _cgroup_text(anon_mib=70.0, file_mib=20.0, peak_mib=94.0, limit_mib=128.0),
+                "",
+            )
+        raise AssertionError(f"unexpected command: {argv}")
+
+    out_path = tmp_path / "disappear.json"
+    exit_code = soak.main(
+        [
+            "--project",
+            "streamhouse-e2e",
+            "--minutes",
+            "2",
+            "--sample-seconds",
+            "60",
+            "--out",
+            str(out_path),
+        ],
+        runner=fake_runner,
+        clock=clock,
+    )
+
+    assert exit_code == 1
+    report = json.loads(out_path.read_text(encoding="utf-8"))
+    assert report["ok"] is False
+    assert report["sample_count"] == 3
+    assert report["services"]["api"]["samples"] == 1
+    assert report["services"]["api"]["missing_samples"] == 2
+    assert report["services"]["caddy"]["samples"] == 3
+    assert report["services"]["caddy"]["missing_samples"] == 0

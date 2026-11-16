@@ -182,13 +182,14 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
     `24 512 MiB <= 29 696 MiB` en `cx53`) y rotación `json-file` (`20m × 5`).
   - `infra/terraform/` para Hetzner Cloud (`cx53` en `nbg1`/`hel1`/`fsn1`, IPv4 e IPv6 primarias con `prevent_destroy`,
     cortafuegos en `22/80/443`, `cloud-init` sin secretos con Docker CE fijado, `swapoff -a`, `auditd`,
-    `unattended-upgrades` con reinicio a las `05:45 UTC`, temporizadores de copia nocturna a las `04:50 UTC` y umbral de
-    disco al 85 %, y clave SSH de CI restringida al guardián `/usr/local/lib/streamhouse/ssh-gate`).
-  - `deploy/{deploy,rollback,backup,restore,bootstrap,disk-check,compose,lib,ssh-gate}.sh` y `scripts/gen-env.sh
-    --production`: despliegue por directorio inmutable `/opt/streamhouse/releases/<tag>` con cerrojo compartido (salida
-    `6` ante solape), migración hacia delante compatible con vuelta atrás (`.previous-tag`), poda de imágenes por ID y
-    copia nocturna con enlaces duros de `lakehouse`, `quality` y `pg_dump`, barrido de anclas previo y restauración con
-    apartado de anclas posteriores (`audit/anchors-set-aside/restore-<UTC>/`) y `--fresh-kafka`.
+    `unattended-upgrades` con reinicio a las `05:45 UTC`, temporizador de copia nocturna a las `04:50 UTC`, umbral de
+    disco al 85 % y clave SSH de CI restringida al guardián `/usr/local/lib/streamhouse/ssh-gate`).
+  - `deploy/scripts/{deploy,backup,restore,bootstrap,disk-check,compose,lib,server-check,status,sync}.sh`,
+    `deploy/ssh/ssh-gate.sh` y `scripts/gen-env.sh --production`: despliegue por directorio inmutable
+    `/opt/streamhouse/releases/<tag>` con cerrojo compartido (salida `6` ante solape), migración hacia delante
+    compatible con vuelta atrás (`.previous-tag`), poda de imágenes por ID y copia nocturna con enlaces duros de
+    `lakehouse`, `quality` y `pg_dump`, y restauración con apartado de anclas posteriores
+    (`audit/anchors-set-aside/restore-<UTC>/`) y `--fresh-kafka`.
   - Batería de extremo a extremo `make e2e` (`tests/e2e/`), escaneo `make image-scan` con Trivy, medidas locales de
     60 min a 50 ev/s (`docs/perf/perf-prod-local.json`: `0` `max_events`, `0` OOM, `0` swap) e historia sembrada a 30 y
     90 días (`docs/perf/perf-history.json`: `gold build` en `51,1` y `163,2 s` con `1 005,4` y `1 085,6 MiB` de memoria

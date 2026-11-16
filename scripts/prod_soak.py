@@ -83,7 +83,9 @@ def _peak_drops(points: Sequence[ServicePoint]) -> int:
     return sum(1 for before, after in itertools.pairwise(peaks) if after < before)
 
 
-def summarize_service(points: Sequence[ServicePoint]) -> dict[str, Any]:
+def summarize_service(
+    points: Sequence[ServicePoint], *, expected_samples: int | None = None
+) -> dict[str, Any]:
     """Summarize a service's time series into peaks, cgroup counters and ``proposed_mib``."""
     usages = [p.usage_mib for p in points if p.usage_mib is not None]
     cgroup_peaks = [p.cgroup_peak_mib for p in points if p.cgroup_peak_mib is not None]
@@ -103,9 +105,11 @@ def summarize_service(points: Sequence[ServicePoint]) -> dict[str, Any]:
     oom_kills = max(oom_ev) if oom_ev else 0
     new_oom_kills = (max(oom_ev) - oom_ev[0]) if len(oom_ev) >= 2 else oom_kills
     cpu_mean = sum(cpus) / len(cpus) if cpus else None
+    missing_samples = max(0, expected_samples - len(points)) if expected_samples is not None else 0
 
     return {
         "samples": len(points),
+        "missing_samples": missing_samples,
         "limit_mib": _rounded(limits[-1], 1) if limits else None,
         "peak_mib": _rounded(peak, 1),
         "cgroup_peak_mib": _rounded(cgroup_peak, 1),
@@ -122,11 +126,17 @@ def summarize_service(points: Sequence[ServicePoint]) -> dict[str, Any]:
     }
 
 
-def verdict_ok(services: Mapping[str, Mapping[str, Any]]) -> bool:
-    """True when at least one service was measured and none hit max, OOM, swap or restart."""
+def verdict_ok(
+    services: Mapping[str, Mapping[str, Any]], *, expected_samples: int | None = None
+) -> bool:
+    """True when at least one service was measured and none vanished, hit max, OOM, swap or drop."""
     if not services:
         return False
     for summary in services.values():
+        if (summary.get("missing_samples") or 0) > 0:
+            return False
+        if expected_samples is not None and (summary.get("samples") or 0) < expected_samples:
+            return False
         if (summary.get("oom_kills") or 0) > 0:
             return False
         if (summary.get("max_events") or 0) > 0:
@@ -251,8 +261,11 @@ def main(
 
     finished_at = iso(clk.now())
     duration_measured_s = round(clk.monotonic() - t0, 2)
-    summaries = {svc: summarize_service(pts) for svc, pts in sorted(series.items())}
-    ok = verdict_ok(summaries)
+    summaries = {
+        svc: summarize_service(pts, expected_samples=sample_count)
+        for svc, pts in sorted(series.items())
+    }
+    ok = verdict_ok(summaries, expected_samples=sample_count)
 
     report = {
         "project": args.project,
