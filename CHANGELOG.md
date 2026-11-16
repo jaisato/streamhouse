@@ -8,6 +8,19 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Cambiado
 
+- **Despliegue de producción por digest SHA-256, sesión desacoplada de SSH y reintentos del productor ante caídas breves
+  del almacén S3** (`compose.prod.yaml`, `deploy/scripts/{lib,deploy,status,sync,remote}.sh`, `deploy/ssh/ssh-gate.sh`,
+  `airflow/dags/streamhouse_common/operators.py`, `.github/workflows/{ci,integration}.yml` y
+  `src/streamhouse/producer/manifest.py`; [ADR-0018](docs/adr/0018-release-por-etiqueta-y-despliegue-por-digest.md)):
+  las doce unidades propias de `compose.prod.yaml` exigen `STREAMHOUSE_{APP,SPARK,AIRFLOW}_DIGEST` y `airflow-scheduler`
+  inyecta `STREAMHOUSE_APP_IMAGE` como `repo@sha256:…` sin etiqueta, resolviéndolo `StreamhouseDockerOperator` también
+  con `inspect_image` en el almacén `containerd` de Docker 29 sin intentar descargas; `ssh-gate.sh` exige
+  `deploy/images.env` en cada `sync` (salida `2` si falta) y `lib.sh` lo valida sin `source` (salida `4` si no casa);
+  `deploy.sh` se desacopla de la sesión SSH con `setsid --fork` escribiendo en
+  `/opt/streamhouse/logs/deploy-<UTC>-<tag>.log` (conservando los 20 últimos); `ci.yml` e `integration.yml` añaden
+  `workflow_call` para ejecutarse desde `release.yml` sin dispararse solos; y `s3_filesystem` sube a 10 intentos
+  (`AwsStandardS3RetryStrategy`) mientras `ManifestWriter` reintenta cada parte del manifiesto con esperas
+  `(5, 15, 30)` s ante `OSError`.
 - **Imágenes fijadas por digest, versión y revisión horneadas, tareas Docker sin capacidades ni swap y rotación de logs
   de ejecutores** (`Dockerfile`, `docker/spark/Dockerfile`, `docker/airflow/Dockerfile`, `docker/versions.env`,
   `compose.yaml`, `.trivyignore.yaml` y `.github/dependabot.yml`;
@@ -169,6 +182,26 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
+- **Flujo de publicación por etiqueta, construcción con procedencia SLSA y SBOM SPDX, verificación externa y caos del
+  almacén** (`.github/workflows/release.yml`, `scripts/release.py`, `scripts/image.sh`, `scripts/local-release.sh`,
+  `scripts/deploy_check.py`, `deploy/scripts/remote.sh`, `scripts/chaos.py --scenario store`,
+  [docs/release.md](docs/release.md), [docs/deploy.md](docs/deploy.md), [SECURITY.md](SECURITY.md#release-y-despliegue),
+  [CONTRIBUTING.md](CONTRIBUTING.md#versiones-y-releases) y
+  [ADR-0018](docs/adr/0018-release-por-etiqueta-y-despliegue-por-digest.md)):
+  - `release.yml` con modos `publish` (etiqueta `vMAJOR.MINOR.PATCH` perteneciente a `main`, ejecutando antes `ci.yml` e
+    `integration.yml` sobre el commit etiquetado), `redeploy` (`workflow_dispatch` sobre una etiqueta ya publicada,
+    resolviendo sus digests en GHCR para redesplegar o volver atrás sin recompilar) y `rehearsal` (`rehearsal=true` para
+    validar compilación, arranque y Trivy en el runner calentando `:buildcache`), con un solo secreto (`DEPLOY_SSH_KEY`)
+    en el environment `production`.
+  - `scripts/release.py` (`make release-check`, `make release-notes`, `make release-prepare`) para validar coherencia de
+    versión, extraer notas del `CHANGELOG.md`, preparar versiones sin mover dependencias en `uv.lock` y empaquetar tar
+    deterministas con `deploy/images.env`; y `scripts/image.sh` (`make image-smoke`) con `moby/buildkit:v0.34.2` y
+    `docker/buildkit-syft-scanner:1.12.1` fijados por digest y comprobación del manifiesto publicado frente a la imagen
+    escaneada.
+  - `scripts/deploy_check.py` (`make deploy-check` y `make deploy-check-e2e`) para comprobar desde fuera los cuatro
+    nombres HTTPS, rutas internas ocultas (`/ready`, `/metrics`), solo lectura en `airflow.`, restricciones de `files.`,
+    cabeceras HSTS/`nosniff`, certificados TLS y una exportación completa descargada por enlace firmado; y `make
+    chaos-store` (`streamhouse-chaos-store`) para verificar cero pérdidas con una parada de 60 s de `objectstore`.
 - **Infraestructura de producción en un servidor Hetzner, proxy Caddy, identidades S3 separadas, despliegue con vuelta
   atrás y copia nocturna verificada** (`compose.prod.yaml`, `deploy/`, `infra/terraform/`, `scripts/e2e_stack.py`,
   `scripts/history_seed.py`, [docs/architecture.md](docs/architecture.md), [docs/deploy.md](docs/deploy.md),

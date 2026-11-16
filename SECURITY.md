@@ -138,3 +138,40 @@ operación en [docs/runbook.md](docs/runbook.md#producción) y diseño en el
     la misma cuenta de Hetzner Cloud (aceptable para datos sintéticos de demostración);
   - publicar las credenciales de solo lectura del usuario `demo` de Airflow (o en el futuro una clave de demostración de
     la API) expone esas vistas a cualquier visitante dentro de las cuotas configuradas.
+
+### Release y despliegue
+
+Detalle operativo en [docs/release.md](docs/release.md), pasos manuales en [docs/deploy.md](docs/deploy.md) y diseño en
+el [ADR-0018](docs/adr/0018-release-por-etiqueta-y-despliegue-por-digest.md).
+
+- **Cadena de suministro e integridad de imágenes**:
+  - `.github/workflows/release.yml` parte de `permissions: {}`, fija `actions/checkout` por SHA de 40 hexadecimales,
+    prohíbe expresiones `${{ }}` dentro de bloques `run:` (comprobado por test estático) y ejecuta `ci.yml` e
+    `integration.yml` sobre el propio `GITHUB_SHA` de la etiqueta antes de construir o publicar imágenes.
+  - `scripts/image.sh` construye para `linux/amd64` con `moby/buildkit:v0.34.2` fijado por digest, usa únicamente caché
+    `:buildcache` en GHCR (sin `type=gha`), arranca cada imagen en vacío (`make image-smoke`), la escanea con Trivy
+    fijado por digest (`make image-scan`) y publica con procedencia SLSA v1 (`mode=max`) y SBOM SPDX generada con
+    `docker/buildkit-syft-scanner:1.12.1` fijado por digest, verificando después que el manifiesto `linux/amd64`
+    publicado coincide con la imagen local escaneada.
+  - No se firma con Sigstore público (`cosign` sin claves registraría en Rekor la identidad del repositorio privado) ni
+    con atestaciones nativas de GitHub (requieren Enterprise Cloud en repositorios privados). En su lugar, los tres
+    digests SHA-256 viajan en `deploy/images.env` dentro del paquete sincronizado por SSH con clave de host fijada
+    (`StrictHostKeyChecking=yes`), `ssh-gate` rechaza paquetes sin `deploy/images.env` (salida `2`), `lib.sh` los valida
+    sin `source` (salida `4`), `compose.prod.yaml` los exige en las doce unidades propias y `airflow-scheduler` pasa
+    `STREAMHOUSE_APP_IMAGE` como `repo@sha256:…` sin etiqueta.
+
+| Secreto o variable | Dónde vive | Quién lo usa | Qué permite a quien lo obtenga | Qué lo limita |
+|---|---|---|---|---|
+| `DEPLOY_SSH_KEY` | Secreto del environment `production` | Job `deploy` (solo etiquetas `v*`) | Consultar `status`, subir un paquete arbitrario a `releases/` y ejecutar `deploy` (sus guiones corren como `deploy`, cuyo grupo `docker` equivale a `root` local en el servidor) | Restringido al environment `production` (política de etiquetas `v*`); `restrict,command="/usr/local/lib/streamhouse/ssh-gate"` en `authorized_keys` (sin shell, túneles ni pty); no puede sobrescribir la versión activa en `current`; escrito en `$RUNNER_TEMP` con `0600` y borrado con `if: always()`; rotación documentada en el runbook |
+| `GITHUB_TOKEN` de `images` | Efímero del job | Publicación en GHCR | Empujar etiquetas o cachés a los paquetes `streamhouse-*` del repositorio | Caduca al terminar el job; el servidor solo despliega los digests que le entrega un job `deploy` autorizado para una etiqueta `v*` |
+| `GITHUB_TOKEN` de `release` | Efímero del job | Job `release` (`contents: write`) | Crear o editar Releases y contenido del repositorio | Dura ~1 min en `ubuntu-slim`; los eventos generados por `GITHUB_TOKEN` no disparan otros workflows |
+| `GITHUB_TOKEN` de `resolve` | Efímero del job | Job `resolve` (`packages: read`) | Leer manifiestos de los paquetes del repositorio en GHCR | Permiso exclusivo de lectura |
+| Token PAT de GHCR del servidor | `~deploy/.docker/config.json` (`0600`) | `docker compose pull` en el servidor | Leer **todos** los paquetes privados de la cuenta del propietario (GHCR exige PAT clásico para Docker CLI y ese ámbito no se acota por repositorio) | Solo permiso `read:packages` (sin escritura ni código) y caducidad de 90 días |
+| `DEPLOY_HOST`, `DEPLOY_KNOWN_HOSTS`, `STREAMHOUSE_DOMAIN` | Variables del environment `production` | Job `deploy` | Nada confidencial por sí solas (datos públicos de red y huella ED25519 del host); quien pudiera alterarlas en el environment ya tendría acceso administrativo al repositorio | Política de entorno `production` y verificación estricta `UserKnownHostsFile` en `remote.sh` |
+
+- **Riesgos adicionales aceptados en el flujo de release**:
+  - `enforce_admins: false` en `main` permite al único propietario fusionar una PR de preparación `docs: prepara vX.Y.Z`
+    con `[skip ci]`; el riesgo de código sin probar queda cubierto porque `release.yml` ejecuta siempre `ci.yml` e
+    `integration.yml` sobre el commit etiquetado antes de publicar imágenes;
+  - el guardián `/usr/local/lib/streamhouse/ssh-gate` (`root:root`) no se actualiza mediante `sync`/`deploy`; cambiar su
+    código exige acceso de consola root en Hetzner o recrear el servidor con Terraform.

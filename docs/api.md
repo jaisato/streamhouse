@@ -1707,7 +1707,8 @@ tiene esta política: sobre una base en `0002` o `0003`, su `/ready` da `revisio
 una imagen en la `0003` (`heartbeat_at` nula y privilegios de `streamhouse_app`) a una en la `0002` sí lo está:
 
 1. **Despliega la imagen anterior.** En local: `make docker-build` desde el commit de la versión anterior y
-   `COMPOSE_PROFILES=core,serving make up` (en producción, `deploy.sh rollback`).
+   `COMPOSE_PROFILES=core,serving make up` (en producción, `gh workflow run release.yml --ref v<anterior>` o
+   `deploy.sh rollback`; [release.md](release.md)).
 2. **`api-migrate` ve la base por delante, no la toca y termina con 0.** Escribe en stderr una línea como
    `the API database is at revision 0003, later than this code's 0002: left as it is`, y `api` arranca.
 3. **`/ready` da la base por buena**, con un detalle como `revision 0003 ahead of code 0002`. Las tablas y columnas

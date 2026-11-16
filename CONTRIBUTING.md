@@ -44,17 +44,22 @@ make ci                      # lo mismo que el CI: lint, tipos, tests (también 
 
 ## CI y protección de `main`
 
-- `.github/workflows/ci.yml` corre en cada PR (y en nada más) con dos jobs, que son los checks obligatorios de
-  `main`: **Calidad** (uv, ruff, mypy, tests con cobertura ≥ 85 %, tests de los DAG de Airflow y pip-audit, que avisa
-  sin bloquear) y
-  **Repositorio** (actionlint, shellcheck sobre los scripts, validación de los ficheros compose y gitleaks sobre todo
-  el historial). Motivos del diseño en el [ADR-0002](docs/adr/0002-ci-en-un-solo-job-con-uv.md).
+- `.github/workflows/ci.yml` corre en cada PR (y como flujo reutilizable `workflow_call` invocado desde `release.yml`,
+  nunca en `push` a ramas) con dos jobs, que son los checks obligatorios de `main`: **Calidad** (uv, ruff, mypy, tests
+  con cobertura ≥ 85 %, tests de los DAG de Airflow y pip-audit, que avisa sin bloquear) y **Repositorio** (hadolint,
+  actionlint, shellcheck sobre los scripts, validación de los ficheros compose, Caddyfile, Terraform y `cloud-init`, y
+  gitleaks sobre todo el historial). Motivos del diseño en el [ADR-0002](docs/adr/0002-ci-en-un-solo-job-con-uv.md) y el
+  [ADR-0018](docs/adr/0018-release-por-etiqueta-y-despliegue-por-digest.md).
 - `make ci` reproduce en local las mismas comprobaciones, con una diferencia: en local la auditoría de dependencias
   bloquea y en el CI solo avisa.
-- `.github/workflows/integration.yml` ejecuta lo mismo que `make test-integration` (Kafka, SeaweedFS y Postgres
-  reales en contenedores de Testcontainers) solo a mano (`gh workflow run integration.yml --ref <rama>`). No corre
-  en las PR ni al fusionar, y no es un check obligatorio, para no gastar minutos de pago (ADR-0002).
-  La plataforma local y sus comandos están en [docs/local-dev.md](docs/local-dev.md).
+- `.github/workflows/integration.yml` ejecuta lo mismo que `make test-integration` (Kafka, SeaweedFS y Postgres reales
+  en contenedores de Testcontainers) solo a mano (`gh workflow run integration.yml --ref <rama>`) o invocado por
+  `workflow_call` desde `release.yml` antes de publicar una versión (`build-images: false`). No corre en las PR ni al
+  fusionar, y no es un check obligatorio, para no gastar minutos de pago (ADR-0002). La plataforma local y sus comandos
+  están en [docs/local-dev.md](docs/local-dev.md).
+- `.github/workflows/release.yml` se dispara únicamente al empujar una etiqueta `v*.*.*` o por `workflow_dispatch` (modo
+  de ensayo `rehearsal=true` o redespliegue/vuelta atrás sobre una etiqueta existente). Procedimiento completo en
+  [docs/release.md](docs/release.md).
 - Ningún workflow se ejecuta al fusionar en `main`: la fusión no repite el CI porque GitHub solo deja fusionar una PR
   cuyos dos checks pasaron sobre una rama al día con `main` (`strict: true` en la protección), y el árbol que llega a
   `main` es el que probó el CI. Lo que cuesta: cuando `main` avanza, las PR abiertas se quedan atrás y actualizarlas
@@ -63,13 +68,34 @@ make ci                      # lo mismo que el CI: lint, tipos, tests (también 
   pasan por la integración ni construyen imagen: tras fusionar una que toque las dependencias de ejecución o las
   imágenes, la integración se lanza a mano (`gh workflow run integration.yml`).
 - `main` exige PR (sin aprobaciones obligatorias), los dos checks en verde sobre una rama al día con `main`, historial
-  lineal y conversaciones resueltas, y no admite force-push. Los administradores pueden saltarse la protección (`enforce_admins: false`)
-  para fusionar PR cuyo CI no llega a ejecutarse, como las que llevan `[skip ci]` o las que se quedan sin presupuesto
-  de Actions. Para aplicarla desde la CLI:
+  lineal y conversaciones resueltas, y no admite force-push. Los administradores pueden saltarse la protección
+  (`enforce_admins: false`) para fusionar PR cuyo CI no llega a ejecutarse, como las que llevan `[skip ci]` o las que se
+  quedan sin presupuesto de Actions. Para aplicarla desde la CLI:
 
   ```bash
   gh api -X PUT repos/jaisato/streamhouse/branches/main/protection --input .github/branch-protection.json
   ```
+
+## Versiones y releases
+
+- El proyecto sigue [versionado semántico](https://semver.org/lang/es/) con etiquetas git anotadas `vMAJOR.MINOR.PATCH`
+  puestas sobre commits de `main`.
+- Todo cambio visible se anota durante el desarrollo bajo `## [Unreleased]` en `CHANGELOG.md`. Al cerrar una versión se
+  ejecuta `make release-prepare VERSION=X.Y.Z` y `make release-check TAG=vX.Y.Z` (`scripts/release.py`): el guion mueve
+  `[Unreleased]` a `## [X.Y.Z] - AAAA-MM-DD` y, cuando sube el número de versión, sincroniza `pyproject.toml`, la raíz
+  de `uv.lock` y `docs/openapi.json` sin mover dependencias.
+- El commit `docs: prepara vX.Y.Z` viaja como último commit de la PR que cierra la versión (o en una PR dedicada con
+  `[skip ci]`). El flujo de ensayo, etiquetado, publicación por digest y vuelta atrás está en
+  [docs/release.md](docs/release.md).
+
+## Migraciones solo aditivas
+
+Las migraciones de la base de datos de la API (`src/streamhouse/api/migrations/versions/`, numeradas con cuatro cifras
+desde `0001` y contrastadas contra `tests/unit/api/revision_snapshots/`) **solo pueden añadir** tablas, índices o
+columnas anulables o con valor por defecto, sin reescribir una revisión ya publicada ni cambiar qué columnas entran
+en el hash de `audit_log` entre revisiones contiguas. Gracias a ello, al volver atrás a la imagen anterior en producción
+la aplicación arranca sin degradar PostgreSQL (`/ready` responde `200` con `ahead of code`). Reglas completas y
+procedimiento en [docs/api.md](docs/api.md#volver-a-una-imagen-anterior).
 
 ## Micro-benchmarks y su referencia
 
@@ -103,9 +129,10 @@ rendimiento a propósito (o la referencia se queda vieja tras cambiar de tipo de
 
 ## Estilo
 
-- Python 3.12, ruff con `line-length = 100` y mypy estricto sobre `src/` y los guiones `scripts/_stack.py`,
-  `scripts/chaos.py`, `scripts/perf.py`, `scripts/_perf_day.py` y `scripts/bench_compare.py` (`files` de `[tool.mypy]`
-  en `pyproject.toml`).
+- Python 3.12, ruff con `line-length = 100` y mypy estricto sobre `src/`, `tests/e2e` y los guiones `scripts/_stack.py`,
+  `scripts/_perf_day.py`, `scripts/chaos.py`, `scripts/perf.py`, `scripts/prod_soak.py`, `scripts/history_seed.py`,
+  `scripts/release.py`, `scripts/deploy_check.py`, `scripts/bench_compare.py` y `scripts/lakehouse_fixtures.py`
+  (`files` de `[tool.mypy]` en `pyproject.toml`).
 - Identificadores, docstrings y comentarios de código en inglés; documentación y mensajes de commit en castellano.
 - Cobertura mínima del 85 % de líneas y ramas sobre `tests/unit`.
 - Ningún secreto en el repositorio: `.env` está ignorado y gitleaks revisa cada commit cuando los ganchos de

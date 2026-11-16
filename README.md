@@ -74,8 +74,10 @@ Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md
 - [Especificación de diseño](docs/design/2026-11-02-streamhouse-design.md): arquitectura, decisiones, fases y riesgos.
 - [Arquitectura de producción](docs/architecture.md): topología en un servidor, redes internas, cuatro subdominios, seis
   identidades S3, rol de servicio en Postgres y ubicación de secretos.
-- [Despliegue en Hetzner](docs/deploy.md): pasos manuales del propietario (Terraform, DNS, secretos y arranque del
-  servidor) y verificación local frente al servidor real.
+- [Despliegue en Hetzner](docs/deploy.md): pasos manuales del propietario (Terraform, DNS, secretos, entorno de GitHub y
+  primera etiqueta) y verificación local frente al servidor real.
+- [Publicación y despliegue](docs/release.md): preparar una versión, ensayar, publicar por etiqueta con SBOM y
+  procedencia, desplegar por digest, verificar desde fuera y volver atrás.
 - [Plataforma local](docs/local-dev.md): requisitos, comandos, puertos, `make e2e` y solución de problemas.
 - [Contratos de eventos](docs/contracts.md): campos, versionado, topics, esquemas JSON y DDL de Spark.
 - [Streaming](docs/streaming.md): el driver de Spark, las tablas Bronze y Silver, la cuarentena y la DLQ, los agregados por conector, sitio y sesión, el plano de control (mantenimiento y backfill), el latido y cómo inspeccionar el lakehouse.
@@ -112,7 +114,7 @@ Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md
 | 2 Streaming: Bronze, Silver, agregaciones, resiliencia | hecha (abierto: memoria del worker en ejecuciones largas) |
 | 3 Orquestación, modelado y calidad | hecha: Airflow con el backfill y el mantenimiento (PR 10), Gold con dbt tras cada backfill (PR 11) y calidad de datos con Great Expectations más el informe del Art. 10 (PR 12) |
 | 4 API de portabilidad y cuadro de mando | hecha: la base de la API, con claves, auditoría encadenada, `/health` y `/ready` (PR 13); el acceso del titular a sus datos en cuatro formatos (PR 14); las concesiones a terceros, las exportaciones con enlaces firmados, el barrido y el ancla diaria de la auditoría (PR 15); y el cuadro de mando en Streamlit sobre Gold, la calidad, la salud del streaming con un token de solo lectura y una demostración de la API (PR 16) |
-| 5 Producción: observabilidad, infraestructura, despliegue | en curso: observabilidad unificada con `/metrics` y alertas, más el stack de producción tras Caddy con redes internas, identidades S3 separadas, Terraform en Hetzner, despliegue con vuelta atrás, copia nocturna verificada y presupuesto medido a 50 ev/s y 90 días; pendiente el flujo automático de publicación y despliegue por etiqueta |
+| 5 Producción: observabilidad, infraestructura, despliegue | hecha en código y verificada en local: observabilidad unificada con `/metrics` y alertas, stack de producción tras Caddy con redes internas, identidades S3 separadas, Terraform en Hetzner, copia nocturna verificada, presupuesto medido a 50 ev/s y 90 días y flujo automático de publicación por etiqueta y despliegue por digest; pendiente ejecutar en la cuenta del propietario los pasos manuales de Hetzner, DNS y primera etiqueta `v0.1.0` ([deploy.md](docs/deploy.md)) |
 | 6 Databricks y cierre | pendiente |
 
 ## 📄 Licencia
