@@ -6,6 +6,7 @@ records what it would have sent to the daemon.
 
 from __future__ import annotations
 
+import re
 import secrets
 from types import ModuleType
 from typing import Any
@@ -31,16 +32,32 @@ HOME = "/tmp"  # noqa: S108
 class FakeDockerAPI:
     """Records the calls ``DockerOperator`` makes; the container exits with ``status_code``."""
 
-    def __init__(self, *, images: list[dict[str, str]] | None = None, status_code: int = 0) -> None:
+    def __init__(
+        self,
+        *,
+        images: list[dict[str, str]] | None = None,
+        inspected: dict[str, Any] | None = None,
+        status_code: int = 0,
+    ) -> None:
         self._images = [{"Id": "sha256:app"}] if images is None else images
+        self._inspected = inspected
         self._status_code = status_code
         self.container: dict[str, Any] = {}
         self.host_config: dict[str, Any] = {}
         self.pulled: list[str] = []
+        self.inspected_names: list[str] = []
         self.removed: list[tuple[str, bool]] = []
 
-    def images(self, name: str) -> list[dict[str, str]]:
+    def images(self, name: str | None = None, **_: Any) -> list[dict[str, str]]:
         return self._images
+
+    def inspect_image(self, image: str) -> dict[str, Any]:
+        import docker.errors
+
+        self.inspected_names.append(image)
+        if self._inspected is None:
+            raise docker.errors.ImageNotFound(f"no such image: {image}")
+        return self._inspected
 
     def pull(self, image: str, **_: Any) -> list[dict[str, str]]:
         self.pulled.append(image)
@@ -405,6 +422,39 @@ def test_execute_never_pulls_a_missing_image(
     with pytest.raises(operators.AirflowException, match=APP_IMAGE):
         _operator(operators).execute({})
 
+    assert api.pulled == []
+    assert api.container == {}
+
+
+@pytest.mark.usefixtures("docker_env")
+def test_execute_resolves_a_digest_image_via_inspect_when_list_filter_is_empty(
+    operators: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    digest_ref = f"ghcr.io/jaisato/streamhouse-app@sha256:{'a' * 64}"
+    monkeypatch.setenv("STREAMHOUSE_APP_IMAGE", digest_ref)
+    api = FakeDockerAPI(images=[], inspected={"Id": f"sha256:{'a' * 64}"})
+    monkeypatch.setattr(operators.StreamhouseDockerOperator, "cli", property(lambda self: api))
+
+    _operator(operators).execute({})
+
+    assert api.inspected_names == [digest_ref]
+    assert api.pulled == []
+    assert api.container["image"] == digest_ref
+
+
+@pytest.mark.usefixtures("docker_env")
+def test_execute_rejects_a_missing_digest_image_without_pulling(
+    operators: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    digest_ref = f"ghcr.io/jaisato/streamhouse-app@sha256:{'b' * 64}"
+    monkeypatch.setenv("STREAMHOUSE_APP_IMAGE", digest_ref)
+    api = FakeDockerAPI(images=[], inspected=None)
+    monkeypatch.setattr(operators.StreamhouseDockerOperator, "cli", property(lambda self: api))
+
+    with pytest.raises(operators.AirflowException, match=re.escape(digest_ref)):
+        _operator(operators).execute({})
+
+    assert api.inspected_names == [digest_ref]
     assert api.pulled == []
     assert api.container == {}
 
