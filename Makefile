@@ -82,7 +82,7 @@ SOAK_OUT ?= docs/perf/perf-prod-local.json
 HISTORY_DAYS ?= 30
 HISTORY_UNTIL ?= $(shell date -u +%Y-%m-%d)
 
-.PHONY: help install lock lint format typecheck test test-dags test-integration e2e e2e-down prod-soak history-measure bench bench-save perf perf-day audit prod-config caddy-validate tf-init tf-fmt tf-validate tf-plan tf-apply tf-output tf-lock cloud-init-check repo-checks ci clean env env-prod deploy-bootstrap deploy-env deploy-sync deploy-run deploy-status server-check up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
+.PHONY: help install lock lint format typecheck test test-dags test-integration e2e e2e-down prod-soak history-measure bench bench-save perf perf-day audit prod-config caddy-validate tf-init tf-fmt tf-validate tf-plan tf-apply tf-output tf-lock cloud-init-check repo-checks ci clean env env-prod deploy-bootstrap deploy-env deploy-sync deploy-run deploy-status server-check release-check release-notes release-prepare up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -333,6 +333,15 @@ deploy-status: ## Consulta el estado operativo en DEPLOY_HOST a través del guar
 server-check: ## Comprueba por SSH el endurecimiento de DEPLOY_HOST tras el aprovisionamiento con cloud-init
 	@test -n "$(DEPLOY_HOST)" || { echo "uso: make server-check DEPLOY_HOST=<ip>" >&2; exit 2; }
 	./deploy/scripts/server-check.sh "$(DEPLOY_HOST)"
+
+release-check: ## Comprueba que pyproject.toml, uv.lock, docs/openapi.json y CHANGELOG.md coinciden con TAG=vX.Y.Z
+	python3 scripts/release.py check --tag $(TAG)
+
+release-notes: ## Imprime en Markdown las notas de TAG=vX.Y.Z extraídas de CHANGELOG.md
+	python3 scripts/release.py notes --tag $(TAG)
+
+release-prepare: ## Prepara VERSION=X.Y.Z en CHANGELOG.md (y actualiza versión si cambia; opcional DATE=AAAA-MM-DD)
+	$(UV) run python scripts/release.py prepare --version $(VERSION) $(if $(DATE),--date $(DATE))
 
 up: ## Levanta los perfiles de COMPOSE_PROFILES (por defecto core) y espera a que estén listos
 	$(COMPOSE) up -d --remove-orphans

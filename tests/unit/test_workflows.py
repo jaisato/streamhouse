@@ -659,3 +659,16 @@ def test_makefile_defines_production_deploy_and_env_targets() -> None:
     ):
         assert re.search(rf"^\.PHONY:.* {re.escape(target)}( |$)", makefile, re.M)
         assert _recipe(target).strip()
+
+
+def test_the_release_targets_call_the_release_script() -> None:
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+
+    assert _recipe("release-check").strip() == "python3 scripts/release.py check --tag $(TAG)"
+    assert _recipe("release-notes").strip() == "python3 scripts/release.py notes --tag $(TAG)"
+    assert _recipe("release-prepare").strip() == (
+        "$(UV) run python scripts/release.py prepare --version $(VERSION) "
+        "$(if $(DATE),--date $(DATE))"
+    )
+    for target in ("release-check", "release-notes", "release-prepare"):
+        assert re.search(rf"^\.PHONY:.* {re.escape(target)}( |$)", makefile, re.M)
