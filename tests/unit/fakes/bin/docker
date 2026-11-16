@@ -239,9 +239,13 @@ def main() -> int:
         for idx, tok in enumerate(argv[1:], start=1):
             if tok == "--filter" and idx + 1 < len(argv) and argv[idx + 1].startswith("reference="):
                 repo = argv[idx + 1].removeprefix("reference=").split(":", 1)[0]
-            elif not tok.startswith("-") and tok not in {"image", "ls", "images"}:
-                if idx > 0 and argv[idx - 1] not in {"--format", "-f", "--filter"}:
-                    repo = tok
+            elif (
+                not tok.startswith("-")
+                and tok not in {"image", "ls", "images"}
+                and idx > 0
+                and argv[idx - 1] not in {"--format", "-f", "--filter"}
+            ):
+                repo = tok
         ids = repo_map.get(repo, [])
         if ids:
             sys.stdout.write("\n".join(ids) + "\n")

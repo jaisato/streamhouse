@@ -40,12 +40,9 @@ def main() -> int:
     if gate_path and any("ssh-gate" in a for a in argv):
         # Extract args after ssh-gate
         idx = next(i for i, a in enumerate(argv) if "ssh-gate" in a)
-        # Could be single string "/usr/local/lib/streamhouse/ssh-gate sync v1.2.3" or separate tokens
+        # Could be single string "ssh-gate sync v1.2.3" or separate tokens
         tail = argv[idx:]
-        if len(tail) == 1 and " " in tail[0]:
-            gate_args = tail[0].split()[1:]
-        else:
-            gate_args = tail[1:]
+        gate_args = tail[0].split()[1:] if len(tail) == 1 and " " in tail[0] else tail[1:]
         res = subprocess.run(
             ["/bin/bash", str(gate_path), *gate_args],
             input=stdin_bytes,
