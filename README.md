@@ -61,7 +61,8 @@ final de esta README las pondrá al día. Método y condiciones: [docs/performan
 | Latencia de Kafka a Silver (`make perf`) | p50 ≈ 17 s y p95 ≈ 24 s, plana entre 500 y unos 2 400 ev/s (el techo del simulador) |
 | Lote de Silver a 1 000 ev/s | 7,2 s de mediana (42,7 s antes de las optimizaciones de la fase 2) |
 | Caos (`make chaos`, 200 ev/s) | Worker, driver y broker tumbados con `SIGKILL`: 68 220 eventos, 0 perdidos y 0 duplicados; de vuelta en 6,0, 41,9 y 24,0 s |
-| Resistencia (45 minutos a 500 ev/s) | Latencia plana; el driver se queda en 2,1–2,65 GiB y el worker llega a 3,45 de 3,5 GB. En el día simulado (190 minutos a 500 ev/s, con 4,5 GB solo para medir) el worker pasó de 3,5 GB y tuvo cuatro OOM de ejecutores; el dimensionamiento queda escrito en la PR 17 y el ajuste final a 50 ev/s pasa a la PR 18 ([detalle](docs/performance.md#dimensionamiento-para-producción)) |
+| Resistencia (45 minutos a 500 ev/s) | Latencia plana; el driver se queda en 2,1–2,65 GiB y el worker llega a 3,45 de 3,5 GB. En el día simulado (190 minutos a 500 ev/s, con 4,5 GB solo para medir) el worker pasó de 3,5 GB y tuvo cuatro OOM de ejecutores; el dimensionamiento queda cerrado en `compose.prod.yaml` ([detalle](docs/performance.md#dimensionamiento-para-producción)) |
+| Stack de producción en local (60 min a 50 ev/s e historia a 90 días) | Los 14 servicios sin swap (`22 976 + 1 536 = 24 512 MiB` sobre `cx53`), `0` eventos `max` y `0` OOM (`spark-worker` 3 412 MiB, `streaming` 2 670 MiB); con 90 días sembrados (46,7 M de filas en `cp_metrics_1m`, 1,89 M de sesiones), `gold build --target prod` tarda `163,2 s` (`1 085,6 MiB` anónimos), las 6 páginas de `dashboard` cargan en `3,15 s` (`637,5 / 768 MiB`) y `/me/sessions` sin `since` responde en `402,8 ms` p50 / `473,2 ms` p95 ([detalle](docs/performance.md#producción-en-local-60-minutos-a-50-evs-y-presupuesto-de-memoria)) |
 | API base, 50 clientes a la vez sobre `/me` | 435–520 peticiones/s con p95 ≈ 136–155 ms y 131–143 MiB de memoria ([método](docs/api.md#memoria-y-rendimiento)) |
 | Datos del titular, 40 clientes × 5 páginas de 4 000 filas y exportaciones a la vez | 1 174–1 203 MiB de pico sobre 1 536 MiB con el contenedor ya usado, el peor caso (789 MiB recién creado); en la PR 14, con páginas de 10 000 y solo recién creado, 623–684 MiB sobre 1 024 ([detalle](docs/api.md#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)); `live` con 15–28 s de retraso en una ronda y 1,5–17 s en otra, sin contar el corte de emisión del simulador (PR 14); 200 consultas a 10/s sin ningún 503 del lakehouse, aunque 33 y 73 de 200, según la tanda, recibieron 503 `busy`: el semáforo, no el almacén (PR 14); una consulta cuesta ≈ 0,7 ms por fichero sin compactar del día (PR 14) ([detalle](docs/api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)) |
 | Cuadro de mando, seis sesiones a la vez con un mes de Gold | Ninguna página fallida; 465 MiB de pico sobre 768 con el contenedor ya usado (586 la carga de DuckDB sola); Salud refresca sola cada 10 s sus bloques vivos (como mucho 3 peticiones HTTP cada 10 s para todo el proceso) y enseñó la parada del driver en 11,2 s como mucho ([detalle](docs/dashboard.md#memoria)) |
@@ -71,7 +72,11 @@ Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md
 ## 📚 Documentación
 
 - [Especificación de diseño](docs/design/2026-11-02-streamhouse-design.md): arquitectura, decisiones, fases y riesgos.
-- [Plataforma local](docs/local-dev.md): requisitos, comandos, puertos y solución de problemas.
+- [Arquitectura de producción](docs/architecture.md): topología en un servidor, redes internas, cuatro subdominios, seis
+  identidades S3, rol de servicio en Postgres y ubicación de secretos.
+- [Despliegue en Hetzner](docs/deploy.md): pasos manuales del propietario (Terraform, DNS, secretos y arranque del
+  servidor) y verificación local frente al servidor real.
+- [Plataforma local](docs/local-dev.md): requisitos, comandos, puertos, `make e2e` y solución de problemas.
 - [Contratos de eventos](docs/contracts.md): campos, versionado, topics, esquemas JSON y DDL de Spark.
 - [Streaming](docs/streaming.md): el driver de Spark, las tablas Bronze y Silver, la cuarentena y la DLQ, los agregados por conector, sitio y sesión, el plano de control (mantenimiento y backfill), el latido y cómo inspeccionar el lakehouse.
 - [Modelo de datos](docs/data-model.md): Gold, el esquema en estrella de dbt (dos hechos y seis dimensiones), sus
@@ -107,7 +112,7 @@ Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md
 | 2 Streaming: Bronze, Silver, agregaciones, resiliencia | hecha (abierto: memoria del worker en ejecuciones largas) |
 | 3 Orquestación, modelado y calidad | hecha: Airflow con el backfill y el mantenimiento (PR 10), Gold con dbt tras cada backfill (PR 11) y calidad de datos con Great Expectations más el informe del Art. 10 (PR 12) |
 | 4 API de portabilidad y cuadro de mando | hecha: la base de la API, con claves, auditoría encadenada, `/health` y `/ready` (PR 13); el acceso del titular a sus datos en cuatro formatos (PR 14); las concesiones a terceros, las exportaciones con enlaces firmados, el barrido y el ancla diaria de la auditoría (PR 15); y el cuadro de mando en Streamlit sobre Gold, la calidad, la salud del streaming con un token de solo lectura y una demostración de la API (PR 16) |
-| 5 Producción: observabilidad, infraestructura, despliegue | en curso: logs JSON unificados, `/metrics` en el driver y la API, alertas con webhook firmado, página Salud en vivo, Z-order nocturno limitado y dimensionamiento de memoria (PR 17) |
+| 5 Producción: observabilidad, infraestructura, despliegue | en curso: observabilidad unificada con `/metrics` y alertas, más el stack de producción tras Caddy con redes internas, identidades S3 separadas, Terraform en Hetzner, despliegue con vuelta atrás, copia nocturna verificada y presupuesto medido a 50 ev/s y 90 días; pendiente el flujo automático de publicación y despliegue por etiqueta |
 | 6 Databricks y cierre | pendiente |
 
 ## 📄 Licencia

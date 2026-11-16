@@ -614,7 +614,7 @@ costaba ordenar todo cada noche. `charging_sessions` no hace nada en ninguna, po
 
 ### Dimensionamiento para producción
 
-Lectura completa de [`perf/perf-day.json`](perf/perf-day.json) para el dimensionamiento de la PR 18
+Lectura completa de [`perf/perf-day.json`](perf/perf-day.json) para el dimensionamiento de producción
 ([ADR-0016](adr/0016-observabilidad-y-memoria-del-worker.md)), aplicando `máx(actual, ceil64(1,25 × pico))` con mínimo
 de 128 MiB. En los tres servicios de infraestructura sin límite hoy (`kafka`, `objectstore` y `postgres`, más
 `producer`), `docker stats` incluye la caché de páginas que el núcleo retiene porque nadie le fija techo, así que se
@@ -655,14 +655,12 @@ en total):
   - **Variante 2 (memoria anónima en los servicios hoy sin límite: `kafka` 960, `objectstore` 1 344, `postgres` 128 y
     `producer` 320 MiB)**: `14 528 + 3 648 + 1 536 = 19 712 MiB` (**19,25 GiB**) → **no cabe**, se pasa en
     **+6 400 MiB (+6,25 GiB)** (sin `producer`, 19 392 MiB / 18,94 GiB, +6 080 MiB).
-- **Qué queda abierto y pasa a la PR 18** (ningún límite cambia en `compose.yaml` en esta PR):
-  1. Qué subsistema nativo dentro del ejecutor (`CoarseGrainedExecutorBackend`) retiene memoria fuera del heap en
-     `spark-worker` — el desglose `worker_processes` de [abajo](#esta-pr-frente-al-día-simulado) descarta ya al demonio
-     y a los trabajadores Python — y cuánto ocupa realmente a los **50 ev/s** de producción.
-  2. El origen del escalón y la rampa de `api` bajo lectura sostenida, ahora visible en `/metrics` (`ProcessCollector` y
-     `streamhouse_api_arrow_allocated_bytes`), medido también a 50 ev/s.
-  3. El recorte conjunto de montones JVM, cachés y límites de contenedores para cumplir `≤ 13 GiB` con `memswap_limit`
-     igual al límite en el servidor de 16 GB.
+- **Resolución en el stack de producción** (`compose.prod.yaml` e `infra/terraform/variables.tf`,
+  [ADR-0017](adr/0017-infraestructura-de-produccion-en-un-servidor.md)): los límites de `compose.prod.yaml` fijan el
+  suelo de `spark-worker` (`5 760 MiB`), `streaming` (`3 712 MiB`), `objectstore` (`4 736 MiB`) y `kafka` (`1 728 MiB`),
+  sin swap (`memswap_limit = memory`), y `server_type` pasa por defecto a Hetzner `cx53` (32 GB de RAM; presupuesto de
+  29 696 MiB tras reservar 3 GiB al anfitrión). Las medidas reales a 50 ev/s y con 30 y 90 días de historia están
+  [más abajo](#producción-en-local-60-minutos-a-50-evs-y-presupuesto-de-memoria).
 
 ### Esta PR frente al día simulado
 
@@ -757,6 +755,110 @@ fueron idénticos antes y después.
   `steps_forward: 0`), frente a los 2 hacia atrás y 321 hacia delante del 13-11. Además, el guion y el productor usan ya
   reloj monótono para sus plazos, igual que `ProgressListener` para `age_s`, `last_input_age_s` y `healthy`
   ([observability.md](observability.md#higiene-de-relojes)).
+
+## Producción en local: 60 minutos a 50 ev/s y presupuesto de memoria
+
+Medición sostenida sobre el stack de producción completo (`compose.yaml` + `compose.prod.yaml`, proyecto aislado
+`streamhouse-e2e`, 15-11-2026, [`perf/perf-prod-local.json`](perf/perf-prod-local.json)): 60 minutos monótonos exactos
+(`3 602,62 s`, 61 muestras cada 60 s de `docker stats` y cgroup v2) tras completar la batería `make e2e KEEP=1`, con el
+productor a `50 ev/s`, los once DAG despausados y `memswap_limit` igual al límite de memoria en los 14 servicios de
+larga duración ([ADR-0017](adr/0017-infraestructura-de-produccion-en-un-servidor.md)).
+
+- **Resultado global (`ok: true`):** en los 14 servicios hubo **`0` `max_events`**, **`0` `oom_kills`**, **`0,0 MiB` de
+  swap** y **`0` caídas bruscas de `memory.peak`** (`peak_drops = 0`, así que ningún contenedor se recreó ni reinició).
+
+| Servicio | Límite `compose.prod.yaml` (MiB) | Pico `docker stats` (MiB) | Pico cgroup `memory.peak` (MiB) | Pico anónima (MiB) | CPU media (%) | `ceil64(1,25 × pico)` (MiB) | `max` / OOM |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `spark-worker` | 5 760 | 3 412,0 | 3 435,5 | 3 200,7 | 64,3 | 4 288 | 0 / 0 |
+| `objectstore` | 4 736 | 698,3 | 885,5 | 534,1 | 12,1 | 896 | 0 / 0 |
+| `streaming` | 3 712 | 2 669,6 | 2 677,6 | 2 636,8 | 46,3 | 3 392 | 0 / 0 |
+| `kafka` | 1 728 | 644,3 | 1 225,4 | 577,7 | 18,3 | 832 | 0 / 0 |
+| `api` | 1 536 | 180,9 | 196,7 | 177,0 | 2,0 | 256 | 0 / 0 |
+| `airflow-apiserver` | 1 024 | 257,7 | 296,3 | 251,4 | 0,4 | 384 | 0 / 0 |
+| `airflow-scheduler` | 1 024 | 408,4 | 497,2 | 375,0 | 2,5 | 512 | 0 / 0 |
+| `spark-master` | 768 | 314,7 | 334,0 | 295,8 | 0,3 | 448 | 0 / 0 |
+| `dashboard` | 768 | 79,0 | 92,5 | 59,4 | 2,6 | 128 | 0 / 0 |
+| `airflow-dag-processor` | 768 | 236,4 | 374,7 | 216,5 | 7,5 | 320 | 0 / 0 |
+| `postgres` | 512 | 78,3 | 151,8 | 30,2 | 1,9 | 128 | 0 / 0 |
+| `producer` | 384 | 145,8 | 152,5 | 139,8 | 0,6 | 192 | 0 / 0 |
+| `caddy` | 128 | 16,4 | 25,1 | 19,2 | 0,2 | 128 | 0 / 0 |
+| `docker-socket-proxy` | 128 | 29,4 | 36,8 | 26,3 | 0,2 | 128 | 0 / 0 |
+| **Suma larga duración** | **22 976** | **9 171,2** | **10 381,6** | **8 539,9** | — | — | **0 / 0** |
+
+- **Por qué no cabe en 16 GiB (`cx43`) ni siquiera recortando:** en un servidor de 16 GiB quedan **13 312 MiB** tras
+  reservar 3 GiB al anfitrión. Como `spark-worker` (`5 760 MiB`) y `streaming` (`3 712 MiB`) no pueden bajar del suelo
+  medido en el día simulado (`9 472 MiB` entre ambos) y una tarea Docker de Airflow ocupa `1 536 MiB` (y `dashboard` no
+  baja de `768 MiB` para sostener seis páginas concurrentes sobre un mes o un trimestre de Gold), incluso recortando los
+  demás contenedores a `ceil64(1,25 × pico)` la suma supera los **15,4 GiB** (`> 13 312 MiB`).
+- **Presupuesto en `cx53` (32 GiB de RAM, techo de `29 696 MiB`):**
+  `22 976 MiB` (14 servicios permanentes) + `1 536 MiB` (un contenedor de tarea en el pool `docker_tasks` de 1 ranura) =
+  **`24 512 MiB` (`23,94 GiB`)**, dejando **`5 184 MiB` (`5,06 GiB`)** adicionales de margen además de los 3 GiB
+  reservados para el núcleo, systemd, journald y `rclone`. El test unitario
+  `test_the_memory_budget_fits_the_default_server_type` blinda esta desigualdad en cada cambio de `compose.prod.yaml` o
+  `variables.tf`.
+
+## Historia sembrada (30 y 90 días) y proyección de disco a 90 días
+
+Con el productor y el driver detenidos en `streamhouse-e2e`, `scripts/history_seed.py` sembró sobre las tablas Delta de
+`cp_metrics_1m` y `charging_sessions` una cadencia realista de **21 024 sesiones diarias** repartidas en **360 puntos de
+carga** (`518 400` filas diarias de `cp_metrics_1m`), primero para **30 días** y después sumando **60 días** hacia atrás
+hasta **90 días** (15-11-2026, [`perf/perf-history.json`](perf/perf-history.json)). En cada horizonte se midieron:
+
+1. `streamhouse gold build --target prod` en un contenedor de tarea idéntico a los de Airflow (`1 536 MiB`, sin swap,
+   `cap_drop: ALL`, `read_only: true` y `/tmp` para `/tmp/streamhouse_gold.duckdb` y `/tmp/streamhouse_gold_spill`);
+2. las seis páginas del cuadro de mando con `AppTest` dentro del contenedor `dashboard` (`768 MiB`, sin swap);
+3. 20 peticiones autenticadas seguidas a `GET /me/sessions` **sin `since`** para un titular sembrado, cronometradas con
+   `perf_counter` a través de Caddy (`https://api.streamhouse.test`); y
+4. los objetos y bytes reales en SeaweedFS por prefijo.
+
+| Métrica | 30 días | 90 días | Umbral / criterio |
+|---|---:|---:|---|
+| Filas en `cp_metrics_1m` / `fact_meter_reading_1min` | 15 552 000 | 46 656 000 | — |
+| Filas en `charging_sessions` / `fact_charging_session` | 630 720 | 1 892 160 | — |
+| `gold build --target prod`: duración monótona | **51,07 s** | **163,20 s** | `< 1 800 s` (30 min) |
+| `gold build --target prod`: nodos dbt (`PASS / TOTAL`) | 104 / 104 | 104 / 104 | 0 errores |
+| `gold build`: pico de memoria anónima (`anon_peak_mib`) | **1 005,4 MiB** | **1 085,6 MiB** | `≤ 1 228,0 MiB` (80 % de 1 536) |
+| `gold build`: pico `docker stats` / `cgroup_peak_mib` | 1 347,6 / 1 536,4 MiB | 1 408,0 / 1 536,5 MiB | `oom_kills = 0`, `swap = 0,0` |
+| `dashboard` (`AppTest`, 6 páginas): tiempo total | **1 260,8 ms** | **3 153,2 ms** | 6 / 6 sin excepciones |
+| `dashboard`: `cgroup_peak_mib` sobre 768 MiB | **480,4 MiB** | **637,5 MiB** | `< 768 MiB` (`oom_kills = 0`) |
+| `GET /me/sessions` sin `since`: filas devueltas | 172 | 565 | — |
+| `GET /me/sessions` sin `since`: fría / p50 / p95 | 268,3 / **100,9** / **108,1 ms** | 630,9 / **402,8** / **473,2 ms** | 200 OK sin 503 |
+| Tamaño `aggregates/cp_metrics_1m` | 134,14 MiB (30 Parquet) | 402,40 MiB (90 Parquet) | — |
+| Tamaño `aggregates/charging_sessions` | 79,03 MiB (30 Parquet) | 236,84 MiB (90 Parquet) | — |
+| Tamaño `gold/` (8 tablas Parquet) | 955,92 MiB | **2 908,98 MiB** (2,84 GiB) | — |
+
+- **Ajustes de DuckDB en `dbt/profiles.yml` (`prod`) para 90 días:** el test singular de dbt
+  `unique_fact_meter_reading_1min_meter_reading_key` agrupa 46,66 millones de claves MD5 distintas. Con `threads: 1` en
+  dbt y, en la conexión DuckDB, `memory_limit: '768MB'`, `threads: 2`, `temp_directory: '/tmp/streamhouse_gold_spill'`,
+  `preserve_insertion_order: false`, `allocator_background_threads: true`, `s3_uploader_max_filesize: '20GB'` y
+  `s3_uploader_thread_limit: 2`, DuckDB vuelca a `/tmp` los bloques intermedios del hash aggregate y sube
+  `fact_meter_reading_1min.parquet` sin agotar las 10 000 partes multiparte S3 ni superar `1 085,6 MiB` de memoria
+  anónima (`70,7 %` de `1 536 MiB`).
+- **Por qué `cgroup_peak_mib` roza `1 536 MiB` sin `oom_kill`:** el contenedor escribe `/tmp/streamhouse_gold.duckdb` y
+  su directorio de derrame sobre la capa de escritura del propio cgroup; el núcleo de Linux retiene páginas de fichero
+  limpias y sucias (`file_peak_mib = 886,7 MiB`) hasta alcanzar `memory.max` y las reclama en cuanto el proceso pide
+  páginas anónimas (`max_events = 163 301`, `oom_kills = 0`).
+- **Retención elegida (`STREAMHOUSE_STREAMING_SILVER_RETENTION_DAYS = 90`):** como los 90 días cumplen con holgura el
+  plazo (`163,2 s << 1 800 s`), el tope de memoria anónima (`1 085,6 <= 1 228,0 MiB`), las seis páginas del cuadro de
+  mando (`637,5 / 768 MiB`) y la primera página de sesiones sin `since` (`p95 = 473,2 ms`), la retención de las cinco
+  tablas de Silver y los tres agregados queda en **90 días** (con Bronze en 30 días y `VACUUM` en 7 días).
+
+### Proyección de disco a 90 días en el servidor
+
+Estimación del régimen permanente a los 90 días a 50 ev/s frente al NVMe local de Hetzner (`320 GB` en `cx53`; `160 GB`
+si algún día se bajara a `cx43`):
+
+| Partida en disco | Estimación a 90 días | De dónde sale |
+|---|---:|---|
+| Agregados (`cp_metrics_1m`, `charging_sessions`, `site_power_15m`) + `gold/` | **~3,6 GB** | Medido en `perf-history.json`: `0,40 + 0,23 + <0,1 + 2,84 GiB` |
+| Cinco tablas tipadas de Silver + cuarentena (90 días a ~0,13 GB/día) | **~12 GB** | Tasa diaria de Parquet compactado ([ADR-0016](adr/0016-observabilidad-y-memoria-del-worker.md)) |
+| `bronze_events` (30 días) + margen de 7 días antes de `VACUUM` + `quality/` | **~8–10 GB** | 30 días de Bronze compactado + ficheros obsoletos previos al `VACUUM` semanal |
+| Bucket `exports` (TTL de 7 días; alerta en `10 GiB`) | **≤ 10 GB** | Borrado en `portability_sweep` y umbral `MAX_EXPORT_BUCKET_BYTES` |
+| Copia nocturna local de 7 días (`/var/backups/streamhouse`, con enlaces duros) | **~27 GB** | 1 copia base de `lakehouse` + `quality` (~23 GB, sin `exports`) + 6 diferenciales diarios (~2,4 GB) + 7 `pg_dump` (~1,5 GB) |
+| Kafka (retención 2 / 7 / 30 días por topic) + Postgres en vivo (`audit_log`, Airflow) | **~8–12 GB** | ~6–8 GB de segmentos KRaft + ~2–4 GB en Postgres |
+| Imágenes Docker (actual + `.previous-tag` + terceras partes) | **~15 GB** | `2 × (1,85 + 3,3 + 1,1 GB)` propias + Kafka, SeaweedFS, Postgres, Caddy y proxy |
+| Volúmenes de derrame (`api-spill` ≤ 8 GB, `dashboard-spill` ≤ 2 GB, `spark-worker-tmp`) + sistema y logs rotados | **~8–10 GB** | `json-file` acotado (`20m × 5`), journald (`500M`) y logs de ejecutores podados a 7 días |
+| **Total estimado en régimen permanente** | **~85–95 GB** | **27–30 % de los 320 GB de `cx53`** (53–59 % sobre 160 GB; umbral de aviso: 85 %) |
 
 ## Proyección a ×10 (20 000 ev/s)
 

@@ -78,6 +78,13 @@ OK     postgres       6 ms  postgres localhost:5432/streamhouse: PostgreSQL 17.1
 | `make perf-day` | El día simulado de la compactación horaria ([performance.md](performance.md#la-compactación-horaria-un-día-simulado)): en un proyecto aislado (`streamhouse-perf-day`, con la API), 190 minutos a 500 ev/s, una compactación en los minutos 60, 120 y 180, la API y los ficheros de las particiones recientes cada 5 minutos, la memoria de cada contenedor cada minuto, y al final el backfill, la reconciliación estricta y dos `OPTIMIZE` nocturnos. Unas 3 h 30 min, empezando antes de las 19:50 UTC (si no, sale con 2). La medición del 13-11 salió con 1: el backfill de 4 horas del final murió por falta de memoria en el ejecutor ([performance.md](performance.md#el-resultado-salida-1)); desde la PR 17 el backfill cachea en disco y no en el heap, y la medición está por repetir. No construye imágenes: usa las de `IMAGE_TAG`. Informe en `perf/perf-day.json`, con lo medido en bruto al lado. Usa `.env` (`ENV_FILE=` para otro). |
 | `make bench` | Micro-benchmarks con pytest-benchmark (`tests/perf`): el decodificador, `typed_payload` y `write_silver_batch` sobre 20 000 filas en Spark local (unos 2 minutos). El CI los ejecuta y compara con `tests/perf/baseline.json` (falla por encima de 3 veces la media). |
 | `make bench-save` | Lo mismo, guardando el resultado en `tests/perf/baseline.json`. La referencia que vale es la del runner del CI: ver [CONTRIBUTING](../CONTRIBUTING.md#micro-benchmarks-y-su-referencia). |
+| `make prod-config` | Valida e imprime la configuración fusionada de `compose.yaml` + `compose.prod.yaml` con variables ficticias (sin levantar contenedores). Forma parte de `make repo-checks`. |
+| `make caddy-validate` | Valida `deploy/caddy/Caddyfile` tanto con ACME como con `tls internal` usando la imagen fijada de Caddy. Forma parte de `make repo-checks`. |
+| `make tf-validate` | Ejecuta `terraform init -backend=false` y `terraform validate` en un contenedor efímero sobre `infra/terraform`. Forma parte de `make repo-checks`. |
+| `make cloud-init-check` | Valida el esquema de `infra/terraform/cloud-init.yaml.tftpl` renderizado contra `cloud-init schema` en Ubuntu 24.04. Forma parte de `make repo-checks`. |
+| `make image-scan` | Escanea con Trivy (`--ignore-unfixed`, `.trivyignore.yaml`) las tres imágenes propias (`app` y `airflow` bloquean HIGH/CRITICAL; `spark` bloquea CRITICAL) e informa de las de terceros. |
+| `make e2e` | Levanta el stack completo de producción en local en un proyecto aislado (`streamhouse-e2e`, Caddy con `tls internal` en `127.0.0.1:18443`, seis identidades S3 y rol `streamhouse_app`, sin tocar `streamhouse-*:local`), pasa por el guardián `ssh-gate` y ejecuta `tests/e2e` ([más abajo](#verificación-de-producción-en-local-make-e2e)). `KEEP=1` conserva el stack al acabar; `make e2e-down` lo destruye. |
+| `make prod-soak` | Con el stack de `make e2e KEEP=1` en marcha, mide 60 minutos a 50 ev/s en los 14 servicios de larga duración (`docker stats` + cgroup v2: `memory.peak`, `anon`, `max`, `oom_kill`, swap) y escribe `docs/perf/perf-prod-local.json`. |
 | `make ps` | Estado de todos los servicios, también los parados. |
 | `make logs` | Sigue los logs: `make logs SERVICE=objectstore` para un solo servicio. |
 | `make down` | Para todos los servicios y conserva los volúmenes. |
@@ -610,6 +617,28 @@ uv run python -c "from streamhouse.config import S3Settings; from streamhouse.st
 # consola SQL de la base de la aplicación
 docker compose exec postgres psql -U streamhouse -d streamhouse
 ```
+
+## Verificación de producción en local (`make e2e`)
+
+`make e2e` prueba el stack completo de producción (`compose.yaml` + `compose.prod.yaml` + `compose.e2e.yaml`) en la
+propia máquina, sin credenciales externas ni tocar el proyecto `streamhouse`, sus volúmenes ni las imágenes
+`streamhouse-*:local`:
+
+1. Construye `streamhouse-e2e-{app,spark,airflow}:v0.0.2` (`E2E_IMAGE_PREFIX`), genera un `.env` de producción en
+   `/tmp/streamhouse-e2e/deploy-root/.env` (`--domain streamhouse.localhost --tls-mode internal`) y sincroniza y
+   despliega la versión pasando por `deploy/ssh/ssh-gate.sh`, con `STREAMHOUSE_PRUNE_DANGLING=false`.
+2. Levanta los catorce servicios de larga duración y los trabajos de inicialización en la red `streamhouse-e2e`
+   (`internal: true`, subred `10.231.19.0/24`), publicando únicamente Caddy en `127.0.0.1:18080` y `127.0.0.1:18443` y
+   exportando su CA raíz interna a `/tmp/streamhouse-e2e/caddy-root.crt`.
+3. Ejecuta `uv run pytest -m e2e tests/e2e` conectando siempre a `127.0.0.1:18443` con `Host` y SNI explícitos (no
+   depende de cómo resuelva `*.localhost` el sistema): extremo a extremo de ingesta, reconciliación, backfill, dbt,
+   Great Expectations, Art. 10, barrido, descarga real de una exportación firmada por `files.streamhouse.localhost`,
+   aislamiento de los cuatro nombres y cabeceras en Caddy, ausencia de salida a Internet desde `api`, y límites
+   operativos (2 peticiones en vuelo por clave, cuota de 10 exportaciones/día y bloqueo por IP ante 401 repetidos).
+4. Al terminar destruye el proyecto `streamhouse-e2e` y su directorio temporal, salvo que se pase `KEEP=1` (útil para
+   encadenar después `make prod-soak` o inspeccionar logs; `make e2e-down` limpia al acabar).
+
+Necesita al menos ~14 GiB de RAM libre (`free -g`) y tarda unos 9–10 minutos con la caché de capas caliente.
 
 ## Problemas frecuentes
 

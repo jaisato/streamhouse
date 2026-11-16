@@ -143,8 +143,8 @@ ejemplo porque no existe; uno que existe y está vacío pasa por una cadena aún
 | Ruta | Clave | Qué devuelve |
 |---|---|---|
 | `GET /health`, `HEAD /health` | no | `{"status": "ok", "version": …}` (con `HEAD`, solo el 200). No pregunta nada a la base ni al almacén y no ocupa un hilo del pool de las rutas síncronas: responde aunque `/ready` y las rutas de datos los tengan todos esperando. |
-| `GET /ready` | no | 200 `{"status": "ready", "checks": {"postgres": …, "lakehouse": …}}` si todas las sondas pasan en 3 s, o 503 `not_ready` con las mismas comprobaciones en `detail.checks`. |
-| `GET /metrics` | `STREAMHOUSE_API_METRICS_TOKEN` | Las métricas Prometheus de la API ([Métricas](#métricas)), fuera de `openapi.json`. Sin token configurado responde 404 `not_found`; no usa claves de API ni gasta su límite. |
+| `GET /ready` | no | 200 `{"status": "ready", "checks": {"postgres": …, "lakehouse": …}}` si todas las sondas pasan en 3 s, o 503 `not_ready` con las mismas comprobaciones en `detail.checks`. En producción no se publica: Caddy responde `404` en `api.<dominio>` y solo se consulta dentro de la red interna (`deploy.sh`, `streaming_health` y Salud). |
+| `GET /metrics` | `STREAMHOUSE_API_METRICS_TOKEN` | Las métricas Prometheus de la API ([Métricas](#métricas)), fuera de `openapi.json`. Sin token configurado responde 404 `not_found`; en producción Caddy responde además `404` a `/metrics*` en el borde, así que solo es accesible desde la red interna. No usa claves de API ni gasta su límite. |
 | `GET /docs`, `GET /openapi.json` | no | La interfaz Swagger UI (fijada a `swagger-ui-dist@5.34.1` con SRI, fuera de `openapi.json`) y el documento OpenAPI. Sin Internet, `/docs` sale en blanco, pero `/openapi.json` funciona. |
 | `GET /quality/`, `GET /quality/{path}` | no | Redirección 307 a `/quality/data_docs/index.html` y lectura estática acotada de Data Docs (`data_docs/`) e informes del Art. 10 (`art10/`) del bucket `quality` (fuera de `openapi.json`, abajo). |
 | `GET /me` | cualquier rol | `{"key_id", "role", "subject", "rate_limit": {"per_minute", "burst"}}`: cada clave ve su propio sujeto, nunca el de otra. |

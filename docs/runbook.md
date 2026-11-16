@@ -181,10 +181,10 @@ ya no están disponibles), el driver sale con 1 y compose lo reinicia en bucle. 
    backfill), cae entre la primera y la última emisión del manifiesto, así que sirve contra el stack vivo aunque haya
    habido otras ejecuciones. Su límite: dos ejecuciones del mismo productor cuyas emisiones se solapan en el tiempo se
    cuentan las filas una a otra.
-   El reconciliador corre donde haya DuckDB; en un contenedor puntual de la imagen de Spark necesita `-e HOME=/tmp`
-   (la raíz del contenedor es de solo lectura y DuckDB guarda sus extensiones en el directorio personal) y red: cada
-   ejecución descarga las extensiones `delta` y `httpfs` de DuckDB. Meterlas en la imagen queda para la PR de
-   endurecimiento de producción.
+   El reconciliador corre donde haya DuckDB; en las tres imágenes propias (`app`, `spark` y `airflow`) las extensiones
+   `delta` y `httpfs` van preinstaladas en `/opt/duckdb/extensions` (`DUCKDB_EXTENSION_DIRECTORY`), por lo que en un
+   contenedor puntual de la imagen de Spark solo necesita `-e HOME=/tmp` y acceso a la red interna del proyecto (sin
+   salida a Internet).
 
 Si el checkpoint está dañado, o quieres empezar de cero tras el hueco, reinicia los checkpoints
 ([Reinicios](#reinicios)).
@@ -410,8 +410,8 @@ nocturno limitado, la carga de verificación de 40 minutos salió limpia
 [performance.md](performance.md#la-compactación-horaria-un-día-simulado).
 
 Cada tasa escribe `perf/perf-<tasa>.json` (fuera de git) e imprime una fila Markdown; los informes de las cifras
-publicadas están versionados en [`docs/perf/`](perf/README.md). El análisis con DuckDB corre en un contenedor puntual
-de la imagen de Spark, con `HOME=/tmp` y red para las extensiones de DuckDB, como el reconciliador. El guion sale con
+publicadas están versionados en [`docs/perf/`](perf/README.md). El análisis con DuckDB corre en un contenedor puntual de la imagen de Spark con `HOME=/tmp` (las extensiones `delta` y
+`httpfs` ya están horneadas en `/opt/duckdb/extensions`), como el reconciliador. El guion sale con
 1 si el productor no lo entregó todo o el pipeline no se vació. Una ejecución es **sostenida** si la latencia p95 por minuto no
 crece ([Cómo se mide](performance.md#cómo-se-mide)); una que deja de serlo es la primera señal de que Silver no da
 abasto. Para comparar un antes y un después, mide los dos en la misma máquina y con la misma semilla.
@@ -446,3 +446,200 @@ Por qué el caos y el rendimiento se miden así (no hay un ADR para esto; las de
   coinciden, aunque cambie el modelo de CPU (los runners de GitHub alternan EPYC y Xeon: el umbral lo absorbe); sin
   referencia, o con una de otra arquitectura u otro sistema, solo avisa
   ([CONTRIBUTING](../CONTRIBUTING.md#micro-benchmarks-y-su-referencia)).
+
+## Producción
+
+Operación diaria del servidor único en Hetzner (`compose.yaml` + `compose.prod.yaml` bajo `/opt/streamhouse`; topología
+en [architecture.md](architecture.md) y provisión inicial en [deploy.md](deploy.md)).
+
+### Acceso de administración (sin puertos publicados)
+
+En producción solo Caddy publica `80/tcp`, `443/tcp` y `443/udp`; Kafka, SeaweedFS, Postgres, Spark, el plano de
+control del driver (`8090`), la API (`8000`), el cuadro de mando (`8501`) y Airflow (`8080`) viven únicamente en la red
+interna `streamhouse` (`internal: true`). Toda inspección o acción administrativa entra por SSH con la clave de
+administrador y usa el envoltorio `/opt/streamhouse/current/deploy/compose.sh`, que carga las variables de versiones y
+pasa `-p streamhouse --env-file /opt/streamhouse/.env -f compose.yaml -f compose.prod.yaml`:
+
+```bash
+ssh -i ~/.ssh/streamhouse_admin deploy@<ipv4>
+/opt/streamhouse/current/deploy/compose.sh ps
+/opt/streamhouse/current/deploy/compose.sh exec -T api urllib-probe # o cualquier subcomando de streamhouse:
+/opt/streamhouse/current/deploy/compose.sh exec -T api streamhouse api audit verify
+/opt/streamhouse/current/deploy/compose.sh exec -T streaming streamhouse streaming control health
+/opt/streamhouse/current/deploy/compose.sh logs --tail=100 --no-log-prefix api
+```
+
+Para comprobar `/ready` de la API (que Caddy bloquea con `404` desde fuera):
+
+```bash
+/opt/streamhouse/current/deploy/compose.sh exec -T api python -c \
+  "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=5).read().decode())"
+```
+
+### Desplegar y volver atrás
+
+Tanto la automatización de CI como los despliegues desde la máquina del propietario entran por el guardián
+`/usr/local/libexec/streamhouse-ssh-gate`, que solo admite cuatro órdenes sobre etiquetas `vMAJOR.MINOR.PATCH`:
+
+- `sync vX.Y.Z`: recibe por `stdin` el archivo tar de la versión (`compose.yaml`, `compose.prod.yaml`, `deploy/` y
+  `scripts/wait-for-stack.sh`) y lo deja de forma atómica e idempotente en `/opt/streamhouse/releases/vX.Y.Z` (si ya
+  existía con el mismo árbol, informa `ya estaba`; si difiere, rechaza con código `2`).
+- `deploy vX.Y.Z`: toma `/opt/streamhouse/.lock`, descarga imágenes, para `streaming` antes de recrear para respetar el
+  escritor único de Delta, ejecuta `api-migrate` (solo hacia delante) y levanta la pila completa esperando a `healthy` y
+  `/ready = 200`. Si algo falla tras haber tocado contenedores y existía `.current-tag`, vuelve solo a la etiqueta
+  anterior y sale con **`1`** (para que el flujo de despliegue marque fallo aunque el servicio haya recuperado la
+  versión previa). Redesplegar la misma etiqueta activa no pisa `.previous-tag`. Al cerrar en verde, poda por ID las
+  imágenes propias que no referencian ni `.current-tag` ni `.previous-tag`.
+- `rollback`: despliega la etiqueta guardada en `/opt/streamhouse/.previous-tag` sin bajar la base de datos. Como las
+  migraciones son aditivas (`0001` → `0002` → `0003`), el código anterior arranca con la base por delante y `/ready`
+  responde `200` con `revision 0003 ahead of code 0002`.
+- `status`: muestra `.current-tag`, `.previous-tag` y `compose.sh ps`.
+- **Tiempos medidos en el ensayo local por el guardián** (productor continuo en marcha, cero perdidos/duplicados y nunca
+  dos `start` de `streaming` seguidos): despliegue inicial `v0.0.1` (`55,5 s`), subida a `v0.0.2` con migración `0003`
+  (`48,0 s`), `rollback` manual a `v0.0.1` con la base por delante (`47,8 s`), avance a `v0.0.2` (`50,0 s`),
+  redespliegue idempotente de `v0.0.2` (`36,0 s`) y despliegue roto `v0.0.3` con salida `1` y vuelta atrás automática a
+  `v0.0.2` (`57,7 s`).
+
+Códigos de salida de `deploy.sh` y `rollback.sh`:
+
+| Código | Significado | Qué hacer |
+|---:|---|---|
+| `0` | Despliegue o vuelta atrás completados y `/ready` en `200` | Nada |
+| `1` | Falló la nueva versión; la vuelta atrás automática dejó sana la versión previa | Revisar logs del intento fallido antes de publicar otra etiqueta |
+| `3` | Uso inválido, etiqueta mal formada o falta `/opt/streamhouse/.env` / la carpeta de la versión | Verificar `sync` o `make deploy-bootstrap` |
+| `4` | Falló antes de tocar contenedores (por ejemplo, `docker compose pull` sin credenciales válidas en GHCR) o no había versión previa a la que volver | Renovar el PAT `read:packages` con `make deploy-bootstrap` |
+| `5` | Falló la nueva versión **y también** la vuelta atrás automática | Entrar por SSH, inspeccionar `compose.sh ps` y logs de `postgres` / `objectstore` / `api` y restaurar si procede |
+| `6` | Cerrojo `/opt/streamhouse/.lock` ocupado tras esperar 300 s | Hay una copia nocturna o un despliegue en curso (ver [Salida 6: cerrojo ocupado](#salida-6-cerrojo-ocupado)) |
+
+### Copia nocturna y restauración
+
+El temporizador `streamhouse-backup.timer` lanza `/opt/streamhouse/current/deploy/backup.sh` cada noche a las **`04:50
+UTC`** (fuera de `:10` backfill, `:40` compactación, `02:30` mantenimiento diario y `03:30` `VACUUM` dominical), con
+`TimeoutStartSec=40min` y hasta 600 s de espera sobre `/opt/streamhouse/.lock`.
+
+- **Qué guarda `/var/backups/streamhouse/` (retención de 7 días con enlaces duros de la copia previa):**
+  1. Sincroniza primero `s3://quality` contra `current/quality` (para que las anclas de auditoría nunca vayan por
+     delante del volcado de la base).
+  2. Vuelca Postgres con `pg_dump -Fc` en `postgres/<AAAA-MM-DD>/{streamhouse,airflow}.dump`.
+  3. Para únicamente `streaming`, sincroniza `s3://lakehouse` contra `current/lakehouse`, vuelve a arrancar `streaming`
+     de inmediato (garantizado por `trap`), congela la instantánea diaria por enlaces duros en `snapshots/<AAAA-MM-DD>/`
+     (`cp -al`) y purga las fechas de más de 7 días.
+- **Qué NO entra en la copia:** el bucket `exports` (artefactos efímeros regenerables por el titular), los segmentos de
+  `kafka`, los volúmenes temporales de derrame (`api-spill`, `dashboard-spill`, `spark-worker-tmp`) y `caddy-data` (si
+  se recrea el servidor desde cero, Caddy solicita certificados nuevos).
+- **Cómo restaurar una copia (`restore.sh`):**
+
+  ```bash
+  # Con el stack desplegado (por ejemplo, tras levantar un servidor limpio y hacer sync + deploy):
+  sudo -u deploy /opt/streamhouse/current/deploy/restore.sh 2026-11-15 --yes --fresh-kafka
+  ```
+
+  1. Si Kafka está vacío o procede de otro volumen (como al reconstruir el servidor), pasa **`--fresh-kafka`**:
+     `restore.sh` arranca una sola vez `streaming` con `STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS=false` para saltar los
+     offsets antiguos del checkpoint restaurado y enseguida recrea `streaming` con `true`. Sin `--fresh-kafka`, exige
+     los segmentos originales de Kafka.
+  2. **Anclas posteriores a la copia:** si entre la copia y el fallo el barrido horario escribió en
+     `s3://quality/audit/anchors/` algún ancla con más filas que el `postgres.dump` restaurado (o si se restaura sobre
+     el mismo almacén S3), `restore.sh` mueve esas anclas posteriores a
+     `s3://quality/audit/anchors-set-aside/restore-<UTC>/` antes de levantar `api` para que `AnchorWatch` no dispare
+     `audit_anchor_unreadable` por una cabeza menor que el ancla, sin destruir la prueba forense de que aquellas filas
+     existieron. Tras restaurar, ejecuta `api audit verify` y comprueba `/ready = 200`.
+- **Cifras medidas en el ensayo de copia y restauración:** sobre `19 221` eventos en Bronze y las once tablas pobladas,
+  `backup.sh` completó en **`4,2 s`** monótonos (`duration_s = 5 s`, **`driver_stopped_s = 4 s`**, `8,59 MiB`; incluso
+  con los 600 s máximos de espera al cerrojo queda muy por debajo de `TimeoutStartSec=40min`), y tras `down -v` y un
+  despliegue vacío (`55,4 s`), `restore.sh <fecha> --yes --fresh-kafka` tardó **`88,3 s`**, apartó el ancla posterior en
+  `audit/anchors-set-aside/restore-20261115T235737Z/2026-11-15.json`, restauró exactamente los mismos recuentos en las
+  once tablas y el mismo hash de cabeza de `audit_log` (`audit verify` `0`), reconcilió sin pérdidas y dejó `streaming`
+  con `FAIL_ON_DATA_LOSS=true`.
+
+### Salida 6: cerrojo ocupado
+
+Tanto `deploy.sh` / `rollback.sh` (espera de 300 s) como `backup.sh` / `restore.sh` (espera de 600 s) adquieren con
+`flock` el descriptor `/opt/streamhouse/.lock`. Si un comando termina con código **`6`**, otro proceso mantiene el
+cerrojo:
+
+```bash
+ssh -i ~/.ssh/streamhouse_admin deploy@<ipv4> 'systemctl status streamhouse-backup.service; fuser -v /opt/streamhouse/.lock'
+```
+
+Espera a que acabe la copia o el despliegue en curso y relanza la orden; nunca borres `.lock` a mano con un proceso vivo
+dentro.
+
+### Certificados TLS que no salen o caducan
+
+Caddy obtiene y renueva certificados ACME (Let's Encrypt / ZeroSSL) automáticamente y los persiste en el volumen Docker
+`caddy-data` (`streamhouse_caddy-data`).
+
+- **No borres `caddy-data` para depurar:** Let's Encrypt limita a 5 certificados duplicados por conjunto exacto de
+  nombres cada 7 días; recrear el volumen varias veces seguidas bloquea la emisión.
+- **Si un subdominio no obtiene certificado:** comprueba desde fuera que los registros `A` y `AAAA` de `streamhouse.`,
+  `api.streamhouse.`, `airflow.streamhouse.` y `files.streamhouse.` resuelven a las IP primarias de `make tf-output`,
+  que el cortafuegos de Hetzner tiene abiertos `80/tcp` y `443/tcp+udp` y revisa:
+  `/opt/streamhouse/current/deploy/compose.sh logs --tail=200 caddy`.
+
+### Disco lleno (umbral del 85 %)
+
+`streamhouse-disk-check.timer` ejecuta cada hora `deploy/disk-check.sh`: si `/` o `/var/backups/streamhouse` alcanza el
+**85 %**, anota error en `journald` (`journalctl -u streamhouse-disk-check.service`) y, si hay webhook configurado en
+`/opt/streamhouse/.env`, envía una alerta firmada `disk_usage_high`.
+
+- En régimen permanente a 90 días a 50 ev/s, el uso previsto ronda **85–95 GB** (el 27–30 % de los 320 GB de `cx53`;
+  desglose en [Proyección de disco a 90 días](performance.md#proyección-de-disco-a-90-días-en-el-servidor)).
+- Qué mirar si sube del 85 %: `df -h /`, `du -xh --max-depth=2 /var/lib/docker /var/backups/streamhouse`, que los DAG
+  `lakehouse_maintenance_daily` (`retention`: 30 días Bronze, 90 días Silver/agregados), `lakehouse_vacuum_weekly` (7
+  días) y `portability_sweep` (`exports` > 7 días) no estén en rojo ni pausados, y que solo queden las imágenes de
+  `.current-tag` y `.previous-tag` (`docker image ls`).
+
+### OOM y memoria sin swap
+
+En producción el anfitrión corre con `swapoff -a` y cada contenedor y tarea efímera lleva `memswap_limit` igual a su
+`memory` (`mem_swappiness: 0`).
+
+- Para distinguir presión benigna de caché de páginas frente a muertes por memoria, inspecciona el cgroup v2 del
+  contenedor (`/sys/fs/cgroup/system.slice/docker-<id>.scope/memory.events` y `memory.stat`):
+  - **`max` sube pero `oom_kill` sigue en `0`:** el núcleo reclamó páginas de fichero (`file`, como ocurre durante
+    `gold build` o en `kafka` y `objectstore`) sin matar ningún proceso.
+  - **`oom_kill > 0` o `OOMKilled=true` en `docker inspect`:** la memoria anónima superó el tope del contenedor. Revisa
+    `docker stats --no-stream` y compáralo con la tabla de
+    [60 minutos a 50 ev/s](performance.md#producción-en-local-60-minutos-a-50-evs-y-presupuesto-de-memoria).
+
+### Rotación de secretos
+
+Todos los secretos de aplicación viven únicamente en `/opt/streamhouse/.env` (`0600`, nunca en git ni en `cloud-init`).
+Tras editar la copia local (`~/.config/streamhouse/prod.env`), súbela con **`make deploy-env DEPLOY_HOST=<ipv4>
+PROD_ENV=~/.config/streamhouse/prod.env`** (`bootstrap.sh --env-only`) y recrea los servicios afectados:
+
+| Secreto en `.env` | Qué invalida o exige al rotarlo | Servicios a recrear |
+|---|---|---|
+| `STREAMHOUSE_API_KEY_PEPPER` | **Invalida todas las claves de API emitidas y los cursores de paginación en vuelo** (los hashes HMAC dejan de coincidir; hay que emitir claves nuevas). No rompe `audit_log`. | `api` |
+| `STREAMHOUSE_PRODUCER_PEPPER` | **Cambia hacia delante todos los `driver_pseudo_id`** (un mismo conductor pasa a tener otro seudónimo; incrementa la versión de pepper si necesitas distinguir etapas). | `producer` |
+| `POSTGRES_PASSWORD`, `STREAMHOUSE_DB_PASSWORD`, `STREAMHOUSE_DB_APP_PASSWORD`, `AIRFLOW_DB_PASSWORD` | El volumen `postgres-data` no relee las contraseñas de inicialización: ejecuta antes `ALTER ROLE <rol> PASSWORD '...'` con `psql -U postgres` dentro de `postgres`. | `postgres`, `api`, `airflow-*` |
+| Las 6 parejas `STREAMHOUSE_S3_*_{ACCESS_KEY,SECRET_KEY}` (`S3_`, `S3_LAKEHOUSE_`, `S3_API_`, `S3_SIGNER_`, `S3_DASHBOARD_`, `S3_TASKS_`) | `objectstore` regenera `/tmp/s3.json` al arrancar; al rotar `S3_SIGNER_*`, los enlaces firmados `https://files.<dominio>/exports/...` ya entregados caducan en el acto. | `objectstore`, `streaming`, `producer`, `api`, `dashboard`, `airflow-scheduler` |
+| `STREAMHOUSE_STREAMING_CONTROL_TOKEN` / `_READ_TOKEN` y `STREAMHOUSE_API_METRICS_TOKEN` | Ningún dato persistido; deben coincidir entre emisor y lector para no disparar `driver_unreachable` ni `api_metrics_unreadable`. | `streaming`, `api`, `dashboard`, `airflow-scheduler` |
+| `AIRFLOW_ADMIN_PASSWORD`, `AIRFLOW_DEMO_PASSWORD`, `AIRFLOW_JWT_SECRET`, `AIRFLOW_API_SECRET_KEY`, `AIRFLOW_FERNET_KEY` | Sesiones web activas de Airflow (y variables cifradas con Fernet si las hubiera; los DAG de este repositorio no guardan secretos en Airflow). Para cambiar contraseñas de `SimpleAuthManager`, ejecuta `airflow-init` de nuevo (`compose.sh run --rm airflow-init`). | `airflow-apiserver`, `airflow-scheduler`, `airflow-dag-processor` |
+| `STREAMHOUSE_ALERTS_WEBHOOK_SECRET` | Solo la firma HMAC-SHA256 de entregas futuras al receptor del webhook. | `airflow-scheduler` (`disk-check.sh` y `backup.sh` leen `.env` en cada ejecución) |
+| Token PAT de GHCR (`/home/deploy/.docker/config.json`) | Solo futuras descargas `docker compose pull`; renuévalo antes de los 90 días con `make deploy-bootstrap`. | Ninguno en caliente |
+
+### Reinicio automático tras actualizaciones de seguridad (`05:45 UTC`)
+
+`unattended-upgrades` instala parches de seguridad de Ubuntu y Docker CE y, cuando el núcleo pide reinicio
+(`/var/run/reboot-required`), reinicia el anfitrión a las **`05:45 UTC`** (después de la ventana `04:50–05:30 UTC` de la
+copia nocturna y antes del backfill de las `06:10`). Todos los contenedores llevan `restart: unless-stopped`, por lo que
+Docker levanta la pila sola al arrancar; si una consulta de `airflow` coincidió con el apagado, su reintento de 10 min
+la completa.
+
+### Escalar `api` a varias réplicas (límites por proceso)
+
+En `compose.prod.yaml` corre una sola instancia de `api`. Sus tres cortafuegos en memoria — el cubo de peticiones por
+clave (`RATE_LIMIT_PER_MINUTE`), el semáforo de 2 peticiones en vuelo por clave (`MAX_INFLIGHT_PER_KEY`) y la ventana de
+rechazos `401` por IP (`AUTH_FAILURES_PER_MINUTE`) — viven en el espacio de memoria del proceso Python (igual que el
+hilo `ExportWorker`, aunque este coordina trabajos en Postgres con `FOR UPDATE SKIP LOCKED`). Si algún día se escalara
+`api` a *N* réplicas o a `--workers N`, cada réplica aplicaría su propio tope (*N* × el límite configurado). Las cuotas
+diarias de bytes y de trabajos de exportación se consultan sobre Postgres y sí son globales.
+
+### Sin disponibilidad del tipo o ubicación en Hetzner
+
+Si `terraform apply` devuelve falta de stock para `cx53` en `nbg1`, prueba en `infra/terraform/terraform.tfvars` las
+otras dos ubicaciones europeas admitidas por la validación (`location = "hel1"` o `"fsn1"`). Si cambias `server_type`,
+mantén al menos 32 GB de RAM (`cx53`, `cpx51` o `ccx33` en x86_64) para respetar el presupuesto sin swap de
+`compose.prod.yaml` (`24 512 MiB` frente a 3 GiB de reserva del anfitrión).

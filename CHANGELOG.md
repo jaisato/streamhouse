@@ -8,6 +8,30 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Cambiado
 
+- **Imágenes fijadas por digest, versión y revisión horneadas, tareas Docker sin capacidades ni swap y rotación de logs
+  de ejecutores** (`Dockerfile`, `docker/spark/Dockerfile`, `docker/airflow/Dockerfile`, `docker/versions.env`,
+  `compose.yaml`, `.trivyignore.yaml` y `.github/dependabot.yml`;
+  [ADR-0017](docs/adr/0017-infraestructura-de-produccion-en-un-servidor.md)): todas las imágenes base
+  (`python:3.12-slim`, `eclipse-temurin:17-jre-jammy`, `apache/airflow:3.1.8-python3.12`) y las de `compose.yaml`
+  (`apache/kafka:4.4.0`, `chrislusf/seaweedfs:4.51`, `postgres:17-alpine`, `tecnativa/docker-socket-proxy:v0.5.0`,
+  `provectuslabs/kafka-ui`) van fijadas por digest SHA-256, `ADD --checksum` verifica `apache-spark` y `uv` en
+  compilación, las tres imágenes propias graban `VERSION` y `REVISION` en etiquetas OCI (`org.opencontainers.image.*`) y
+  preinstalan `delta` y `httpfs` de DuckDB en `/opt/duckdb/extensions`, los contenedores `DockerOperator` de Airflow
+  corren con `cap_drop=["ALL"]`, `security_opt=["no-new-privileges:true"]` y `mem_swappiness=0`, `spark-worker` poda los
+  ficheros de ejecutores tras 7 días y Dependabot agrupa en una sola PR mensual `pip`, `github-actions`, `docker` y
+  `terraform`.
+- **Endurecimiento de la API, derrame y latido de exportaciones, firma con identidad de solo lectura, retención de
+  Silver y DuckDB de producción** ([api.md](docs/api.md), [SECURITY.md](SECURITY.md),
+  [performance.md](docs/performance.md)): `api` añade cuotas diarias de bytes y de trabajos de exportación por titular,
+  un tope de 2 peticiones autenticadas en vuelo por clave, recuento por IP real tras Caddy (`forwarded_allow_ips`) de
+  los rechazos `401` (`429 rate_limited`), `statement_timeout`, `lock_timeout` y keepalive TCP en Postgres, Swagger UI
+  fijado en `5.34.1` con SRI y CSP propia, revisión Alembic `0003` (`heartbeat_at` en `export_jobs` y rol de servicio
+  `streamhouse_app` sin DDL ni `TRUNCATE`), credenciales separadas `STREAMHOUSE_API_SIGNING_*` solo para firmar enlaces
+  de `exports/`, derrame de DuckDB en `/var/tmp/streamhouse/export-spill`, `GET /public/quality/{latest,bias,docs}` de
+  solo lectura sobre `s3://quality/`, retención configurable `STREAMHOUSE_STREAMING_SILVER_RETENTION_DAYS` (90 días por
+  defecto), alerta `export_bucket_high` (`MAX_EXPORT_BUCKET_BYTES`) y perfil `prod` de dbt/DuckDB acotado a `768MB`,
+  2 hilos y derrame en `/tmp/streamhouse_gold_spill`. El cuadro de mando añade directorio temporal en
+  `/var/tmp/streamhouse/dashboard-spill` y `enableCORS=true` / `enableXsrfProtection=true` detrás del proxy.
 - **Logs JSON de cinco claves en todos los procesos propios**
   ([observability.md](docs/observability.md#logs-estructurados)):
   los comandos Python (`api`, `streaming`, `producer`, `dashboard`, `topics-init`, `api-migrate` y los contenedores de
@@ -145,6 +169,30 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Añadido
 
+- **Infraestructura de producción en un servidor Hetzner, proxy Caddy, identidades S3 separadas, despliegue con vuelta
+  atrás y copia nocturna verificada** (`compose.prod.yaml`, `deploy/`, `infra/terraform/`, `scripts/e2e_stack.py`,
+  `scripts/history_seed.py`, [docs/architecture.md](docs/architecture.md), [docs/deploy.md](docs/deploy.md),
+  [docs/runbook.md](docs/runbook.md#producción), [SECURITY.md](SECURITY.md#producción-fase-5) y
+  [ADR-0017](docs/adr/0017-infraestructura-de-produccion-en-un-servidor.md)):
+  - `compose.prod.yaml` sin puertos de servicios internos en el anfitrión, tres redes (`edge`, `streamhouse` con
+    `internal: true` y `docker-api` con `internal: true`), Caddy (`caddy:2.11.9-alpine` fijado por digest) sirviendo los
+    cuatro nombres (`streamhouse.`, `api.`, `airflow.`, `files.`) con HSTS, CSP por superficie, corte `403` de WebSocket
+    de otro origen y `404` en `/metrics*` y `/ready`, seis identidades S3 de mínimo privilegio generadas al vuelo en
+    SeaweedFS, memoria y `memswap_limit` iguales en los 14 servicios permanentes (`22 976 MiB` + `1 536 MiB` de tarea =
+    `24 512 MiB <= 29 696 MiB` en `cx53`) y rotación `json-file` (`20m × 5`).
+  - `infra/terraform/` para Hetzner Cloud (`cx53` en `nbg1`/`hel1`/`fsn1`, IPv4 e IPv6 primarias con `prevent_destroy`,
+    cortafuegos en `22/80/443`, `cloud-init` sin secretos con Docker CE fijado, `swapoff -a`, `auditd`,
+    `unattended-upgrades` con reinicio a las `05:45 UTC`, temporizadores de copia nocturna a las `04:50 UTC` y umbral de
+    disco al 85 %, y clave SSH de CI restringida al guardián `/usr/local/libexec/streamhouse-ssh-gate`).
+  - `deploy/{deploy,rollback,backup,restore,bootstrap,disk-check,compose,lib,ssh-gate}.sh` y `scripts/gen-env.sh
+    --production`: despliegue por directorio inmutable `/opt/streamhouse/releases/<tag>` con cerrojo compartido (salida
+    `6` ante solape), migración hacia delante compatible con vuelta atrás (`.previous-tag`), poda de imágenes por ID y
+    copia nocturna con enlaces duros de `lakehouse`, `quality` y `pg_dump`, barrido de anclas previo y restauración con
+    apartado de anclas posteriores (`audit/anchors-set-aside/restore-<UTC>/`) y `--fresh-kafka`.
+  - Batería de extremo a extremo `make e2e` (`tests/e2e/`), escaneo `make image-scan` con Trivy, medidas locales de
+    60 min a 50 ev/s (`docs/perf/perf-prod-local.json`: `0` `max_events`, `0` OOM, `0` swap) e historia sembrada a 30 y
+    90 días (`docs/perf/perf-history.json`: `gold build` en `51,1` y `163,2 s` con `1 005,4` y `1 085,6 MiB` de memoria
+    anónima).
 - **Métricas Prometheus del driver de streaming** (`GET /metrics` en el puerto de control, con el token completo o el de
   solo lectura; `streamhouse streaming control metrics` y `make streaming-metrics`;
   [observability.md](docs/observability.md#catálogo-de-métricas-del-driver)): diecisiete familias `streamhouse_*` sobre

@@ -21,6 +21,7 @@ decisión cambia, se escribe uno nuevo que lo sustituye y el antiguo pasa a «su
 | [0014](0014-cuadro-de-mando-streamlit-sobre-gold.md) | Cuadro de mando en Streamlit sobre Gold | Aceptado |
 | [0015](0015-compactacion-horaria-de-las-particiones-recientes.md) | Compactación horaria de las particiones recientes | Aceptado |
 | [0016](0016-observabilidad-y-memoria-del-worker.md) | Observabilidad y memoria del worker | Aceptado |
+| [0017](0017-infraestructura-de-produccion-en-un-servidor.md) | Infraestructura de producción en un servidor | Aceptado |
 
 Las decisiones de método de las pruebas de caos y de rendimiento (proyecto de compose aislado, carga sostenida,
 reconciliación estricta y referencia de los micro-benchmarks medida en el runner) no tienen un ADR propio: están en
