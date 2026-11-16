@@ -125,21 +125,31 @@ espera. Un broker que no arranca suele ser disco lleno o un volumen dañado: mir
 
 ### Se cae el almacén S3
 
-El caos no lo ensaya (tumba el worker, el driver y el broker): esto es lo que se sigue del diseño, no una medida.
+Verificado y medido con `make chaos-store` (`scripts/chaos.py --scenario store`, 8 min a 200 ev/s en el proyecto aislado
+`streamhouse-chaos-store`, deteniendo `objectstore` durante `60 s` en el segundo `199,4`):
+
+- **Cifras medidas**: `92 502` eventos producidos y `92 502` entregados sin fallos (`exit_code: 0`), `objectstore`
+  vuelve a `healthy` en **`46,5 s`** tras arrancarlo de nuevo, `streaming` se reinicia **1 vez** (`driver_restarts = 1`)
+  y recupera sus cinco queries desde sus checkpoints, y tras el drenaje y `backfill --hours 1` la reconciliación
+  estricta termina en **`ok: true`** con **`0` perdidos, `0` duplicados y `0` pendientes tardíos** (`23 069` eventos
+  emitidos durante la ventana sin almacén absorbidos por Kafka y por los reintentos del manifiesto).
 
 **Qué pasa.** Sin almacén no hay commits de Delta ni checkpoints. Agotados los reintentos de S3A, el lote que no puede
-escribir falla, y con él la query y el driver, que sale con 1; compose lo reinicia. Al arrancar, el driver comprueba
-las tablas: mientras el almacén no responde registra `startup_retry` con `dependency="S3"` (seis intentos, con esperas
-de 5 a 60 s) y después sale con `StartupError: S3 is not available after 6 attempts`, y compose vuelve a empezar. Kafka
-guarda mientras tanto lo que se produce.
+escribir falla, y con él la query y el driver, que sale con 1; compose lo reinicia. Al arrancar, el driver comprueba las
+tablas: mientras el almacén no responde registra `startup_retry` con `dependency="S3"` (seis intentos, con esperas de 5
+a 60 s) y después sale con `StartupError: S3 is not available after 6 attempts`, y compose vuelve a empezar. Kafka
+guarda mientras tanto lo que se produce, y el productor sostiene en memoria la parte en curso del manifiesto combinando
+`AwsStandardS3RetryStrategy(max_attempts=10)` en el cliente S3 con tres reintentos adicionales por parte en
+`ManifestWriter` (`5`, `15` y `30` s, aviso `manifest_part_retry` ante `OSError`).
 
 **Qué ves.** `objectstore` parado o `unhealthy`, `streaming` reiniciándose sin llegar a `healthy`, y `make smoke` y
-`make lakehouse-show` fallando contra el almacén.
+`make lakehouse-show` fallando contra el almacén; el productor sigue entregando a Kafka sin caerse mientras el corte no
+agote ambas capas de reintentos.
 
 **Qué haces.** Arregla el almacén (`docker compose logs objectstore`; casi siempre es disco). En cuanto responde, el
-siguiente arranque del driver sigue cada query tras su último lote confirmado y repite el interrumpido sin duplicar.
-El productor también escribe en el almacén (su manifiesto y las tablas de referencia): mira
-`docker compose logs producer`. Si el corte duró más que la retención del topic más corto, es el caso siguiente.
+siguiente arranque del driver sigue cada query tras su último lote confirmado y repite el interrumpido sin duplicar. Si
+el corte supera varios minutos y agota también los reintentos de `ManifestWriter`, el productor sale con error y compose
+lo reinicia (`docker compose logs producer`). Si duró más que la retención del topic más corto, es el caso siguiente.
 
 ### El driver estuvo parado más que la retención del topic
 
@@ -318,14 +328,19 @@ en `make streaming-logs`:
 
 ## Caos reproducible
 
-`make chaos` comprueba la recuperación del worker, del driver y del broker de una vez y sin tocar tu stack local. La
-ejecución de referencia (semilla 42: 0 perdidos y 0 duplicados de 68 220 eventos) está en
-[streaming.md](streaming.md#caos), y por qué el guion está hecho así, en
+`make chaos` comprueba la recuperación del worker, del driver y del broker de una vez y sin tocar tu stack local; `make
+chaos-store` (`--scenario store`) ensaya una caída controlada de `60 s` del almacén S3 (`objectstore`). La ejecución de
+referencia de `make chaos` (semilla 42: `0` perdidos y `0` duplicados de `68 220` eventos; en la verificación de cierre
+de fase, `69 232` eventos con recuperaciones en `8,3`, `30,7` y `23,4 s` y reconciliación estricta `0/0/0`) está en
+[streaming.md](streaming.md#caos); la de `make chaos-store` (semilla 42, 8 min: `92 502` eventos entregados sin fallos,
+parada de `60 s` de `objectstore`, `recovery_s = 46,5 s`, `driver_restarts = 1` y reconciliación estricta `0/0/0`), en
+[Se cae el almacén S3](#se-cae-el-almacén-s3); y por qué el guion está hecho así, en
 [Método de las pruebas](#método-de-las-pruebas).
 
 ```bash
 make chaos-plan                  # imprime los instantes de cada caída y los comandos, sin ejecutar nada
 make chaos                       # unos 12 minutos: imágenes, stack, 6 minutos de caos, drenaje, backfill y reconciliación
+make chaos-store                 # unos 10 minutos: para objectstore 60 s, comprueba reintentos y reconcilia
 make chaos SEED=7 MINUTES=10     # otra semilla, otra duración
 make chaos ENV_FILE=../../.env   # desde un worktree: el .env del clon principal
 ```
@@ -480,27 +495,32 @@ Para comprobar `/ready` de la API (que Caddy bloquea con `404` desde fuera):
 Tanto la automatización de CI como los despliegues desde la máquina del propietario entran por el guardián
 `/usr/local/lib/streamhouse/ssh-gate`, que solo admite cuatro órdenes sobre etiquetas `vMAJOR.MINOR.PATCH`:
 
-- `sync vX.Y.Z`: recibe por `stdin` el archivo tar de la versión (`compose.yaml`, `compose.prod.yaml`, `deploy/` y
-  `scripts/wait-for-stack.sh`) y lo deja de forma atómica e idempotente en `/opt/streamhouse/releases/vX.Y.Z` (si ya
-  existía con el mismo árbol, informa `ya estaba`; si difiere, rechaza con código `2`).
-- `deploy vX.Y.Z`: toma `/opt/streamhouse/.lock`, comprueba disco (`disk-check.sh`), descarga imágenes, para `streaming`
-  antes de recrear para respetar el escritor único de Delta, ejecuta `api-migrate` (solo hacia delante) y levanta la
-  pila completa esperando a `healthy`, `/health = 200` y `/ready = 200`. Si algo falla tras haber tocado contenedores y
-  existía `.deployed-tag`, vuelve solo a la etiqueta anterior y sale con **`1`** (para que el flujo de despliegue marque
-  fallo aunque el servicio haya recuperado la versión previa). Redesplegar la misma etiqueta activa no pisa
-  `.previous-tag`. Al cerrar en verde, poda por ID las imágenes propias que no referencian ni `.deployed-tag` ni
-  `.previous-tag`.
+- `sync vX.Y.Z`: recibe por `stdin` el archivo tar de la versión (`compose.yaml`, `compose.prod.yaml`, `deploy/`,
+  `scripts/wait-for-stack.sh` y el fichero regular obligatorio `deploy/images.env`, rechazando con salida `2` si falta)
+  y lo deja de forma atómica e idempotente en `/opt/streamhouse/releases/vX.Y.Z` (si ya existía con el mismo árbol,
+  informa `ya estaba`; si difiere, rechaza con código `2`).
+- `deploy vX.Y.Z`: valida sin `source` las cuatro líneas de `deploy/images.env` (salida `4` si no casan con `vX.Y.Z`),
+  se desacopla de la sesión SSH con `setsid --fork` escribiendo en `/opt/streamhouse/logs/deploy-<UTC>-vX.Y.Z.log`
+  (mientras el padre sigue el fichero con `tail --pid`), toma `/opt/streamhouse/.lock`, comprueba disco
+  (`disk-check.sh`), descarga imágenes por digest, para `streaming` antes de recrear para respetar el escritor único de
+  Delta, ejecuta `api-migrate` (solo hacia delante) y levanta la pila completa esperando a `healthy`, `/health = 200` y
+  `/ready = 200`. Si algo falla tras haber tocado contenedores y existía `.deployed-tag`, vuelve solo a la etiqueta
+  anterior y sale con **`1`** (para que el flujo de despliegue marque fallo aunque el servicio haya recuperado la
+  versión previa). Redesplegar la misma etiqueta activa no pisa `.previous-tag`. Al cerrar en verde, poda por ID las
+  imágenes propias que no referencian ni `.deployed-tag` ni `.previous-tag`.
 - `rollback`: invoca `deploy/scripts/deploy.sh rollback` para activar la etiqueta guardada en
-  `/opt/streamhouse/.previous-tag` sin bajar la base de datos. Como las migraciones son aditivas (`0001` → `0002` →
-  `0003`), el código anterior arranca con la base por delante y `/ready` responde `200` con `revision 0003 ahead of code
-  0002`.
+  `/opt/streamhouse/.previous-tag` sin bajar la base de datos ni descargar capas nuevas (las de `.previous-tag` se
+  conservan en disco). Como las migraciones son aditivas (`0001` → `0002` → `0003`), el código anterior arranca con la
+  base por delante y `/ready` responde `200` con `revision 0003 ahead of code 0002`.
 - `status`: ejecuta `deploy/scripts/status.sh` (muestra `.deployed-tag`, `.previous-tag`, `compose.sh ps`, `docker stats
   --no-stream`, el uso de disco y la última línea de `backup.jsonl`).
-- **Tiempos medidos en el ensayo local por el guardián** (productor continuo en marcha, cero perdidos/duplicados y nunca
-  dos `start` de `streaming` seguidos): despliegue inicial `v0.0.1` (`55,5 s`), subida a `v0.0.2` con migración `0003`
-  (`48,0 s`), `rollback` manual a `v0.0.1` con la base por delante (`47,8 s`), avance a `v0.0.2` (`50,0 s`),
-  redespliegue idempotente de `v0.0.2` (`36,0 s`) y despliegue roto `v0.0.3` con salida `1` y vuelta atrás automática a
-  `v0.0.2` (`57,7 s`).
+- **Tiempos medidos en el ensayo local por el guardián y con digests** (productor continuo en marcha, cero
+  perdidos/duplicados, nunca dos `start` de `streaming` seguidos y los doce contenedores verificados con su
+  `@sha256:…`): rechazo `2` de un paquete sin `images.env`, despliegue inicial `v0.0.1` (`59,3 s`), subida a `v0.0.2`
+  matando el proceso padre SSH a mitad y terminando limpia en sesión desacoplada (`51,6 s`), `rollback` manual a
+  `v0.0.1` con **`0` descargas del registro** (`50,5 s`), avance a `v0.0.2` (`50,5 s`), redespliegue idempotente
+  (`36,0 s` en la ronda previa) y despliegue roto `v0.0.3` con salida `1` y vuelta atrás automática a `v0.0.2`
+  (`72,4 s`), más `lakehouse_reconcile` por `StreamhouseDockerOperator` sobre `4 566` eventos (`0/0/0`).
 
 Códigos de salida de `deploy/scripts/deploy.sh` (`<vX.Y.Z>` o `rollback`):
 
@@ -646,3 +666,52 @@ Si `terraform apply` devuelve falta de stock para `cx53` en `nbg1`, prueba en `i
 otras dos ubicaciones europeas admitidas por la validación (`location = "hel1"` o `"fsn1"`). Si cambias `server_type`,
 mantén al menos 32 GB de RAM (`cx53`, `cpx51` o `ccx33` en x86_64) para respetar el presupuesto sin swap de
 `compose.prod.yaml` (`24 512 MiB` frente a 3 GiB de reserva del anfitrión).
+
+### Release fallido, registros de despliegue y `.trivyignore.yaml`
+
+Procedimiento completo de publicación y tabla por job en [release.md](release.md#qué-hacer-si-falla-un-release-por-job):
+
+- **Registros de cada despliegue en el servidor**: `deploy/scripts/deploy.sh` corre desacoplado de la sesión SSH con
+  `setsid --fork` y escribe toda su salida en `/opt/streamhouse/logs/deploy-<UTC>-<tag>.log` (conservando los 20
+  ficheros más recientes). Si el job `deploy` de Actions agota su plazo o pierde la conexión, comprueba por SSH el
+  último registro y `make deploy-status DEPLOY_HOST=<ipv4>`.
+- **Qué hacer cuando falla un release**:
+  - Si falló en `verify`, `quality`, `integration` o en `images` **antes** de publicar ninguna etiqueta en GHCR: corrige
+    en una PR, borra la etiqueta (`git push --delete origin vX.Y.Z && git tag -d vX.Y.Z`) y vuelve a etiquetar el nuevo
+    commit en `main`.
+  - Si alguna imagen llegó a publicarse en GHCR y otra leg falló, o el código desplegado tenía un defecto (salida `1` de
+    `deploy.sh`, con vuelta atrás automática aplicada): **no reutilices ese número de versión**; prepara y etiqueta la
+    versión siguiente (`vX.Y.(Z+1)`).
+  - Si las tres imágenes ya están publicadas pero `deploy` falló por cerrojo ocupado (salida `6`), disco (salida `5`) o
+    red/entorno (salidas `4` o `255`): una vez resuelta la causa en el servidor, relanza el despliegue sin recompilar
+    con `gh workflow run release.yml --repo jaisato/streamhouse --ref vX.Y.Z`.
+- **Excepciones caducadas en `.trivyignore.yaml` bloquean el release**: cada entrada lleva `expired_at` a ≤ 90 días; al
+  vencer, `make image-scan` vuelve a fallar en el job `images` de `release.yml` (y en el ensayo `rehearsal=true`),
+  obligando a subir la imagen base o renovar motivadamente la excepción en una PR antes de etiquetar.
+
+### Volver a una versión anterior
+
+- **Por GitHub Actions (recomendado)**: `gh workflow run release.yml --repo jaisato/streamhouse --ref v<anterior>`
+  resuelve los digests publicados en GHCR y despliega esa versión reutilizando las capas locales de `.previous-tag`.
+- **Sin GitHub Actions (con la clave SSH del propietario)**:
+  1. Para volver a la versión guardada en `.previous-tag`:
+     `ssh -i ~/.ssh/streamhouse_admin deploy@<ipv4> /opt/streamhouse/current/deploy/scripts/deploy.sh rollback`.
+  2. Para desplegar otra versión cuyo `images.env` descargaste del Release de GitHub:
+     `SSH_OPTS="-i ~/.ssh/streamhouse_admin" make deploy-sync DEPLOY_HOST=<ipv4> DEPLOY_TAG=vX.Y.Z IMAGES=images.env`
+     seguido de `SSH_OPTS="-i ~/.ssh/streamhouse_admin" make deploy-run DEPLOY_HOST=<ipv4> DEPLOY_TAG=vX.Y.Z`.
+
+### Rotar la clave SSH de CI y límite del guardián
+
+- **Rotar la clave SSH de CI (`DEPLOY_SSH_KEY`)**:
+  1. Genera un par nuevo sin frase: `ssh-keygen -t ed25519 -N '' -f ~/.ssh/streamhouse_ci_new -C streamhouse-ci`.
+  2. Entra al servidor con la clave de administración (`ssh -i ~/.ssh/streamhouse_admin deploy@<ipv4>`) y sustituye en
+     `~/.ssh/authorized_keys` la línea con `restrict,command="/usr/local/lib/streamhouse/ssh-gate"` por la nueva clave
+     pública, manteniendo intactas esas opciones `restrict,command=...` y permisos `600`.
+  3. Actualiza el secreto del entorno en GitHub:
+     `gh secret set DEPLOY_SSH_KEY --env production --repo jaisato/streamhouse < ~/.ssh/streamhouse_ci_new`, sustituye
+     el fichero local (`mv ~/.ssh/streamhouse_ci_new ~/.ssh/streamhouse_ci` y `.pub`) y verifica con un redespliegue
+     `gh workflow run release.yml --ref v<actual>`.
+- **El guardián `/usr/local/lib/streamhouse/ssh-gate` no se actualiza en caliente**: lo escribe `cloud-init` con
+  propietario `root:root` (`0755`) fuera de `/opt/streamhouse`, y `deploy` no tiene `sudo`. Un cambio en
+  `deploy/ssh/ssh-gate.sh` requiere aplicarlo como `root` desde la consola de Hetzner o recrear el servidor con
+  Terraform.

@@ -118,17 +118,20 @@ def test_s3_filesystem_passes_endpoint_and_credentials() -> None:
         secret_key=secret,  # type: ignore[arg-type]
     )
     assert s3_filesystem(settings, factory) == "fs"  # type: ignore[comparison-overlap]
-    assert calls == [
-        {
-            "endpoint_override": "s3.example.org:9000",
-            "scheme": "https",
-            "access_key": access,
-            "secret_key": secret,
-            "region": "us-east-1",
-            "allow_bucket_creation": False,
-            "allow_bucket_deletion": False,
-        }
-    ]
+    assert len(calls) == 1
+    call = dict(calls[0])
+    strategy = call.pop("retry_strategy", None)
+    assert isinstance(strategy, pafs.AwsStandardS3RetryStrategy)
+    assert strategy.max_attempts == 10
+    assert call == {
+        "endpoint_override": "s3.example.org:9000",
+        "scheme": "https",
+        "access_key": access,
+        "secret_key": secret,
+        "region": "us-east-1",
+        "allow_bucket_creation": False,
+        "allow_bucket_deletion": False,
+    }
 
 
 def test_s3_filesystem_default_port_for_scheme() -> None:
@@ -215,3 +218,67 @@ def test_refuses_an_earlier_run_on_a_non_local_filesystem(tmp_path: Path) -> Non
     writer.record(_entry())
     with pytest.raises(ManifestExistsError, match="bucket/run-1"):
         writer.close()
+
+
+def test_the_store_client_retries_ten_times() -> None:
+    seen: list[dict[str, Any]] = []
+
+    def factory(**kwargs: Any) -> Any:
+        seen.append(kwargs)
+        return "fs"
+
+    settings = S3Settings(endpoint="http://objectstore:8333", access_key="a", secret_key="b")  # type: ignore[arg-type]
+    s3_filesystem(settings, factory)
+    strategy = seen[0]["retry_strategy"]
+    assert isinstance(strategy, pafs.AwsStandardS3RetryStrategy)
+    assert strategy.max_attempts == 10
+
+
+def test_a_part_is_retried_until_the_store_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import streamhouse.producer.manifest as manifest_mod
+
+    real_write = pq.write_table
+    calls = 0
+    waits: list[float] = []
+
+    def flaky_write(*args: Any, **kwargs: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            raise OSError("S3 store temporarily unreachable")
+        real_write(*args, **kwargs)
+
+    monkeypatch.setattr(manifest_mod.pq, "write_table", flaky_write)
+    writer = ManifestWriter("run-1", str(tmp_path), sleep=waits.append)
+    writer.record(_entry())
+    paths = writer.close()
+
+    assert len(paths) == 1
+    assert pq.read_table(paths[0]).num_rows == 1
+    assert waits == [5.0, 15.0]
+    assert writer._buffer == []
+
+
+def test_a_part_gives_up_after_the_last_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import streamhouse.producer.manifest as manifest_mod
+
+    waits: list[float] = []
+
+    def dead_write(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("S3 store permanently down")
+
+    monkeypatch.setattr(manifest_mod.pq, "write_table", dead_write)
+    writer = ManifestWriter("run-1", str(tmp_path), sleep=waits.append)
+    entry = _entry()
+    writer.record(entry)
+
+    with pytest.raises(OSError, match="permanently down"):
+        writer.close()
+
+    assert waits == [5.0, 15.0, 30.0]
+    assert writer._buffer == [entry]
+    assert writer._paths == []

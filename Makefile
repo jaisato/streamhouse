@@ -16,6 +16,9 @@ PROD_DUMMY_ENV := $(COMPOSE_DUMMY_ENV) \
 	STREAMHOUSE_IMAGE=ghcr.io/jaisato/streamhouse-app \
 	STREAMHOUSE_SPARK_IMAGE=ghcr.io/jaisato/streamhouse-spark \
 	STREAMHOUSE_AIRFLOW_IMAGE=ghcr.io/jaisato/streamhouse-airflow IMAGE_TAG=v0.0.0 \
+	STREAMHOUSE_APP_DIGEST=sha256:1111111111111111111111111111111111111111111111111111111111111111 \
+	STREAMHOUSE_SPARK_DIGEST=sha256:2222222222222222222222222222222222222222222222222222222222222222 \
+	STREAMHOUSE_AIRFLOW_DIGEST=sha256:3333333333333333333333333333333333333333333333333333333333333333 \
 	STREAMHOUSE_DB_APP_PASSWORD=x \
 	STREAMHOUSE_S3_LAKEHOUSE_ACCESS_KEY=x STREAMHOUSE_S3_LAKEHOUSE_SECRET_KEY=x \
 	STREAMHOUSE_S3_API_ACCESS_KEY=x STREAMHOUSE_S3_API_SECRET_KEY=x \
@@ -38,16 +41,22 @@ PROD_ENV ?= $(HOME)/.config/streamhouse/prod.env
 DEPLOY_HOST ?=
 GHCR_USER ?= jaisato
 DEPLOY_TAG ?=
+IMAGES ?=
+DOMAIN ?=
+EXPORT_KEY_ENV ?=
 SSH_OPTS ?=
 # Imagen de Trivy fijada por digest para `make image-scan`.
 TRIVY_IMAGE := aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+# Registro OCI local fijado por digest para `make e2e` y los ensayos locales de despliegue.
+REGISTRY_IMAGE := registry:3.1.2@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
 TRIVY_RUN = docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro \
 	-v streamhouse-trivy-cache:/root/.cache/ \
 	-v "$(CURDIR)/.trivyignore.yaml:/work/.trivyignore.yaml:ro" -w /work \
 	$(TRIVY_IMAGE) image --scanners vuln --ignore-unfixed --ignorefile .trivyignore.yaml
 
-# Prefijo, etiqueta y metadatos OCI de `make docker-build*` y `make image-scan`.
+# Prefijo, etiqueta y metadatos OCI de `make docker-build*`, `make image-smoke` y `make image-scan`.
 IMAGE_PREFIX ?= streamhouse
+IMAGE ?=
 TAG ?= local
 VERSION ?= dev
 REVISION ?= $(shell git rev-parse --short HEAD)
@@ -63,6 +72,7 @@ ENV_FILE ?= .env
 # Semilla y duración del guion de caos (`make chaos`, `make chaos-plan`).
 SEED ?= 42
 MINUTES ?= 6
+STORE_MINUTES ?= 8
 CHAOS_ARGS = --seed $(SEED) --minutes $(MINUTES) --env-file $(ENV_FILE)
 # Tasas (ev/s) y minutos de prueba de resistencia de `make perf` (0: sin ella).
 PERF_RATES ?= 500,1000,2000
@@ -76,13 +86,16 @@ E2E_DOMAIN ?= streamhouse.localhost
 E2E_PORT ?= 18443
 E2E_SUBNET ?= 10.231.19.0/24
 E2E_SCRATCH ?= /tmp/streamhouse-e2e
+E2E_REGISTRY_NAME ?= streamhouse-e2e-registry
+E2E_REGISTRY_VOLUME ?= streamhouse-e2e-registry-data
+E2E_REGISTRY_ADDR ?= 127.0.0.1:15000
 KEEP ?= 0
 SOAK_MINUTES ?= 60
 SOAK_OUT ?= docs/perf/perf-prod-local.json
 HISTORY_DAYS ?= 30
 HISTORY_UNTIL ?= $(shell date -u +%Y-%m-%d)
 
-.PHONY: help install lock lint format typecheck test test-dags test-integration e2e e2e-down prod-soak history-measure bench bench-save perf perf-day audit prod-config caddy-validate tf-init tf-fmt tf-validate tf-plan tf-apply tf-output tf-lock cloud-init-check repo-checks ci clean env env-prod deploy-bootstrap deploy-env deploy-sync deploy-run deploy-status server-check up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
+.PHONY: help install lock lint format typecheck test test-dags test-integration e2e e2e-down prod-soak history-measure bench bench-save perf perf-day audit prod-config caddy-validate tf-init tf-fmt tf-validate tf-plan tf-apply tf-output tf-lock cloud-init-check repo-checks ci clean env env-prod deploy-bootstrap deploy-env deploy-sync deploy-run deploy-status deploy-check deploy-check-e2e server-check release-check release-notes release-prepare up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-smoke image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-store chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -134,7 +147,23 @@ e2e: ## Levanta el stack de producción aislado por el guardián SSH, ejecuta te
 	if [[ "$(KEEP)" != "1" ]]; then \
 		trap '$(MAKE) e2e-down E2E_SCRATCH="$(E2E_SCRATCH)" E2E_PROJECT="$(E2E_PROJECT)"' EXIT; \
 	fi; \
-	mkdir -p "$(E2E_SCRATCH)/deploy-root"; \
+	mkdir -p "$(E2E_SCRATCH)/deploy-root" "$(E2E_SCRATCH)/packages"; \
+	docker run -d --name "$(E2E_REGISTRY_NAME)" \
+		-p "$(E2E_REGISTRY_ADDR):5000" \
+		-v "$(E2E_REGISTRY_VOLUME):/var/lib/registry" \
+		$(REGISTRY_IMAGE) >/dev/null; \
+	for _ in $$(seq 1 30); do \
+		if $(UV) run python -c "import urllib.request; urllib.request.urlopen('http://$(E2E_REGISTRY_ADDR)/v2/', timeout=2).read()" >/dev/null 2>&1; then \
+			break; \
+		fi; \
+		sleep 0.5; \
+	done; \
+	./scripts/local-release.sh "$(E2E_TAG)" \
+		"$(E2E_IMAGE_PREFIX)-app:$(E2E_TAG)" \
+		"$(E2E_IMAGE_PREFIX)-spark:$(E2E_TAG)" \
+		"$(E2E_IMAGE_PREFIX)-airflow:$(E2E_TAG)" \
+		"$(E2E_REGISTRY_ADDR)" \
+		"$(E2E_SCRATCH)/packages"; \
 	( \
 		umask 077; \
 		./scripts/gen-env.sh --production \
@@ -142,18 +171,16 @@ e2e: ## Levanta el stack de producción aislado por el guardián SSH, ejecuta te
 			--domain "$(E2E_DOMAIN)" \
 			--acme-email "ops@$(E2E_DOMAIN)" \
 			--tls-mode internal \
-			--images "$(E2E_IMAGE_PREFIX)" \
+			--images "$(E2E_REGISTRY_ADDR)/streamhouse" \
 			--force; \
 		printf '\nSTREAMHOUSE_PROD_SUBNET=%s\n' "$(E2E_SUBNET)" >> "$(E2E_SCRATCH)/deploy-root/.env"; \
 	); \
-	git archive --format=tar HEAD compose.yaml compose.prod.yaml deploy scripts/wait-for-stack.sh \
-		| STREAMHOUSE_DEPLOY_ROOT="$(E2E_SCRATCH)/deploy-root" \
-			SSH_ORIGINAL_COMMAND="sync $(E2E_TAG)" \
-			./deploy/ssh/ssh-gate.sh; \
+	STREAMHOUSE_DEPLOY_ROOT="$(E2E_SCRATCH)/deploy-root" \
+		SSH_ORIGINAL_COMMAND="sync $(E2E_TAG)" \
+		./deploy/ssh/ssh-gate.sh < "$(E2E_SCRATCH)/packages/$(E2E_TAG).tar"; \
 	STREAMHOUSE_DEPLOY_ROOT="$(E2E_SCRATCH)/deploy-root" \
 		COMPOSE_PROJECT_NAME="$(E2E_PROJECT)" \
 		STREAMHOUSE_COMPOSE_EXTRA="$(CURDIR)/compose.e2e.yaml" \
-		STREAMHOUSE_SKIP_PULL=true \
 		STREAMHOUSE_PRUNE_DANGLING=false \
 		SSH_ORIGINAL_COMMAND="deploy $(E2E_TAG)" \
 		./deploy/ssh/ssh-gate.sh; \
@@ -192,6 +219,8 @@ e2e-down: ## Para y borra los contenedores, redes, volúmenes y el directorio te
 	@$(PROD_DUMMY_ENV) COMPOSE_PROJECT_NAME="$(E2E_PROJECT)" \
 		$(COMPOSE) -f compose.yaml -f compose.prod.yaml -f compose.e2e.yaml \
 		--profile '*' down --volumes --remove-orphans >/dev/null 2>&1 || true
+	@docker rm -f "$(E2E_REGISTRY_NAME)" >/dev/null 2>&1 || true
+	@docker volume rm "$(E2E_REGISTRY_VOLUME)" >/dev/null 2>&1 || true
 	@rm -rf "$(E2E_SCRATCH)"
 
 prod-soak: ## Muestrea durante SOAK_MINUTES (60) la memoria y los cgroups de E2E_PROJECT a 50 ev/s
@@ -318,9 +347,9 @@ deploy-env: ## Sube únicamente PROD_ENV a /opt/streamhouse/.env en DEPLOY_HOST 
 	@test -n "$(DEPLOY_HOST)" || { echo "uso: make deploy-env DEPLOY_HOST=<ip> [PROD_ENV=...]" >&2; exit 2; }
 	./deploy/scripts/bootstrap.sh --env-only "$(DEPLOY_HOST)" "$(PROD_ENV)"
 
-deploy-sync: ## Sincroniza el paquete de DEPLOY_TAG=vX.Y.Z en DEPLOY_HOST a través del guardián SSH
-	@test -n "$(DEPLOY_HOST)" -a -n "$(DEPLOY_TAG)" || { echo "uso: make deploy-sync DEPLOY_HOST=<ip> DEPLOY_TAG=vX.Y.Z" >&2; exit 2; }
-	./deploy/scripts/sync.sh "$(DEPLOY_HOST)" "$(DEPLOY_TAG)"
+deploy-sync: ## Sincroniza el paquete de DEPLOY_TAG=vX.Y.Z e IMAGES=<images.env> en DEPLOY_HOST a través del guardián SSH
+	@test -n "$(DEPLOY_HOST)" -a -n "$(DEPLOY_TAG)" -a -n "$(IMAGES)" || { echo "uso: make deploy-sync DEPLOY_HOST=<ip> DEPLOY_TAG=vX.Y.Z IMAGES=<images.env>" >&2; exit 2; }
+	./deploy/scripts/sync.sh "$(DEPLOY_HOST)" "$(DEPLOY_TAG)" "$(IMAGES)"
 
 deploy-run: ## Ejecuta el despliegue de DEPLOY_TAG=vX.Y.Z en DEPLOY_HOST a través del guardián SSH
 	@test -n "$(DEPLOY_HOST)" -a -n "$(DEPLOY_TAG)" || { echo "uso: make deploy-run DEPLOY_HOST=<ip> DEPLOY_TAG=vX.Y.Z" >&2; exit 2; }
@@ -330,9 +359,27 @@ deploy-status: ## Consulta el estado operativo en DEPLOY_HOST a través del guar
 	@test -n "$(DEPLOY_HOST)" || { echo "uso: make deploy-status DEPLOY_HOST=<ip>" >&2; exit 2; }
 	ssh $(SSH_OPTS) "deploy@$(DEPLOY_HOST)" "/usr/local/lib/streamhouse/ssh-gate status"
 
+deploy-check: ## Verifica desde fuera los cuatro nombres HTTPS de DOMAIN, cabeceras, certificados y (con EXPORT_KEY_ENV) una descarga firmada
+	@test -n "$(DOMAIN)" || { echo "uso: make deploy-check DOMAIN=<dominio> [VERSION=X.Y.Z] [EXPORT_KEY_ENV=NOMBRE]" >&2; exit 2; }
+	python3 scripts/deploy_check.py --domain "$(DOMAIN)" \
+		$(if $(filter-out dev,$(VERSION)),--expect-version "$(VERSION)",) \
+		$(if $(EXPORT_KEY_ENV),--export-key-env "$(EXPORT_KEY_ENV)",)
+
+deploy-check-e2e: ## Ejecuta deploy-check contra el stack de producción aislado en loopback ($(E2E_DOMAIN))
+	python3 scripts/deploy_check.py --domain $(E2E_DOMAIN) --connect 127.0.0.1:$(E2E_PORT) --ca $(E2E_SCRATCH)/caddy-root.crt --min-cert-days 0 $(if $(filter-out dev,$(VERSION)),--expect-version "$(VERSION)",) $(if $(EXPORT_KEY_ENV),--export-key-env "$(EXPORT_KEY_ENV)",)
+
 server-check: ## Comprueba por SSH el endurecimiento de DEPLOY_HOST tras el aprovisionamiento con cloud-init
 	@test -n "$(DEPLOY_HOST)" || { echo "uso: make server-check DEPLOY_HOST=<ip>" >&2; exit 2; }
 	./deploy/scripts/server-check.sh "$(DEPLOY_HOST)"
+
+release-check: ## Comprueba que pyproject.toml, uv.lock, docs/openapi.json y CHANGELOG.md coinciden con TAG=vX.Y.Z
+	python3 scripts/release.py check --tag $(TAG)
+
+release-notes: ## Imprime en Markdown las notas de TAG=vX.Y.Z extraídas de CHANGELOG.md
+	python3 scripts/release.py notes --tag $(TAG)
+
+release-prepare: ## Prepara VERSION=X.Y.Z en CHANGELOG.md (y actualiza versión si cambia; opcional DATE=AAAA-MM-DD)
+	$(UV) run python scripts/release.py prepare --version $(VERSION) $(if $(DATE),--date $(DATE))
 
 up: ## Levanta los perfiles de COMPOSE_PROFILES (por defecto core) y espera a que estén listos
 	$(COMPOSE) up -d --remove-orphans
@@ -385,6 +432,21 @@ docker-build-airflow: ## Construye la imagen de Airflow con los DAG horneados ($
 		--build-arg "VERSION=$(VERSION)" --build-arg "REVISION=$(REVISION)" \
 		-t $(IMAGE_PREFIX)-airflow:$(TAG) .
 
+image-smoke: ## Comprueba que la imagen propia ($(IMAGE_PREFIX)-$(IMAGE):$(TAG)) arranca sin servicios externos
+	$(if $(filter-out app spark airflow,$(IMAGE))$(if $(strip $(IMAGE)),,missing),$(error Uso: make image-smoke IMAGE=app|spark|airflow [TAG=...]))
+ifeq ($(IMAGE),app)
+	docker run --rm $(IMAGE_PREFIX)-app:$(TAG) --version
+	docker run --rm $(IMAGE_PREFIX)-app:$(TAG) api openapi --out /tmp/openapi.json
+endif
+ifeq ($(IMAGE),spark)
+	docker run --rm $(IMAGE_PREFIX)-spark:$(TAG) driver --version
+	docker run --rm --entrypoint /opt/spark/bin/spark-submit $(IMAGE_PREFIX)-spark:$(TAG) --version
+endif
+ifeq ($(IMAGE),airflow)
+	docker run --rm $(IMAGE_PREFIX)-airflow:$(TAG) version
+	docker run --rm --entrypoint python $(IMAGE_PREFIX)-airflow:$(TAG) -c "import streamhouse.orchestration.schedules"
+endif
+
 image-scan: ## Escanea con Trivy las imágenes propias (SCAN_IMAGES, TAG) y, en modo informe, las de terceros (SCAN_THIRD_PARTY)
 	$(if $(filter-out app spark airflow,$(SCAN_IMAGES)),$(error SCAN_IMAGES desconocido: $(filter-out app spark airflow,$(SCAN_IMAGES))))
 ifneq ($(filter app,$(SCAN_IMAGES)),)
@@ -408,6 +470,9 @@ image-digests: ## Imprime tag -> digest actual en el registro de cada imagen fij
 		"apache/spark:$$SPARK_IMAGE_TAG" \
 		"apache/airflow:$$AIRFLOW_IMAGE_TAG" \
 		"tecnativa/docker-socket-proxy:$$DOCKER_SOCKET_PROXY_TAG" \
+		"moby/buildkit:v0.34.2" \
+		"docker/buildkit-syft-scanner:1.12.1" \
+		"registry:3.1.2" \
 		$$($(UV) run python -c "import pathlib, yaml; yaml.SafeLoader.add_multi_constructor('!', lambda l, s, n: None); files = [pathlib.Path(p) for p in ('compose.yaml', 'compose.prod.yaml') if pathlib.Path(p).is_file()]; refs = sorted({str(svc['image']).split('@', 1)[0] for f in files for svc in yaml.safe_load(f.read_text()).get('services', {}).values() if 'image' in svc and not str(svc['image']).startswith('\$${')}); print(' '.join(refs))"); \
 	do \
 		digest=$$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "$$ref" | tr -d '"'); \
@@ -475,6 +540,9 @@ streaming-metrics: ## Métricas Prometheus (/metrics) del driver de streaming
 # Proyecto de compose aislado (streamhouse-chaos), volúmenes nuevos y sin puertos en el host: no toca el stack local.
 chaos: docker-build docker-build-spark ## Caos reproducible: tumba worker, driver y broker, rellena y reconcilia (unos 12 min; informe en chaos-report.json)
 	$(UV) run python scripts/chaos.py $(CHAOS_ARGS)
+
+chaos-store: docker-build docker-build-spark ## Caos del almacén S3: detiene objectstore 60 s bajo carga, verifica reintentos del productor y reconcilia (informe en chaos-store-report.json)
+	$(UV) run python scripts/chaos.py --seed $(SEED) --minutes $(STORE_MINUTES) --env-file $(ENV_FILE) --scenario store --project streamhouse-chaos-store --report chaos-store-report.json
 
 # Proyecto aislado (streamhouse-perf), uno nuevo por tasa; informes JSON en perf/ (fuera de git).
 perf: docker-build docker-build-spark ## Rendimiento a PERF_RATES ev/s durante MINUTES (unos 12 min por tasa); SOAK=<min> añade la de resistencia

@@ -32,7 +32,7 @@ import os
 import re
 from typing import Any
 
-from airflow.providers.docker.operators.docker import DockerOperator
+from airflow.providers.docker.operators.docker import APIError, DockerOperator
 from airflow.sdk import BaseOperator
 from airflow.sdk.exceptions import AirflowException
 
@@ -143,11 +143,29 @@ class StreamhouseDockerOperator(DockerOperator):
         }
         # DockerOperator would pull a missing image; this one only runs what was built locally.
         client = self.cli
-        if not client.images(name=self.image):
+        found = client.images(name=self.image)
+        if not found and "@" in self.image:
+            # Docker 29's containerd image store only matches tags in `GET /images/json?filters=…`,
+            # returning `[]` for `repo@sha256:…` even when the digest is present locally.
+            try:
+                found = [client.inspect_image(self.image)]
+            except APIError as exc:
+                is_missing = type(exc).__name__ in ("ImageNotFound", "NotFound")
+                if not is_missing and exc.status_code != 404:
+                    raise
+                found = []
+        if not found:
             raise AirflowException(
                 f"la imagen {self.image} no existe en el daemon; constrúyela (make docker-build)"
             )
+        original_images = client.images
         original_create_host_config = client.create_host_config
+
+        @functools.wraps(original_images)
+        def resolved_images(*args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("name") == self.image or (args and args[0] == self.image):
+                return found
+            return original_images(*args, **kwargs)
 
         @functools.wraps(original_create_host_config)
         def hardened_create_host_config(*args: Any, **kwargs: Any) -> Any:
@@ -159,8 +177,10 @@ class StreamhouseDockerOperator(DockerOperator):
                 )
             return original_create_host_config(*args, **kwargs, **HARDENED_HOST_CONFIG)
 
+        client.images = resolved_images  # type: ignore[method-assign]
         client.create_host_config = hardened_create_host_config  # type: ignore[method-assign]
         try:
             return super().execute(context)
         finally:
+            client.images = original_images  # type: ignore[method-assign]
             client.create_host_config = original_create_host_config  # type: ignore[method-assign]

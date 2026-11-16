@@ -141,6 +141,8 @@ files = [
   "scripts/perf.py",
   "scripts/prod_soak.py",
   "scripts/history_seed.py",
+  "scripts/release.py",
+  "scripts/deploy_check.py",
   "scripts/bench_compare.py",
   "scripts/lakehouse_fixtures.py",
   "tests/e2e",

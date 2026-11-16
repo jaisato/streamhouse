@@ -1,0 +1,323 @@
+# Publicación por etiqueta v*.*.*, redespliegue/vuelta atrás sobre etiqueta y modo de ensayo.
+# Minutos facturados estimados por ejecución (suma redondeada por job; ubuntu-24.04 = 0,006 $/min,
+# ubuntu-slim = 0,002 $/min):
+#   - Publicar (push de etiqueta v*.*.*): ~55–75 min en frío (~0,37 $), ~45–55 min en caliente (~0,30 $)
+#   - Redesplegar o volver atrás (workflow_dispatch sobre etiqueta v*.*.*): ~8–10 min (~0,05 $)
+#   - Ensayo sin publicar ni desplegar (workflow_dispatch con rehearsal=true): ~14–22 min (~0,10 $)
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      rehearsal:
+        description: "Construir, arrancar y escanear las tres imágenes sin publicar ni desplegar"
+        type: boolean
+        default: false
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  REGISTRY: ghcr.io/jaisato
+
+jobs:
+  verify:
+    name: Versión
+    if: github.event.deleted != true
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.meta.outputs.mode }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Descargar repositorio completo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Modo y coherencia de la versión
+        id: meta
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REHEARSAL: ${{ inputs.rehearsal && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          meta_out="$(python3 scripts/release.py mode \
+            --event "$EVENT" \
+            --ref-type "$REF_TYPE" \
+            --ref-name "$REF_NAME" \
+            --rehearsal "$REHEARSAL")"
+          printf '%s\n' "$meta_out" >> "$GITHUB_OUTPUT"
+          mode="$(printf '%s\n' "$meta_out" | sed -n 's/^mode=//p')"
+          tag="$(printf '%s\n' "$meta_out" | sed -n 's/^tag=//p')"
+          python3 scripts/release.py check --tag "$tag"
+          if [[ "$mode" == "publish" || "$mode" == "redeploy" ]]; then
+            [ "$(git rev-parse "refs/tags/${tag}^{commit}")" = "$GITHUB_SHA" ] || {
+              echo "La etiqueta ${tag} no apunta a GITHUB_SHA (${GITHUB_SHA})" >&2
+              exit 1
+            }
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+              echo "El commit ${GITHUB_SHA} (${tag}) no pertenece a origin/main" >&2
+              exit 1
+            }
+          fi
+
+  quality:
+    name: Calidad del commit
+    needs: verify
+    if: needs.verify.outputs.mode == 'publish'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  integration:
+    name: Integración del commit
+    needs: verify
+    if: needs.verify.outputs.mode == 'publish'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/integration.yml
+    with:
+      build-images: false
+
+  images:
+    name: Imagen ${{ matrix.image }}
+    needs: [verify, quality, integration]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && (needs.verify.outputs.mode == 'rehearsal' || (needs.quality.result == 'success' && needs.integration.result == 'success')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [app, spark, airflow]
+    outputs:
+      app: ${{ steps.publish.outputs.app }}
+      spark: ${{ steps.publish.outputs.spark }}
+      airflow: ${{ steps.publish.outputs.airflow }}
+    env:
+      IMAGE: ${{ matrix.image }}
+      TAG: ${{ needs.verify.outputs.tag }}
+      MODE: ${{ needs.verify.outputs.mode }}
+      STREAMHOUSE_IMAGE_CACHE: ghcr.io/jaisato
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Espacio en disco
+        if: matrix.image == 'spark'
+        run: |
+          set -euo pipefail
+          avail_gb="$(df --output=avail -BG / | tail -n 1 | tr -dc '0-9')"
+          if ((avail_gb < 20)); then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          fi
+
+      - name: Iniciar sesión en GHCR
+        env:
+          ACTOR: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s\n' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+
+      - name: Construir imagen
+        run: ./scripts/image.sh build "$IMAGE" "$TAG"
+
+      - name: Comprobar arranque de imagen
+        run: make image-smoke IMAGE="$IMAGE" TAG="$TAG"
+
+      - name: Escanear vulnerabilidades con Trivy
+        run: |
+          set -euo pipefail
+          make image-scan TAG="$TAG" SCAN_IMAGES="$IMAGE" SCAN_THIRD_PARTY=no | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Publicar imagen con procedencia y SBOM
+        id: publish
+        if: env.MODE == 'publish'
+        run: |
+          set -euo pipefail
+          ./scripts/image.sh publish "$IMAGE" "$TAG" "$REGISTRY"
+          printf '%s=%s\n' "$IMAGE" "$(< "dist/${IMAGE}.digest")" >> "$GITHUB_OUTPUT"
+
+      - name: Cerrar sesión en GHCR
+        if: always()
+        run: docker logout ghcr.io || true
+
+  resolve:
+    name: Digests publicados
+    needs: verify
+    if: needs.verify.outputs.mode == 'redeploy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      app: ${{ steps.digests.outputs.app }}
+      spark: ${{ steps.digests.outputs.spark }}
+      airflow: ${{ steps.digests.outputs.airflow }}
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Iniciar sesión en GHCR
+        env:
+          ACTOR: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s\n' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+
+      - name: Resolver digests de las tres imágenes
+        id: digests
+        run: ./scripts/image.sh resolve "$TAG" "$REGISTRY" >> "$GITHUB_OUTPUT"
+
+      - name: Cerrar sesión en GHCR
+        if: always()
+        run: docker logout ghcr.io || true
+
+  release:
+    name: Release de GitHub
+    needs: [verify, images]
+    if: needs.verify.outputs.mode == 'publish'
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.verify.outputs.tag }}
+      APP_DIGEST: ${{ needs.images.outputs.app }}
+      SPARK_DIGEST: ${{ needs.images.outputs.spark }}
+      AIRFLOW_DIGEST: ${{ needs.images.outputs.airflow }}
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Crear o actualizar Release de GitHub
+        run: |
+          set -euo pipefail
+          python3 scripts/release.py images-env \
+            --tag "$TAG" \
+            --app "$APP_DIGEST" \
+            --spark "$SPARK_DIGEST" \
+            --airflow "$AIRFLOW_DIGEST" \
+            --out images.env
+          python3 scripts/release.py notes \
+            --tag "$TAG" \
+            --images images.env > notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "streamhouse $TAG" --notes-file notes.md
+            gh release upload "$TAG" images.env --clobber
+          else
+            gh release create "$TAG" \
+              --verify-tag \
+              --title "streamhouse $TAG" \
+              --notes-file notes.md \
+              images.env
+          fi
+
+  deploy:
+    name: Despliegue
+    needs: [verify, images, resolve]
+    if: ${{ !cancelled() && needs.verify.outputs.mode != 'rehearsal' && (needs.images.result == 'success' || needs.resolve.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    environment:
+      name: production
+      url: https://${{ vars.STREAMHOUSE_DOMAIN }}
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
+      VERSION: ${{ needs.verify.outputs.version }}
+      APP_DIGEST: ${{ needs.images.outputs.app || needs.resolve.outputs.app }}
+      SPARK_DIGEST: ${{ needs.images.outputs.spark || needs.resolve.outputs.spark }}
+      AIRFLOW_DIGEST: ${{ needs.images.outputs.airflow || needs.resolve.outputs.airflow }}
+      DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+      STREAMHOUSE_DOMAIN: ${{ vars.STREAMHOUSE_DOMAIN }}
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Preparar clave y huella del servidor
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ vars.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key_file="${RUNNER_TEMP}/deploy_ssh_key"
+          kh_file="${RUNNER_TEMP}/deploy_known_hosts"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$key_file"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$kh_file"
+          chmod 600 "$key_file" "$kh_file"
+          printf 'DEPLOY_SSH_KEY_FILE=%s\n' "$key_file" >> "$GITHUB_ENV"
+          printf 'DEPLOY_KNOWN_HOSTS_FILE=%s\n' "$kh_file" >> "$GITHUB_ENV"
+
+      - name: Empaquetar versión con sus digests
+        run: |
+          set -euo pipefail
+          pkg_dir="${RUNNER_TEMP}/release-pkg"
+          mkdir -p "$pkg_dir"
+          python3 scripts/release.py images-env \
+            --tag "$TAG" \
+            --app "$APP_DIGEST" \
+            --spark "$SPARK_DIGEST" \
+            --airflow "$AIRFLOW_DIGEST" \
+            --out "${pkg_dir}/images.env"
+          python3 scripts/release.py package \
+            --ref HEAD \
+            --tag "$TAG" \
+            --images "${pkg_dir}/images.env" \
+            --out "${pkg_dir}/${TAG}.tar"
+
+      - name: Sincronizar paquete en el servidor
+        run: ./deploy/scripts/remote.sh sync "$TAG" "${RUNNER_TEMP}/release-pkg/${TAG}.tar"
+
+      - name: Desplegar versión en el servidor
+        run: ./deploy/scripts/remote.sh deploy "$TAG"
+
+      - name: Salud desde Internet
+        run: |
+          python3 scripts/deploy_check.py \
+            --domain "$STREAMHOUSE_DOMAIN" \
+            --only api-health,dashboard-health \
+            --expect-version "$VERSION" \
+            --retry-for 180
+
+      - name: Estado del servidor
+        if: always()
+        run: ./deploy/scripts/remote.sh status
+
+      - name: Borrar clave temporal
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/deploy_ssh_key" "${RUNNER_TEMP}/deploy_known_hosts"

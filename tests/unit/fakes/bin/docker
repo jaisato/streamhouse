@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -105,6 +106,9 @@ def _handle_compose(argv: list[str], stdin_data: str, cfg: dict[str, Any]) -> in
         return 0
 
     if cmd == "up":
+        sleep_s = float(cfg.get("up_sleep_s", 0.0))
+        if sleep_s > 0:
+            time.sleep(sleep_s)
         if tag in cfg.get("fail_up_tags", []):
             sys.stderr.write(f"compose up failed for {tag}\n")
             return 1

@@ -1075,3 +1075,82 @@ def test_producer_progress_takes_the_last_progress_line(chaos: ModuleType) -> No
 
     assert chaos.producer_progress(lines) == {"produced": 9, "delivered": 8}
     assert chaos.producer_progress("") is None
+
+
+def test_the_store_scenario_plans_one_outage(chaos: ModuleType) -> None:
+    plan = plan_of(chaos, seed=42, minutes=8, scenario="store", outage_s=60)
+
+    assert len(plan.events) == 1
+    (event,) = plan.events
+    assert isinstance(event, chaos.OutageEvent)
+    assert event.service == "objectstore"
+    assert event.down_s == 60
+    duration_s = 8 * 60
+    assert abs(event.at_s - 0.40 * duration_s) <= chaos.JITTER * duration_s + 0.05
+
+    script_text = "\n".join(chaos.plan_lines(plan))
+    assert "stop objectstore" in script_text
+    assert "start objectstore" in script_text
+
+
+def test_the_default_scenario_is_unchanged(chaos: ModuleType) -> None:
+    default_plan = plan_of(chaos, seed=42, minutes=6)
+    explicit_plan = plan_of(chaos, seed=42, minutes=6, scenario="default")
+
+    assert default_plan == explicit_plan
+    assert [e.service for e in default_plan.events] == ["spark-worker", "streaming", "kafka"]
+
+
+def test_the_store_report_needs_a_live_producer_and_a_clean_reconciliation(
+    chaos: ModuleType, world: dict[str, Any]
+) -> None:
+    store_plan = plan_of(chaos, seed=42, minutes=8, scenario="store", outage_s=60)
+    world["plan"] = store_plan
+    docker = world["docker"]
+    original = docker.__call__
+
+    def store_runner(argv: Sequence[str], timeout_s: float) -> Any:
+        argv = list(argv)
+        if argv[-2:] == ["stop", "objectstore"]:
+            docker.down_since["objectstore"] = world["clock"].t
+            docker.never_back.add("objectstore")
+            return chaos.Completed(0, "", "")
+        if argv[-2:] == ["start", "objectstore"]:
+            docker.never_back.discard("objectstore")
+            docker.down_since["objectstore"] = world["clock"].t - docker.recovery_s
+            docker.restarts["streaming"] = 1  # one driver restart is tolerated
+            return chaos.Completed(0, "", "")
+        return original(argv, timeout_s)
+
+    world["runner"] = store_runner
+    ok_report = make_chaos(chaos, world).execute()
+    assert ok_report.ok, ok_report.failures
+    assert ok_report.events[0].service == "objectstore"
+    assert ok_report.events[0].down_s == 60
+    assert ok_report.events[0].driver_restarts == 1
+
+    # Producer exiting non-zero makes the store report fail.
+    bad_prod = chaos.Report(RUN, 42, 200, 8, "streamhouse-chaos-store", scenario="store")
+    bad_prod.events.append(
+        chaos.EventRecord(
+            "objectstore",
+            190.0,
+            "recovered",
+            killed_s=190.0,
+            killed_at="a",
+            healthy_at="b",
+            recovery_s=5.0,
+            down_s=60.0,
+            driver_restarts=0,
+        )
+    )
+    bad_prod.producer = {"exit_code": 1, "stats": {"produced": 10, "delivered": 10, "failed": 0}}
+    bad_prod.reconciliation = {"ok": True, "pending_late": 0}
+    assert bad_prod.ok is False
+
+    # Dirty reconciliation makes the store report fail.
+    bad_rec = chaos.Report(RUN, 42, 200, 8, "streamhouse-chaos-store", scenario="store")
+    bad_rec.events = list(bad_prod.events)
+    bad_rec.producer = {"exit_code": 0, "stats": {"produced": 10, "delivered": 10, "failed": 0}}
+    bad_rec.reconciliation = {"ok": False, "pending_late": 0}
+    assert bad_rec.ok is False

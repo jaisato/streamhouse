@@ -5,6 +5,7 @@ minutes: the rules the CI relies on are asserted here, where checking them is fr
 """
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -17,9 +18,13 @@ from streamhouse.streaming import versions
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
-PINNED_ACTION = re.compile(r"uses:\s+[\w./-]+@[0-9a-f]{40}\s+#\s+v\d+(?:\.\d+)*\s*$")
+PINNED_ACTION = re.compile(
+    r"uses:\s+(?:[\w./-]+@[0-9a-f]{40}\s+#\s+v\d+(?:\.\d+)*|\./\.github/workflows/[\w-]+\.yml)\s*$"
+)
+LOCAL_WORKFLOW_CALL = re.compile(r"^\./\.github/workflows/[\w-]+\.yml$")
 
 all_workflows = pytest.mark.parametrize("path", WORKFLOWS, ids=lambda path: path.name)
+ci_and_integration = pytest.mark.parametrize("name", ["ci.yml", "integration.yml"])
 
 
 def _load(name: str) -> dict[str, Any]:
@@ -30,7 +35,7 @@ def _load(name: str) -> dict[str, Any]:
 
 
 def test_the_workflows_are_found() -> None:
-    assert {path.name for path in WORKFLOWS} >= {"ci.yml", "integration.yml"}
+    assert {path.name for path in WORKFLOWS} >= {"ci.yml", "integration.yml", "release.yml"}
 
 
 @all_workflows
@@ -38,11 +43,36 @@ def test_workflow_grants_no_permissions_by_default(path: Path) -> None:
     assert _load(path.name)["permissions"] == {}
 
 
+@ci_and_integration
+def test_every_job_has_a_timeout_and_can_only_read_the_repository(name: str) -> None:
+    for job_name, job in _load(name)["jobs"].items():
+        assert isinstance(job.get("timeout-minutes"), int), f"{job_name} sin timeout-minutes"
+        assert job["permissions"] == {"contents": "read"}, f"{job_name} con permisos de más"
+
+
 @all_workflows
-def test_every_job_has_a_timeout_and_can_only_read_the_repository(path: Path) -> None:
-    for name, job in _load(path.name)["jobs"].items():
-        assert isinstance(job.get("timeout-minutes"), int), f"{name} sin timeout-minutes"
-        assert job["permissions"] == {"contents": "read"}, f"{name} con permisos de más"
+def test_every_job_has_a_timeout_or_calls_a_local_workflow(path: Path) -> None:
+    allowed_caller_keys = {
+        "name",
+        "needs",
+        "if",
+        "permissions",
+        "uses",
+        "with",
+        "secrets",
+        "strategy",
+        "concurrency",
+    }
+    for job_name, job in _load(path.name)["jobs"].items():
+        if "steps" in job:
+            assert isinstance(job.get("timeout-minutes"), int), f"{job_name} sin timeout-minutes"
+            assert "uses" not in job, f"{job_name} mezcla steps y uses"
+        else:
+            uses = job.get("uses", "")
+            assert isinstance(uses, str), f"{job_name}: uses no es cadena ({uses!r})"
+            assert LOCAL_WORKFLOW_CALL.fullmatch(uses), f"{job_name}: uses no válido ({uses!r})"
+            extra = set(job) - allowed_caller_keys
+            assert not extra, f"{job_name} define claves no permitidas con workflow_call: {extra}"
 
 
 @all_workflows
@@ -55,7 +85,7 @@ def test_actions_are_pinned_to_a_commit_with_their_version_in_a_comment(path: Pa
 
 @all_workflows
 def test_checkout_does_not_leave_credentials_behind(path: Path) -> None:
-    steps = [step for job in _load(path.name)["jobs"].values() for step in job["steps"]]
+    steps = [step for job in _load(path.name)["jobs"].values() for step in job.get("steps", [])]
     checkouts = [step for step in steps if step.get("uses", "").startswith("actions/checkout@")]
 
     assert checkouts
@@ -63,18 +93,52 @@ def test_checkout_does_not_leave_credentials_behind(path: Path) -> None:
 
 
 @all_workflows
-def test_a_newer_run_cancels_the_one_in_progress(path: Path) -> None:
-    assert _load(path.name)["concurrency"]["cancel-in-progress"] is True
+def test_no_expression_is_interpolated_in_a_run_step(path: Path) -> None:
+    for job_name, job in _load(path.name)["jobs"].items():
+        for step in job.get("steps", []):
+            run_text = step.get("run", "")
+            assert "${{" not in run_text, f"{path.name}:{job_name}:{step.get('name')}"
 
 
-def test_ci_runs_only_on_pull_requests() -> None:
-    # A run on main would repeat the test of the tree the pull request's run already tested.
-    assert set(_load("ci.yml")["on"]) == {"pull_request"}
+@ci_and_integration
+def test_a_newer_run_cancels_the_one_in_progress(name: str) -> None:
+    assert _load(name)["concurrency"]["cancel-in-progress"] is True
 
 
-def test_integration_runs_only_by_hand() -> None:
-    # Not on pull requests, nor on main: it is run locally before pushing (ADR-0002).
-    assert set(_load("integration.yml")["on"]) == {"workflow_dispatch"}
+def test_ci_runs_on_pull_requests_and_when_the_release_calls_it() -> None:
+    triggers = _load("ci.yml")["on"]
+    assert set(triggers) == {"pull_request", "workflow_call"}
+    assert triggers["workflow_call"] is None
+
+
+def test_integration_runs_by_hand_or_when_the_release_calls_it() -> None:
+    assert set(_load("integration.yml")["on"]) == {"workflow_dispatch", "workflow_call"}
+
+
+def test_the_micro_benchmarks_only_run_on_pull_requests() -> None:
+    steps = _load("ci.yml")["jobs"]["quality"]["steps"]
+    bench = next(step for step in steps if step.get("id") == "bench")
+    assert bench.get("if") == "${{ github.event_name == 'pull_request' }}"
+
+
+def test_integration_can_skip_the_images_it_builds() -> None:
+    workflow = _load("integration.yml")
+    for trigger_name in ("workflow_dispatch", "workflow_call"):
+        inputs = workflow["on"][trigger_name]["inputs"]
+        assert set(inputs) == {"build-images"}
+        spec = inputs["build-images"]
+        assert spec["type"] == "boolean"
+        assert spec["default"] is True
+
+    steps = workflow["jobs"]["integration"]["steps"]
+    tests_idx = _index_of_tests(steps)
+    assert tests_idx is not None
+    image_steps = steps[tests_idx + 1 :]
+    assert len(image_steps) == 2
+    for step in image_steps:
+        assert step.get("if") == "${{ inputs.build-images }}"
+    for step in steps[: tests_idx + 1]:
+        assert step.get("if") != "${{ inputs.build-images }}"
 
 
 def test_main_requires_both_ci_jobs_on_a_branch_up_to_date_with_main() -> None:
@@ -335,7 +399,7 @@ def test_image_scan_can_scan_one_image_without_third_parties() -> None:
 
 @all_workflows
 def test_setup_uv_installs_the_uv_of_the_spark_image(path: Path) -> None:
-    steps = [step for job in _load(path.name)["jobs"].values() for step in job["steps"]]
+    steps = [step for job in _load(path.name)["jobs"].values() for step in job.get("steps", [])]
     setups = [step for step in steps if step.get("uses", "").startswith("astral-sh/setup-uv@")]
 
     assert [step["with"]["version"] for step in setups] == [versions.UV_VERSION] * len(setups)
@@ -583,6 +647,13 @@ def test_prod_config_and_caddy_validate_run_in_repo_checks_and_ci() -> None:
     prod_step = next(step for step in steps if step.get("name") == "Ficheros compose (producción)")
     assert "-f compose.yaml -f compose.prod.yaml" in prod_step["run"]
     assert prod_step["env"]["STREAMHOUSE_DOMAIN"] == "streamhouse.example.test"
+    for digest_key in (
+        "STREAMHOUSE_APP_DIGEST",
+        "STREAMHOUSE_SPARK_DIGEST",
+        "STREAMHOUSE_AIRFLOW_DIGEST",
+    ):
+        assert prod_step["env"][digest_key].startswith("sha256:")
+        assert len(prod_step["env"][digest_key]) == 71
 
     caddy_step = next(step for step in steps if step.get("name") == "Caddyfile (caddy validate)")
     in_ci = CADDY_IMAGE.search(caddy_step["run"])
@@ -659,3 +730,86 @@ def test_makefile_defines_production_deploy_and_env_targets() -> None:
     ):
         assert re.search(rf"^\.PHONY:.* {re.escape(target)}( |$)", makefile, re.M)
         assert _recipe(target).strip()
+    assert "$(IMAGES)" in _recipe("deploy-sync")
+
+
+def test_the_release_targets_call_the_release_script() -> None:
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+
+    assert _recipe("release-check").strip() == "python3 scripts/release.py check --tag $(TAG)"
+    assert _recipe("release-notes").strip() == "python3 scripts/release.py notes --tag $(TAG)"
+    assert _recipe("release-prepare").strip() == (
+        "$(UV) run python scripts/release.py prepare --version $(VERSION) "
+        "$(if $(DATE),--date $(DATE))"
+    )
+    for target in ("release-check", "release-notes", "release-prepare"):
+        assert re.search(rf"^\.PHONY:.* {re.escape(target)}( |$)", makefile, re.M)
+
+
+def test_image_smoke_runs_what_integration_runs() -> None:
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+    assert re.search(r"^\.PHONY:.* image-smoke( |$)", makefile, re.M)
+
+    steps = _load("integration.yml")["jobs"]["integration"]["steps"]
+    app_step = next(
+        s for s in steps if s.get("name") == "Imagen de la aplicación (construir y arrancar)"
+    )
+    spark_step = next(s for s in steps if s.get("name") == "Imagen de Spark (construir y arrancar)")
+
+    expected_app_runs = [
+        line.strip()
+        for line in app_step["run"].splitlines()
+        if line.strip().startswith("docker run ")
+    ]
+    expected_spark_runs = [
+        line.strip()
+        for line in spark_step["run"].splitlines()
+        if line.strip().startswith("docker run ")
+    ]
+
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("MAKE")}
+    smoke_app = subprocess.run(
+        ["make", "--no-print-directory", "-n", "image-smoke", "IMAGE=app", "TAG=ci"],
+        cwd=ROOT,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    smoke_spark = subprocess.run(
+        ["make", "--no-print-directory", "-n", "image-smoke", "IMAGE=spark", "TAG=ci"],
+        cwd=ROOT,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    smoke_airflow = subprocess.run(
+        ["make", "--no-print-directory", "-n", "image-smoke", "IMAGE=airflow", "TAG=ci"],
+        cwd=ROOT,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+
+    assert [line.strip() for line in smoke_app if line.strip()] == expected_app_runs
+    assert [line.strip() for line in smoke_spark if line.strip()] == expected_spark_runs
+    assert any("streamhouse-airflow:ci" in line and "version" in line for line in smoke_airflow)
+    assert any("import streamhouse.orchestration.schedules" in line for line in smoke_airflow)
+
+
+def test_deploy_check_reads_the_key_from_the_environment_by_name() -> None:
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+    for target in ("deploy-check", "deploy-check-e2e"):
+        assert re.search(rf"^\.PHONY:.* {re.escape(target)}( |$)", makefile, re.M)
+
+    recipe = _recipe("deploy-check")
+    assert "scripts/deploy_check.py" in recipe
+    assert "--export-key-env" in recipe
+    assert "--export-key " not in recipe
+
+    e2e_recipe = _recipe("deploy-check-e2e")
+    assert "scripts/deploy_check.py" in e2e_recipe
+    assert "--connect 127.0.0.1:$(E2E_PORT)" in e2e_recipe
+    assert "--ca $(E2E_SCRATCH)/caddy-root.crt" in e2e_recipe

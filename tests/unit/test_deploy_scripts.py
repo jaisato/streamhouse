@@ -5,10 +5,12 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +59,23 @@ SAMPLE_SECRETS: dict[str, str] = {
 }
 
 
+def _default_digests_for(tag: str) -> dict[str, str]:
+    return {
+        kind: "sha256:" + hashlib.sha256(f"{tag}:{kind}".encode()).hexdigest()
+        for kind in ("app", "spark", "airflow")
+    }
+
+
+def _format_images_env(tag: str, digests: dict[str, str] | None = None) -> str:
+    d = digests or _default_digests_for(tag)
+    return (
+        f"STREAMHOUSE_RELEASE_TAG={tag}\n"
+        f"STREAMHOUSE_APP_DIGEST={d['app']}\n"
+        f"STREAMHOUSE_SPARK_DIGEST={d['spark']}\n"
+        f"STREAMHOUSE_AIRFLOW_DIGEST={d['airflow']}\n"
+    )
+
+
 class Harness:
     def __init__(self, tmp_path: Path) -> None:
         self.tmp_path = tmp_path
@@ -99,6 +118,7 @@ class Harness:
         previous: str | None = None,
         caddyfile: str = "{}\n",
         seaweed_entrypoint: str = "#!/bin/sh\nexit 0\n",
+        images_env: str | None = "default",
     ) -> Path:
         rel = self.deploy_root / "releases" / tag
         (rel / "deploy" / "scripts").mkdir(parents=True, exist_ok=True)
@@ -108,6 +128,10 @@ class Harness:
         (rel / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
         (rel / "compose.prod.yaml").write_text("services: {}\n", encoding="utf-8")
         (rel / "deploy" / "caddy" / "Caddyfile").write_text(caddyfile, encoding="utf-8")
+        if images_env == "default":
+            (rel / "deploy" / "images.env").write_text(_format_images_env(tag), encoding="utf-8")
+        elif images_env is not None:
+            (rel / "deploy" / "images.env").write_text(images_env, encoding="utf-8")
         (rel / "deploy" / "caddy" / "entrypoint.sh").write_text(
             '#!/bin/sh\nexec caddy "$@"\n', encoding="utf-8"
         )
@@ -197,7 +221,11 @@ def test_scripts_read_the_tag_from_the_deployed_file(tmp_path: Path) -> None:
     docker_calls = h.calls("docker")
     assert len(docker_calls) == 1
     call = docker_calls[0]
+    expected_digests = _default_digests_for("v0.2.0")
     assert call["env"]["IMAGE_TAG"] == "v0.2.0"
+    assert call["env"]["STREAMHOUSE_APP_DIGEST"] == expected_digests["app"]
+    assert call["env"]["STREAMHOUSE_SPARK_DIGEST"] == expected_digests["spark"]
+    assert call["env"]["STREAMHOUSE_AIRFLOW_DIGEST"] == expected_digests["airflow"]
     assert call["env"]["COMPOSE_PROJECT_NAME"] == "streamhouse"
     expected_files = (
         f"{h.deploy_root / 'current' / 'compose.yaml'}:"
@@ -364,18 +392,21 @@ def test_deploy_removes_images_by_id_keeping_current_and_previous(tmp_path: Path
     h.install_release("v0.1.0")
     h.install_release("v0.2.0", make_current=True, deployed=True, previous="v0.1.0")
     h.install_release("v0.3.0")
+    d1 = _default_digests_for("v0.1.0")
+    d2 = _default_digests_for("v0.2.0")
+    d3 = _default_digests_for("v0.3.0")
     h.set_config(
         {
             "image_ids_by_ref": {
-                "ghcr.io/jaisato/streamhouse-app:v0.1.0": "sha256:a1",
-                "ghcr.io/jaisato/streamhouse-spark:v0.1.0": "sha256:a2",
-                "ghcr.io/jaisato/streamhouse-airflow:v0.1.0": "sha256:a3",
-                "ghcr.io/jaisato/streamhouse-app:v0.2.0": "sha256:b1",
-                "ghcr.io/jaisato/streamhouse-spark:v0.2.0": "sha256:b2",
-                "ghcr.io/jaisato/streamhouse-airflow:v0.2.0": "sha256:b3",
-                "ghcr.io/jaisato/streamhouse-app:v0.3.0": "sha256:c1",
-                "ghcr.io/jaisato/streamhouse-spark:v0.3.0": "sha256:c2",
-                "ghcr.io/jaisato/streamhouse-airflow:v0.3.0": "sha256:c3",
+                f"ghcr.io/jaisato/streamhouse-app:v0.1.0@{d1['app']}": "sha256:a1",
+                f"ghcr.io/jaisato/streamhouse-spark:v0.1.0@{d1['spark']}": "sha256:a2",
+                f"ghcr.io/jaisato/streamhouse-airflow:v0.1.0@{d1['airflow']}": "sha256:a3",
+                f"ghcr.io/jaisato/streamhouse-app:v0.2.0@{d2['app']}": "sha256:b1",
+                f"ghcr.io/jaisato/streamhouse-spark:v0.2.0@{d2['spark']}": "sha256:b2",
+                f"ghcr.io/jaisato/streamhouse-airflow:v0.2.0@{d2['airflow']}": "sha256:b3",
+                f"ghcr.io/jaisato/streamhouse-app:v0.3.0@{d3['app']}": "sha256:c1",
+                f"ghcr.io/jaisato/streamhouse-spark:v0.3.0@{d3['spark']}": "sha256:c2",
+                f"ghcr.io/jaisato/streamhouse-airflow:v0.3.0@{d3['airflow']}": "sha256:c3",
             },
             "repo_image_ids": {
                 "ghcr.io/jaisato/streamhouse-app": ["sha256:a1", "sha256:b1", "sha256:c1"],
@@ -651,28 +682,22 @@ def test_bootstrap_env_only_never_logs_in(tmp_path: Path) -> None:
     assert "STREAMHOUSE_DOMAIN=streamhouse.example.test" in ssh_calls[0]["stdin_utf8"]
 
 
-def test_sync_archives_exactly_the_release_files_through_the_gate(tmp_path: Path) -> None:
+def test_sync_packs_the_digests_of_the_release(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     h.set_config({"ssh_gate_passthrough": str(ROOT / "deploy" / "ssh" / "ssh-gate.sh")})
+    images_file = tmp_path / "images.env"
+    images_text = _format_images_env("v1.2.3")
+    images_file.write_text(images_text, encoding="utf-8")
 
-    res = h.run("sync.sh", "203.0.113.10", "v1.2.3")
+    res = h.run("sync.sh", "203.0.113.10", "v1.2.3", str(images_file))
 
     assert res.returncode == 0, res.stderr
-    git_calls = h.calls("git")
-    archive_call = next(c for c in git_calls if c["argv"][:1] == ["archive"])
-    assert archive_call["argv"] == [
-        "archive",
-        "--format=tar",
-        "v1.2.3",
-        "compose.yaml",
-        "compose.prod.yaml",
-        "deploy",
-        "scripts/wait-for-stack.sh",
-    ]
     ssh_calls = h.calls("ssh")
     assert len(ssh_calls) == 1
     assert "/usr/local/lib/streamhouse/ssh-gate sync v1.2.3" in " ".join(ssh_calls[0]["argv"])
-    assert (h.deploy_root / "releases" / "v1.2.3" / "compose.prod.yaml").is_file()
+    synced_dir = h.deploy_root / "releases" / "v1.2.3"
+    assert (synced_dir / "compose.prod.yaml").is_file()
+    assert (synced_dir / "deploy" / "images.env").read_text(encoding="utf-8") == images_text
 
 
 @pytest.mark.parametrize("broken", [False, True])
@@ -796,10 +821,173 @@ def test_ssh_wrappers_forward_ssh_opts_when_set(tmp_path: Path) -> None:
     boot = h.run("bootstrap.sh", "--env-only", "203.0.113.10", str(ext_env), extra_env=ssh_opts)
     assert boot.returncode == 0, boot.stderr
 
-    sync = h.run("sync.sh", "203.0.113.10", "v1.2.3", extra_env=ssh_opts)
+    images_file = tmp_path / "images-v1.2.3.env"
+    images_file.write_text(_format_images_env("v1.2.3"), encoding="utf-8")
+    sync = h.run("sync.sh", "203.0.113.10", "v1.2.3", str(images_file), extra_env=ssh_opts)
     assert sync.returncode == 0, sync.stderr
 
     ssh_calls = h.calls("ssh")
     assert len(ssh_calls) == 2
     for call in ssh_calls:
         assert call["argv"][:4] == ["-i", key_path, "-p", "2222"]
+
+
+def test_deploy_loads_the_digests_of_the_release(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0", make_current=True, deployed=True)
+    custom_digests = {
+        "app": "sha256:" + ("a" * 64),
+        "spark": "sha256:" + ("b" * 64),
+        "airflow": "sha256:" + ("c" * 64),
+    }
+    h.install_release("v0.2.0", images_env=_format_images_env("v0.2.0", custom_digests))
+
+    res = h.run("deploy.sh", "v0.2.0", from_release="v0.2.0")
+
+    assert res.returncode == 0, res.stderr
+    up_call = next(
+        c for c in h.calls("docker") if c["argv"][:1] == ["compose"] and "up" in c["argv"]
+    )
+    assert up_call["env"]["STREAMHOUSE_APP_DIGEST"] == custom_digests["app"]
+    assert up_call["env"]["STREAMHOUSE_SPARK_DIGEST"] == custom_digests["spark"]
+    assert up_call["env"]["STREAMHOUSE_AIRFLOW_DIGEST"] == custom_digests["airflow"]
+
+
+@pytest.mark.parametrize(
+    ("case_id", "images_env"),
+    [
+        ("missing", None),
+        ("extra_key", _format_images_env("v0.2.0") + "FOO=bar\n"),
+        ("wrong_tag", _format_images_env("v0.0.9")),
+        (
+            "bad_digest",
+            "STREAMHOUSE_RELEASE_TAG=v0.2.0\n"
+            "STREAMHOUSE_APP_DIGEST=sha256:abc\n"
+            + "STREAMHOUSE_SPARK_DIGEST=sha256:"
+            + ("2" * 64)
+            + "\n"
+            + "STREAMHOUSE_AIRFLOW_DIGEST=sha256:"
+            + ("3" * 64)
+            + "\n",
+        ),
+    ],
+)
+def test_a_release_without_valid_digests_exits_4(
+    tmp_path: Path, case_id: str, images_env: str | None
+) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0", make_current=True, deployed=True)
+    h.install_release("v0.2.0", images_env=images_env)
+
+    res = h.run("deploy.sh", "v0.2.0", from_release="v0.2.0")
+
+    assert res.returncode == 4, case_id
+    up_calls = [c for c in h.calls("docker") if c["argv"][:1] == ["compose"] and "up" in c["argv"]]
+    assert up_calls == []
+
+
+def test_the_release_refs_carry_the_digests(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    rel = h.install_release("v0.2.0")
+    digests = _default_digests_for("v0.2.0")
+
+    env = {
+        "PATH": f"{FAKES_BIN}{os.pathsep}/usr/bin{os.pathsep}/bin",
+        "STREAMHOUSE_DEPLOY_ROOT": str(h.deploy_root),
+    }
+    proc = subprocess.run(
+        [
+            "/bin/bash",
+            "-c",
+            'source "$1" && release_image_refs "$2"',
+            "bash",
+            str(DEPLOY_SCRIPTS / "lib.sh"),
+            str(rel),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.splitlines() == [
+        f"ghcr.io/jaisato/streamhouse-app:v0.2.0@{digests['app']}",
+        f"ghcr.io/jaisato/streamhouse-spark:v0.2.0@{digests['spark']}",
+        f"ghcr.io/jaisato/streamhouse-airflow:v0.2.0@{digests['airflow']}",
+    ]
+
+
+def test_deploy_survives_the_loss_of_its_ssh_session(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0", make_current=True, deployed=True)
+    rel_v2 = h.install_release("v0.2.0")
+    h.set_config({"up_sleep_s": 2.0})
+
+    env = {
+        "PATH": f"{FAKES_BIN}{os.pathsep}/usr/bin{os.pathsep}/bin",
+        "HOME": str(tmp_path),
+        "STREAMHOUSE_DEPLOY_ROOT": str(h.deploy_root),
+        "STREAMHOUSE_BACKUP_ROOT": str(h.backup_root),
+        "STREAMHOUSE_HEALTH_TIMEOUT_S": "0",
+        "STREAMHOUSE_READY_TIMEOUT_S": "0",
+        "FAKE_LOG": str(h.log_file),
+        "FAKE_SCRIPT": str(h.cfg_file),
+    }
+    parent = subprocess.Popen(
+        ["/bin/bash", str(rel_v2 / "deploy" / "scripts" / "deploy.sh"), "v0.2.0"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    time.sleep(0.5)
+    parent.kill()
+    parent.wait(timeout=5)
+
+    deadline = time.monotonic() + 15.0
+    deployed_file = h.deploy_root / ".deployed-tag"
+    while time.monotonic() < deadline:
+        if (
+            deployed_file.is_file()
+            and deployed_file.read_text(encoding="utf-8").strip() == "v0.2.0"
+        ):
+            break
+        time.sleep(0.1)
+
+    assert deployed_file.read_text(encoding="utf-8").strip() == "v0.2.0"
+    logs = sorted((h.deploy_root / "logs").glob("deploy-*-v0.2.0*.log"))
+    assert logs
+    log_lines = [line for line in logs[-1].read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert log_lines[-1] == "Versión v0.2.0 desplegada y verificada"
+
+
+def test_deploy_exit_code_reaches_the_ssh_session(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0", make_current=True, deployed=True)
+    h.install_release("v0.2.0")
+    h.set_config({"fail_ready_tags": ["v0.2.0"]})
+
+    bad_ready = h.run("deploy.sh", "v0.2.0", from_release="v0.2.0")
+    assert bad_ready.returncode == 1
+
+    lock_path = h.deploy_root / ".lock"
+    with lock_path.open("w", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            busy = h.run("deploy.sh", "v0.2.0", from_release="v0.2.0")
+            assert busy.returncode == 6
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def test_status_shows_the_digests_in_use(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0", make_current=True, deployed=True)
+    h.install_release("v0.2.0")
+    assert h.run("deploy.sh", "v0.2.0", from_release="v0.2.0").returncode == 0
+
+    status = h.run("status.sh", from_release="v0.2.0")
+    assert status.returncode == 0, status.stderr
+    d1 = _default_digests_for("v0.1.0")
+    d2 = _default_digests_for("v0.2.0")
+    for digest in (*d2.values(), *d1.values()):
+        assert digest in status.stdout
+    assert str(h.deploy_root / "logs" / "deploy-") in status.stdout

@@ -28,20 +28,44 @@ def main() -> int:
         with Path(log_path).open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"tool": "git", "argv": argv}) + "\n")
 
-    if argv[:2] == ["rev-parse", "--show-toplevel"]:
+    sub_argv = list(argv)
+    if len(sub_argv) >= 2 and sub_argv[0] == "-C":
+        sub_argv = sub_argv[2:]
+
+    if sub_argv[:2] == ["rev-parse", "--show-toplevel"]:
         repo_root = cfg.get("git_toplevel", os.getcwd())
         sys.stdout.write(f"{repo_root}\n")
         return 0
 
-    if argv and argv[0] == "archive":
+    if sub_argv[:3] == ["show", "-s", "--format=%ct"]:
+        sys.stdout.write("1763251200\n")
+        return 0
+
+    files = {
+        "compose.yaml": b"services: {}\n",
+        "compose.prod.yaml": b"services: {}\n",
+        "deploy/caddy/Caddyfile": b"{}\n",
+        "deploy/scripts/deploy.sh": b"#!/usr/bin/env bash\nexit 0\n",
+        "scripts/wait-for-stack.sh": b"#!/usr/bin/env bash\nexit 0\n",
+    }
+    by_sha = {f"{idx:040x}": payload for idx, payload in enumerate(files.values(), start=1)}
+    sha_for_name = {name: f"{idx:040x}" for idx, name in enumerate(files, start=1)}
+
+    if sub_argv[:3] == ["ls-tree", "-r", "-z"]:
+        chunks: list[bytes] = []
+        for name in files:
+            mode = "100755" if name.endswith(".sh") else "100644"
+            sha = sha_for_name[name]
+            chunks.append(f"{mode} blob {sha}\t{name}".encode() + b"\x00")
+        sys.stdout.buffer.write(b"".join(chunks))
+        return 0
+
+    if sub_argv[:2] == ["cat-file", "blob"] and len(sub_argv) >= 3:
+        sys.stdout.buffer.write(by_sha[sub_argv[2]])
+        return 0
+
+    if sub_argv and sub_argv[0] == "archive":
         buf = io.BytesIO()
-        files = {
-            "compose.yaml": b"services: {}\n",
-            "compose.prod.yaml": b"services: {}\n",
-            "deploy/caddy/Caddyfile": b"{}\n",
-            "deploy/scripts/deploy.sh": b"#!/usr/bin/env bash\nexit 0\n",
-            "scripts/wait-for-stack.sh": b"#!/usr/bin/env bash\nexit 0\n",
-        }
         with tarfile.open(fileobj=buf, mode="w") as tf:
             for name, payload in files.items():
                 info = tarfile.TarInfo(name=name)

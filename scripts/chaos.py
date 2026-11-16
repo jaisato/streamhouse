@@ -110,6 +110,10 @@ TARGETS: tuple[tuple[str, float], ...] = (
     ("streaming", 0.50),
     ("kafka", 0.75),
 )
+#: Fraction of the producer's duration at which ``--scenario store`` stops ``objectstore``.
+STORE_FRACTION = 0.40
+#: Default outage duration (seconds) for ``--scenario store``.
+DEFAULT_OUTAGE_S = 60.0
 #: Maximum jitter, as a fraction of the duration, added to or subtracted from each instant.
 JITTER = 0.05
 #: Image of the helper that sends the SIGKILL: the object store's, already pulled by the stack
@@ -161,6 +165,15 @@ class KillEvent:
 
 
 @dataclass(frozen=True)
+class OutageEvent:
+    """One planned service stop/start outage of ``down_s`` seconds at ``at_s``."""
+
+    service: str
+    at_s: float
+    down_s: float
+
+
+@dataclass(frozen=True)
 class ChaosPlan:
     """Everything a run does, decided before it starts."""
 
@@ -173,8 +186,9 @@ class ChaosPlan:
     network_file: str
     bucket: str
     producer_id: str
-    events: tuple[KillEvent, ...]
+    events: tuple[KillEvent | OutageEvent, ...]
     faults: str = DEFAULT_FAULTS
+    scenario: str = "default"
 
     @property
     def duration_s(self) -> int:
@@ -192,6 +206,16 @@ def kill_schedule(seed: int, minutes: float) -> tuple[KillEvent, ...]:
     )
 
 
+def outage_schedule(
+    seed: int, minutes: float, down_s: float = DEFAULT_OUTAGE_S
+) -> tuple[OutageEvent, ...]:
+    """One ``objectstore`` outage around 40 % of the duration, jittered by ``seed``."""
+    rng = random.Random(seed)  # noqa: S311 - reproducible from the seed, not a secret
+    duration = minutes * 60
+    at_s = round((STORE_FRACTION + rng.uniform(-JITTER, JITTER)) * duration, 1)
+    return (OutageEvent("objectstore", at_s, float(down_s)),)
+
+
 def make_plan(
     *,
     run_id: str,
@@ -204,8 +228,17 @@ def make_plan(
     bucket: str = "lakehouse",
     producer_id: str = DEFAULT_PRODUCER_ID,
     faults: str = DEFAULT_FAULTS,
+    scenario: str = "default",
+    outage_s: float = DEFAULT_OUTAGE_S,
 ) -> ChaosPlan:
     """The plan of a run; same arguments, same plan."""
+    events: tuple[KillEvent | OutageEvent, ...]
+    if scenario == "store":
+        events = outage_schedule(seed, minutes, outage_s)
+    elif scenario == "default":
+        events = kill_schedule(seed, minutes)
+    else:
+        raise ValueError(f"unknown scenario: {scenario!r}")
     return ChaosPlan(
         run_id=run_id,
         seed=seed,
@@ -216,8 +249,9 @@ def make_plan(
         network_file=network_file,
         bucket=bucket,
         producer_id=producer_id,
-        events=kill_schedule(seed, minutes),
+        events=events,
         faults=faults,
+        scenario=scenario,
     )
 
 
@@ -255,6 +289,16 @@ def crash_command(pid: int) -> list[str]:
     ]  # fmt: skip
 
 
+def stop_service_command(plan: ChaosPlan, service: str) -> list[str]:
+    """Stops ``service`` cleanly through compose."""
+    return [*compose(plan), "stop", service]
+
+
+def start_service_command(plan: ChaosPlan, service: str) -> list[str]:
+    """Starts ``service`` again through compose."""
+    return [*compose(plan), "start", service]
+
+
 def plan_lines(plan: ChaosPlan) -> list[str]:
     """The script of the run, as ``--plan`` prints it."""
     lines = [
@@ -268,12 +312,20 @@ def plan_lines(plan: ChaosPlan) -> list[str]:
         f"  {shlex.join(up_streaming_command(plan))}",
     ]
     for event in plan.events:
-        lines += [
-            f"  # at {event.at_s:.1f} s: crash {event.service}",
-            f"  {shlex.join(container_id_command(plan, event.service))}",
-            f"  {shlex.join(inspect_command('<container-id>'))}",
-            f"  {shlex.join(crash_command(0)[:-1])} <pid>",
-        ]
+        if isinstance(event, OutageEvent):
+            lines += [
+                f"  # at {event.at_s:.1f} s: stop {event.service} for {event.down_s:g} s",
+                f"  {shlex.join(stop_service_command(plan, event.service))}",
+                f"  # sleep {event.down_s:g} s",
+                f"  {shlex.join(start_service_command(plan, event.service))}",
+            ]
+        else:
+            lines += [
+                f"  # at {event.at_s:.1f} s: crash {event.service}",
+                f"  {shlex.join(container_id_command(plan, event.service))}",
+                f"  {shlex.join(inspect_command('<container-id>'))}",
+                f"  {shlex.join(crash_command(0)[:-1])} <pid>",
+            ]
     lines += [
         "  # after the producer exits: drain, backfill, strict reconcile (no late cutoff)",
         f"  {shlex.join(control_command(plan, 'queries'))}",
@@ -313,7 +365,7 @@ def parse_inspect(text: str) -> Inspection:
 
 @dataclass
 class EventRecord:
-    """What happened to one planned crash."""
+    """What happened to one planned crash or outage."""
 
     service: str
     planned_s: float
@@ -329,9 +381,15 @@ class EventRecord:
     #: line and the last ``input_rows`` of Bronze and Silver.
     load_before: dict[str, Any] | None = None
     load_after: dict[str, Any] | None = None
+    down_s: float | None = None
+    driver_restarts: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {key: getattr(self, key) for key in EVENT_KEYS}
+        out = {key: getattr(self, key) for key in EVENT_KEYS}
+        if self.down_s is not None:
+            out["down_s"] = self.down_s
+            out["driver_restarts"] = self.driver_restarts
+        return out
 
 
 @dataclass
@@ -352,15 +410,25 @@ class Report:
     memory_peaks_mib: dict[str, float] = field(default_factory=dict)
     failures: list[str] = field(default_factory=list)
     finished_at: str | None = None
+    scenario: str = "default"
 
     @property
     def ok(self) -> bool:
-        """Every crash recovered, nothing else failed, and the strict reconciliation is ``ok``
-        with no ``pending_late``."""
+        """Every crash/outage recovered, nothing else failed, and the strict reconciliation is
+        ``ok`` with no ``pending_late``."""
         recovered = all(event.status == "recovered" for event in self.events)
         reconciled = (
             self.reconciliation.get("ok") is True and self.reconciliation.get("pending_late") == 0
         )
+        if self.scenario == "store":
+            stats = self.producer.get("stats")
+            producer_ok = (
+                self.producer.get("exit_code") == 0
+                and isinstance(stats, dict)
+                and stats.get("failed") == 0
+            )
+            restarts_ok = all((event.driver_restarts or 0) <= 1 for event in self.events)
+            return recovered and not self.failures and reconciled and producer_ok and restarts_ok
         return recovered and not self.failures and reconciled
 
     def to_dict(self) -> dict[str, Any]:
@@ -409,7 +477,14 @@ class Chaos(StackRun):
         self.plan = plan
         self.spawn = spawn
         self.producer_log = producer_log
-        self.report = Report(plan.run_id, plan.seed, plan.rate, plan.minutes, plan.project)
+        self.report = Report(
+            plan.run_id,
+            plan.seed,
+            plan.rate,
+            plan.minutes,
+            plan.project,
+            scenario=plan.scenario,
+        )
         self._producer: Background | None = None
 
     def fail(self, message: str) -> None:
@@ -532,6 +607,67 @@ class Chaos(StackRun):
             )
         return record
 
+    def outage(self, event: OutageEvent, t0: float) -> EventRecord:
+        record = EventRecord(event.service, event.at_s, down_s=event.down_s)
+        self.report.events.append(record)
+        while self.clock.monotonic() - t0 < event.at_s:
+            self.pause(min(self.timeouts.poll, event.at_s - (self.clock.monotonic() - t0)))
+        if not self.wait_until(self.stack_ready, self.timeouts.recovery, self.timeouts.poll):
+            self.fail(f"the stack was not healthy before stopping {event.service}")
+            return record
+        driver_before = self.inspect("streaming")
+        if driver_before is None:
+            self.fail("cannot inspect streaming before the store outage")
+            return record
+        record.load_before = self.load()
+        stopped_mono = self.clock.monotonic()
+        record.killed_s = round(stopped_mono - t0, 1)
+        record.killed_at = iso(self.clock.now())
+        stopped = self.run(stop_service_command(self.plan, event.service), self.timeouts.operation)
+        if stopped.code != 0:
+            self.fail(f"stopping {event.service} failed: {tail(stopped.stderr)}")
+            return record
+        self.log(f"stopped {event.service} at {record.killed_s} s for {event.down_s:g} s")
+        while self.clock.monotonic() - stopped_mono < event.down_s:
+            self.pause(
+                min(self.timeouts.poll, event.down_s - (self.clock.monotonic() - stopped_mono))
+            )
+        started_mono = self.clock.monotonic()
+        started = self.run(start_service_command(self.plan, event.service), self.timeouts.operation)
+        if started.code != 0:
+            self.fail(f"starting {event.service} failed: {tail(started.stderr)}")
+            return record
+
+        def store_and_driver_back() -> bool:
+            svc = self.inspect(event.service)
+            drv = self.inspect("streaming")
+            return svc is not None and svc.healthy and drv is not None and drv.healthy
+
+        if not self.wait_until(store_and_driver_back, self.timeouts.recovery, self.timeouts.poll):
+            self.fail(
+                f"{event.service} or streaming not healthy {self.timeouts.recovery:g} s after start"
+            )
+            return record
+        driver_after = self.inspect("streaming")
+        restarts = (
+            0 if driver_after is None else max(0, driver_after.restarts - driver_before.restarts)
+        )
+        record.driver_restarts = restarts
+        if restarts > 1:
+            self.fail(f"streaming restarted {restarts} times during store outage (at most 1)")
+        record.healthy_at = iso(self.clock.now())
+        record.recovery_s = round(self.clock.monotonic() - started_mono, 1)
+        record.status = "recovered"
+        record.load_after = self.load()
+        self.log(
+            f"{event.service} healthy again after {record.recovery_s} s "
+            f"(driver_restarts={restarts})"
+        )
+        healthy_s = self.clock.monotonic() - t0
+        if healthy_s > self.plan.duration_s:
+            record.late_event = True
+        return record
+
     def finish_producer(self, producer: Background, t0: float) -> None:
         """Polls the producer until it exits, sampling the memory meanwhile (every
         ``timeouts.memory_every`` seconds, as during the crashes); after its planned end plus
@@ -603,7 +739,9 @@ class Chaos(StackRun):
             return self.report
         producer, t0 = started
         for index, event in enumerate(self.plan.events):
-            record = self.crash(event, t0)
+            record = (
+                self.outage(event, t0) if isinstance(event, OutageEvent) else self.crash(event, t0)
+            )
             if record.status != "recovered":
                 for skipped in self.plan.events[index + 1 :]:
                     self.report.events.append(
@@ -644,9 +782,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--keep", action="store_true", help="leave the stack and volumes up")
     parser.add_argument("--plan", action="store_true", help="print the script and exit")
     parser.add_argument("--report", default="chaos-report.json", help="where to write the report")
+    parser.add_argument(
+        "--scenario",
+        choices=("default", "store"),
+        default="default",
+        help="chaos scenario: default (3 SIGKILLs) or store (1 objectstore outage)",
+    )
+    parser.add_argument(
+        "--outage-s",
+        type=float,
+        default=DEFAULT_OUTAGE_S,
+        help="seconds objectstore stays stopped in --scenario store",
+    )
     args = parser.parse_args(argv)
-    if args.minutes <= 0 or args.rate <= 0:
-        parser.error("--minutes and --rate must be positive")
+    if args.minutes <= 0 or args.rate <= 0 or args.outage_s <= 0:
+        parser.error("--minutes, --rate and --outage-s must be positive")
     if args.project == "streamhouse":
         parser.error("--project streamhouse is the local stack: pick another name")
     return args
@@ -685,6 +835,8 @@ def _plan_from(args: argparse.Namespace, clock: Clock, network_file: str) -> Cha
         bucket=args.bucket,
         producer_id=args.producer_id,
         faults=args.faults,
+        scenario=args.scenario,
+        outage_s=args.outage_s,
     )
 
 

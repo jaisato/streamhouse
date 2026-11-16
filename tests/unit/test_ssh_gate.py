@@ -53,17 +53,29 @@ def _make_tar(entries: dict[str, bytes | tuple[str, str]]) -> bytes:
     return buf.getvalue()
 
 
-def _valid_release_tar(marker: bytes = b"v1\n") -> bytes:
-    return _make_tar(
-        {
-            "compose.yaml": b"services: {}\n" + marker,
-            "compose.prod.yaml": b"services: {}\n",
-            "deploy/": ("dir", ""),
-            "deploy/caddy/Caddyfile": b"{}\n",
-            "deploy/scripts/deploy.sh": b"#!/bin/sh\nexit 0\n",
-            "scripts/wait-for-stack.sh": b"#!/bin/sh\nexit 0\n",
-        }
-    )
+def _valid_release_tar(marker: bytes = b"v1\n", *, include_images: bool = True) -> bytes:
+    entries: dict[str, bytes | tuple[str, str]] = {
+        "compose.yaml": b"services: {}\n" + marker,
+        "compose.prod.yaml": b"services: {}\n",
+        "deploy/": ("dir", ""),
+        "deploy/caddy/Caddyfile": b"{}\n",
+        "deploy/scripts/deploy.sh": b"#!/bin/sh\nexit 0\n",
+        "scripts/wait-for-stack.sh": b"#!/bin/sh\nexit 0\n",
+    }
+    if include_images:
+        entries["deploy/images.env"] = (
+            b"STREAMHOUSE_RELEASE_TAG=v1.2.3\n"
+            + b"STREAMHOUSE_APP_DIGEST=sha256:"
+            + (b"1" * 64)
+            + b"\n"
+            + b"STREAMHOUSE_SPARK_DIGEST=sha256:"
+            + (b"2" * 64)
+            + b"\n"
+            + b"STREAMHOUSE_AIRFLOW_DIGEST=sha256:"
+            + (b"3" * 64)
+            + b"\n"
+        )
+    return _make_tar(entries)
 
 
 def _setup_fake_root(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
@@ -146,6 +158,7 @@ def test_accepts_the_four_allowed_commands(tmp_path: Path) -> None:
         "compose.prod.yaml",
         "compose.yaml",
         "deploy/caddy/Caddyfile",
+        "deploy/images.env",
         "deploy/scripts/deploy.sh",
         "scripts/wait-for-stack.sh",
     ]
@@ -358,6 +371,7 @@ def test_sync_makes_directories_world_readable_regardless_of_umask(tmp_path: Pat
             "compose.prod.yaml": b"services: {}\n",
             "deploy/": ("dir", ""),
             "deploy/caddy/Caddyfile": b"{}\n",
+            "deploy/images.env": b"STREAMHOUSE_RELEASE_TAG=v1.2.3\n",
             "deploy/postgres/init/02-app-role.sh": b"#!/bin/sh\nexit 0\n",
             "deploy/scripts/deploy.sh": b"#!/bin/sh\nexit 0\n",
             "scripts/wait-for-stack.sh": b"#!/bin/sh\nexit 0\n",
@@ -445,3 +459,19 @@ def test_forced_command_accepts_the_absolute_gate_path_sent_by_the_wrappers(tmp_
         ssh_original_command="/usr/local/lib/streamhouse/ssh-gate-other status",
     )
     assert other.returncode == 2
+
+
+def test_sync_requires_the_digests_of_the_release(tmp_path: Path) -> None:
+    fake_bin, deploy_root, calls_out, logger_out = _setup_fake_root(tmp_path)
+
+    res = _run_gate(
+        fake_bin,
+        deploy_root,
+        calls_out,
+        logger_out,
+        ssh_original_command="sync v1.2.3",
+        stdin=_valid_release_tar(include_images=False),
+    )
+
+    assert res.returncode == 2
+    assert list((deploy_root / "releases").iterdir()) == []
