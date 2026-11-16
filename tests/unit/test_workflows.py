@@ -6,6 +6,7 @@ minutes: the rules the CI relies on are asserted here, where checking them is fr
 
 import json
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -154,7 +155,11 @@ def test_integration_builds_both_images_and_runs_them_after_the_tests() -> None:
         # The Spark image takes its build arguments from docker/versions.env, as the Makefile does.
         ". docker/versions.env",
         "docker build -f docker/spark/Dockerfile \\",
-        '--build-arg "SPARK_IMAGE_TAG=$SPARK_IMAGE_TAG" --build-arg "UV_VERSION=$UV_VERSION" \\',
+        (
+            '--build-arg "SPARK_IMAGE_TAG=$SPARK_IMAGE_TAG" '
+            '--build-arg "SPARK_IMAGE_DIGEST=$SPARK_IMAGE_DIGEST" \\'
+        ),
+        '--build-arg "UV_VERSION=$UV_VERSION" --build-arg "UV_IMAGE_DIGEST=$UV_IMAGE_DIGEST" \\',
         "-t streamhouse-spark:ci .",
         "docker run --rm streamhouse-spark:ci driver --version",
         "docker run --rm --entrypoint /opt/spark/bin/spark-submit streamhouse-spark:ci --version",
@@ -211,49 +216,121 @@ def test_shellcheck_covers_the_scripts_of_the_images_in_ci_and_in_the_makefile()
     steps = _load("ci.yml")["jobs"]["repo-checks"]["steps"]
     step = next(step for step in steps if step.get("name", "").startswith("Scripts"))
     makefile = (ROOT / "Makefile").read_text()
-    in_makefile = next(line for line in makefile.splitlines() if "shellcheck -S warning" in line)
+    in_makefile = next(
+        line for line in makefile.splitlines() if "shellcheck " in line and "-S warning" in line
+    )
 
     for globs in (step["run"], in_makefile):
         assert "docker/spark/*.sh" in globs
         assert "docker/airflow/*.sh" in globs
+        assert "deploy/caddy/*.sh" in globs
+        assert "deploy/seaweedfs/*.sh" in globs
+        assert "deploy/postgres/init/*.sh" in globs
+        assert "deploy/ssh/*.sh" in globs
+        assert "deploy/scripts/*.sh" in globs
         assert "scripts/*.sh" in globs
 
 
-def test_the_makefile_builds_the_spark_image_with_the_versions_of_versions_env() -> None:
-    target = re.search(
-        r"^docker-build-spark:.*\n((?:\t.*\n)+)", (ROOT / "Makefile").read_text(), re.M
-    )
-
-    assert target
-    recipe = target.group(1)
-    assert ". docker/versions.env" in recipe
-    assert "-f docker/spark/Dockerfile" in recipe
-    assert '--build-arg "SPARK_IMAGE_TAG=$$SPARK_IMAGE_TAG"' in recipe
-    assert '--build-arg "UV_VERSION=$$UV_VERSION"' in recipe
-    assert "-t streamhouse-spark:local" in recipe
-
-
+APP_BUILD_ARGS = ("PYTHON_IMAGE_DIGEST", "UV_VERSION", "UV_IMAGE_DIGEST")
+SPARK_BUILD_ARGS = ("SPARK_IMAGE_TAG", "SPARK_IMAGE_DIGEST", "UV_VERSION", "UV_IMAGE_DIGEST")
 AIRFLOW_BUILD_ARGS = (
     "AIRFLOW_IMAGE_TAG",
+    "AIRFLOW_IMAGE_DIGEST",
+    "AIRFLOW_CONSTRAINTS_SHA256",
     "AIRFLOW_VERSION",
     "AIRFLOW_PROVIDERS_DOCKER_VERSION",
     "AIRFLOW_PROVIDERS_POSTGRES_VERSION",
     "UV_VERSION",
+    "UV_IMAGE_DIGEST",
+    "PYTHON_IMAGE_DIGEST",
+)
+TRIVY_IMAGE = (
+    "aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb"
 )
 
 
-def test_the_makefile_builds_the_airflow_image_with_the_versions_of_versions_env() -> None:
-    target = re.search(
-        r"^docker-build-airflow:.*\n((?:\t.*\n)+)", (ROOT / "Makefile").read_text(), re.M
-    )
+def test_the_makefile_builds_the_app_image_with_the_versions_of_versions_env() -> None:
+    makefile = (ROOT / "Makefile").read_text()
+    recipe = _recipe("docker-build")
 
-    assert target
-    recipe = target.group(1)
+    assert re.search(r"^IMAGE_PREFIX \?= streamhouse$", makefile, re.M)
+    assert re.search(r"^TAG \?= local$", makefile, re.M)
+    assert re.search(r"^VERSION \?= dev$", makefile, re.M)
+    assert re.search(r"^REVISION \?= \$\(shell git rev-parse --short HEAD\)$", makefile, re.M)
+    assert ". docker/versions.env" in recipe
+    for name in APP_BUILD_ARGS:
+        assert f'--build-arg "{name}=$${name}"' in recipe
+    assert '--build-arg "VERSION=$(VERSION)"' in recipe
+    assert '--build-arg "REVISION=$(REVISION)"' in recipe
+    assert "-t $(IMAGE_PREFIX)-app:$(TAG)" in recipe
+
+
+def test_the_makefile_builds_the_spark_image_with_the_versions_of_versions_env() -> None:
+    recipe = _recipe("docker-build-spark")
+
+    assert ". docker/versions.env" in recipe
+    assert "-f docker/spark/Dockerfile" in recipe
+    for name in SPARK_BUILD_ARGS:
+        assert f'--build-arg "{name}=$${name}"' in recipe
+    assert '--build-arg "VERSION=$(VERSION)"' in recipe
+    assert '--build-arg "REVISION=$(REVISION)"' in recipe
+    assert "-t $(IMAGE_PREFIX)-spark:$(TAG)" in recipe
+
+
+def test_the_makefile_builds_the_airflow_image_with_the_versions_of_versions_env() -> None:
+    recipe = _recipe("docker-build-airflow")
+
     assert ". docker/versions.env" in recipe
     assert "-f docker/airflow/Dockerfile" in recipe
     for name in AIRFLOW_BUILD_ARGS:
         assert f'--build-arg "{name}=$${name}"' in recipe
-    assert "-t streamhouse-airflow:local" in recipe
+    assert '--build-arg "VERSION=$(VERSION)"' in recipe
+    assert '--build-arg "REVISION=$(REVISION)"' in recipe
+    assert "-t $(IMAGE_PREFIX)-airflow:$(TAG)" in recipe
+
+
+def test_image_scan_uses_the_pinned_trivy() -> None:
+    makefile = (ROOT / "Makefile").read_text()
+    dry_run = subprocess.run(
+        ["make", "-n", "image-scan", "TAG=x"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+    assert TRIVY_IMAGE in dry_run
+    assert "--ignore-unfixed" in dry_run
+    assert "--ignorefile .trivyignore.yaml" in dry_run
+    assert "streamhouse-trivy-cache" in dry_run
+    assert "--severity HIGH,CRITICAL --exit-code 1 streamhouse-app:x" in dry_run
+    assert "--severity HIGH,CRITICAL --exit-code 1 streamhouse-airflow:x" in dry_run
+    assert "--severity HIGH --exit-code 0 streamhouse-spark:x" in dry_run
+    assert "--severity CRITICAL --exit-code 1 streamhouse-spark:x" in dry_run
+    assert re.search(r"^\.PHONY:.* image-scan( |$)", makefile, re.M)
+    assert re.search(r"^\.PHONY:.* image-digests( |$)", makefile, re.M)
+    assert "imagetools inspect" in _recipe("image-digests")
+
+
+def test_image_scan_can_scan_one_image_without_third_parties() -> None:
+    makefile = (ROOT / "Makefile").read_text()
+    assert re.search(r"^SCAN_IMAGES \?= app spark airflow$", makefile, re.M)
+    assert re.search(r"^SCAN_THIRD_PARTY \?= yes$", makefile, re.M)
+
+    result = subprocess.run(
+        ["make", "-n", "image-scan", "TAG=x", "SCAN_IMAGES=spark", "SCAN_THIRD_PARTY=no"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert "streamhouse-spark:x" in result.stdout
+    assert "--severity HIGH --exit-code 0 streamhouse-spark:x" in result.stdout
+    assert "--severity CRITICAL --exit-code 1 streamhouse-spark:x" in result.stdout
+    assert "streamhouse-app:x" not in result.stdout
+    assert "streamhouse-airflow:x" not in result.stdout
+    assert "compose.yaml" not in result.stdout
 
 
 @all_workflows
@@ -474,3 +551,111 @@ def test_airflow_logs_follows_the_airflow_components_whatever_compose_profiles_s
         "airflow-dag-processor",
     ]
     assert re.search(r"^\.PHONY:.* airflow-logs( |$)", (ROOT / "Makefile").read_text(), re.M)
+
+
+CADDY_IMAGE = re.compile(r"caddy:2\.11\.9-alpine@sha256:[0-9a-f]{64}")
+
+
+def test_prod_config_and_caddy_validate_run_in_repo_checks_and_ci() -> None:
+    makefile = (ROOT / "Makefile").read_text()
+    repo_checks_header = re.search(r"^repo-checks: ([^#]*)##", makefile, re.M)
+    assert repo_checks_header is not None
+    prereqs = repo_checks_header.group(1).split()
+
+    assert "prod-config" in prereqs
+    assert "caddy-validate" in prereqs
+    assert re.search(r"^\.PHONY:.* prod-config( |$)", makefile, re.M)
+    assert re.search(r"^\.PHONY:.* caddy-validate( |$)", makefile, re.M)
+
+    prod_recipe = _recipe("prod-config")
+    assert "-f compose.yaml -f compose.prod.yaml" in prod_recipe
+    for profile in ("core", "streaming", "orchestration", "serving"):
+        assert f"--profile {profile}" in prod_recipe
+
+    caddy_recipe = _recipe("caddy-validate")
+    in_makefile = CADDY_IMAGE.search(makefile)
+    assert in_makefile is not None
+    assert "caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile" in caddy_recipe
+    assert "acme" in caddy_recipe
+    assert "internal" in caddy_recipe
+
+    steps = _load("ci.yml")["jobs"]["repo-checks"]["steps"]
+    prod_step = next(step for step in steps if step.get("name") == "Ficheros compose (producción)")
+    assert "-f compose.yaml -f compose.prod.yaml" in prod_step["run"]
+    assert prod_step["env"]["STREAMHOUSE_DOMAIN"] == "streamhouse.example.test"
+
+    caddy_step = next(step for step in steps if step.get("name") == "Caddyfile (caddy validate)")
+    in_ci = CADDY_IMAGE.search(caddy_step["run"])
+    assert in_ci is not None
+    assert in_ci.group() == in_makefile.group()
+    assert "caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile" in caddy_step["run"]
+    assert "acme" in caddy_step["run"]
+    assert "internal" in caddy_step["run"]
+
+
+TERRAFORM_IMAGE = re.compile(r"hashicorp/terraform:1\.17\.1@sha256:[0-9a-f]{64}")
+
+
+def test_terraform_and_cloud_init_targets_and_ci_step() -> None:
+    makefile = (ROOT / "Makefile").read_text()
+    repo_checks_header = re.search(r"^repo-checks: ([^#]*)##", makefile, re.M)
+    assert repo_checks_header is not None
+    prereqs = repo_checks_header.group(1).split()
+
+    for target in ("tf-fmt", "tf-validate", "cloud-init-check"):
+        assert target in prereqs
+    for target in (
+        "tf-init",
+        "tf-fmt",
+        "tf-validate",
+        "tf-plan",
+        "tf-apply",
+        "tf-output",
+        "tf-lock",
+        "cloud-init-check",
+    ):
+        assert re.search(rf"^\.PHONY:.* {re.escape(target)}( |$)", makefile, re.M)
+
+    in_makefile = TERRAFORM_IMAGE.search(makefile)
+    assert in_makefile is not None
+
+    steps = _load("ci.yml")["jobs"]["repo-checks"]["steps"]
+    tf_step = next(step for step in steps if step.get("name") == "Terraform y cloud-init")
+    in_ci = TERRAFORM_IMAGE.search(tf_step["run"])
+    assert in_ci is not None
+    assert in_ci.group() == in_makefile.group()
+
+    assert "fmt -check -recursive" in tf_step["run"]
+    assert "init -backend=false -lockfile=readonly" in tf_step["run"]
+    assert "validate" in tf_step["run"]
+    assert "make cloud-init-check" in tf_step["run"]
+    for watched_path in ("infra/", "deploy/systemd/", "deploy/ssh/"):
+        assert watched_path in tf_step["run"]
+
+
+def test_terraform_runs_whole_outside_a_pull_request() -> None:
+    steps = _load("ci.yml")["jobs"]["repo-checks"]["steps"]
+    tf_step = next(step for step in steps if step.get("name") == "Terraform y cloud-init")
+
+    assert tf_step["env"] == {
+        "EVENT": "${{ github.event_name }}",
+        "BASE_REF": "${{ github.base_ref }}",
+    }
+    assert "${{" not in tf_step["run"]
+    assert '"$EVENT" = "pull_request"' in tf_step["run"]
+
+
+def test_makefile_defines_production_deploy_and_env_targets() -> None:
+    makefile = (ROOT / "Makefile").read_text()
+
+    for target in (
+        "env-prod",
+        "deploy-bootstrap",
+        "deploy-env",
+        "deploy-sync",
+        "deploy-run",
+        "deploy-status",
+        "server-check",
+    ):
+        assert re.search(rf"^\.PHONY:.* {re.escape(target)}( |$)", makefile, re.M)
+        assert _recipe(target).strip()

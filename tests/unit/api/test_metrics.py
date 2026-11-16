@@ -34,11 +34,14 @@ from streamhouse.api.metrics import (
     ApiMetrics,
     ArrowCollector,
     DuckPoolCollector,
+    ExportBucketWatch,
     ExportQueueCollector,
+    S3ExportBucketSizer,
 )
 from streamhouse.api.portability.duckpool import DuckPool, PoolBusy
 from streamhouse.api.security import ApiKey, generate_key
 from streamhouse.api.sharing.exports import ExportRequest
+from streamhouse.config import S3Settings
 from streamhouse.lakehouse import duck
 from streamhouse.logging import configure_logging
 from streamhouse.observability.exposition import parse
@@ -557,6 +560,123 @@ def test_the_anchor_watch_never_blocks_a_scrape(clock: FakeClock) -> None:
     assert "streamhouse_api_audit_anchor_readable" not in failed
     assert any(
         entry["event"] == "api_metrics_source_failed" and entry["error"] == "RuntimeError"
+        for entry in logs
+    )
+
+
+def test_export_bucket_bytes_is_read_in_the_background() -> None:
+    class ThreePageClient:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def list_objects_v2(self, **kwargs: Any) -> dict[str, Any]:
+            self.calls.append(kwargs)
+            token = kwargs.get("ContinuationToken")
+            if token is None:
+                return {
+                    "Contents": [{"Size": 1_000} for _ in range(1_000)],
+                    "IsTruncated": True,
+                    "NextContinuationToken": "page-2",
+                }
+            if token == "page-2":
+                return {
+                    "Contents": [{"Size": 1_000} for _ in range(1_000)],
+                    "IsTruncated": True,
+                    "NextContinuationToken": "page-3",
+                }
+            assert token == "page-3"
+            return {
+                "Contents": [{"Size": 1_000} for _ in range(1_000)],
+                "IsTruncated": False,
+            }
+
+    with pytest.raises(ValueError, match="either s3 or client_factory"):
+        S3ExportBucketSizer("exports")
+
+    fake_s3 = ThreePageClient()
+    made_clients: list[Any] = []
+
+    def fake_make_s3_client(s3_cfg: Any, **kwargs: Any) -> Any:
+        made_clients.append((s3_cfg, kwargs))
+        return fake_s3
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("streamhouse.api.metrics.make_s3_client", fake_make_s3_client)
+        s3_settings = S3Settings(access_key="ak", secret_key="sk")
+        settings_sizer = S3ExportBucketSizer("exports", s3=s3_settings)
+        assert settings_sizer.total_bytes() == 3_000_000
+        assert settings_sizer.total_bytes() == 3_000_000
+        assert len(made_clients) == 1
+
+    fake_s3.calls.clear()
+    sizer = S3ExportBucketSizer("exports", client_factory=lambda: fake_s3)
+    assert sizer.total_bytes() == 3_000_000
+    assert len(fake_s3.calls) == 3
+    assert all(call["Bucket"] == "exports" for call in fake_s3.calls)
+
+    entered = threading.Event()
+    release = threading.Event()
+    now_mono = [0.0]
+    mode = "slow_ok"
+    bg_calls = 0
+
+    class ControlledBucket:
+        def total_bytes(self) -> int:
+            nonlocal bg_calls
+            bg_calls += 1
+            if mode == "slow_ok":
+                entered.set()
+                release.wait(timeout=2.0)
+                return sizer.total_bytes()
+            raise RuntimeError("s3 unavailable")
+
+    watch = ExportBucketWatch(ControlledBucket(), refresh_s=300.0, monotonic=lambda: now_mono[0])
+    metrics = ApiMetrics()
+    metrics.register("export_bucket", watch)
+
+    # First scrape starts the background refresh and returns immediately without blocking.
+    first = parse(metrics.render()[0].decode())
+    assert "streamhouse_api_export_bucket_bytes" not in first
+    assert entered.wait(timeout=1.0)
+    assert bg_calls == 1
+
+    # Second scrape while in flight does not spawn a duplicate thread.
+    second = parse(metrics.render()[0].decode())
+    assert "streamhouse_api_export_bucket_bytes" not in second
+    assert bg_calls == 1
+
+    release.set()
+    deadline = time.monotonic() + 2.0
+    while watch.bytes() is None and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert watch.bytes() == 3_000_000
+
+    ready_text = metrics.render()[0].decode()
+    parsed = parse(ready_text)
+    assert _sample(parsed, "streamhouse_api_export_bucket_bytes") == 3_000_000.0
+
+    # Cached before refresh_s=300 expires.
+    now_mono[0] = 299.0
+    assert (
+        _sample(parse(metrics.render()[0].decode()), "streamhouse_api_export_bucket_bytes")
+        == 3_000_000.0
+    )
+    assert bg_calls == 1
+
+    # Failure logs api_metrics_source_failed and omits the metric cleanly.
+    with capture_logs() as logs:
+        mode = "fail"
+        now_mono[0] = 301.0
+        metrics.render()
+        deadline = time.monotonic() + 2.0
+        while watch.bytes() is not None and time.monotonic() < deadline:
+            time.sleep(0.005)
+        failed = parse(metrics.render()[0].decode())
+    assert "streamhouse_api_export_bucket_bytes" not in failed
+    assert any(
+        entry["event"] == "api_metrics_source_failed"
+        and entry["source"] == "export_bucket"
+        and entry["error"] == "RuntimeError"
         for entry in logs
     )
 

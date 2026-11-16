@@ -21,12 +21,19 @@ from streamhouse.config import DatabaseSettings, KafkaSettings, S3Settings, Stre
 from streamhouse.streaming.session import build_spark_session
 from streamhouse.streaming.versions import SPARK_PACKAGES
 from tests.conftest import isolated_settings
-from tests.integration.containers import POSTGRES_IMAGE, ApacheKafkaContainer, SeaweedFSContainer
+from tests.integration.containers import (
+    POSTGRES_IMAGE,
+    ROOT,
+    ApacheKafkaContainer,
+    SeaweedFSContainer,
+)
 
 DB_NAME = "streamhouse"
 DB_USER = "streamhouse"
 # Characters that a URI treats as delimiters, on purpose: they have to survive in the DSN.
 DB_PASSWORD = "clave/de:prueba@1"
+DB_APP_USER = "streamhouse_app"
+DB_APP_PASSWORD = "clave-app"
 
 
 @pytest.fixture(scope="session")
@@ -51,9 +58,15 @@ def seaweedfs_container() -> Iterator[SeaweedFSContainer]:
 
 @pytest.fixture(scope="session")
 def postgres_container() -> Iterator[PostgresContainer]:
-    with PostgresContainer(
+    container = PostgresContainer(
         POSTGRES_IMAGE, username=DB_USER, password=DB_PASSWORD, dbname=DB_NAME, driver=None
-    ) as container:
+    )
+    container.with_env("STREAMHOUSE_DB_APP_PASSWORD", DB_APP_PASSWORD)
+    container.with_volume_mapping(
+        ROOT / "deploy" / "postgres" / "init" / "02-app-role.sh",
+        "/docker-entrypoint-initdb.d/02-app-role.sh",
+    )
+    with container:
         yield container
 
 

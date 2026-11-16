@@ -20,6 +20,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
+from pathlib import Path
 from typing import Protocol
 
 import duckdb
@@ -98,9 +99,15 @@ class QueryGate:
 def open_connection(settings: DashboardSettings, s3: S3Settings) -> duckdb.DuckDBPyConnection:
     """A DuckDB connection to the store of ``s3``, within ``settings.duckdb_memory_limit``.
 
+    When ``settings.duckdb_temp_directory`` is set, creates the directory if missing and bounds
+    disk spill to ``settings.duckdb_max_temp_directory_size``; otherwise leaves spill disabled.
     A :class:`~streamhouse.lakehouse.duck.DuckDBSetupError` if an extension will not load or the
     S3 secret cannot be made, and DuckDB's own error if it refuses the memory limit.
     """
-    return store_connections(
-        s3, memory_limit=settings.duckdb_memory_limit, threads=DUCKDB_THREADS
-    )()
+    con = store_connections(s3, memory_limit=settings.duckdb_memory_limit, threads=DUCKDB_THREADS)()
+    temp_dir = settings.duckdb_temp_directory.strip()
+    if temp_dir:
+        Path(temp_dir).mkdir(parents=True, exist_ok=True)
+        con.execute("SET temp_directory = ?", [temp_dir])
+        con.execute("SET max_temp_directory_size = ?", [settings.duckdb_max_temp_directory_size])
+    return con

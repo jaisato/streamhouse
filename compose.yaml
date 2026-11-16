@@ -19,6 +19,7 @@ x-alert-thresholds: &alert-thresholds
   STREAMHOUSE_ALERTS_MAX_IDLE_S: ${STREAMHOUSE_ALERTS_MAX_IDLE_S:-1800}
   STREAMHOUSE_ALERTS_MAX_EXPORT_WAIT_S: ${STREAMHOUSE_ALERTS_MAX_EXPORT_WAIT_S:-1800}
   STREAMHOUSE_ALERTS_MAX_ANCHOR_AGE_S: ${STREAMHOUSE_ALERTS_MAX_ANCHOR_AGE_S:-7200}
+  STREAMHOUSE_ALERTS_MAX_EXPORT_BUCKET_BYTES: ${STREAMHOUSE_ALERTS_MAX_EXPORT_BUCKET_BYTES:-10737418240}
 
 # Imagen de Spark (docker/spark/Dockerfile) común a spark-master, spark-worker y streaming; el
 # entrypoint elige el papel por el primer argumento. `make docker-build-spark` la construye, y
@@ -31,7 +32,9 @@ x-spark-image: &spark-image
     dockerfile: docker/spark/Dockerfile
     args:
       SPARK_IMAGE_TAG: 4.1.4-scala2.13-java21-ubuntu
+      SPARK_IMAGE_DIGEST: sha256:d7a09d9408dbae2a85f312d0768eacfe9f66727f56102c031f843e881bc44be5
       UV_VERSION: 0.13.7
+      UV_IMAGE_DIGEST: sha256:96f40d3904aad8d0bd010539001d36c8e2188b981e1334471a90c4a1d93bb490
 
 # Airflow por componentes (perfil orchestration, ADR-0008): api-server, scheduler (LocalExecutor) y
 # dag-processor, más el trabajo airflow-init (migra la base, escribe las contraseñas de la UI y crea
@@ -48,10 +51,14 @@ x-airflow: &airflow
     dockerfile: docker/airflow/Dockerfile
     args:
       AIRFLOW_IMAGE_TAG: slim-3.3.2-python3.12
+      AIRFLOW_IMAGE_DIGEST: sha256:a54e7bd6c4d7a17e55cd14b0ead257877b8f8111680d2692cbdba2ff32bd3ff3
+      AIRFLOW_CONSTRAINTS_SHA256: 821effd0f491975682f2774fca3427d7bc2f59ca6de68dcb413ad2c8f890e58c
       AIRFLOW_VERSION: 3.3.2
       AIRFLOW_PROVIDERS_DOCKER_VERSION: 4.6.1
       AIRFLOW_PROVIDERS_POSTGRES_VERSION: 7.0.2
       UV_VERSION: 0.13.7
+      UV_IMAGE_DIGEST: sha256:96f40d3904aad8d0bd010539001d36c8e2188b981e1334471a90c4a1d93bb490
+      PYTHON_IMAGE_DIGEST: sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
   profiles: [orchestration]
   environment: &airflow-env
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
@@ -86,7 +93,7 @@ x-airflow: &airflow
 services:
   kafka:
     <<: *restart
-    image: apache/kafka:4.4.0
+    image: apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
     profiles: [core]
     environment:
       KAFKA_NODE_ID: 1
@@ -117,7 +124,7 @@ services:
 
   objectstore:
     <<: *restart
-    image: chrislusf/seaweedfs:4.51
+    image: chrislusf/seaweedfs:4.51@sha256:f7a49e3f3972ebed5be2ed4befa4a0c68eb7bdddba6e692d42729ceb545134b8
     profiles: [core]
     entrypoint: ["/bin/sh", "/opt/streamhouse/entrypoint.sh"]
     environment:
@@ -146,7 +153,7 @@ services:
       start_period: 5s
 
   objectstore-init:
-    image: chrislusf/seaweedfs:4.51
+    image: chrislusf/seaweedfs:4.51@sha256:f7a49e3f3972ebed5be2ed4befa4a0c68eb7bdddba6e692d42729ceb545134b8
     profiles: [core]
     entrypoint: ["/bin/sh", "/opt/streamhouse/init-buckets.sh"]
     environment:
@@ -260,12 +267,11 @@ services:
       retries: 12
       start_period: 15s
 
-  # No es de solo lectura: escribe en /opt/spark/work los directorios de cada aplicación (el volumen
-  # spark-work) y los ejecutores derraman en su /tmp, donde guardan también el estado de RocksDB de
-  # las queries con estado (lo reconstruyen desde el checkpoint si el worker se recrea). El límite
-  # cubre el heap del demonio, el de un ejecutor de 1 500 MB (STREAMHOUSE_STREAMING_EXECUTOR_MEMORY), su
-  # memoria fuera del heap y los trabajadores Python de mapInArrow, que no llevan un límite propio
-  # (ADR-0006); medido con Bronze y Silver: 2,0-2,4 GiB.
+  # De solo lectura salvo dos volúmenes en disco: /opt/spark/work (directorios de aplicaciones, que
+  # el worker limpia cada hora tras 24 h) y /tmp (derrames de bloques y estado de RocksDB de los
+  # ejecutores: no tmpfs, para no contar contra la memoria). El límite cubre el heap del demonio, el
+  # de un ejecutor de 1 500 MB (STREAMHOUSE_STREAMING_EXECUTOR_MEMORY), su memoria fuera del heap y los
+  # trabajadores Python de mapInArrow, que no llevan límite propio (ADR-0006); medido: 2,0-2,4 GiB.
   spark-worker:
     <<: [*restart, *spark-image]
     profiles: [streaming]
@@ -276,8 +282,12 @@ services:
       SPARK_WORKER_CORES: 2
       SPARK_WORKER_MEMORY: 2g
       SPARK_DAEMON_MEMORY: 512m
+      SPARK_LOCAL_DIRS: /tmp/spark
+      SPARK_WORKER_OPTS: "-Dspark.worker.cleanup.enabled=true -Dspark.worker.cleanup.interval=3600 -Dspark.worker.cleanup.appDataTtl=86400"
     volumes:
       - spark-work:/opt/spark/work
+      - spark-worker-tmp:/tmp
+    read_only: true
     security_opt: ["no-new-privileges:true"]
     deploy:
       resources:
@@ -364,7 +374,7 @@ services:
 
   postgres:
     <<: *restart
-    image: postgres:17-alpine
+    image: postgres:17-alpine@sha256:a77aa70e641402a21411b92b721c58d10f23b50ae5fdd2333efd22d166e1e5f7
     profiles: [core]
     environment:
       POSTGRES_USER: postgres
@@ -435,6 +445,7 @@ services:
       STREAMHOUSE_API_KEY_PEPPER: ${STREAMHOUSE_API_KEY_PEPPER:?define STREAMHOUSE_API_KEY_PEPPER en .env (make env)}
       STREAMHOUSE_API_METRICS_TOKEN: ${STREAMHOUSE_API_METRICS_TOKEN:-}
       STREAMHOUSE_API_PUBLIC_S3_ENDPOINT: ${STREAMHOUSE_API_PUBLIC_S3_ENDPOINT:-http://localhost:8333}
+      STREAMHOUSE_API_EXPORT_DUCKDB_TEMP_DIRECTORY: /var/lib/streamhouse/spill/exports
       STREAMHOUSE_DB_HOST: postgres
       STREAMHOUSE_DB_PASSWORD: ${STREAMHOUSE_DB_PASSWORD:?define STREAMHOUSE_DB_PASSWORD en .env (make env)}
       STREAMHOUSE_S3_ENDPOINT: http://objectstore:8333
@@ -463,6 +474,8 @@ services:
         condition: service_completed_successfully
       objectstore-init:
         condition: service_completed_successfully
+    volumes:
+      - api-spill:/var/lib/streamhouse/spill
     read_only: true
     tmpfs: ["/tmp"]
     security_opt: ["no-new-privileges:true"]
@@ -527,6 +540,7 @@ services:
       # memoria con ellas, y el límite de memoria del servicio (abajo) con ella.
       STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES: ${STREAMHOUSE_DASHBOARD_MAX_CONCURRENT_QUERIES:-4}
       STREAMHOUSE_DASHBOARD_DUCKDB_MEMORY_LIMIT: ${STREAMHOUSE_DASHBOARD_DUCKDB_MEMORY_LIMIT:-256MB}
+      STREAMHOUSE_DASHBOARD_DUCKDB_TEMP_DIRECTORY: /var/lib/streamhouse/spill/dashboard
       # Dónde se sirven las Data Docs, para que la página de calidad las enlace; vacía, no enlaza nada.
       STREAMHOUSE_DASHBOARD_DATA_DOCS_URL: ${STREAMHOUSE_DASHBOARD_DATA_DOCS_URL:-}
       # Vacía equivale a no definida: la página de portabilidad dice «sin configurar».
@@ -545,6 +559,8 @@ services:
     depends_on:
       api:
         condition: service_healthy
+    volumes:
+      - dashboard-spill:/var/lib/streamhouse/spill
     read_only: true
     tmpfs: ["/tmp"]
     security_opt: ["no-new-privileges:true"]
@@ -571,7 +587,7 @@ services:
 
   kafka-ui:
     <<: *restart
-    image: ghcr.io/kafbat/kafka-ui:v1.5.0
+    image: ghcr.io/kafbat/kafka-ui:v1.5.0@sha256:7cda86a33344160309fdb65146332e4da65db81a945614f2fe32e210803f6fd1
     profiles: [ui]
     environment:
       KAFKA_CLUSTERS_0_NAME: streamhouse
@@ -594,7 +610,7 @@ services:
   # scheduler es root en el host (docs/adr/0008-airflow-por-componentes-y-proxy-del-socket.md).
   docker-socket-proxy:
     <<: *restart
-    image: tecnativa/docker-socket-proxy:v0.5.0
+    image: tecnativa/docker-socket-proxy:v0.5.0@sha256:1f5038b54f06c3e18422902cf00ba21803d1c97805aae032e5e6673d532d3459
     profiles: [orchestration]
     environment:
       CONTAINERS: "1"
@@ -745,6 +761,9 @@ volumes:
   objectstore-data:
   postgres-data:
   spark-work:
+  spark-worker-tmp:
   streaming-tmp:
+  api-spill:
+  dashboard-spill:
   airflow-logs:
   airflow-auth:

@@ -1,27 +1,27 @@
-# Actualizaciones mensuales y agrupadas: una sola PR por ecosistema y mes, para gastar los
-# mínimos minutos de CI. Los títulos siguen Conventional Commits: build(deps): … y ci(deps): …
+# Un único grupo multiecosistema mensual: junta uv y GitHub Actions en una sola PR al mes para
+# ahorrar minutos de CI. Las imágenes Docker y Terraform van fijadas por digest en versions.env,
+# compose y Makefile, y se actualizan a mano con `make image-digests` y `make image-scan`.
 version: 2
-updates:
-  - package-ecosystem: uv
-    directory: /
+
+multi-ecosystem-groups:
+  monthly:
     schedule:
       interval: monthly
-    cooldown:
-      default-days: 7
-    groups:
-      python:
-        patterns: ["*"]
     commit-message:
       prefix: build
       include: scope
 
+updates:
+  - package-ecosystem: uv
+    directory: /
+    multi-ecosystem-group: monthly
+    patterns: ["*"]
+    cooldown:
+      default-days: 7
+
   - package-ecosystem: github-actions
     directory: /
-    schedule:
-      interval: monthly
-    groups:
-      actions:
-        patterns: ["*"]
-    commit-message:
-      prefix: ci
-      include: scope
+    multi-ecosystem-group: monthly
+    patterns: ["*"]
+    cooldown:
+      default-days: 7

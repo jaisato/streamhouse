@@ -440,6 +440,44 @@ def test_a_failed_container_fails_the_task_and_is_removed(
     assert api.removed == [("c0ffee", True)]
 
 
+@pytest.mark.usefixtures("docker_env")
+def test_the_task_container_drops_every_capability_and_never_swaps(
+    operators: ModuleType, fake_api: FakeDockerAPI
+) -> None:
+    import inspect
+
+    import docker.types
+
+    _operator(operators).execute({})
+
+    assert fake_api.host_config["mem_limit"] == TASK_MEMORY_LIMIT
+    assert fake_api.host_config["memswap_limit"] == TASK_MEMORY_LIMIT
+    assert fake_api.host_config["cap_drop"] == ["ALL"]
+    assert fake_api.host_config["security_opt"] == ["no-new-privileges:true"]
+    assert fake_api.host_config["pids_limit"] == 512
+    # Every hardened option is a real HostConfig parameter in docker-py.
+    accepted = set(inspect.signature(docker.types.HostConfig.__init__).parameters)
+    assert set(operators.HARDENED_HOST_CONFIG) <= accepted
+
+
+@pytest.mark.usefixtures("docker_env")
+def test_the_wrapper_refuses_a_provider_that_already_sets_them(
+    operators: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import airflow.providers.docker.operators.docker as docker_module
+
+    api = FakeDockerAPI()
+    monkeypatch.setattr(operators.StreamhouseDockerOperator, "cli", property(lambda self: api))
+
+    def fake_run(self: Any) -> None:
+        self.cli.create_host_config(mem_limit=self.mem_limit, cap_drop=["NET_RAW"])
+
+    monkeypatch.setattr(docker_module.DockerOperator, "_run_image", fake_run)
+
+    with pytest.raises(operators.AirflowException, match="cap_drop"):
+        _operator(operators).execute({})
+
+
 # --- Assets ------------------------------------------------------------------------------------
 
 

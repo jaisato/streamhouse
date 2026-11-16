@@ -96,11 +96,13 @@ from streamhouse.clock import Clock, SystemClock
 from streamhouse.contracts.enums import EventType
 from streamhouse.error_text import MAX_OPERATOR_ERROR_TEXT, describe
 from streamhouse.lakehouse.specs import (
+    AGGREGATE_TABLES,
     BRONZE_EVENTS,
     CHARGING_SESSIONS,
     KNOWN_TABLES,
     SILVER_BY_TYPE,
     SILVER_QUARANTINE,
+    SILVER_TABLES,
     TableSpec,
 )
 from streamhouse.lakehouse.tables import ensure_table
@@ -442,23 +444,31 @@ class MaintenanceOps:
         return self._run("vacuum", lambda: self._each(targets, vacuum))
 
     def retention(self) -> dict[str, TableResult]:
-        """Delete the expired ``ingest_date`` partitions of Bronze and the quarantine."""
+        """Delete expired partitions of Bronze, quarantine and—when configured—Silver/aggregates."""
         days = {
             BRONZE_EVENTS.name: self.ctx.settings.bronze_retention_days,
             SILVER_QUARANTINE.name: self.ctx.settings.quarantine_retention_days,
         }
+        targets: list[TableSpec] = [BRONZE_EVENTS, SILVER_QUARANTINE]
+        silver_days = self.ctx.settings.silver_retention_days
+        if silver_days > 0:
+            for spec in (*SILVER_TABLES, *AGGREGATE_TABLES):
+                days[spec.name] = silver_days
+                targets.append(spec)
 
         today = self._today()
 
         def delete(spec: TableSpec, uri: str) -> TableResult:
+            column = spec.partition_by[0]
             # The values come from the settings (a URI and an int) and the clock, never a request.
             statement = (
                 f"DELETE FROM delta.`{uri}` "  # noqa: S608
-                f"WHERE ingest_date < date_sub(DATE'{today}', {int(days[spec.name])})"
+                f"WHERE {column} < date_sub(DATE'{today}', {int(days[spec.name])})"
             )
-            return {"rows_deleted": int(self.spark.sql(statement).first()[0])}  # type: ignore[index]
+            guard = self._sessions_lock if spec.name == CHARGING_SESSIONS.name else nullcontext()
+            with guard:
+                return {"rows_deleted": int(self.spark.sql(statement).first()[0])}  # type: ignore[index]
 
-        targets = (BRONZE_EVENTS, SILVER_QUARANTINE)
         return self._run("retention", lambda: self._each(targets, delete))
 
     def backfill(self, hours: int) -> BackfillResult:

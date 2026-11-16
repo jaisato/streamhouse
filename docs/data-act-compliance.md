@@ -92,8 +92,8 @@ además, `region` y `event_date` del lakehouse, y `schema_version`.
 |---|---|---|---|
 | Data Act, Art. 4(1) | Que el titular de datos ponga a disposición del usuario los datos fácilmente disponibles **sin demora indebida** | `GET /me/data`, `GET /me/sessions`; las exportaciones | Las páginas responden en la misma petición. Medido con el almacén sano: una página `live` de 1 000 lecturas, p50 de 66 ms; 200 páginas a 10 por segundo, sin ningún `lakehouse_unavailable` (con 1 020 ficheros del día sin compactar, 73 recibieron `busy`) ([api.md](api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)). Una exportación pasa a terminada en 4,8–5,5 s ([api.md](api.md#las-exportaciones)). |
 | Data Act, Art. 4(1) | **De la misma calidad** que la que tiene el titular de datos | Silver | Silver es la tabla validada que usa el resto de la plataforma, con todas sus columnas salvo las del proceso. |
-| Data Act, Art. 4(1) | **Fácilmente y de forma segura** | Clave `Bearer` por rol | El titular sale siempre de su clave: ningún parámetro ni cursor lo cambia, y el cursor va firmado. Toda respuesta con datos personales lleva `Cache-Control: no-store`. TLS llega con el proxy de la PR 18. |
-| Data Act, Art. 4(1) | **Gratuitamente** | Todas | Sin coste. El límite de 120 peticiones por minuto y clave (ráfaga de 30) es técnico, no un precio. |
+| Data Act, Art. 4(1) | **Fácilmente y de forma segura** | Clave `Bearer` por rol y proxy TLS | El titular sale siempre de su clave: ningún parámetro ni cursor lo cambia, y el cursor va firmado. Toda respuesta con datos personales lleva `Cache-Control: no-store`. En producción (`compose.prod.yaml`), Caddy termina TLS y envía HSTS en los cuatro nombres públicos. |
+| Data Act, Art. 4(1) | **Gratuitamente** | Todas | Sin coste. Los límites por clave (120 peticiones/min con ráfaga de 30 y 2 peticiones en vuelo a la vez) y por titular (10 exportaciones y 20 concesiones cada 24 horas) son cotas técnicas de disponibilidad, no un precio. |
 | Data Act, Art. 4(1) | En un formato **completo, estructurado, de uso común y legible por máquina** | `format=json`, `ndjson`, `csv` o `parquet`, o la cabecera `Accept`; exportaciones en Parquet o CSV | Los cuatro formatos dan los mismos valores: abiertos con DuckDB, las mismas filas en los cuatro (262 en una ronda y 395 en otra) ([api.md](api.md#lo-verificado-en-el-acceso-a-los-datos-pr-14)). Una exportación trae un fichero por tipo, completo hasta su corte, con su manifiesto. |
 | Data Act, Art. 4(1) | Con los **metadatos necesarios para interpretar y usar** los datos | `GET /me/data/schema`; el manifiesto de cada exportación | El JSON Schema (Draft 2020-12) de cada tipo, con un `$id` versionado, y la columna `schema_version` en cada registro. El manifiesto de una exportación da su `as_of`, su `schema_version` y las filas y el SHA-256 de cada fichero. |
 | Data Act, Art. 4(1) | **De forma continua y en tiempo real**, cuando sea pertinente y técnicamente viable | `freshness=live` | Medido: la última lectura de una sesión en curso llega con 15–28 s de retraso en una ronda y 1,5–17 s en otra, con 12 muestras cada una ([api.md](api.md#lo-verificado-en-el-acceso-a-los-datos-pr-14)). Excepción: el simulador deja de emitir 270 s cada 10 minutos, y durante ese corte `live` va hasta 4,5 minutos por detrás. |
@@ -111,10 +111,11 @@ además, `region` y `event_date` del lakehouse, y `schema_version`.
 | RGPD, Art. 7(3) | Retirar el consentimiento en cualquier momento, sin afectar a la licitud de lo anterior, y que sea tan fácil retirarlo como darlo | `DELETE /me/grants/{grant_id}` | Revocar es una petición, como conceder. Vale desde que se confirma: medido, la lectura siguiente del tercero dio 404 a los 4 ms de la revocación ([api.md](api.md#las-concesiones)). Lo leído antes sigue en la auditoría. Que la base del tratamiento del tercero sea el consentimiento es una lectura del proyecto: puede ser otra. |
 | RGPD, Art. 20(2) | Que los datos se transmitan directamente de un responsable a otro, cuando sea técnicamente posible | El acceso del tercero con su concesión | El tercero lee directamente de la API, sin pasar por el titular. Las exportaciones con enlace firmado son solo para el titular: no son una transmisión entre responsables. |
 
-### La responsabilidad proactiva
+### La responsabilidad proactiva y la conservación
 
 | Artículo | Qué pide (resumen propio) | Dónde | Evidencia |
 |---|---|---|---|
+| RGPD, Art. 5(1)(e) | Limitación del plazo de conservación: no mantener los datos más tiempo del necesario | `STREAMHOUSE_STREAMING_SILVER_RETENTION_DAYS`, caducidad de concesiones y exportaciones, y `VACUUM` semanal | En producción (`compose.prod.yaml`), la operación diaria `retention` fija 90 días para Silver, los agregados en streaming y `charging_sessions` (`0` en local, donde no caducan por defecto), 30 días en Bronze y 90 en la cuarentena; el `VACUUM` semanal elimina físicamente los ficheros pasados 7 días ([streaming.md](streaming.md#retención)). Las concesiones duran como máximo 90 días y los ficheros de una exportación terminada se borran a los 7 días (`STREAMHOUSE_API_EXPORT_RETENTION_DAYS`). |
 | RGPD, Art. 5(2) | Responsabilidad proactiva: poder demostrar el cumplimiento | La auditoría encadenada, `GET /admin/audit`, `audit verify` y el ancla diaria | Cada página (del titular o del tercero), cada concesión y su revocación, cada exportación pedida y cada entrega de enlaces quedan en la cadena antes de responder, y si no se pueden auditar no se hacen (503); la caducidad de una concesión o de una exportación, cuando el barrido la recoge (la de la concesión trae su `expires_at`), y el final de cada exportación, cuando el trabajador lo anota. La cadena delata una fila editada o borrada, y el ancla diaria, fuera de la base, un recorte del final ([Lo que demuestra el registro](#lo-que-demuestra-el-registro-de-auditoría)). |
 
 ### La base legal en el OpenAPI
@@ -177,32 +178,38 @@ ninguna de las tres cosas.
     ([por qué](api.md#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15));
   - un almacén que cae después de la pregunta previa retiene un hueco cerca de un minuto;
   - de vez en cuando, bajo carga, la auditoría no consigue a tiempo su bloqueo (503 `audit_unavailable`);
-  - un cliente que no lee las respuestas retiene su memoria: el tope de conexiones y de peticiones en vuelo por clave
-    es trabajo de la PR 18 (infraestructura de producción).
-- **Una exportación tiene un tamaño máximo**: unas 300 000 filas de un tipo en Parquet y 350 000 en CSV. Más falla con
-  un texto que lo dice ([api.md](api.md#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)); levantarlo es
-  trabajo de la PR 18.
+  - un cliente lento queda acotado a `STREAMHOUSE_API_MAX_IN_FLIGHT_PER_KEY` (2 peticiones en vuelo por clave, liberadas
+    al terminar de enviar el cuerpo) y todo el proceso a `STREAMHOUSE_API_LIMIT_CONCURRENCY` (48).
+- **Una exportación derrama a disco dentro de un tope**: el DuckDB del trabajador usa el volumen propio `api-spill`
+  (`max_temp_directory_size` de 8 GB por defecto) para ordenar titulares grandes que no caben en sus 256 MB de RAM, y
+  toca `heartbeat_at` cada 60 s mientras escribe; si supera los 8 GB de derrame falla con un texto claro
+  ([api.md](api.md#las-exportaciones)). Además, cada titular tiene un tope de 3 abiertas y 10 pedidas cada 24 horas
+  (`STREAMHOUSE_API_MAX_EXPORTS_PER_DAY`), y de 20 concesiones creadas cada 24 horas
+  (`STREAMHOUSE_API_MAX_GRANTS_PER_DAY`).
 - **La prueba del borrado de una exportación no está en la cadena.** La cadena guarda su caducidad (`export.expired`) o
   su fallo, pero que sus ficheros se borraron solo lo dice la columna `files_deleted_at` de su fila, que se puede editar
   fuera de la cadena: el sistema no puede demostrar con la cadena que borró a su plazo ([api.md](api.md#el-barrido)).
 - **Un enlace firmado lo puede usar quien lo tenga mientras vale** (15 minutos como mucho, y nunca más que la
-  exportación): reenviarlo es reenviar los datos. La API audita cada entrega de enlaces, no cada descarga.
+  exportación), firmado en producción con una identidad exclusiva (`signer`) que solo puede leer el bucket `exports`:
+  reenviarlo es reenviar ese objeto. La API audita cada entrega de enlaces, no cada descarga.
 - **La cola de la cadena entre dos anclas no la cubre ninguna**: hasta una hora con el barrido de cada hora, y más si el
-  barrido espera su turno en Airflow o si el paso del ancla falla. El ancla solo delata el recorte de quien puede
-  escribir en la base y no en el bucket de calidad: hoy, en el stack, la misma identidad hace las dos cosas, así que no
-  separa nada hasta que el despliegue de producción use identidades distintas. Y nadie verifica la cadena entera de
-  forma programada: `audit verify` se lanza a mano.
+  barrido espera su turno en Airflow o si el paso del ancla falla. En desarrollo local una única identidad de almacén y
+  el rol dueño de Postgres sirven a todos los contenedores; en producción (`compose.prod.yaml`), `api` corre con el rol
+  de servicio `streamhouse_app` (sin `UPDATE`, `DELETE`, `TRUNCATE` ni permiso para quitar disparadores en `audit_log`)
+  y con su propia identidad S3 sin escritura en `quality/audit/anchors/`, mientras que el barrido usa la identidad
+  `tasks`. Nadie verifica la cadena entera de forma programada: `audit verify` se lanza a mano.
 - **El pepper de los seudónimos puede rotarse** (`pepper_version`): el mismo conductor pasa a tener otro
   `driver_pseudo_id`. Sus claves, concesiones y exportaciones siguen atadas al anterior y no ven los datos nuevos, y la
   auditoría guarda los dos sin enlazarlos. La API no gestiona la rotación.
 - **El log del almacén registra seudónimos.** Al borrar los ficheros de una exportación, SeaweedFS escribe en su propio
   log la ruta del directorio, con el seudónimo del titular. No es un log de la API: quien guarde los logs del almacén
   guarda seudónimos ([api.md](api.md#logs)).
-- **La auditoría no tiene plazo de conservación**: en esta fase no se borra y guarda seudónimos sin límite. Fijar un
-  plazo, y un recorte verificable, es una decisión pendiente del operador del servicio.
+- **La auditoría no tiene plazo de conservación**: a diferencia de Silver y las sesiones (90 días en producción), la
+  cadena `audit_log` no se recorta y conserva seudónimos sin límite. Fijar un plazo y un recorte verificable sigue
+  siendo una decisión pendiente del operador del servicio.
 - **La finalidad es texto libre**: la API la guarda y la audita, pero no comprueba que el tercero la cumpla
   (Art. 6(1) y 6(2), arriba).
-- **Sin TLS ni identidad del conductor ni de la organización.** Las claves se crean por CLI y viajan en claro en local;
-  el proxy con TLS es de la PR 18.
+- **Sin verificación de identidad del conductor ni de la organización en la propia API.** Las claves se emiten por CLI;
+  en local viajan en claro por loopback y en producción viajan cifradas tras Caddy (TLS con HSTS).
 - **El Art. 15(1)(a)–(h)**, la información sobre el tratamiento, no lo cubre la API, salvo a quién dio acceso el propio
   titular (`GET /me/grants`).

@@ -1,0 +1,10 @@
+[Unit]
+Description=Temporizador diario de la copia nocturna de StreamHouse (04:50 UTC)
+
+[Timer]
+OnCalendar=*-*-* 04:50:00 UTC
+Persistent=true
+RandomizedDelaySec=0
+
+[Install]
+WantedBy=timers.target

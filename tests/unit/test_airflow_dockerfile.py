@@ -38,8 +38,8 @@ INSTRUCTIONS = _instructions(DOCKERFILE)
 RUNTIME = _instructions(DOCKERFILE.split("\nFROM ")[-1])
 
 
-def _arg_default(name: str) -> str:
-    match = re.search(rf"^ARG {name}=(\S+)$", DOCKERFILE, re.M)
+def _arg_default(name: str, text: str = DOCKERFILE) -> str:
+    match = re.search(rf"^ARG {name}=(\S+)$", text, re.M)
     assert match, f"falta ARG {name} con valor por defecto"
     return match.group(1)
 
@@ -58,15 +58,54 @@ def test_the_build_args_default_to_the_pinned_versions() -> None:
     assert _arg_default("UV_VERSION") == versions.UV_VERSION
 
 
+def test_the_digest_defaults_are_the_ones_of_versions_env() -> None:
+    streaming_env = versions.versions_env()
+    orch_env = orchestration_versions.versions_env()
+
+    assert _arg_default("AIRFLOW_IMAGE_DIGEST") == orch_env["AIRFLOW_IMAGE_DIGEST"]
+    assert _arg_default("AIRFLOW_CONSTRAINTS_SHA256") == orch_env["AIRFLOW_CONSTRAINTS_SHA256"]
+    assert _arg_default("UV_IMAGE_DIGEST") == streaming_env["UV_IMAGE_DIGEST"]
+    assert _arg_default("PYTHON_IMAGE_DIGEST") == streaming_env["PYTHON_IMAGE_DIGEST"]
+
+
 def test_the_stages_start_from_the_tags_of_versions_env() -> None:
     froms = [line for line in INSTRUCTIONS if line.startswith("FROM ")]
 
     assert froms == [
-        "FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv",
-        "FROM python:3.12-slim-bookworm AS wheel",
-        "FROM python:3.12-slim-bookworm AS constraints",
-        "FROM apache/airflow:${AIRFLOW_IMAGE_TAG}",
+        "FROM ghcr.io/astral-sh/uv:${UV_VERSION}@${UV_IMAGE_DIGEST} AS uv",
+        "FROM python:3.12-slim-bookworm@${PYTHON_IMAGE_DIGEST} AS wheel",
+        "FROM python:3.12-slim-bookworm@${PYTHON_IMAGE_DIGEST} AS constraints",
+        "FROM apache/airflow:${AIRFLOW_IMAGE_TAG}@${AIRFLOW_IMAGE_DIGEST}",
     ]
+
+
+def test_every_from_is_pinned_by_digest() -> None:
+    pinned = re.compile(r"^FROM \S+@(?:\$\{\w+_DIGEST\}|sha256:[0-9a-f]{64})(?: AS \w+)?$")
+    froms = [line for line in INSTRUCTIONS if line.startswith("FROM ")]
+
+    assert len(froms) == 4
+    assert [line for line in froms if not pinned.fullmatch(line)] == []
+
+
+def test_the_airflow_constraints_are_checked_by_hash() -> None:
+    constraints = _stage("constraints")
+
+    assert any(
+        line.startswith("ADD --checksum=sha256:${AIRFLOW_CONSTRAINTS_SHA256} ")
+        and "constraints-${AIRFLOW_VERSION}/constraints-3.12.txt /constraints/official.txt" in line
+        for line in constraints
+    )
+
+
+def test_the_images_carry_version_revision_and_licenses() -> None:
+    runtime_raw = DOCKERFILE.split("\nFROM ")[-1]
+    labels = " ".join(line for line in RUNTIME if line.startswith("LABEL "))
+
+    assert _arg_default("VERSION", runtime_raw) == "dev"
+    assert _arg_default("REVISION", runtime_raw) == "unknown"
+    assert 'org.opencontainers.image.version="${VERSION}"' in labels
+    assert 'org.opencontainers.image.revision="${REVISION}"' in labels
+    assert 'org.opencontainers.image.licenses="MIT"' in labels
 
 
 def test_the_wheel_is_built_with_uv() -> None:

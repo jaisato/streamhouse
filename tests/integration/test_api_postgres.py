@@ -201,9 +201,12 @@ def test_a_database_at_0001_migrates_to_0002_with_its_chain_intact(
         append(engine, 0)
         append(engine, 1)
 
+        upgrade(engine, "0002")
+        assert current_revision(engine) == "0002"
+
         upgrade(engine)
 
-        assert current_revision(engine) == "0002"
+        assert current_revision(engine) == HEAD
         with engine.connect() as conn:
             assert compare_metadata(MigrationContext.configure(conn), metadata) == []
         result = AuditLog(CLOCK).verify(engine)
@@ -949,3 +952,95 @@ def test_the_cli_on_a_database_never_migrated_asks_to_migrate_it_and_shows_no_sq
     assert "run `streamhouse api migrate`" in result.output
     for leak in (SUBJECT, "phone", "LINE 1", "[SQL", "[parameters", "secret_hash"):
         assert leak not in result.output
+
+
+def test_a_burst_of_requests_never_passes_the_daily_quota(pg_engine: Engine) -> None:
+    from streamhouse.api.sharing.exports import ExportQuotaExceeded
+
+    store = ExportJobStore(pg_engine, AuditLog(CLOCK), CLOCK, max_open=30, max_per_day=10)
+    holder, actor = a_holder()
+    ready = threading.Event()
+
+    def burst(_: int) -> str:
+        ready.wait()
+        try:
+            store.request(holder, ExportRequest(), actor)
+        except ExportQuotaExceeded:
+            return "quota"
+        return "created"
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(burst, idx) for idx in range(30)]
+        ready.set()
+        outcomes = [future.result() for future in futures]
+
+    assert outcomes.count("created") == 10
+    assert outcomes.count("quota") == 20
+    assert len(store.for_holder(holder)) == 10
+
+
+def test_a_statement_past_its_timeout_fails_fast(new_database: DatabaseSettings) -> None:
+    from psycopg.errors import QueryCanceled
+    from sqlalchemy.exc import OperationalError
+
+    engine = make_engine(new_database)
+    try:
+        started = time.monotonic()
+        with pytest.raises(OperationalError) as excinfo, engine.connect() as conn:
+            conn.execute(text("SELECT pg_sleep(20)"))
+        elapsed = time.monotonic() - started
+    finally:
+        engine.dispose()
+
+    assert isinstance(excinfo.value.orig, QueryCanceled)
+    assert 12.0 <= elapsed < 17.0
+
+
+def test_the_service_role_appends_to_the_chain_but_cannot_rewrite_it(
+    postgres_container: Any,
+    new_database: DatabaseSettings,
+) -> None:
+    from psycopg.errors import InsufficientPrivilege
+    from sqlalchemy.exc import ProgrammingError
+
+    from tests.integration.conftest import DB_APP_PASSWORD, DB_APP_USER
+
+    exec_result = postgres_container.exec(
+        [
+            "sh",
+            "-c",
+            f"STREAMHOUSE_DB_NAME={new_database.name} /docker-entrypoint-initdb.d/02-app-role.sh",
+        ]
+    )
+    assert exec_result.exit_code == 0, exec_result.output
+
+    owner_engine = make_engine(new_database, statement_timeout_ms=None)
+    app_settings = new_database.model_copy(
+        update={"user": DB_APP_USER, "password": SecretStr(DB_APP_PASSWORD)}
+    )
+    app_engine = make_engine(app_settings)
+    try:
+        upgrade(owner_engine)
+        assert current_revision(app_engine) == HEAD
+
+        # The service role can append to audit_log and verify the chain.
+        row_id = append(app_engine, 1)
+        assert row_id == 1
+        assert AuditLog(CLOCK).verify(app_engine).ok
+
+        # Every mutation or trigger removal on audit_log and alembic_version is denied.
+        for forbidden_sql in (
+            "UPDATE audit_log SET action = 'grant.revoked' WHERE id = 1",
+            "DELETE FROM audit_log WHERE id = 1",
+            "TRUNCATE audit_log",
+            "DROP TRIGGER audit_log_append_only ON audit_log",
+            "UPDATE alembic_version SET version_num = '0002'",
+            "DELETE FROM alembic_version",
+            "INSERT INTO alembic_version (version_num) VALUES ('0099')",
+        ):
+            with pytest.raises(ProgrammingError) as exc_info, app_engine.begin() as conn:
+                conn.execute(text(forbidden_sql))
+            assert isinstance(exc_info.value.orig, InsufficientPrivilege), forbidden_sql
+    finally:
+        app_engine.dispose()
+        owner_engine.dispose()

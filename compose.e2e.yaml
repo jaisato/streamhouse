@@ -1,0 +1,40 @@
+# Superposición exclusiva para verificar el stack de producción en local (`make e2e`) sin tocar la
+# red `streamhouse`, los puertos reales ni ningún registro remoto: red aislada `streamhouse-e2e`,
+# Caddy solo en loopback (`127.0.0.1:18080` y `127.0.0.1:18443`) y `pull_policy: never` en las doce
+# unidades que usan imágenes propias construidas en la máquina.
+
+services:
+  topics-init:
+    pull_policy: never
+  producer:
+    pull_policy: never
+  spark-master:
+    pull_policy: never
+  spark-worker:
+    pull_policy: never
+  streaming:
+    pull_policy: never
+  api-migrate:
+    pull_policy: never
+  api:
+    pull_policy: never
+  dashboard:
+    pull_policy: never
+  airflow-init:
+    pull_policy: never
+  airflow-apiserver:
+    pull_policy: never
+  airflow-scheduler:
+    pull_policy: never
+    environment:
+      STREAMHOUSE_DOCKER_NETWORK: streamhouse-e2e
+  airflow-dag-processor:
+    pull_policy: never
+  caddy:
+    ports: !override
+      - "127.0.0.1:18080:80"
+      - "127.0.0.1:18443:443"
+
+networks:
+  default:
+    name: streamhouse-e2e

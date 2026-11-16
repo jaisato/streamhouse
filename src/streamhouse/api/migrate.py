@@ -26,7 +26,9 @@ from alembic.config import Config
 from sqlalchemy import Connection, Engine, column, inspect, select, table
 
 #: The newest revision of this code: ``/ready`` fails on a database behind it.
-HEAD = "0002"
+HEAD = "0003"
+#: The least-privileged Postgres role the running ``api`` service connects as in production.
+APP_ROLE = "streamhouse_app"
 SCRIPT_LOCATION = "streamhouse.api:migrations"
 #: Where Alembic keeps the revision of the database: its default table, one row per head.
 _VERSION = table("alembic_version", column("version_num"))
@@ -192,3 +194,28 @@ def postgres_ddl_0002(dialect: str) -> list[str]:
     if dialect != "postgresql":
         return []
     return [_GRANT_EXPIRY_CHECK]
+
+
+_SERVICE_ROLE_REVOKE = """
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'streamhouse_app') THEN
+        REVOKE UPDATE, DELETE, TRUNCATE ON audit_log FROM streamhouse_app;
+        REVOKE INSERT, UPDATE, DELETE ON alembic_version FROM streamhouse_app;
+    END IF;
+END;
+$$
+"""
+
+
+def postgres_ddl_0003(dialect: str) -> list[str]:
+    """Return the statements of revision 0003 that only Postgres runs; none for another dialect.
+
+    When the least-privileged service role (:data:`APP_ROLE`, created by ``02-app-role.sh`` with
+    default ``SELECT, INSERT, UPDATE, DELETE`` privileges on future tables) is present, strip its
+    mutation rights on ``audit_log`` (append-only, not owned by the role so it cannot drop the
+    triggers either) and on ``alembic_version`` (read-only for ``/ready``).
+    """
+    if dialect != "postgresql":
+        return []
+    return [_SERVICE_ROLE_REVOKE]

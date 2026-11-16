@@ -11,8 +11,48 @@ COMPOSE_DUMMY_ENV := POSTGRES_PASSWORD=x STREAMHOUSE_DB_PASSWORD=x AIRFLOW_DB_PA
 	STREAMHOUSE_STREAMING_CONTROL_TOKEN=x STREAMHOUSE_API_KEY_PEPPER=x AIRFLOW_FERNET_KEY=x \
 	AIRFLOW_JWT_SECRET=x AIRFLOW_API_SECRET_KEY=x AIRFLOW_ADMIN_PASSWORD=x AIRFLOW_DEMO_PASSWORD=x
 
+PROD_DUMMY_ENV := $(COMPOSE_DUMMY_ENV) \
+	STREAMHOUSE_DOMAIN=streamhouse.example.test ACME_EMAIL=ops@streamhouse.example.test \
+	STREAMHOUSE_IMAGE=ghcr.io/jaisato/streamhouse-app \
+	STREAMHOUSE_SPARK_IMAGE=ghcr.io/jaisato/streamhouse-spark \
+	STREAMHOUSE_AIRFLOW_IMAGE=ghcr.io/jaisato/streamhouse-airflow IMAGE_TAG=v0.0.0 \
+	STREAMHOUSE_DB_APP_PASSWORD=x \
+	STREAMHOUSE_S3_LAKEHOUSE_ACCESS_KEY=x STREAMHOUSE_S3_LAKEHOUSE_SECRET_KEY=x \
+	STREAMHOUSE_S3_API_ACCESS_KEY=x STREAMHOUSE_S3_API_SECRET_KEY=x \
+	STREAMHOUSE_S3_SIGNER_ACCESS_KEY=x STREAMHOUSE_S3_SIGNER_SECRET_KEY=x \
+	STREAMHOUSE_S3_DASHBOARD_ACCESS_KEY=x STREAMHOUSE_S3_DASHBOARD_SECRET_KEY=x \
+	STREAMHOUSE_S3_TASKS_ACCESS_KEY=x STREAMHOUSE_S3_TASKS_SECRET_KEY=x \
+	STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN=x STREAMHOUSE_API_METRICS_TOKEN=x
+
 # Imagen de hadolint fijada por digest; la usan este Makefile y el job «Repositorio» del CI.
 HADOLINT_IMAGE := hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
+# Imagen de Caddy fijada por digest para validar deploy/caddy/Caddyfile.
+CADDY_IMAGE := caddy:2.11.9-alpine@sha256:0bbb055bda6793c999bde78b1b5ce3e89f829fb031af2cf50056ea1246559fee
+# Imagen de Terraform fijada por digest para `make tf-*` y el job «Repositorio» del CI.
+TERRAFORM_IMAGE := hashicorp/terraform:1.17.1@sha256:a5d5a5a892c98f60fcbfa81eac2a40fc19e7b3fa7719bccae10ff6111d22524a
+# Imagen base de Ubuntu 24.04 fijada por digest para validar el esquema de cloud-init.
+CLOUD_INIT_IMAGE := ubuntu:24.04@sha256:2198e4c65076e9cb0b3d695219df667c0e3b0072da64ca3c2648aca17dcecaf5
+TF_RUN = docker run --rm -u "$$(id -u):$$(id -g)" -e HOME=/tmp -v "$(CURDIR):/work" -w /work $(TERRAFORM_IMAGE) -chdir=infra/terraform
+TF_ARGS ?=
+PROD_ENV ?= $(HOME)/.config/streamhouse/prod.env
+DEPLOY_HOST ?=
+GHCR_USER ?= jaisato
+DEPLOY_TAG ?=
+SSH_OPTS ?=
+# Imagen de Trivy fijada por digest para `make image-scan`.
+TRIVY_IMAGE := aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+TRIVY_RUN = docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro \
+	-v streamhouse-trivy-cache:/root/.cache/ \
+	-v "$(CURDIR)/.trivyignore.yaml:/work/.trivyignore.yaml:ro" -w /work \
+	$(TRIVY_IMAGE) image --scanners vuln --ignore-unfixed --ignorefile .trivyignore.yaml
+
+# Prefijo, etiqueta y metadatos OCI de `make docker-build*` y `make image-scan`.
+IMAGE_PREFIX ?= streamhouse
+TAG ?= local
+VERSION ?= dev
+REVISION ?= $(shell git rev-parse --short HEAD)
+SCAN_IMAGES ?= app spark airflow
+SCAN_THIRD_PARTY ?= yes
 
 # Eventos por segundo de `make produce`.
 RATE ?= 50
@@ -28,8 +68,21 @@ CHAOS_ARGS = --seed $(SEED) --minutes $(MINUTES) --env-file $(ENV_FILE)
 PERF_RATES ?= 500,1000,2000
 SOAK ?= 0
 PERF_ARGS = --rates=$(PERF_RATES) --minutes $(MINUTES) --soak $(SOAK) --env-file $(ENV_FILE)
+# Parámetros del stack de producción aislado en local (`make e2e`, `make prod-soak`, `make history-measure`).
+E2E_PROJECT ?= streamhouse-e2e
+E2E_IMAGE_PREFIX ?= streamhouse-e2e
+E2E_TAG ?= v0.0.2
+E2E_DOMAIN ?= streamhouse.localhost
+E2E_PORT ?= 18443
+E2E_SUBNET ?= 10.231.19.0/24
+E2E_SCRATCH ?= /tmp/streamhouse-e2e
+KEEP ?= 0
+SOAK_MINUTES ?= 60
+SOAK_OUT ?= docs/perf/perf-prod-local.json
+HISTORY_DAYS ?= 30
+HISTORY_UNTIL ?= $(shell date -u +%Y-%m-%d)
 
-.PHONY: help install lock lint format typecheck test test-dags test-integration bench bench-save perf perf-day audit repo-checks ci clean env up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
+.PHONY: help install lock lint format typecheck test test-dags test-integration e2e e2e-down prod-soak history-measure bench bench-save perf perf-day audit prod-config caddy-validate tf-init tf-fmt tf-validate tf-plan tf-apply tf-output tf-lock cloud-init-check repo-checks ci clean env env-prod deploy-bootstrap deploy-env deploy-sync deploy-run deploy-status server-check up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -71,6 +124,108 @@ test-dags: ## Tests de los DAG de Airflow: integridad, horarios, pools y tareas 
 test-integration: ## Tests de integración con Kafka, SeaweedFS y Postgres reales en contenedores (requiere Docker)
 	$(UV) run pytest -m integration tests/integration
 
+e2e: ## Levanta el stack de producción aislado por el guardián SSH, ejecuta tests/e2e y lo borra (KEEP=1 lo conserva)
+	@test -z "$$(git status --porcelain)" || { \
+		echo "make e2e requiere el árbol limpio (empaqueta desde git archive HEAD)" >&2; exit 2; }
+	$(MAKE) docker-build docker-build-spark docker-build-airflow \
+		IMAGE_PREFIX="$(E2E_IMAGE_PREFIX)" TAG="$(E2E_TAG)" VERSION="$(patsubst v%,%,$(E2E_TAG))"
+	$(MAKE) e2e-down E2E_SCRATCH="$(E2E_SCRATCH)" E2E_PROJECT="$(E2E_PROJECT)"
+	@set -euo pipefail; \
+	if [[ "$(KEEP)" != "1" ]]; then \
+		trap '$(MAKE) e2e-down E2E_SCRATCH="$(E2E_SCRATCH)" E2E_PROJECT="$(E2E_PROJECT)"' EXIT; \
+	fi; \
+	mkdir -p "$(E2E_SCRATCH)/deploy-root"; \
+	( \
+		umask 077; \
+		./scripts/gen-env.sh --production \
+			--out "$(E2E_SCRATCH)/deploy-root/.env" \
+			--domain "$(E2E_DOMAIN)" \
+			--acme-email "ops@$(E2E_DOMAIN)" \
+			--tls-mode internal \
+			--images "$(E2E_IMAGE_PREFIX)" \
+			--force; \
+		printf '\nSTREAMHOUSE_PROD_SUBNET=%s\n' "$(E2E_SUBNET)" >> "$(E2E_SCRATCH)/deploy-root/.env"; \
+	); \
+	git archive --format=tar HEAD compose.yaml compose.prod.yaml deploy scripts/wait-for-stack.sh \
+		| STREAMHOUSE_DEPLOY_ROOT="$(E2E_SCRATCH)/deploy-root" \
+			SSH_ORIGINAL_COMMAND="sync $(E2E_TAG)" \
+			./deploy/ssh/ssh-gate.sh; \
+	STREAMHOUSE_DEPLOY_ROOT="$(E2E_SCRATCH)/deploy-root" \
+		COMPOSE_PROJECT_NAME="$(E2E_PROJECT)" \
+		STREAMHOUSE_COMPOSE_EXTRA="$(CURDIR)/compose.e2e.yaml" \
+		STREAMHOUSE_SKIP_PULL=true \
+		STREAMHOUSE_PRUNE_DANGLING=false \
+		SSH_ORIGINAL_COMMAND="deploy $(E2E_TAG)" \
+		./deploy/ssh/ssh-gate.sh; \
+	for _ in $$(seq 1 20); do \
+		$(UV) run python -c "import socket, ssl; ctx = ssl._create_unverified_context(); s = socket.create_connection(('127.0.0.1', $(E2E_PORT)), timeout=2); w = ctx.wrap_socket(s, server_hostname='$(E2E_DOMAIN)'); w.close()" >/dev/null 2>&1 || true; \
+		if STREAMHOUSE_DEPLOY_ROOT="$(E2E_SCRATCH)/deploy-root" \
+			COMPOSE_PROJECT_NAME="$(E2E_PROJECT)" \
+			STREAMHOUSE_COMPOSE_EXTRA="$(CURDIR)/compose.e2e.yaml" \
+			"$(E2E_SCRATCH)/deploy-root/current/deploy/scripts/compose.sh" \
+			exec -T caddy cat /data/caddy/pki/authorities/local/root.crt > "$(E2E_SCRATCH)/caddy-root.crt" 2>/dev/null \
+			&& [[ -s "$(E2E_SCRATCH)/caddy-root.crt" ]]; then \
+			break; \
+		fi; \
+		sleep 1; \
+	done; \
+	chmod 644 "$(E2E_SCRATCH)/caddy-root.crt"; \
+	test -s "$(E2E_SCRATCH)/caddy-root.crt" || { echo "No se pudo exportar la CA interna de Caddy" >&2; exit 1; }; \
+	E2E_SCRATCH="$(E2E_SCRATCH)" \
+	E2E_DEPLOY_ROOT="$(E2E_SCRATCH)/deploy-root" \
+	E2E_ENV_FILE="$(E2E_SCRATCH)/deploy-root/.env" \
+	E2E_CA_CERT="$(E2E_SCRATCH)/caddy-root.crt" \
+	E2E_DOMAIN="$(E2E_DOMAIN)" \
+	E2E_PORT="$(E2E_PORT)" \
+	COMPOSE_PROJECT_NAME="$(E2E_PROJECT)" \
+	E2E_COMPOSE_EXTRA="$(CURDIR)/compose.e2e.yaml" \
+	$(UV) run pytest -m e2e tests/e2e
+
+e2e-down: ## Para y borra los contenedores, redes, volúmenes y el directorio temporal del stack e2e
+	@if [[ -x "$(E2E_SCRATCH)/deploy-root/current/deploy/scripts/compose.sh" ]]; then \
+		STREAMHOUSE_DEPLOY_ROOT="$(E2E_SCRATCH)/deploy-root" \
+		COMPOSE_PROJECT_NAME="$(E2E_PROJECT)" \
+		STREAMHOUSE_COMPOSE_EXTRA="$(CURDIR)/compose.e2e.yaml" \
+		"$(E2E_SCRATCH)/deploy-root/current/deploy/scripts/compose.sh" \
+		--profile '*' down --volumes --remove-orphans >/dev/null 2>&1 || true; \
+	fi
+	@$(PROD_DUMMY_ENV) COMPOSE_PROJECT_NAME="$(E2E_PROJECT)" \
+		$(COMPOSE) -f compose.yaml -f compose.prod.yaml -f compose.e2e.yaml \
+		--profile '*' down --volumes --remove-orphans >/dev/null 2>&1 || true
+	@rm -rf "$(E2E_SCRATCH)"
+
+prod-soak: ## Muestrea durante SOAK_MINUTES (60) la memoria y los cgroups de E2E_PROJECT a 50 ev/s
+	$(UV) run python scripts/prod_soak.py --project "$(E2E_PROJECT)" --minutes "$(SOAK_MINUTES)" --out "$(SOAK_OUT)"
+
+history-measure: ## Siembra HISTORY_DAYS días antes de HISTORY_UNTIL en E2E_PROJECT (con producer y streaming parados) y mide gold build
+	@test -f "$(E2E_SCRATCH)/deploy-root/.env" || { echo "Levanta antes el stack con make e2e KEEP=1" >&2; exit 2; }
+	@set -euo pipefail; \
+	compose_sh="$(E2E_SCRATCH)/deploy-root/current/deploy/scripts/compose.sh"; \
+	STREAMHOUSE_DEPLOY_ROOT="$(E2E_SCRATCH)/deploy-root" \
+		COMPOSE_PROJECT_NAME="$(E2E_PROJECT)" \
+		STREAMHOUSE_COMPOSE_EXTRA="$(CURDIR)/compose.e2e.yaml" \
+		"$$compose_sh" stop producer streaming; \
+	umask 077; \
+	seed_env="$$(mktemp "$(E2E_SCRATCH)/.seed-env.XXXXXX")"; \
+	trap 'rm -f "$$seed_env"' EXIT; \
+	awk -F= '\
+		$$1 == "STREAMHOUSE_S3_LAKEHOUSE_ACCESS_KEY" { print "STREAMHOUSE_S3_ACCESS_KEY=" substr($$0, index($$0, "=")+1) } \
+		$$1 == "STREAMHOUSE_S3_LAKEHOUSE_SECRET_KEY" { print "STREAMHOUSE_S3_SECRET_KEY=" substr($$0, index($$0, "=")+1) } \
+		$$1 == "STREAMHOUSE_PRODUCER_PEPPER" { print $$0 } \
+	' "$(E2E_SCRATCH)/deploy-root/.env" > "$$seed_env"; \
+	printf 'STREAMHOUSE_S3_ENDPOINT=http://objectstore:8333\nSTREAMHOUSE_ORCHESTRATION_CONTROL_URL=http://streaming:8090\n' >> "$$seed_env"; \
+	docker run --rm --network "$(E2E_PROJECT)" --env-file "$$seed_env" \
+		-v "$(CURDIR)/scripts/history_seed.py:/tmp/history_seed.py:ro" \
+		--entrypoint bash "$(E2E_IMAGE_PREFIX)-spark:$(E2E_TAG)" -eu -c \
+		'py4j=(/opt/spark/python/lib/py4j-*-src.zip); export PYTHONPATH="/opt/spark/python/lib/pyspark.zip:$${py4j[0]}"; exec /app/.venv/bin/python /tmp/history_seed.py --days "$(HISTORY_DAYS)" --until "$(HISTORY_UNTIL)" --seed "$(SEED)"'; \
+	docker run --rm --network "$(E2E_PROJECT)" \
+		--user 10001:10001 \
+		--cap-drop ALL --security-opt no-new-privileges:true \
+		--memory 1536m --memory-swap 1536m --pids-limit 512 \
+		-e HOME=/tmp \
+		--env-file "$$seed_env" \
+		"$(E2E_IMAGE_PREFIX)-app:$(E2E_TAG)" gold build --target prod
+
 bench: ## Micro-benchmarks (pytest-benchmark): decodificador, typed_payload, escritura de Silver, hash de la auditoría y página de un titular en 1 M de filas
 	$(UV) run pytest tests/perf --benchmark-only
 
@@ -82,9 +237,64 @@ audit: ## Auditoría de vulnerabilidades de las dependencias fijadas (pip-audit)
 	$(UV) export --frozen --all-extras --all-groups --no-emit-project --format requirements-txt \
 		| $(UV) run pip-audit --requirement /dev/stdin --disable-pip --progress-spinner off
 
-repo-checks: hadolint ## Comprobaciones de ficheros: hadolint, actionlint, shellcheck y compose (gitleaks corre en pre-commit)
+prod-config: ## Valida la superposición de producción (compose.yaml + compose.prod.yaml) con valores ficticios
+	$(PROD_DUMMY_ENV) $(COMPOSE) -f compose.yaml -f compose.prod.yaml \
+		--profile core --profile streaming --profile orchestration --profile serving config -q
+
+caddy-validate: ## Valida deploy/caddy/Caddyfile con la imagen fijada en los dos modos de TLS (acme e internal)
+	for mode in acme internal; do \
+		docker run --rm \
+			-e STREAMHOUSE_DOMAIN=streamhouse.example.test \
+			-e ACME_EMAIL=ops@streamhouse.example.test \
+			-e STREAMHOUSE_TLS_MODE="$$mode" \
+			-v "$(CURDIR)/deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+			$(CADDY_IMAGE) caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile; \
+	done
+
+tf-init: ## Inicializa infra/terraform verificando .terraform.lock.hcl
+	$(TF_RUN) init -lockfile=readonly
+
+tf-lock: ## Regenera infra/terraform/.terraform.lock.hcl para linux_amd64, linux_arm64 y darwin_arm64
+	$(TF_RUN) providers lock -platform=linux_amd64 -platform=linux_arm64 -platform=darwin_arm64
+
+tf-fmt: ## Comprueba el formato de todos los ficheros de infra/terraform
+	$(TF_RUN) fmt -check -recursive
+
+tf-validate: ## Valida infra/terraform sin backend ni credenciales de Hetzner
+	$(TF_RUN) init -backend=false -lockfile=readonly -input=false
+	$(TF_RUN) validate
+
+tf-plan: ## Calcula el plan de Terraform (requiere HCLOUD_TOKEN exportado en tu shell)
+	docker run --rm -u "$$(id -u):$$(id -g)" -e HOME=/tmp -e HCLOUD_TOKEN \
+		-v "$$HOME/.ssh:/tmp/.ssh:ro" -v "$(CURDIR):/work" -w /work \
+		$(TERRAFORM_IMAGE) -chdir=infra/terraform plan $(TF_ARGS)
+
+tf-apply: ## Aplica los cambios de Terraform en Hetzner (requiere HCLOUD_TOKEN exportado en tu shell)
+	docker run --rm -it -u "$$(id -u):$$(id -g)" -e HOME=/tmp -e HCLOUD_TOKEN \
+		-v "$$HOME/.ssh:/tmp/.ssh:ro" -v "$(CURDIR):/work" -w /work \
+		$(TERRAFORM_IMAGE) -chdir=infra/terraform apply $(TF_ARGS)
+
+tf-output: ## Muestra las salidas del estado local de Terraform (IP, SSH y registros DNS)
+	$(TF_RUN) output $(TF_ARGS)
+
+cloud-init-check: ## Renderiza cloud-init sin proveedores y valida el esquema en Ubuntu 24.04
+	@tmp="$$(mktemp -d)" && trap 'rm -rf "$$tmp"' EXIT && \
+		docker run --rm --network none -u "$$(id -u):$$(id -g)" -e HOME=/tmp \
+			-v "$(CURDIR):/work" -v "$$tmp:/out" -w /work \
+			$(TERRAFORM_IMAGE) -chdir=infra/terraform/render init -backend=false -input=false >/dev/null && \
+		docker run --rm --network none -u "$$(id -u):$$(id -g)" -e HOME=/tmp \
+			-v "$(CURDIR):/work" -v "$$tmp:/out" -w /work \
+			$(TERRAFORM_IMAGE) -chdir=infra/terraform/render apply -auto-approve -input=false -state=/out/terraform.tfstate >/dev/null && \
+		docker run --rm --network none -u "$$(id -u):$$(id -g)" -e HOME=/tmp \
+			-v "$(CURDIR):/work" -v "$$tmp:/out" -w /work \
+			$(TERRAFORM_IMAGE) -chdir=infra/terraform/render output -state=/out/terraform.tfstate -raw user_data > "$$tmp/cloud-init.yaml" && \
+		chmod 644 "$$tmp/cloud-init.yaml" && \
+		docker run --rm -v "$$tmp/cloud-init.yaml:/tmp/cloud-init.yaml:ro" \
+			$(CLOUD_INIT_IMAGE) sh -eu -c 'export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq --no-install-recommends cloud-init >/dev/null && cloud-init schema --config-file /tmp/cloud-init.yaml --annotate'
+
+repo-checks: hadolint prod-config caddy-validate tf-fmt tf-validate cloud-init-check ## Comprobaciones de ficheros: hadolint, actionlint, shellcheck, compose, Caddyfile, Terraform y cloud-init (gitleaks corre en pre-commit)
 	$(UV) tool run --from 'actionlint-py==1.7.12.25' --with 'shellcheck-py==0.11.0.1' actionlint -no-color
-	$(UV) tool run --from 'shellcheck-py==0.11.0.1' shellcheck -S warning scripts/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh docker/spark/*.sh docker/airflow/*.sh
+	$(UV) tool run --from 'shellcheck-py==0.11.0.1' shellcheck -x -S warning scripts/*.sh deploy/caddy/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh deploy/ssh/*.sh deploy/scripts/*.sh docker/spark/*.sh docker/airflow/*.sh
 	$(COMPOSE_DUMMY_ENV) $(COMPOSE) --profile '*' config -q
 
 ci: lint typecheck test test-dags dbt-test audit repo-checks ## Lo que comprueba el CI (aquí la auditoría bloquea; en el CI solo avisa)
@@ -94,6 +304,35 @@ clean: ## Borra cachés y artefactos locales
 
 env: ## Crea .env con secretos aleatorios a partir de .env.example (no sobrescribe uno existente)
 	./scripts/gen-env.sh
+
+env-prod: ## Crea un .env de producción fuera del repositorio (PROD_ENV, DOMAIN, ACME_EMAIL) con permisos 600
+	./scripts/gen-env.sh --production --out "$(PROD_ENV)" \
+		$(if $(DOMAIN),--domain "$(DOMAIN)",) \
+		$(if $(ACME_EMAIL),--acme-email "$(ACME_EMAIL)",)
+
+deploy-bootstrap: ## Sube PROD_ENV a /opt/streamhouse/.env e inicia sesión en GHCR en DEPLOY_HOST (GHCR_USER)
+	@test -n "$(DEPLOY_HOST)" || { echo "uso: make deploy-bootstrap DEPLOY_HOST=<ip> [PROD_ENV=...] [GHCR_USER=...]" >&2; exit 2; }
+	./deploy/scripts/bootstrap.sh "$(DEPLOY_HOST)" "$(PROD_ENV)" "$(GHCR_USER)"
+
+deploy-env: ## Sube únicamente PROD_ENV a /opt/streamhouse/.env en DEPLOY_HOST (sin repetir el login en GHCR)
+	@test -n "$(DEPLOY_HOST)" || { echo "uso: make deploy-env DEPLOY_HOST=<ip> [PROD_ENV=...]" >&2; exit 2; }
+	./deploy/scripts/bootstrap.sh --env-only "$(DEPLOY_HOST)" "$(PROD_ENV)"
+
+deploy-sync: ## Sincroniza el paquete de DEPLOY_TAG=vX.Y.Z en DEPLOY_HOST a través del guardián SSH
+	@test -n "$(DEPLOY_HOST)" -a -n "$(DEPLOY_TAG)" || { echo "uso: make deploy-sync DEPLOY_HOST=<ip> DEPLOY_TAG=vX.Y.Z" >&2; exit 2; }
+	./deploy/scripts/sync.sh "$(DEPLOY_HOST)" "$(DEPLOY_TAG)"
+
+deploy-run: ## Ejecuta el despliegue de DEPLOY_TAG=vX.Y.Z en DEPLOY_HOST a través del guardián SSH
+	@test -n "$(DEPLOY_HOST)" -a -n "$(DEPLOY_TAG)" || { echo "uso: make deploy-run DEPLOY_HOST=<ip> DEPLOY_TAG=vX.Y.Z" >&2; exit 2; }
+	ssh $(SSH_OPTS) "deploy@$(DEPLOY_HOST)" "/usr/local/lib/streamhouse/ssh-gate deploy $(DEPLOY_TAG)"
+
+deploy-status: ## Consulta el estado operativo en DEPLOY_HOST a través del guardián SSH
+	@test -n "$(DEPLOY_HOST)" || { echo "uso: make deploy-status DEPLOY_HOST=<ip>" >&2; exit 2; }
+	ssh $(SSH_OPTS) "deploy@$(DEPLOY_HOST)" "/usr/local/lib/streamhouse/ssh-gate status"
+
+server-check: ## Comprueba por SSH el endurecimiento de DEPLOY_HOST tras el aprovisionamiento con cloud-init
+	@test -n "$(DEPLOY_HOST)" || { echo "uso: make server-check DEPLOY_HOST=<ip>" >&2; exit 2; }
+	./deploy/scripts/server-check.sh "$(DEPLOY_HOST)"
 
 up: ## Levanta los perfiles de COMPOSE_PROFILES (por defecto core) y espera a que estén listos
 	$(COMPOSE) up -d --remove-orphans
@@ -117,24 +356,63 @@ streaming-logs: ## Sigue los logs del driver de streaming (perfil streaming), se
 airflow-logs: ## Sigue los logs de los componentes de Airflow (perfil orchestration), sea cual sea COMPOSE_PROFILES
 	$(COMPOSE) --profile '*' logs -f --tail=100 airflow-init airflow-apiserver airflow-scheduler airflow-dag-processor
 
-docker-build: ## Construye la imagen de la aplicación (streamhouse-app:local)
-	docker build -t streamhouse-app:local .
+docker-build: ## Construye la imagen de la aplicación ($(IMAGE_PREFIX)-app:$(TAG))
+	. docker/versions.env && docker build \
+		--build-arg "PYTHON_IMAGE_DIGEST=$$PYTHON_IMAGE_DIGEST" \
+		--build-arg "UV_VERSION=$$UV_VERSION" --build-arg "UV_IMAGE_DIGEST=$$UV_IMAGE_DIGEST" \
+		--build-arg "VERSION=$(VERSION)" --build-arg "REVISION=$(REVISION)" \
+		-t $(IMAGE_PREFIX)-app:$(TAG) .
 
 # Los argumentos salen de docker/versions.env (fuente: src/streamhouse/streaming/versions.py).
-docker-build-spark: ## Construye la imagen de Spark (streamhouse-spark:local): master, worker y driver
+docker-build-spark: ## Construye la imagen de Spark ($(IMAGE_PREFIX)-spark:$(TAG)): master, worker y driver
 	. docker/versions.env && docker build -f docker/spark/Dockerfile \
-		--build-arg "SPARK_IMAGE_TAG=$$SPARK_IMAGE_TAG" --build-arg "UV_VERSION=$$UV_VERSION" \
-		-t streamhouse-spark:local .
+		--build-arg "SPARK_IMAGE_TAG=$$SPARK_IMAGE_TAG" --build-arg "SPARK_IMAGE_DIGEST=$$SPARK_IMAGE_DIGEST" \
+		--build-arg "UV_VERSION=$$UV_VERSION" --build-arg "UV_IMAGE_DIGEST=$$UV_IMAGE_DIGEST" \
+		--build-arg "VERSION=$(VERSION)" --build-arg "REVISION=$(REVISION)" \
+		-t $(IMAGE_PREFIX)-spark:$(TAG) .
 
 # Los argumentos salen de docker/versions.env (fuentes: src/streamhouse/orchestration/versions.py y,
-# para uv, src/streamhouse/streaming/versions.py).
-docker-build-airflow: ## Construye la imagen de Airflow con los DAG horneados (streamhouse-airflow:local)
+# para uv y Python, src/streamhouse/streaming/versions.py).
+docker-build-airflow: ## Construye la imagen de Airflow con los DAG horneados ($(IMAGE_PREFIX)-airflow:$(TAG))
 	. docker/versions.env && docker build -f docker/airflow/Dockerfile \
-		--build-arg "AIRFLOW_IMAGE_TAG=$$AIRFLOW_IMAGE_TAG" --build-arg "AIRFLOW_VERSION=$$AIRFLOW_VERSION" \
+		--build-arg "AIRFLOW_IMAGE_TAG=$$AIRFLOW_IMAGE_TAG" --build-arg "AIRFLOW_IMAGE_DIGEST=$$AIRFLOW_IMAGE_DIGEST" \
+		--build-arg "AIRFLOW_CONSTRAINTS_SHA256=$$AIRFLOW_CONSTRAINTS_SHA256" \
+		--build-arg "AIRFLOW_VERSION=$$AIRFLOW_VERSION" \
 		--build-arg "AIRFLOW_PROVIDERS_DOCKER_VERSION=$$AIRFLOW_PROVIDERS_DOCKER_VERSION" \
 		--build-arg "AIRFLOW_PROVIDERS_POSTGRES_VERSION=$$AIRFLOW_PROVIDERS_POSTGRES_VERSION" \
-		--build-arg "UV_VERSION=$$UV_VERSION" \
-		-t streamhouse-airflow:local .
+		--build-arg "UV_VERSION=$$UV_VERSION" --build-arg "UV_IMAGE_DIGEST=$$UV_IMAGE_DIGEST" \
+		--build-arg "PYTHON_IMAGE_DIGEST=$$PYTHON_IMAGE_DIGEST" \
+		--build-arg "VERSION=$(VERSION)" --build-arg "REVISION=$(REVISION)" \
+		-t $(IMAGE_PREFIX)-airflow:$(TAG) .
+
+image-scan: ## Escanea con Trivy las imágenes propias (SCAN_IMAGES, TAG) y, en modo informe, las de terceros (SCAN_THIRD_PARTY)
+	$(if $(filter-out app spark airflow,$(SCAN_IMAGES)),$(error SCAN_IMAGES desconocido: $(filter-out app spark airflow,$(SCAN_IMAGES))))
+ifneq ($(filter app,$(SCAN_IMAGES)),)
+	$(TRIVY_RUN) --severity HIGH,CRITICAL --exit-code 1 $(IMAGE_PREFIX)-app:$(TAG)
+endif
+ifneq ($(filter airflow,$(SCAN_IMAGES)),)
+	$(TRIVY_RUN) --severity HIGH,CRITICAL --exit-code 1 $(IMAGE_PREFIX)-airflow:$(TAG)
+endif
+ifneq ($(filter spark,$(SCAN_IMAGES)),)
+	$(TRIVY_RUN) --severity HIGH --exit-code 0 $(IMAGE_PREFIX)-spark:$(TAG)
+	$(TRIVY_RUN) --severity CRITICAL --exit-code 1 $(IMAGE_PREFIX)-spark:$(TAG)
+endif
+ifeq ($(SCAN_THIRD_PARTY),yes)
+	for img in $$($(UV) run python -c "import pathlib, yaml; yaml.SafeLoader.add_multi_constructor('!', lambda l, s, n: None); files = [pathlib.Path(p) for p in ('compose.yaml', 'compose.prod.yaml') if pathlib.Path(p).is_file()]; imgs = sorted({svc['image'] for f in files for svc in yaml.safe_load(f.read_text()).get('services', {}).values() if 'image' in svc and not str(svc['image']).startswith('\$${')}); print(' '.join(imgs))"); do $(TRIVY_RUN) --severity HIGH,CRITICAL --exit-code 0 "$$img"; done
+endif
+
+image-digests: ## Imprime tag -> digest actual en el registro de cada imagen fijada, sin modificar ficheros
+	@. docker/versions.env && for ref in \
+		"python:3.12-slim-bookworm" \
+		"ghcr.io/astral-sh/uv:$$UV_VERSION" \
+		"apache/spark:$$SPARK_IMAGE_TAG" \
+		"apache/airflow:$$AIRFLOW_IMAGE_TAG" \
+		"tecnativa/docker-socket-proxy:$$DOCKER_SOCKET_PROXY_TAG" \
+		$$($(UV) run python -c "import pathlib, yaml; yaml.SafeLoader.add_multi_constructor('!', lambda l, s, n: None); files = [pathlib.Path(p) for p in ('compose.yaml', 'compose.prod.yaml') if pathlib.Path(p).is_file()]; refs = sorted({str(svc['image']).split('@', 1)[0] for f in files for svc in yaml.safe_load(f.read_text()).get('services', {}).values() if 'image' in svc and not str(svc['image']).startswith('\$${')}); print(' '.join(refs))"); \
+	do \
+		digest=$$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "$$ref" | tr -d '"'); \
+		printf '%-52s -> %s\n' "$$ref" "$$digest"; \
+	done | sort -u
 
 hadolint: ## Comprueba los tres Dockerfile (aplicación, Spark y Airflow) con hadolint (requiere Docker)
 	docker run --rm -i $(HADOLINT_IMAGE) < Dockerfile

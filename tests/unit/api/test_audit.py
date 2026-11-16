@@ -1004,3 +1004,46 @@ def test_recent_pages_backwards_within_its_filters(engine: Engine, clock: FakeCl
 
     assert [row["id"] for row in first] == [ids["a_reads_h_again"], ids["a_reads_other"]]
     assert [row["id"] for row in second] == [ids["a_reads_h"]]
+
+
+def test_the_chain_verification_lifts_the_timeout_in_postgres(
+    engine: Engine, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fill(engine, clock, 3)
+    anchors = anchored(engine, clock, 1)
+    seen: list[str] = []
+
+    # On SQLite, SET LOCAL is never sent.
+    event.listen(engine, "before_cursor_execute", lambda _c, _cu, sql, *_r: seen.append(sql))
+    assert AuditLog(clock).verify(engine).ok
+    assert "SET LOCAL statement_timeout = 0" not in seen
+
+    # When dialect.name == "postgresql", verify lifts statement_timeout at the start of its tx.
+    executed: list[str] = []
+    real_begin = engine.begin
+
+    class _FakePostgresConn:
+        def __init__(self, cm: Any) -> None:
+            self._cm = cm
+            self._conn: Any = None
+            self.dialect = type("_D", (), {"name": "postgresql"})()
+
+        def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+            sql = str(statement)
+            executed.append(sql)
+            if sql == "SET LOCAL statement_timeout = 0":
+                return None
+            return self._conn.execute(statement, *args, **kwargs)
+
+        def __enter__(self) -> Any:
+            self._conn = self._cm.__enter__()
+            return self
+
+        def __exit__(self, *exc: Any) -> Any:
+            return self._cm.__exit__(*exc)
+
+    monkeypatch.setattr(engine, "begin", lambda: _FakePostgresConn(real_begin()))
+    result = AuditLog(clock).verify(engine, anchors=anchors)
+    assert executed[0] == "SET LOCAL statement_timeout = 0"
+    assert result.ok
+    assert result.rows == 4

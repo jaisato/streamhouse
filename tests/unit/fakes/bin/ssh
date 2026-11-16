@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Fake ``ssh`` CLI for unit tests of ``deploy/scripts/*.sh``."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+def _load_config() -> dict[str, Any]:
+    cfg_path = os.environ.get("FAKE_SCRIPT", "")
+    if cfg_path and Path(cfg_path).is_file():
+        data: dict[str, Any] = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+        return data
+    return {}
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    stdin_bytes = b"" if sys.stdin.isatty() else sys.stdin.buffer.read()
+    cfg = _load_config()
+
+    log_path = os.environ.get("FAKE_LOG", "")
+    if log_path:
+        entry = {
+            "tool": "ssh",
+            "argv": argv,
+            "stdin_utf8": stdin_bytes.decode("utf-8", errors="replace"),
+            "stdin_len": len(stdin_bytes),
+        }
+        with Path(log_path).open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+
+    # Optional passthrough to local ssh-gate.sh for sync.sh end-to-end unit testing
+    gate_path = cfg.get("ssh_gate_passthrough")
+    if gate_path and any("ssh-gate" in a for a in argv):
+        # Extract args after ssh-gate
+        idx = next(i for i, a in enumerate(argv) if "ssh-gate" in a)
+        # Could be single string "ssh-gate sync v1.2.3" or separate tokens
+        tail = argv[idx:]
+        gate_args = tail[0].split()[1:] if len(tail) == 1 and " " in tail[0] else tail[1:]
+        res = subprocess.run(
+            ["/bin/bash", str(gate_path), *gate_args],
+            input=stdin_bytes,
+            env=os.environ.copy(),
+            capture_output=True,
+            check=False,
+        )
+        sys.stdout.buffer.write(res.stdout)
+        sys.stderr.buffer.write(res.stderr)
+        return res.returncode
+
+    joined = " ".join(argv)
+    for pattern, response in cfg.get("ssh_responses", {}).items():
+        if pattern in joined:
+            sys.stdout.write(response.get("stdout", ""))
+            sys.stderr.write(response.get("stderr", ""))
+            return int(response.get("rc", 0))
+
+    if "ssh_stdout" in cfg:
+        sys.stdout.write(str(cfg["ssh_stdout"]))
+    if "ssh_stderr" in cfg:
+        sys.stderr.write(str(cfg["ssh_stderr"]))
+    return int(cfg.get("ssh_rc", 0))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

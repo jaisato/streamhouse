@@ -245,3 +245,39 @@ def test_a_query_that_finds_no_slot_within_the_wait_says_how_long_it_waited(
 def test_a_gate_has_at_least_one_slot(con: duckdb.DuckDBPyConnection, slots: int) -> None:
     with pytest.raises(ValueError, match="at least 1"):
         duck.QueryGate(con, slots, wait_s=0)
+
+
+def test_the_dashboard_duckdb_spills_to_its_directory(tmp_path: pytest.TempPathFactory) -> None:
+    import secrets
+    from pathlib import Path
+
+    from streamhouse.config import DashboardSettings, S3Settings
+    from tests.conftest import isolated_settings
+
+    spill = Path(str(tmp_path)) / "dashboard-spill"
+    s3 = isolated_settings(
+        S3Settings,
+        endpoint="http://objectstore:8333",
+        access_key=secrets.token_hex(8),
+        secret_key=secrets.token_hex(16),
+    )
+    with_spill = isolated_settings(
+        DashboardSettings,
+        duckdb_temp_directory=str(spill),
+        duckdb_max_temp_directory_size="2GB",
+    )
+    without_spill = isolated_settings(DashboardSettings)
+
+    con_spill = duck.open_connection(with_spill, s3)
+    con_none = duck.open_connection(without_spill, s3)
+    try:
+        assert con_spill.execute("SELECT current_setting('temp_directory')").fetchone() == (
+            str(spill),
+        )
+        assert con_spill.execute(
+            "SELECT current_setting('max_temp_directory_size')"
+        ).fetchone() == ("1.8 GiB",)
+        assert con_none.execute("SELECT current_setting('temp_directory')").fetchone() == ("",)
+    finally:
+        con_spill.close()
+        con_none.close()

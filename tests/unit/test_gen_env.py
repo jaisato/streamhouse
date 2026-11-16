@@ -18,10 +18,15 @@ TOOLS = ("dirname", "mktemp", "mv", "rm")
 
 @pytest.fixture
 def project(tmp_path: Path) -> Path:
-    (tmp_path / "scripts").mkdir()
-    shutil.copy(ROOT / "scripts" / "gen-env.sh", tmp_path / "scripts" / "gen-env.sh")
-    shutil.copy(ROOT / ".env.example", tmp_path / ".env.example")
-    return tmp_path
+    proj = tmp_path / "repo"
+    (proj / "scripts").mkdir(parents=True)
+    (proj / "deploy").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts" / "gen-env.sh", proj / "scripts" / "gen-env.sh")
+    shutil.copy(ROOT / ".env.example", proj / ".env.example")
+    prod_example = ROOT / "deploy" / "env.production.example"
+    if prod_example.is_file():
+        shutil.copy(prod_example, proj / "deploy" / "env.production.example")
+    return proj
 
 
 def _run(project: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -218,3 +223,93 @@ def test_a_failure_halfway_does_not_touch_the_env_that_force_was_going_to_replac
     assert result.returncode != 0
     assert env.read_text() == "POSTGRES_PASSWORD=mine\n"
     assert _env_files(project) == [".env", ".env.example"]
+
+
+def _run_unchecked(project: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [BASH, str(project / "scripts" / "gen-env.sh"), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_production_refuses_path_inside_repository_or_existing_without_force(
+    project: Path, tmp_path: Path
+) -> None:
+    in_repo = _run_unchecked(project, "--production", "--out", str(project / "prod.env"))
+    assert in_repo.returncode != 0
+    assert not (project / "prod.env").exists()
+
+    out = tmp_path / "external" / "prod.env"
+    out.parent.mkdir(parents=True)
+    out.write_text("EXISTING=1\n", encoding="utf-8")
+
+    existing = _run_unchecked(project, "--production", "--out", str(out))
+    assert existing.returncode != 0
+    assert out.read_text(encoding="utf-8") == "EXISTING=1\n"
+
+    forced = _run_unchecked(
+        project,
+        "--production",
+        "--out",
+        str(out),
+        "--domain",
+        "streamhouse.example.test",
+        "--acme-email",
+        "ops@streamhouse.example.test",
+        "--force",
+    )
+    assert forced.returncode == 0, forced.stderr
+
+
+def test_production_generates_0600_env_with_distinct_secrets_and_options(
+    project: Path, tmp_path: Path
+) -> None:
+    out = tmp_path / "external" / "prod.env"
+    res = _run_unchecked(
+        project,
+        "--production",
+        "--out",
+        str(out),
+        "--domain",
+        "streamhouse.localhost",
+        "--acme-email",
+        "ops@streamhouse.localhost",
+        "--tls-mode",
+        "internal",
+        "--images",
+        "streamhouse-e2e",
+    )
+    assert res.returncode == 0, res.stderr
+    assert stat.S_IMODE(out.stat().st_mode) == 0o600
+
+    template_keys = re.findall(
+        r"^([A-Z0-9_]+)=",
+        (ROOT / "deploy" / "env.production.example").read_text(encoding="utf-8"),
+        re.M,
+    )
+    generated = dict(re.findall(r"^([A-Z0-9_]+)=(.*)$", out.read_text(encoding="utf-8"), re.M))
+    assert set(template_keys) <= set(generated)
+    assert generated["STREAMHOUSE_DOMAIN"] == "streamhouse.localhost"
+    assert generated["ACME_EMAIL"] == "ops@streamhouse.localhost"
+    assert generated["STREAMHOUSE_TLS_MODE"] == "internal"
+    assert generated["STREAMHOUSE_IMAGE"] == "streamhouse-e2e-app"
+    assert generated["STREAMHOUSE_SPARK_IMAGE"] == "streamhouse-e2e-spark"
+    assert generated["STREAMHOUSE_AIRFLOW_IMAGE"] == "streamhouse-e2e-airflow"
+
+    secret_keys = [
+        line.split("=", 1)[0]
+        for line in (ROOT / "deploy" / "env.production.example")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if re.fullmatch(r"[A-Z0-9_]+=", line)
+        and line.split("=", 1)[0] not in {"STREAMHOUSE_DOMAIN", "ACME_EMAIL"}
+    ]
+    secret_vals = [generated[k] for k in secret_keys]
+    assert all(secret_vals)
+    assert len(set(secret_vals)) == len(secret_vals)
+    for k in secret_keys:
+        if k.startswith("STREAMHOUSE_S3_"):
+            assert re.fullmatch(r"[A-Za-z0-9]+", generated[k]), k
+        assert generated[k] not in (res.stdout + res.stderr), k

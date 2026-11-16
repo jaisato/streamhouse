@@ -43,6 +43,13 @@ POOL_SIZE = 5
 #: request fails as ``database_unavailable`` rather than hang.
 CONNECT_TIMEOUT_S = 5
 POOL_TIMEOUT_S = 5
+#: Per-statement deadline (ms) on API connections; above ``CHAIN_LOCK_TIMEOUT_MS`` (5 000 ms).
+STATEMENT_TIMEOUT_MS = 15_000
+#: Maximum time (ms) a session may stay ``idle in transaction`` before Postgres aborts it.
+IDLE_IN_TRANSACTION_TIMEOUT_MS = 60_000
+#: TCP keepalive ``(idle_s, interval_s, count)`` and ``TCP_USER_TIMEOUT`` (ms) on libpq sockets.
+KEEPALIVES = (10, 5, 3)
+TCP_USER_TIMEOUT_MS = 30_000
 
 metadata = MetaData()
 
@@ -147,6 +154,7 @@ export_jobs = Table(
     Column("manifest", _JSON),
     Column("error", Text),
     Column("files_deleted_at", DateTime(timezone=True)),
+    Column("heartbeat_at", DateTime(timezone=True)),
     CheckConstraint("format IN ('parquet', 'csv')", name="export_jobs_format_check"),
     CheckConstraint(
         "status IN ('pending', 'running', 'succeeded', 'failed', 'expired')",
@@ -162,22 +170,25 @@ export_jobs = Table(
 )
 
 
-def make_engine(settings: DatabaseSettings) -> Engine:
+def make_engine(
+    settings: DatabaseSettings, *, statement_timeout_ms: int | None = STATEMENT_TIMEOUT_MS
+) -> Engine:
     """Return a pooled engine on the Postgres of ``settings``, through psycopg.
 
-    Every session runs in UTC whatever the server's default, so ``timestamptz`` values come back
-    in UTC and date arithmetic in SQL means the same everywhere. Every transaction runs in ``READ
-    COMMITTED`` whatever the server's default, as the audit chain's lock needs: each statement
-    then reads what was committed before it, so an append that waited for the lock reads the head
-    the previous one left. ``pool_pre_ping`` replaces a connection the server closed (a restart,
-    an idle timeout) before handing it out. Opening a connection gives up after
-    :data:`CONNECT_TIMEOUT_S` and waiting for one from a full pool after :data:`POOL_TIMEOUT_S`,
-    so a database that does not answer fails a request in seconds instead of holding its thread.
-    An error of a statement never shows its parameters (``hide_parameters``): those of the key
-    store carry the HMAC of a secret, a subject and a label, and the text of an error reaches
-    tracebacks and logs.
+    Every session runs in UTC whatever the server's default, bounds idle-in-transaction sessions
+    to :data:`IDLE_IN_TRANSACTION_TIMEOUT_MS`, and—unless ``statement_timeout_ms`` is ``None`` (as
+    during schema migrations)—bounds every statement to ``statement_timeout_ms``. TCP keepalives
+    (:data:`KEEPALIVES`) and :data:`TCP_USER_TIMEOUT_MS` drop dead peer sockets quickly. Every
+    transaction runs in ``READ COMMITTED`` whatever the server's default, as the audit chain's
+    lock needs, ``pool_pre_ping`` replaces closed connections before checkout, and
+    ``hide_parameters`` keeps secrets, HMACs and subjects out of error messages and logs.
     """
     url = make_url(settings.dsn()).set(drivername="postgresql+psycopg")
+    options = ["-c TimeZone=UTC"]
+    if statement_timeout_ms is not None:
+        options.append(f"-c statement_timeout={int(statement_timeout_ms)}")
+    options.append(f"-c idle_in_transaction_session_timeout={IDLE_IN_TRANSACTION_TIMEOUT_MS}")
+    idle_s, interval_s, count = KEEPALIVES
     return create_engine(
         url,
         pool_size=POOL_SIZE,
@@ -185,7 +196,15 @@ def make_engine(settings: DatabaseSettings) -> Engine:
         pool_pre_ping=True,
         isolation_level="READ COMMITTED",
         hide_parameters=True,
-        connect_args={"options": "-c TimeZone=UTC", "connect_timeout": CONNECT_TIMEOUT_S},
+        connect_args={
+            "options": " ".join(options),
+            "connect_timeout": CONNECT_TIMEOUT_S,
+            "keepalives": 1,
+            "keepalives_idle": idle_s,
+            "keepalives_interval": interval_s,
+            "keepalives_count": count,
+            "tcp_user_timeout": TCP_USER_TIMEOUT_MS,
+        },
     )
 
 

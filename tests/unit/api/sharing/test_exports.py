@@ -21,9 +21,11 @@ from streamhouse.api.sharing import exports as exports_module
 from streamhouse.api.sharing.exports import (
     EXPORT_REQUESTS_LOCK,
     GAVE_UP,
+    MAX_EXPORTS_PER_DAY,
     MAX_OPEN_EXPORTS,
     ExportJob,
     ExportJobStore,
+    ExportQuotaExceeded,
     ExportRequest,
     TooManyExports,
     export_requests_lock_sql,
@@ -624,6 +626,56 @@ def test_only_running_exports_are_taken_back(store: ExportJobStore, clock: FakeC
     ]
 
 
+def test_a_long_export_keeps_beating_and_is_not_requeued(
+    store: ExportJobStore, clock: FakeClock
+) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    store.request(OTHER_HOLDER, ExportRequest(), OTHER_ACTOR)
+    beating, silent = claimed(store), claimed(store)
+
+    clock.advance(timedelta(minutes=20))
+    assert store.heartbeat(beating) is True
+    clock.advance(timedelta(minutes=20))
+    assert store.heartbeat(beating) is True  # beat at START + 40 min
+    clock.advance(timedelta(minutes=5))  # now START + 45 min: started 45m ago, beat 5m ago
+
+    assert store.requeue_stale(clock.now(), STALE) == 1
+    still_running = store.get(beating.id, HOLDER)
+    assert still_running == replace(beating, heartbeat_at=START + timedelta(minutes=40))
+    requeued = store.get(silent.id, OTHER_HOLDER)
+    assert requeued is not None
+    assert (requeued.status, requeued.attempts, requeued.heartbeat_at) == ("pending", 1, None)
+
+    # Once the beating worker stops beating past STALE, it is requeued and its heartbeat cleared.
+    clock.advance(STALE + timedelta(seconds=1))
+    assert store.requeue_stale(clock.now(), STALE) == 1
+    taken_back = store.get(beating.id, HOLDER)
+    assert taken_back is not None
+    assert (taken_back.status, taken_back.attempts, taken_back.heartbeat_at) == ("pending", 1, None)
+
+
+def test_a_heartbeat_after_requeue_changes_nothing(store: ExportJobStore, clock: FakeClock) -> None:
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    first_attempt = claimed(store)
+    clock.advance(timedelta(minutes=5))
+    assert store.heartbeat(first_attempt) is True
+
+    clock.advance(STALE + timedelta(seconds=1))
+    assert store.requeue_stale(clock.now(), STALE) == 1
+    clock.advance(timedelta(minutes=1))
+
+    assert store.heartbeat(first_attempt) is False
+    pending = store.get(first_attempt.id, HOLDER)
+    assert pending is not None
+    assert (pending.status, pending.attempts, pending.heartbeat_at) == ("pending", 1, None)
+
+    second_attempt = claimed(store)
+    assert (second_attempt.attempts, second_attempt.heartbeat_at) == (2, None)
+    assert store.heartbeat(first_attempt) is False
+    still_second = store.get(first_attempt.id, HOLDER)
+    assert still_second == second_attempt
+
+
 # --- expired exports --------------------------------------------------------------------------
 
 
@@ -780,3 +832,81 @@ def test_the_files_of_a_live_pending_or_running_export_never_await_deletion(
         assert store.mark_files_deleted(job.id) is None
         assert store.get(job.id, job.holder) == job
     assert store.mark_files_deleted(uuid4()) is None
+
+
+# --- daily quota ------------------------------------------------------------------------------
+
+
+def test_the_eleventh_export_in_a_day_is_refused_with_when_to_come_back(
+    engine: Engine, clock: FakeClock
+) -> None:
+    ten_am = START.replace(hour=10, minute=0, second=0, microsecond=0)
+    clock.set(ten_am)
+    store = ExportJobStore(engine, AuditLog(clock), clock)
+    assert MAX_EXPORTS_PER_DAY == 10
+    for _ in range(10):
+        store.request(HOLDER, ExportRequest(), ACTOR)
+        job = claimed(store)
+        store.complete(job, prefix_of(job), MANIFEST, ten_am + timedelta(days=7))
+
+    clock.set(ten_am + timedelta(hours=1))
+    with pytest.raises(ExportQuotaExceeded) as excinfo:
+        store.request(HOLDER, ExportRequest(), ACTOR)
+    assert excinfo.value.retry_after_s == 82_800
+    assert store.request(OTHER_HOLDER, ExportRequest(), OTHER_ACTOR).holder == OTHER_HOLDER
+
+    clock.set(ten_am + timedelta(days=1, seconds=1))
+    eleventh = store.request(HOLDER, ExportRequest(), ACTOR)
+    assert eleventh.status == "pending"
+
+
+def test_the_open_cap_is_checked_before_the_daily_quota(engine: Engine, clock: FakeClock) -> None:
+    store = ExportJobStore(engine, AuditLog(clock), clock, max_open=3, max_per_day=10)
+    for _ in range(7):
+        store.request(HOLDER, ExportRequest(), ACTOR)
+        job = claimed(store)
+        store.complete(job, prefix_of(job), MANIFEST, START + timedelta(days=7))
+    for _ in range(3):
+        store.request(HOLDER, ExportRequest(), ACTOR)
+
+    with pytest.raises(TooManyExports):
+        store.request(HOLDER, ExportRequest(), ACTOR)
+
+
+def test_a_refused_request_writes_nothing(engine: Engine, clock: FakeClock) -> None:
+    store = ExportJobStore(engine, AuditLog(clock), clock, max_per_day=2)
+    for _ in range(2):
+        store.request(HOLDER, ExportRequest(), ACTOR)
+        job = claimed(store)
+        store.complete(job, prefix_of(job), MANIFEST, START + timedelta(days=7))
+    jobs_before = store.for_holder(HOLDER)
+    audit_before = audit_rows(engine)
+
+    with pytest.raises(ExportQuotaExceeded):
+        store.request(HOLDER, ExportRequest(), ACTOR)
+
+    assert store.for_holder(HOLDER) == jobs_before
+    assert audit_rows(engine) == audit_before
+
+
+def test_failed_and_expired_exports_count_for_the_quota(engine: Engine, clock: FakeClock) -> None:
+    store = ExportJobStore(engine, AuditLog(clock), clock, max_per_day=2)
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    store.fail(claimed(store), RuntimeError("down"))
+    store.request(HOLDER, ExportRequest(), ACTOR)
+    job = claimed(store)
+    store.complete(job, prefix_of(job), MANIFEST, START + timedelta(minutes=5))
+    clock.advance(timedelta(minutes=10))
+    assert len(store.expire_due(clock.now())) == 1
+
+    with pytest.raises(ExportQuotaExceeded) as excinfo:
+        store.request(HOLDER, ExportRequest(), ACTOR)
+    assert excinfo.value.retry_after_s == 86_400 - 600
+
+
+@pytest.mark.parametrize("bad", [0, -1])
+def test_max_exports_per_day_must_be_at_least_one(
+    engine: Engine, clock: FakeClock, bad: int
+) -> None:
+    with pytest.raises(ValueError, match="at least one"):
+        ExportJobStore(engine, AuditLog(clock), clock, max_per_day=bad)

@@ -117,7 +117,7 @@ PAGE_ERRORS = {
     "403": {"forbidden"},
     "406": {"not_acceptable"},
     "422": {"invalid_request"},
-    "429": {"rate_limited"},
+    "429": {"rate_limited", "too_many_in_flight"},
     "503": {"database_unavailable", "audit_unavailable", "busy", "lakehouse_unavailable"},
 }
 #: Those of a page under a grant: the same, a grant that is not there and a type out of its scope.
@@ -126,7 +126,7 @@ GRANTED_PAGE_ERRORS = PAGE_ERRORS | {"403": {"forbidden", "out_of_scope"}, "404"
 ROLE_ERRORS = {
     "401": {"unauthorized"},
     "403": {"forbidden"},
-    "429": {"rate_limited"},
+    "429": {"rate_limited", "too_many_in_flight"},
     "503": {"database_unavailable", "audit_unavailable"},
 }
 #: The error codes of each operation, by status: exactly what its handlers and dependencies raise.
@@ -135,7 +135,7 @@ ERRORS: dict[tuple[str, str], dict[str, set[str]]] = {
     ("get", "/ready"): {"503": {"not_ready"}},
     ("get", "/me"): {
         "401": {"unauthorized"},
-        "429": {"rate_limited"},
+        "429": {"rate_limited", "too_many_in_flight"},
         "503": {"database_unavailable"},
     },
     ("get", "/me/data"): PAGE_ERRORS,
@@ -143,18 +143,19 @@ ERRORS: dict[tuple[str, str], dict[str, set[str]]] = {
     ("get", "/me/data/schema"): {
         "401": {"unauthorized"},
         "422": {"invalid_request"},
-        "429": {"rate_limited"},
+        "429": {"rate_limited", "too_many_in_flight"},
         "503": {"database_unavailable"},
     },
     ("get", "/me/grants"): ROLE_ERRORS,
-    ("post", "/me/grants"): ROLE_ERRORS | {"422": {"invalid_request"}},
+    ("post", "/me/grants"): ROLE_ERRORS
+    | {"409": {"grant_quota_exceeded"}, "422": {"invalid_request"}},
     ("delete", "/me/grants/{grant_id}"): ROLE_ERRORS
     | {"404": {"not_found"}, "422": {"invalid_request"}},
     ("get", "/grants"): ROLE_ERRORS,
     ("get", "/grants/{grant_id}/data"): GRANTED_PAGE_ERRORS,
     ("get", "/grants/{grant_id}/sessions"): GRANTED_PAGE_ERRORS,
     ("post", "/me/exports"): ROLE_ERRORS
-    | {"409": {"too_many_exports"}, "422": {"invalid_request"}},
+    | {"409": {"too_many_exports", "export_quota_exceeded"}, "422": {"invalid_request"}},
     ("get", "/me/exports"): ROLE_ERRORS,
     ("get", "/me/exports/{export_id}"): ROLE_ERRORS
     | {"404": {"not_found"}, "410": {"export_expired"}, "422": {"invalid_request"}},
@@ -162,19 +163,19 @@ ERRORS: dict[tuple[str, str], dict[str, set[str]]] = {
     ("post", "/admin/audit/verify"): {
         "401": {"unauthorized"},
         "403": {"forbidden"},
-        "429": {"rate_limited"},
+        "429": {"rate_limited", "too_many_in_flight"},
         "503": {"database_unavailable", "audit_unavailable", "busy"},
     },
 }
 #: The headers each error status comes with besides the request id of every response (global
-#: constraints: 401 tells the scheme, 429 and 503 say when to come back).
+#: constraints: 401 tells the scheme, 409, 429 and 503 say when to come back).
 HEADERS = {
     "400": set(),
     "401": {"WWW-Authenticate"},
     "403": set(),
     "404": set(),
     "406": set(),
-    "409": set(),
+    "409": {"Retry-After"},
     "410": set(),
     "422": set(),
     "429": {"Retry-After", "X-RateLimit-Remaining"},

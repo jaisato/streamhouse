@@ -1,0 +1,113 @@
+#cloud-config
+disable_root: true
+ssh_pwauth: false
+timezone: Etc/UTC
+
+swap:
+  filename: /swapfile
+  size: 2G
+
+groups:
+  - docker
+
+users:
+  - name: deploy
+    groups:
+      - docker
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys:
+      - '${admin_authorized_key}'
+%{ if ci_authorized_key != "" }
+      - '${ci_authorized_key}'
+%{ endif }
+
+apt:
+  sources:
+    docker:
+      keyid: 9DC858229FC7DD38854AE2D88D81803C0EBFCD88
+      source: "deb [signed-by=$KEY_FILE] https://download.docker.com/linux/ubuntu $RELEASE stable"
+
+packages:
+  - ca-certificates
+  - curl
+  - fail2ban
+  - unattended-upgrades
+
+write_files:
+  - path: /etc/ssh/sshd_config.d/50-streamhouse.conf
+    permissions: "0644"
+    content: |
+      PermitRootLogin no
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      X11Forwarding no
+      AllowTcpForwarding no
+      AllowAgentForwarding no
+      AllowUsers deploy
+
+  - path: /etc/docker/daemon.json
+    permissions: "0644"
+    content: |
+      {
+        "log-driver": "local",
+        "log-opts": {
+          "max-size": "20m",
+          "max-file": "5"
+        },
+        "live-restore": true
+      }
+
+  - path: /etc/sysctl.d/60-streamhouse.conf
+    permissions: "0644"
+    content: |
+      vm.swappiness=10
+
+  - path: /etc/apt/apt.conf.d/20auto-upgrades
+    permissions: "0644"
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+
+  - path: /etc/apt/apt.conf.d/52streamhouse-reboot
+    permissions: "0644"
+    content: |
+      Unattended-Upgrade::Automatic-Reboot "true";
+      Unattended-Upgrade::Automatic-Reboot-Time "05:45";
+
+  - path: /etc/fail2ban/jail.local
+    permissions: "0644"
+    content: |
+      [DEFAULT]
+      bantime = 1h
+      findtime = 10m
+      maxretry = 5
+
+      [sshd]
+      enabled = true
+      mode = normal
+
+  - path: /etc/systemd/system/streamhouse-backup.service
+    permissions: "0644"
+    content: |
+      ${backup_service}
+
+  - path: /etc/systemd/system/streamhouse-backup.timer
+    permissions: "0644"
+    content: |
+      ${backup_timer}
+
+  - path: /usr/local/lib/streamhouse/ssh-gate
+    permissions: "0755"
+    content: |
+      ${ssh_gate}
+
+runcmd:
+  - sysctl --system
+  - apt-get update
+  - apt-get install -y docker-ce=${docker_version} docker-ce-cli=${docker_version} containerd.io docker-buildx-plugin docker-compose-plugin
+  - apt-mark hold docker-ce docker-ce-cli
+  - install -d -o deploy -g deploy -m 0750 /opt/streamhouse /opt/streamhouse/releases /var/backups/streamhouse
+  - systemctl daemon-reload
+  - systemctl enable --now docker fail2ban streamhouse-backup.timer
+  - systemctl restart ssh

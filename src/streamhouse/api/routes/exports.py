@@ -39,7 +39,7 @@ from streamhouse.api.personal import personal_data
 from streamhouse.api.portability.utc import utc_text
 from streamhouse.api.routes import exports_docs as docs
 from streamhouse.api.sharing.export_objects import object_prefix
-from streamhouse.api.sharing.exports import ExportJob, TooManyExports
+from streamhouse.api.sharing.exports import ExportJob, ExportQuotaExceeded, TooManyExports
 
 router = APIRouter(prefix="/me", tags=["exports"])
 
@@ -51,13 +51,15 @@ router = APIRouter(prefix="/me", tags=["exports"])
     summary=docs.REQUEST_SUMMARY,
     description=docs.REQUEST_DESCRIPTION,
     response_description="La exportación pedida, pendiente.",
-    responses=error_responses(*ROLE_ERRORS, "too_many_exports", "invalid_request"),
+    responses=error_responses(
+        *ROLE_ERRORS, "too_many_exports", "export_quota_exceeded", "invalid_request"
+    ),
     openapi_extra=personal_data(*docs.EXPORTS_LEGAL_BASIS),  # the export names its holder
 )
 def request_export(
     request: Request, ctx: Ctx, holder: Holder, body: docs.ExportBody
 ) -> docs.ExportView:
-    """Queue the export ``body`` asks for of the key's holder; 409 if they have too many open."""
+    """Queue the export ``body`` asks for of the key's holder; 409 if open cap or quota is full."""
     try:
         with refused_unless_audited(AuditAction.EXPORT_REQUESTED):
             job = ctx.exports.request(
@@ -65,6 +67,13 @@ def request_export(
             )
     except TooManyExports as error:
         raise ApiError(409, "too_many_exports", str(error)) from None
+    except ExportQuotaExceeded as error:
+        raise ApiError(
+            409,
+            "export_quota_exceeded",
+            str(error),
+            headers={"Retry-After": str(error.retry_after_s)},
+        ) from None
     return docs.ExportView.of(job, ctx.clock.now())
 
 

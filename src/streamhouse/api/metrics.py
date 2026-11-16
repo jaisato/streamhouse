@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any, Protocol
 
 import pyarrow
 from prometheus_client import (
@@ -28,6 +29,7 @@ from streamhouse.api.audit import (
     UnreadableAnchor,
     VerifyResult,
 )
+from streamhouse.api.audit_anchors import ANCHOR_CONNECT_TIMEOUT_S, ANCHOR_READ_TIMEOUT_S
 from streamhouse.api.db import as_utc
 from streamhouse.api.errors import KNOWN_ERROR_CODES
 from streamhouse.api.keys import AuthFailure
@@ -35,7 +37,9 @@ from streamhouse.api.portability.duckpool import DuckPool
 from streamhouse.api.sharing.export_worker import ExportWorker
 from streamhouse.api.sharing.exports import ExportJobStore, QueueState
 from streamhouse.clock import Clock
+from streamhouse.config import S3Settings
 from streamhouse.logging import get_logger
+from streamhouse.storage.s3 import make_s3_client
 
 disable_created_metrics()  # type: ignore[no-untyped-call]
 
@@ -293,6 +297,123 @@ class AnchorWatch(Collector):
                 )
             )
         return families
+
+
+class ExportBucketSource(Protocol):
+    """Computes the current total byte size of the exports bucket."""
+
+    def total_bytes(self) -> int: ...
+
+
+class S3ExportBucketSizer:
+    """Sums object sizes in ``bucket`` via paginated ``ListObjectsV2`` with anchor timeouts."""
+
+    def __init__(
+        self,
+        bucket: str,
+        *,
+        s3: S3Settings | None = None,
+        client_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        if client_factory is not None:
+            self._client_factory: Callable[[], Any] = client_factory
+        elif s3 is not None:
+            self._client_factory = lambda: make_s3_client(
+                s3,
+                connect_timeout=ANCHOR_CONNECT_TIMEOUT_S,
+                read_timeout=ANCHOR_READ_TIMEOUT_S,
+                retries=0,
+            )
+        else:
+            raise ValueError("either s3 or client_factory is required")
+        self.bucket = bucket
+        self._client: Any = None
+        self._lock = threading.Lock()
+
+    def total_bytes(self) -> int:
+        client = self._s3()
+        total = 0
+        kwargs: dict[str, Any] = {"Bucket": self.bucket}
+        while True:
+            page = client.list_objects_v2(**kwargs)
+            for obj in page.get("Contents", ()):
+                total += int(obj.get("Size", 0))
+            if not page.get("IsTruncated"):
+                return total
+            kwargs["ContinuationToken"] = page["NextContinuationToken"]
+
+    def _s3(self) -> Any:
+        with self._lock:
+            if self._client is None:
+                self._client = self._client_factory()
+            return self._client
+
+
+class ExportBucketWatch(Collector):
+    """Refreshes the exports bucket byte total in a daemon thread so scrapes never block on S3."""
+
+    def __init__(
+        self,
+        source: ExportBucketSource,
+        *,
+        refresh_s: float = 300.0,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._source = source
+        self._refresh_s = refresh_s
+        self._monotonic = monotonic
+        self._lock = threading.Lock()
+        self._bytes: int | None = None
+        self._last_refresh_at: float | None = None
+        self._in_flight = False
+
+    def bytes(self) -> int | None:
+        """Return the latest known byte total without blocking; start a refresh if due."""
+        spawn = False
+        with self._lock:
+            now_mono = self._monotonic()
+            due = (
+                self._last_refresh_at is None
+                or (now_mono - self._last_refresh_at) >= self._refresh_s
+            )
+            if due and not self._in_flight:
+                self._in_flight = True
+                spawn = True
+            current = self._bytes
+        if spawn:
+            threading.Thread(
+                target=self._refresh,
+                name="export-bucket-watch",
+                daemon=True,
+            ).start()
+        return current
+
+    def _refresh(self) -> None:
+        try:
+            next_bytes: int | None = self._source.total_bytes()
+        except Exception as error:
+            _log.warning(
+                "api_metrics_source_failed",
+                source="export_bucket",
+                error=type(error).__name__,
+            )
+            next_bytes = None
+        with self._lock:
+            self._bytes = next_bytes
+            self._last_refresh_at = self._monotonic()
+            self._in_flight = False
+
+    def collect(self) -> Iterable[Metric]:
+        current = self.bytes()
+        if current is None:
+            return ()
+        return (
+            GaugeMetricFamily(
+                "streamhouse_api_export_bucket_bytes",
+                "Total bytes stored in the exports bucket.",
+                value=current,
+            ),
+        )
 
 
 class ApiMetrics:

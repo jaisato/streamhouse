@@ -53,33 +53,88 @@ Detalle en [docs/api.md](docs/api.md) y en el [ADR-0011](docs/adr/0011-api-fasta
   La cadena delata una fila editada o borrada, pero no el recorte de las últimas filas ni una reescritura de quien sea
   dueño de la tabla: eso solo lo delatan el recuento y la cabeza guardados fuera de la base (`streamhouse api audit
   verify` los da siempre).
-- **Sin clave**: `/health`, `/ready`, `/docs` y `/openapi.json`. `/ready` dice qué dependencia falla, nunca el texto del
-  error. `/docs` carga Swagger UI de un CDN sin versión exacta ni SRI.
-- **Límite de peticiones** por clave (120 por minuto, ráfaga de 30), en la memoria del único proceso; solo gasta una
-  clave autenticada. No cubre las rutas sin clave.
-- **Pendiente del proxy de producción (PR 18)**: TLS, `forwarded_allow_ips`, la CSP de `/docs` (o apagarlo) y un límite
-  para las rutas sin clave. Los 401 hoy solo quedan en el log; su rastro llega en la PR 17.
+- **Sin clave**: `/health`, `/ready`, `/docs`, `/openapi.json` y `/quality/*`. `/ready` dice qué dependencia falla,
+  nunca el texto del error, y en producción Caddy bloquea `/ready` y `/metrics*` con 404 en el borde. `/docs` fija
+  `swagger-ui-dist@5.34.1` con SRI SHA-384, favicon `data:` y su propia CSP con hash del script en línea; `/quality/*`
+  sirve por lista blanca (`data_docs/` y `art10/`, extensiones conocidas, ≤ 10 MiB, sin listado).
+- **Límites de abuso**: 120 peticiones por minuto por clave (ráfaga de 30), como mucho 2 peticiones en vuelo a la vez
+  por clave (`429 too_many_in_flight`), `limit_concurrency=48` global en uvicorn, cuotas de 24 h por titular para
+  exportaciones (`10/día`) y concesiones (`20/día`), y cubo por IP de cliente para fallos de autenticación (`20/min`,
+  ráfaga `10`, confiando en `X-Forwarded-For` solo desde la subred fija de Caddy). Los 401 dejan rastro por motivo en
+  `/metrics` y en el log estructurado.
 
 ### Cuadro de mando (fase 4)
 
 Detalle en [docs/dashboard.md](docs/dashboard.md) y en el [ADR-0014](docs/adr/0014-cuadro-de-mando-streamlit-sobre-gold.md).
 
-- **Sin autenticación propia**: el host solo lo ve en `127.0.0.1:8501`, pero en compose escucha en todas las
-  interfaces de su contenedor, y cualquier contenedor de la red del proyecto llega a `dashboard:8501` sin credencial.
-  Su exposición (TLS, identidad, cabeceras, rechazo de los WebSocket de otro origen) queda para el proxy de producción
-  (PR 18).
+- **Sin autenticación propia**: en local el host solo lo ve en `127.0.0.1:8501`; en producción queda detrás de Caddy
+  con TLS, cabeceras de endurecimiento, CSP propia sin `'unsafe-eval'` y rechazo `403` en el borde de cualquier
+  WebSocket `/_stcore/stream` cuyo `Origin` no coincida con `https://<dominio>`.
 - **Solo agregados de Gold y de calidad**, leídos con DuckDB: ninguna consulta devuelve columnas del conductor. Lo
   personal solo sale de la API, con la clave de un titular de demostración (`STREAMHOUSE_DASHBOARD_DEMO_API_KEY`), y
   queda en su auditoría.
-- **Secretos**: el servicio recibe el token de solo lectura del plano de control y la clave de demostración, nunca el
-  token completo, el pepper de la API ni la contraseña de la base. La clave y el token no aparecen en la página (el
-  `curl` lleva la clave enmascarada), ni en el log, ni en los errores: cada página enseña un texto fijo, sin traza ni
-  ubicaciones, y Salud, del estado de cada query, solo la frase con que Spark lo empieza (lo que va detrás puede
-  nombrar una ubicación del almacén o citar un error). Las claves S3 son todavía las de todos los servicios, con
-  escritura; una identidad de solo lectura llega con producción.
-- **Nada sale de la máquina, con una excepción**: sin estadísticas de uso de Streamlit, sin la consulta de la IP pública
-  en el arranque y sin favicon ni iconos de terceros; pero ante un WebSocket de otro origen, Streamlit consulta una
-  dirección externa (`checkip.amazonaws.com`) para conocer su IP pública. Lo cerrará el proxy de producción (PR 18).
+- **Secretos e identidad de almacén**: el servicio recibe el token de solo lectura del plano de control y la clave de
+  demostración, nunca el token completo, el pepper de la API ni la contraseña de la base. La clave y el token no
+  aparecen en la página (el `curl` lleva la clave enmascarada), ni en el log, ni en los errores: cada página enseña un
+  texto fijo, sin traza ni ubicaciones, y Salud, del estado de cada query, solo la frase con que Spark lo empieza. En
+  producción usa su propia identidad S3 `dashboard`, limitada a lectura y listado de `lakehouse` y `quality`.
+- **Sin salida a Internet**: sin estadísticas de uso de Streamlit, sin consulta de IP pública en el arranque, sin
+  favicon ni iconos de terceros y, en producción, dentro de una red Docker `internal: true` donde además Caddy corta en
+  el borde los WebSocket de otro origen antes de que Tornado intente consultar `checkip.amazonaws.com`.
 
-Esta página se amplía en cada fase con las medidas que esa fase introduce: datos sintéticos y seudonimización con el
-simulador, y el modelo de amenazas de producción con la infraestructura de despliegue.
+### Producción (fase 5)
+
+Detalle de arquitectura en [docs/architecture.md](docs/architecture.md), despliegue en [docs/deploy.md](docs/deploy.md),
+operación en [docs/runbook.md](docs/runbook.md#producción) y diseño en el
+[ADR-0017](docs/adr/0017-infraestructura-de-produccion-en-un-servidor.md).
+
+- **Activos protegidos**:
+  - datos sintéticos del lakehouse y de las exportaciones asociados a seudónimos de conductores;
+  - secretos criptográficos y credenciales (`/opt/streamhouse/.env`: peppers del productor y de la API, seis pares S3,
+    contraseñas de Postgres y Airflow, tokens internos);
+  - integridad de la cadena de auditoría (`audit_log` en PostgreSQL y sus anclas en `s3://quality/audit/anchors/`);
+  - disponibilidad y cómputo del servidor en Hetzner Cloud (`cx53`) y su cuota mensual.
+- **Actores considerados**:
+  - visitante anónimo en Internet (escaneo, abuso de ancho de banda o intentos de fuerza bruta contra HTTP y SSH);
+  - titular o tercero con una clave de API válida (o con la clave de demostración si se publica) que intenta agotar
+    memoria, conexiones, espacio de exportaciones o leer fuera de su alcance;
+  - proceso o contenedor comprometido dentro del stack (por ejemplo `api` o `dashboard`, los únicos alcanzables desde
+    Caddy) que intenta escalar hacia la base, otros buckets o Internet;
+  - atacante con acceso a la clave SSH de despliegue automatizado o a la cuenta de GitHub / GHCR.
+- **Superficies de exposición**:
+  - `80/tcp` y `443/tcp` en Caddy con los cuatro nombres (`<dominio>`, `api.<dominio>`, `airflow.<dominio>` solo lectura
+    tras login y `files.<dominio>` solo `GET`/`HEAD` sobre `/exports/*`);
+  - `22/tcp` en el anfitrión con `sshd` endurecido (`deploy` únicamente, claves `ed25519`, `fail2ban`);
+  - paquetes de imágenes en GHCR y flujos de GitHub Actions que construyen y despliegan versiones.
+- **Mitigaciones en vigor**:
+  - **Aislamiento de red y puertos**: red `streamhouse` con `internal: true` y subred fija; ningún servicio salvo Caddy
+    sale a Internet ni publica puertos en el host; `docker-socket-proxy` aislado en `docker-api` solo para el scheduler.
+  - **Separación de privilegios en datos**: seis identidades S3 (`admin`, `lakehouse`, `api`, `signer` de solo lectura
+    sobre `exports`, `dashboard` y `tasks`) y rol PostgreSQL `streamhouse_app` sin propiedad de tablas ni permiso para
+    borrar o truncar `audit_log` ni alterar `alembic_version`.
+  - **Endurecimiento de contenedores e imágenes**: imágenes base y de terceros fijadas por digest SHA-256, constraints
+    de Airflow verificadas por suma SHA-256, escaneo con Trivy (cero HIGH/CRITICAL sin corregir en `app` y `airflow`,
+    cero CRITICAL en `spark`), usuarios no root, `cap_drop: ALL`, `no-new-privileges`, `memswap_limit = memory` (cero
+    swap) y tareas efímeras de `DockerOperator` con los mismos topes y `pids_limit=512`.
+  - **Borde HTTP y enlaces**: HSTS, CSP por superficie, cuerpo ≤ 1 MB, logs de Caddy con query string redactada
+    (`?REDACTED` para no filtrar `X-Amz-Signature` ni cursores), caducidad de 15 min en URLs prefirmadas y derrame de
+    exportaciones acotado en volumen propio (`api-spill`, 8 GB) con latido cada 60 s.
+  - **Guardián SSH y copias**: clave de administración acotada por `from=` en `authorized_keys`; clave de CI forzada a
+    `/usr/local/lib/streamhouse/ssh-gate` (`root:root`, fuera del árbol sincronizado), que solo admite `sync`, `deploy`,
+    `rollback` y `status`; cerrojo `flock` entre despliegue y copia nocturna; copias de 7 días con anclas verificadas.
+- **Riesgos aceptados en `v0.1.0`**:
+  - pertenecer al grupo `docker` en el servidor equivale en la práctica a `root` local para el usuario `deploy`;
+  - `~deploy/.docker/config.json` guarda sin cifrar en el servidor un PAT clásico de GHCR limitado a `read:packages` y
+    90 días de validez;
+  - el puerto `22/tcp` permanece abierto en el cortafuegos de Hetzner (mitigado con solo `ed25519`, `fail2ban`, `from=`
+    opcional en la clave del dueño y `command=` forzado en la de CI);
+  - la identidad S3 `tasks` tiene lectura y escritura en los tres buckets porque `DockerOperator` reenvía el mismo juego
+    de variables a todas las tareas programadas (el scheduler no está expuesto a Internet);
+  - el inicio de sesión de Airflow no incorpora bloqueo por intentos fallidos en la propia aplicación ni Caddy aplica un
+    límite global de peticiones por IP en el borde;
+  - la clave SSH de CI equivale al control del stack en el servidor, porque despliega y ejecuta los guiones del paquete
+    de la versión publicada (se protege mediante el entorno `production` de GitHub);
+  - todo el sistema reside en un único servidor y tanto el disco vivo como las copias automáticas del proveedor están en
+    la misma cuenta de Hetzner Cloud (aceptable para datos sintéticos de demostración);
+  - publicar las credenciales de solo lectura del usuario `demo` de Airflow (o en el futuro una clave de demostración de
+    la API) expone esas vistas a cualquier visitante dentro de las cuotas configuradas.

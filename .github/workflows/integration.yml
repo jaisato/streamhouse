@@ -58,9 +58,9 @@ jobs:
       # libre del host para Kafka y que Docker lo publica, ventana en la que otro proceso podría ocuparlo.
       - name: Descargar las imágenes de Kafka, SeaweedFS y Postgres
         run: |
-          docker pull apache/kafka:4.4.0
-          docker pull chrislusf/seaweedfs:4.51
-          docker pull postgres:17-alpine
+          docker pull apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+          docker pull chrislusf/seaweedfs:4.51@sha256:f7a49e3f3972ebed5be2ed4befa4a0c68eb7bdddba6e692d42729ceb545134b8
+          docker pull postgres:17-alpine@sha256:a77aa70e641402a21411b92b721c58d10f23b50ae5fdd2333efd22d166e1e5f7
 
       - name: Tests de integración (Kafka, SeaweedFS y Postgres en contenedores)
         run: uv run pytest -m integration tests/integration
@@ -80,7 +80,8 @@ jobs:
         run: |
           . docker/versions.env
           docker build -f docker/spark/Dockerfile \
-            --build-arg "SPARK_IMAGE_TAG=$SPARK_IMAGE_TAG" --build-arg "UV_VERSION=$UV_VERSION" \
+            --build-arg "SPARK_IMAGE_TAG=$SPARK_IMAGE_TAG" --build-arg "SPARK_IMAGE_DIGEST=$SPARK_IMAGE_DIGEST" \
+            --build-arg "UV_VERSION=$UV_VERSION" --build-arg "UV_IMAGE_DIGEST=$UV_IMAGE_DIGEST" \
             -t streamhouse-spark:ci .
           docker run --rm streamhouse-spark:ci driver --version
           docker run --rm --entrypoint /opt/spark/bin/spark-submit streamhouse-spark:ci --version

@@ -970,3 +970,23 @@ def test_no_page_under_one_holder_s_grant_brings_a_row_of_another(
     for page in pages:
         assert {row["driver_pseudo_id"] for row in page["data"]} <= {holder}
     assert sum(len(page["data"]) for page in pages) == expected
+
+
+def test_the_quota_answers_409_with_retry_after(
+    client: TestClient, ctx: ApiContext, clock: FakeClock
+) -> None:
+    ten_am = START.replace(hour=10, minute=0, second=0, microsecond=0)
+    clock.set(ten_am)
+    key = holder_key(ctx)
+    body = {"grantee": ORGANISATION, "scope": ["sessions"], "purpose": PURPOSE}
+    for _ in range(20):
+        assert client.post("/me/grants", json=body, headers=bearer(key)).status_code == 201
+    clock.set(ten_am + timedelta(hours=1))
+    before = len(audit_rows(ctx))
+
+    response = client.post("/me/grants", json=body, headers=bearer(key))
+
+    assert response.status_code == 409
+    assert response.headers["retry-after"] == "82800"
+    assert response.json()["error"] == "grant_quota_exceeded"
+    assert len(audit_rows(ctx)) == before

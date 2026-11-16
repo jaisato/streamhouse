@@ -526,3 +526,22 @@ def test_no_link_is_written_to_a_log_or_to_the_audit_log(ctx: ApiContext) -> Non
         assert link not in written
         assert parse_qs(urlsplit(link).query)["X-Amz-Signature"][0] not in written
     assert "X-Amz" not in written
+
+
+def test_the_quota_answers_409_with_retry_after(
+    client: TestClient, ctx: ApiContext, clock: FakeClock
+) -> None:
+    ten_am = START.replace(hour=10, minute=0, second=0, microsecond=0)
+    clock.set(ten_am)
+    key = holder_key(ctx)
+    for _ in range(10):
+        succeeded(ctx)
+    clock.set(ten_am + timedelta(hours=1))
+    before = len(audit_rows(ctx))
+
+    response = client.post("/me/exports", json={}, headers=bearer(key))
+
+    assert response.status_code == 409
+    assert response.headers["retry-after"] == "82800"
+    assert response.json()["error"] == "export_quota_exceeded"
+    assert len(audit_rows(ctx)) == before

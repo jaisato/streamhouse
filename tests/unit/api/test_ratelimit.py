@@ -8,7 +8,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from streamhouse.api.ratelimit import Decision, TokenBucketLimiter
+from streamhouse.api.ratelimit import Decision, InFlightLimiter, TokenBucketLimiter
 from tests.unit.api.support import START, FakeClock
 
 
@@ -207,3 +207,76 @@ def test_threads_never_get_more_than_the_burst_plus_what_the_elapsed_time_earns(
         burst * MICROSECONDS_PER_MINUTE + per_minute * clock.span_us()
     )
     assert total >= min(burst, THREADS * CALLS)  # the bucket starts full
+
+
+# --- peek and in-flight slots -----------------------------------------------------------------
+
+
+def test_peek_inspects_without_spending_or_allocating_a_bucket() -> None:
+    clock = FakeClock()
+    limiter = TokenBucketLimiter(per_minute=20, burst=10, clock=clock)
+
+    assert limiter.peek("203.0.113.7") == Decision(allowed=True, retry_after_s=0, remaining=10)
+    assert limiter.bucket_count() == 0
+
+    for _ in range(9):
+        assert limiter.check("203.0.113.7").allowed
+    for _ in range(5):
+        assert limiter.peek("203.0.113.7") == Decision(allowed=True, retry_after_s=0, remaining=1)
+
+    assert limiter.check("203.0.113.7").allowed
+    assert limiter.peek("203.0.113.7") == Decision(allowed=False, retry_after_s=3, remaining=0)
+    clock.advance(timedelta(seconds=3))
+    assert limiter.peek("203.0.113.7") == Decision(allowed=True, retry_after_s=0, remaining=1)
+
+
+def test_in_flight_limiter_bounds_each_key_and_drops_idle_keys() -> None:
+    with pytest.raises(ValueError, match="positive"):
+        InFlightLimiter(0)
+    with pytest.raises(ValueError, match="positive"):
+        InFlightLimiter(-1)
+
+    limiter = InFlightLimiter(per_key=2)
+    assert limiter.in_flight("a") == 0
+    assert limiter.acquire("a") is True
+    assert limiter.acquire("a") is True
+    assert limiter.acquire("a") is False
+    assert limiter.in_flight("a") == 2
+    assert limiter.acquire("b") is True
+
+    limiter.release("a")
+    assert limiter.in_flight("a") == 1
+    limiter.release("a")
+    assert limiter.in_flight("a") == 0
+    limiter.release("a")  # extra release never goes negative
+    assert limiter.in_flight("a") == 0
+    limiter.release("b")
+    assert limiter.in_flight("b") == 0
+
+
+def test_in_flight_limiter_is_thread_safe() -> None:
+    limiter = InFlightLimiter(per_key=2)
+    peak = 0
+    peak_lock = threading.Lock()
+    start = threading.Barrier(THREADS)
+
+    def worker() -> None:
+        nonlocal peak
+        start.wait()
+        for _ in range(CALLS):
+            if limiter.acquire("k"):
+                try:
+                    current = limiter.in_flight("k")
+                    with peak_lock:
+                        peak = max(peak, current)
+                finally:
+                    limiter.release("k")
+
+    threads = [threading.Thread(target=worker) for _ in range(THREADS)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert 1 <= peak <= 2
+    assert limiter.in_flight("k") == 0

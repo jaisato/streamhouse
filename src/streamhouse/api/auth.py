@@ -35,9 +35,9 @@ from streamhouse.logging import get_logger
 AUDIT_RETRY_AFTER_S = 5
 
 #: The error codes of a route that needs a key (:func:`authenticate`), for
-#: :func:`~streamhouse.api.errors.error_responses`: the key, its rate limit and the database it is
-#: looked up in.
-KEY_ERRORS = ("unauthorized", "rate_limited", "database_unavailable")
+#: :func:`~streamhouse.api.errors.error_responses`: the key, its rate and in-flight limits, and the
+#: database it is looked up in.
+KEY_ERRORS = ("unauthorized", "rate_limited", "too_many_in_flight", "database_unavailable")
 #: Those of a route only some roles may use (:func:`require_role`): a refusal, and its audit.
 ROLE_ERRORS = (*KEY_ERRORS, "forbidden", "audit_unavailable")
 
@@ -78,13 +78,30 @@ def authenticate(
     request: Request,
     ctx: Ctx,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_BEARER)],
-) -> Principal:
-    """The principal of the request's key: 401 without a valid one, 429 once it spent its limit.
+) -> Iterator[Principal]:
+    """The principal of the request's key: 401 without a valid one, 429 once throttled or full.
 
-    ``bearer`` is matched in any case. The 429 says when to come back (``Retry-After``, whole
-    seconds) and what is left (``X-RateLimit-Remaining``, 0).
+    When ``Authorization`` is sent from an IP whose auth-failure bucket is empty, 429
+    ``rate_limited`` is raised before inspecting the key. A bad key spends one failure from that
+    IP's bucket and raises 401. A valid key checks its per-key token bucket and holds one in-flight
+    slot for the whole request lifecycle (``scope="request"``).
     """
-    if "authorization" not in request.headers:
+    client_ip = request.client.host if request.client is not None else "unknown"
+    has_auth = "authorization" in request.headers
+    if has_auth:
+        ip_decision = ctx.auth_failures.peek(client_ip)
+        if not ip_decision.allowed:
+            raise ApiError(
+                429,
+                "rate_limited",
+                "too many failed authentication attempts from this address: wait as long as"
+                " Retry-After says",
+                headers={
+                    "Retry-After": str(ip_decision.retry_after_s),
+                    "X-RateLimit-Remaining": str(ip_decision.remaining),
+                },
+            )
+    if not has_auth:
         reason: AuthFailure = "missing"
         presented_key_id: str | None = None
         record = None
@@ -98,6 +115,8 @@ def authenticate(
         reason = checked.failure or "malformed"
         presented_key_id = checked.presented_key_id
     if record is None:
+        if has_auth:
+            ctx.auth_failures.check(client_ip)
         request.state.auth_failure = reason
         request.state.presented_key_id = presented_key_id
         ctx.metrics.auth_failed(reason)
@@ -114,7 +133,17 @@ def authenticate(
                 "X-RateLimit-Remaining": str(decision.remaining),
             },
         )
-    return Principal(key_id=record.key_id, role=record.role, subject=record.subject)
+    if not ctx.in_flight.acquire(record.key_id):
+        raise ApiError(
+            429,
+            "too_many_in_flight",
+            "this key already has as many requests in flight as it may hold at once",
+            headers={"Retry-After": "1"},
+        )
+    try:
+        yield Principal(key_id=record.key_id, role=record.role, subject=record.subject)
+    finally:
+        ctx.in_flight.release(record.key_id)
 
 
 def require_role(*roles: Role) -> Callable[..., Principal]:
@@ -128,7 +157,9 @@ def require_role(*roles: Role) -> Callable[..., Principal]:
     required: list[JsonValue] = [*names]
 
     def role_check(
-        request: Request, ctx: Ctx, principal: Annotated[Principal, Depends(authenticate)]
+        request: Request,
+        ctx: Ctx,
+        principal: Annotated[Principal, Depends(authenticate, scope="request")],
     ) -> Principal:
         if principal.role in allowed:
             return principal

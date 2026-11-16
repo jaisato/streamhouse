@@ -127,7 +127,8 @@ def _engine(
 
     from streamhouse.api import db
 
-    engine = db.make_engine(settings)
+    timeout_ms = None if migrating else db.STATEMENT_TIMEOUT_MS
+    engine = db.make_engine(settings, statement_timeout_ms=timeout_ms)
     try:
         yield engine
     except SQLAlchemyError as error:
@@ -219,6 +220,10 @@ def serve() -> None:
             log_config=None,
             access_log=False,
             proxy_headers=True,
+            forwarded_allow_ips=settings.forwarded_allow_ips,
+            limit_concurrency=settings.limit_concurrency,
+            server_header=False,
+            timeout_keep_alive=5,
         )
     finally:
         ctx.duck.close()

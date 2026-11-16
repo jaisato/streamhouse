@@ -24,6 +24,7 @@ from streamhouse.orchestration.alerts import (
     ALERTS_API_URL_ENV,
     API_METRICS_TOKEN_ENV,
     MAX_ANCHOR_AGE_S_ENV,
+    MAX_EXPORT_BUCKET_BYTES_ENV,
     MAX_EXPORT_WAIT_S_ENV,
     MAX_IDLE_S_ENV,
     MAX_OFFSETS_BEHIND_ENV,
@@ -372,6 +373,55 @@ def test_metrics_that_cannot_be_read_are_an_alert_only_with_a_token() -> None:
     assert [(a.rule, a.severity, dict(a.labels)) for a in alerts] == [
         ("api_metrics_unreadable", "warning", {})
     ]
+
+
+def test_export_bucket_large_fires_above_its_threshold() -> None:
+    from prometheus_client import CollectorRegistry, Gauge, generate_latest
+
+    ten_gib = 10 * 1024**3
+    assert AlertThresholds().max_export_bucket_bytes == ten_gib
+    assert MAX_EXPORT_BUCKET_BYTES_ENV == "STREAMHOUSE_ALERTS_MAX_EXPORT_BUCKET_BYTES"
+
+    def rendered_metrics(size_bytes: int) -> Any:
+        registry = CollectorRegistry()
+        gauge = Gauge(
+            "streamhouse_api_export_bucket_bytes",
+            "Total bytes stored in the exports bucket.",
+            registry=registry,
+        )
+        gauge.set(size_bytes)
+        exposition = HEALTHY_API_METRICS + generate_latest(registry).decode("utf-8")
+        return parse(exposition)
+
+    at_limit = evaluate(
+        _healthy_observation(api_metrics=rendered_metrics(ten_gib)),
+        AlertThresholds(),
+    )
+    assert at_limit == []
+
+    above_limit = evaluate(
+        _healthy_observation(api_metrics=rendered_metrics(ten_gib + 1)),
+        AlertThresholds(),
+    )
+    assert [(a.rule, a.severity, dict(a.labels)) for a in above_limit] == [
+        ("export_bucket_large", "warning", {})
+    ]
+    assert "exports" in above_limit[0].summary
+
+    # Setting max_export_bucket_bytes=0 disables the rule; env parsing reads the variable.
+    assert (
+        evaluate(
+            _healthy_observation(api_metrics=rendered_metrics(ten_gib + 1)),
+            AlertThresholds.from_env({MAX_EXPORT_BUCKET_BYTES_ENV: "0"}),
+        )
+        == []
+    )
+    assert (
+        AlertThresholds.from_env({MAX_EXPORT_BUCKET_BYTES_ENV: "2048"}).max_export_bucket_bytes
+        == 2048
+    )
+    with pytest.raises(ValueError, match=MAX_EXPORT_BUCKET_BYTES_ENV):
+        AlertThresholds.from_env({MAX_EXPORT_BUCKET_BYTES_ENV: "-1"})
 
 
 def test_the_order_is_stable() -> None:
@@ -745,6 +795,59 @@ def test_notifier_from_env() -> None:
         }
     )
     assert isinstance(built, WebhookNotifier)
+
+    relayed = notifier_from_env(
+        {
+            WEBHOOK_URL_ENV: "https://hooks.example.test/v1/streamhouse?team=ops",
+            WEBHOOK_SECRET_ENV: SECRET,
+            "STREAMHOUSE_ALERTS_WEBHOOK_RELAY": "http://caddy:8099",
+        }
+    )
+    assert isinstance(relayed, WebhookNotifier)
+    assert "hooks.example.test" not in repr(relayed)
+    assert "caddy" not in repr(relayed)
+
+
+def test_webhook_notifier_routes_through_internal_relay_preserving_path_and_query(
+    receiver: WebhookReceiver,
+) -> None:
+    from urllib.parse import urlsplit
+
+    relay_origin = f"http://{urlsplit(receiver.url).netloc}"
+    notifier = WebhookNotifier(
+        "https://hooks.example.test/v1/notify?channel=ops",
+        SECRET,
+        relay_url=relay_origin,
+    )
+    sample = Alert(rule="api_not_ready", severity="critical", summary="La API no responde.")
+
+    assert notifier.send([sample], now=NOW) == 1
+    assert len(receiver.deliveries) == 1
+    assert receiver.deliveries[0].path == "/v1/notify?channel=ops"
+
+    root_notifier = WebhookNotifier(
+        "https://hooks.example.test",
+        SECRET,
+        relay_url=relay_origin + "/",
+    )
+    assert root_notifier.send([sample], now=NOW) == 1
+    assert receiver.deliveries[1].path == "/"
+
+    for bad_relay in (
+        "http://caddy-\u00f1:8099",
+        "ftp://caddy:8099",
+        "http:///missing-host",
+        "http://user:pw@caddy:8099",
+        "http://caddy:8099/extra",
+        "http://caddy:8099?q=1",
+        "http://caddy:8099#frag",
+    ):
+        with pytest.raises(ValueError, match="relay"):
+            WebhookNotifier(
+                "https://hooks.example.test/alerts",
+                SECRET,
+                relay_url=bad_relay,
+            )
 
 
 # --- Task entry points: check_platform & notify -------------------------------------------------

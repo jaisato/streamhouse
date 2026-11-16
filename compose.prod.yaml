@@ -1,0 +1,318 @@
+# streamhouse: superposición de producción (`docker compose -f compose.yaml -f compose.prod.yaml`).
+# Solo Caddy publica puertos (80 y 443 TCP) y sale a Internet (`edge`, para ACME); el resto corre en
+# la red interna `streamhouse` con subred fija. Las imágenes propias se descargan de GHCR por
+# etiqueta (sin `build`), cada servicio de larga duración fija `memswap_limit` igual a su límite de
+# memoria, los logs rotan localmente y cada servicio recibe únicamente su identidad del almacén S3 y,
+# cuando accede a Postgres en tiempo de ejecución, el rol de mínimos privilegios `streamhouse_app`.
+
+x-logging: &logging
+  driver: local
+  options:
+    max-size: 20m
+    max-file: "5"
+
+x-prod-app-image: &prod-app-image
+  image: ${STREAMHOUSE_IMAGE:?define STREAMHOUSE_IMAGE en .env}:${IMAGE_TAG:?define IMAGE_TAG}
+  pull_policy: missing
+  cap_drop: [ALL]
+  logging: *logging
+
+x-prod-spark-image: &prod-spark-image
+  image: ${STREAMHOUSE_SPARK_IMAGE:?define STREAMHOUSE_SPARK_IMAGE en .env}:${IMAGE_TAG:?define IMAGE_TAG}
+  pull_policy: missing
+  cap_drop: [ALL]
+  logging: *logging
+
+x-prod-airflow-image: &prod-airflow-image
+  image: ${STREAMHOUSE_AIRFLOW_IMAGE:?define STREAMHOUSE_AIRFLOW_IMAGE en .env}:${IMAGE_TAG:?define IMAGE_TAG}
+  pull_policy: missing
+  cap_drop: [ALL]
+  logging: *logging
+
+services:
+  kafka:
+    # Medido contra apache/kafka:4.4.0: corre como appuser (uid 1000) sin ninguna capacidad Linux,
+    # pero /etc/kafka/docker/run genera server.properties dentro de /opt/kafka/config/ junto a las
+    # plantillas de la imagen, por lo que no admite sistema de ficheros raíz de solo lectura.
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+    memswap_limit: 1728M
+    deploy:
+      resources:
+        limits:
+          memory: 1728M
+
+  objectstore:
+    # Medido contra chrislusf/seaweedfs:4.51 (arranque inicial y reinicio): el entrypoint propio y
+    # /entrypoint.sh arrancan como root, ajustan propietario y modo de /run/seaweedfs/s3.json y de
+    # /data y bajan a seaweed con su-exec; bastan CHOWN, FOWNER, SETUID y SETGID con raíz de solo
+    # lectura y tmpfs en /run/seaweedfs y /tmp.
+    environment:
+      SEAWEEDFS_CONFIG_DIR: /run/seaweedfs
+      STREAMHOUSE_SEAWEEDFS_CONFIG_SHA256: ${STREAMHOUSE_SEAWEEDFS_CONFIG_SHA256:-}
+      STREAMHOUSE_S3_LAKEHOUSE_ACCESS_KEY: ${STREAMHOUSE_S3_LAKEHOUSE_ACCESS_KEY:?define STREAMHOUSE_S3_LAKEHOUSE_ACCESS_KEY en .env}
+      STREAMHOUSE_S3_LAKEHOUSE_SECRET_KEY: ${STREAMHOUSE_S3_LAKEHOUSE_SECRET_KEY:?define STREAMHOUSE_S3_LAKEHOUSE_SECRET_KEY en .env}
+      STREAMHOUSE_S3_API_ACCESS_KEY: ${STREAMHOUSE_S3_API_ACCESS_KEY:?define STREAMHOUSE_S3_API_ACCESS_KEY en .env}
+      STREAMHOUSE_S3_API_SECRET_KEY: ${STREAMHOUSE_S3_API_SECRET_KEY:?define STREAMHOUSE_S3_API_SECRET_KEY en .env}
+      STREAMHOUSE_S3_SIGNER_ACCESS_KEY: ${STREAMHOUSE_S3_SIGNER_ACCESS_KEY:?define STREAMHOUSE_S3_SIGNER_ACCESS_KEY en .env}
+      STREAMHOUSE_S3_SIGNER_SECRET_KEY: ${STREAMHOUSE_S3_SIGNER_SECRET_KEY:?define STREAMHOUSE_S3_SIGNER_SECRET_KEY en .env}
+      STREAMHOUSE_S3_DASHBOARD_ACCESS_KEY: ${STREAMHOUSE_S3_DASHBOARD_ACCESS_KEY:?define STREAMHOUSE_S3_DASHBOARD_ACCESS_KEY en .env}
+      STREAMHOUSE_S3_DASHBOARD_SECRET_KEY: ${STREAMHOUSE_S3_DASHBOARD_SECRET_KEY:?define STREAMHOUSE_S3_DASHBOARD_SECRET_KEY en .env}
+      STREAMHOUSE_S3_TASKS_ACCESS_KEY: ${STREAMHOUSE_S3_TASKS_ACCESS_KEY:?define STREAMHOUSE_S3_TASKS_ACCESS_KEY en .env}
+      STREAMHOUSE_S3_TASKS_SECRET_KEY: ${STREAMHOUSE_S3_TASKS_SECRET_KEY:?define STREAMHOUSE_S3_TASKS_SECRET_KEY en .env}
+    read_only: true
+    tmpfs: ["/run/seaweedfs", "/tmp"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, FOWNER, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+    memswap_limit: 4736M
+    deploy:
+      resources:
+        limits:
+          memory: 4736M
+
+  objectstore-init:
+    environment:
+      STREAMHOUSE_SEAWEEDFS_INIT_SHA256: ${STREAMHOUSE_SEAWEEDFS_INIT_SHA256:-}
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+
+  topics-init:
+    <<: *prod-app-image
+    build: !reset null
+    environment:
+      STREAMHOUSE_ENV: production
+
+  producer:
+    <<: *prod-app-image
+    build: !reset null
+    environment:
+      STREAMHOUSE_ENV: production
+      STREAMHOUSE_S3_ACCESS_KEY: ${STREAMHOUSE_S3_LAKEHOUSE_ACCESS_KEY:?define STREAMHOUSE_S3_LAKEHOUSE_ACCESS_KEY en .env}
+      STREAMHOUSE_S3_SECRET_KEY: ${STREAMHOUSE_S3_LAKEHOUSE_SECRET_KEY:?define STREAMHOUSE_S3_LAKEHOUSE_SECRET_KEY en .env}
+    memswap_limit: 384M
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+
+  spark-master:
+    <<: *prod-spark-image
+    build: !reset null
+    memswap_limit: 768M
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+
+  spark-worker:
+    <<: *prod-spark-image
+    build: !reset null
+    memswap_limit: 5760M
+    deploy:
+      resources:
+        limits:
+          memory: 5760M
+
+  streaming:
+    <<: *prod-spark-image
+    build: !reset null
+    environment:
+      STREAMHOUSE_ENV: production
+      STREAMHOUSE_S3_ACCESS_KEY: ${STREAMHOUSE_S3_LAKEHOUSE_ACCESS_KEY:?define STREAMHOUSE_S3_LAKEHOUSE_ACCESS_KEY en .env}
+      STREAMHOUSE_S3_SECRET_KEY: ${STREAMHOUSE_S3_LAKEHOUSE_SECRET_KEY:?define STREAMHOUSE_S3_LAKEHOUSE_SECRET_KEY en .env}
+      STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN: ${STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN:?define STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN en .env}
+      STREAMHOUSE_STREAMING_SILVER_RETENTION_DAYS: ${STREAMHOUSE_STREAMING_SILVER_RETENTION_DAYS:-90}
+    memswap_limit: 3712M
+    deploy:
+      resources:
+        limits:
+          memory: 3712M
+
+  postgres:
+    # Medido contra postgres:17-alpine (inicialización con 02-app-role.sh y reinicio): el entrypoint
+    # oficial arranca como root, inspecciona y ajusta /var/lib/postgresql/data (0700) y
+    # /var/run/postgresql y baja al usuario postgres con su-exec; requiere CHOWN, DAC_OVERRIDE,
+    # FOWNER, SETUID y SETGID con raíz de solo lectura y tmpfs en /tmp y /var/run/postgresql.
+    environment:
+      STREAMHOUSE_DB_APP_PASSWORD: ${STREAMHOUSE_DB_APP_PASSWORD:?define STREAMHOUSE_DB_APP_PASSWORD en .env}
+    read_only: true
+    tmpfs: ["/tmp", "/var/run/postgresql"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+    memswap_limit: 512M
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  api-migrate:
+    <<: *prod-app-image
+    build: !reset null
+    environment:
+      STREAMHOUSE_ENV: production
+    memswap_limit: 256M
+
+  api:
+    <<: *prod-app-image
+    build: !reset null
+    environment:
+      STREAMHOUSE_ENV: production
+      STREAMHOUSE_API_PUBLIC_S3_ENDPOINT: https://files.${STREAMHOUSE_DOMAIN:?define STREAMHOUSE_DOMAIN en .env}
+      STREAMHOUSE_API_FORWARDED_ALLOW_IPS: ${STREAMHOUSE_PROD_SUBNET:-10.231.18.0/24}
+      STREAMHOUSE_API_METRICS_TOKEN: ${STREAMHOUSE_API_METRICS_TOKEN:?define STREAMHOUSE_API_METRICS_TOKEN en .env}
+      STREAMHOUSE_S3_ACCESS_KEY: ${STREAMHOUSE_S3_API_ACCESS_KEY:?define STREAMHOUSE_S3_API_ACCESS_KEY en .env}
+      STREAMHOUSE_S3_SECRET_KEY: ${STREAMHOUSE_S3_API_SECRET_KEY:?define STREAMHOUSE_S3_API_SECRET_KEY en .env}
+      STREAMHOUSE_API_SIGNING_ACCESS_KEY: ${STREAMHOUSE_S3_SIGNER_ACCESS_KEY:?define STREAMHOUSE_S3_SIGNER_ACCESS_KEY en .env}
+      STREAMHOUSE_API_SIGNING_SECRET_KEY: ${STREAMHOUSE_S3_SIGNER_SECRET_KEY:?define STREAMHOUSE_S3_SIGNER_SECRET_KEY en .env}
+      STREAMHOUSE_DB_USER: streamhouse_app
+      STREAMHOUSE_DB_PASSWORD: ${STREAMHOUSE_DB_APP_PASSWORD:?define STREAMHOUSE_DB_APP_PASSWORD en .env}
+    memswap_limit: 1536M
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
+
+  dashboard:
+    <<: *prod-app-image
+    build: !reset null
+    environment:
+      STREAMHOUSE_ENV: production
+      STREAMHOUSE_S3_ACCESS_KEY: ${STREAMHOUSE_S3_DASHBOARD_ACCESS_KEY:?define STREAMHOUSE_S3_DASHBOARD_ACCESS_KEY en .env}
+      STREAMHOUSE_S3_SECRET_KEY: ${STREAMHOUSE_S3_DASHBOARD_SECRET_KEY:?define STREAMHOUSE_S3_DASHBOARD_SECRET_KEY en .env}
+      STREAMHOUSE_DASHBOARD_DATA_DOCS_URL: /quality/
+      STREAMHOUSE_DASHBOARD_PUBLIC_API_URL: https://api.${STREAMHOUSE_DOMAIN:?define STREAMHOUSE_DOMAIN en .env}
+      STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN: ${STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN:?define STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN en .env}
+      STREAMHOUSE_API_METRICS_TOKEN: ${STREAMHOUSE_API_METRICS_TOKEN:?define STREAMHOUSE_API_METRICS_TOKEN en .env}
+    memswap_limit: 768M
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+
+  docker-socket-proxy:
+    cap_drop: [ALL]
+    logging: *logging
+    memswap_limit: 128M
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+
+  airflow-init:
+    <<: *prod-airflow-image
+    build: !reset null
+    environment:
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: ${AIRFLOW_DAGS_PAUSED:-false}
+    memswap_limit: 512M
+
+  airflow-apiserver:
+    <<: *prod-airflow-image
+    build: !reset null
+    command: ["api-server", "--proxy-headers"]
+    environment:
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: ${AIRFLOW_DAGS_PAUSED:-false}
+      FORWARDED_ALLOW_IPS: ${STREAMHOUSE_PROD_SUBNET:-10.231.18.0/24}
+      AIRFLOW__API__BASE_URL: https://airflow.${STREAMHOUSE_DOMAIN:?define STREAMHOUSE_DOMAIN en .env}
+      AIRFLOW__API__ENABLE_SWAGGER_UI: "False"
+    memswap_limit: 1024M
+    deploy:
+      resources:
+        limits:
+          memory: 1024M
+
+  airflow-scheduler:
+    <<: *prod-airflow-image
+    build: !reset null
+    environment:
+      STREAMHOUSE_ENV: production
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: ${AIRFLOW_DAGS_PAUSED:-false}
+      STREAMHOUSE_APP_IMAGE: ${STREAMHOUSE_IMAGE:?define STREAMHOUSE_IMAGE en .env}:${IMAGE_TAG:?define IMAGE_TAG}
+      STREAMHOUSE_API_METRICS_TOKEN: ${STREAMHOUSE_API_METRICS_TOKEN:?define STREAMHOUSE_API_METRICS_TOKEN en .env}
+      STREAMHOUSE_S3_ACCESS_KEY: ${STREAMHOUSE_S3_TASKS_ACCESS_KEY:?define STREAMHOUSE_S3_TASKS_ACCESS_KEY en .env}
+      STREAMHOUSE_S3_SECRET_KEY: ${STREAMHOUSE_S3_TASKS_SECRET_KEY:?define STREAMHOUSE_S3_TASKS_SECRET_KEY en .env}
+      STREAMHOUSE_DB_USER: streamhouse_app
+      STREAMHOUSE_DB_PASSWORD: ${STREAMHOUSE_DB_APP_PASSWORD:?define STREAMHOUSE_DB_APP_PASSWORD en .env}
+      STREAMHOUSE_ALERTS_WEBHOOK_RELAY: http://caddy:8099
+    memswap_limit: 1024M
+    deploy:
+      resources:
+        limits:
+          memory: 1024M
+
+  airflow-dag-processor:
+    <<: *prod-airflow-image
+    build: !reset null
+    environment:
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: ${AIRFLOW_DAGS_PAUSED:-false}
+    memswap_limit: 768M
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+
+  caddy:
+    restart: unless-stopped
+    image: caddy:2.11.9-alpine@sha256:0bbb055bda6793c999bde78b1b5ce3e89f829fb031af2cf50056ea1246559fee
+    profiles: [serving]
+    entrypoint: ["/bin/sh", "/opt/streamhouse/caddy-entrypoint.sh"]
+    command: ["run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+    ports:
+      - "80:80"
+      - "443:443"
+    networks: [default, edge]
+    environment:
+      STREAMHOUSE_DOMAIN: ${STREAMHOUSE_DOMAIN:?define STREAMHOUSE_DOMAIN en .env}
+      ACME_EMAIL: ${ACME_EMAIL:?define ACME_EMAIL en .env}
+      STREAMHOUSE_TLS_MODE: ${STREAMHOUSE_TLS_MODE:-acme}
+      STREAMHOUSE_S3_EXPORTS_BUCKET: ${STREAMHOUSE_S3_EXPORTS_BUCKET:-exports}
+      STREAMHOUSE_ALERTS_WEBHOOK_URL: ${STREAMHOUSE_ALERTS_WEBHOOK_URL:-}
+      STREAMHOUSE_CADDY_CONFIG_SHA256: ${STREAMHOUSE_CADDY_CONFIG_SHA256:-}
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./deploy/caddy/entrypoint.sh:/opt/streamhouse/caddy-entrypoint.sh:ro
+    depends_on:
+      api:
+        condition: service_healthy
+      dashboard:
+        condition: service_healthy
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+    memswap_limit: 128M
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+    healthcheck:
+      # API de administración interna de Caddy (solo escucha en 127.0.0.1:2019 dentro del contenedor).
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:2019/config/"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+networks:
+  default:
+    name: streamhouse
+    internal: true
+    ipam:
+      config:
+        - subnet: ${STREAMHOUSE_PROD_SUBNET:-10.231.18.0/24}
+  edge: {}
+
+volumes:
+  caddy-data:
+  caddy-config:

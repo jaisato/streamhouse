@@ -139,8 +139,11 @@ files = [
   "scripts/_perf_day.py",
   "scripts/chaos.py",
   "scripts/perf.py",
+  "scripts/prod_soak.py",
+  "scripts/history_seed.py",
   "scripts/bench_compare.py",
   "scripts/lakehouse_fixtures.py",
+  "tests/e2e",
 ]
 plugins = ["pydantic.mypy"]
 

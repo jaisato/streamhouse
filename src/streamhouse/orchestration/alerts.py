@@ -33,10 +33,12 @@ MAX_OFFSETS_BEHIND_ENV = "STREAMHOUSE_ALERTS_MAX_OFFSETS_BEHIND"
 MAX_IDLE_S_ENV = "STREAMHOUSE_ALERTS_MAX_IDLE_S"
 MAX_EXPORT_WAIT_S_ENV = "STREAMHOUSE_ALERTS_MAX_EXPORT_WAIT_S"
 MAX_ANCHOR_AGE_S_ENV = "STREAMHOUSE_ALERTS_MAX_ANCHOR_AGE_S"
+MAX_EXPORT_BUCKET_BYTES_ENV = "STREAMHOUSE_ALERTS_MAX_EXPORT_BUCKET_BYTES"
 ALERTS_API_URL_ENV = "STREAMHOUSE_ALERTS_API_URL"
 API_METRICS_TOKEN_ENV = "STREAMHOUSE_API_METRICS_TOKEN"  # noqa: S105 - env var name
 WEBHOOK_URL_ENV = "STREAMHOUSE_ALERTS_WEBHOOK_URL"
 WEBHOOK_SECRET_ENV = "STREAMHOUSE_ALERTS_WEBHOOK_SECRET"  # noqa: S105 - env var name
+WEBHOOK_RELAY_ENV = "STREAMHOUSE_ALERTS_WEBHOOK_RELAY"
 
 MIN_WEBHOOK_SECRET_LEN = 32
 
@@ -89,10 +91,13 @@ class AlertThresholds:
     max_idle_s: float = 1800.0
     max_export_wait_s: float = 1800.0
     max_anchor_age_s: float = 7200.0
+    max_export_bucket_bytes: int = 10_737_418_240
 
     def __post_init__(self) -> None:
-        if isinstance(self.max_offsets_behind, bool) or self.max_offsets_behind < 0:
-            raise ValueError("max_offsets_behind must be a non-negative integer")
+        for int_attr in ("max_offsets_behind", "max_export_bucket_bytes"):
+            int_val = getattr(self, int_attr)
+            if isinstance(int_val, bool) or int_val < 0:
+                raise ValueError(f"{int_attr} must be a non-negative integer")
         for attr in ("max_idle_s", "max_export_wait_s", "max_anchor_age_s"):
             val = getattr(self, attr)
             if isinstance(val, bool) or not math.isfinite(val) or val < 0.0:
@@ -112,6 +117,9 @@ class AlertThresholds:
             ),
             max_anchor_age_s=_parse_float_env(
                 environ, MAX_ANCHOR_AGE_S_ENV, defaults.max_anchor_age_s
+            ),
+            max_export_bucket_bytes=_parse_int_env(
+                environ, MAX_EXPORT_BUCKET_BYTES_ENV, defaults.max_export_bucket_bytes
             ),
         )
 
@@ -447,6 +455,20 @@ def _evaluate_api(observation: Observation, thresholds: AlertThresholds, out: li
             )
         )
 
+    export_bytes = _gauge_value(observation.api_metrics, "streamhouse_api_export_bucket_bytes")
+    if (
+        thresholds.max_export_bucket_bytes > 0
+        and export_bytes is not None
+        and export_bytes > thresholds.max_export_bucket_bytes
+    ):
+        out.append(
+            Alert(
+                rule="export_bucket_large",
+                severity="warning",
+                summary="El bucket exports supera el umbral configurado de tamaño.",
+            )
+        )
+
 
 def evaluate(observation: Observation, thresholds: AlertThresholds) -> list[Alert]:
     """Pure alert evaluation in stable order: ``critical`` first, then ``rule`` and ``labels``."""
@@ -485,6 +507,7 @@ class WebhookNotifier:
         *,
         timeout_s: float = 10.0,
         allow_http: bool = False,
+        relay_url: str | None = None,
     ) -> None:
         if not url.isascii():
             raise ValueError("the alert webhook URL must be ASCII")
@@ -501,7 +524,7 @@ class WebhookNotifier:
             )
         if not math.isfinite(timeout_s) or timeout_s <= 0.0:
             raise ValueError("timeout_s must be positive")
-        self._url = url
+        self._url = _build_delivery_url(url, parts, relay_url)
         self._secret = secret
         self._timeout_s = timeout_s
 
@@ -548,6 +571,28 @@ class WebhookNotifier:
         return len(alerts)
 
 
+def _build_delivery_url(url: str, url_parts: Any, relay_url: str | None) -> str:
+    """Return ``url`` or rewrite its scheme+authority onto an internal ``relay_url`` origin."""
+    if relay_url is None:
+        return url
+    if not relay_url.isascii():
+        raise ValueError("the alert webhook relay URL must be ASCII")
+    relay_parts = urlsplit(relay_url)
+    if relay_parts.scheme not in ("http", "https") or not relay_parts.hostname:
+        raise ValueError("the alert webhook relay URL must use http:// or https://")
+    if (
+        relay_parts.username is not None
+        or relay_parts.password is not None
+        or "@" in relay_parts.netloc
+    ):
+        raise ValueError("the alert webhook relay URL must not carry credentials")
+    if relay_parts.path not in ("", "/") or relay_parts.query or relay_parts.fragment:
+        raise ValueError("the alert webhook relay URL must be a bare origin without path or query")
+    path = url_parts.path or "/"
+    suffix = f"{path}?{url_parts.query}" if url_parts.query else path
+    return f"{relay_parts.scheme}://{relay_parts.netloc}{suffix}"
+
+
 def notifier_from_env(
     environ: Mapping[str, str] = os.environ, *, allow_http: bool = False
 ) -> WebhookNotifier | None:
@@ -561,7 +606,8 @@ def notifier_from_env(
             f"{WEBHOOK_SECRET_ENV} must be set to at least {MIN_WEBHOOK_SECRET_LEN} characters "
             f"when {WEBHOOK_URL_ENV} is configured"
         )
-    return WebhookNotifier(url, secret, allow_http=allow_http)
+    relay = environ.get(WEBHOOK_RELAY_ENV, "").strip() or None
+    return WebhookNotifier(url, secret, allow_http=allow_http, relay_url=relay)
 
 
 def _collect_and_evaluate(

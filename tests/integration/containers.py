@@ -10,7 +10,9 @@ from __future__ import annotations
 import socket
 from collections.abc import Sequence
 from pathlib import Path
+from typing import ClassVar
 
+from pydantic import SecretStr
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import (
     CompositeWaitStrategy,
@@ -25,9 +27,16 @@ from tests.conftest import isolated_settings
 ROOT = Path(__file__).resolve().parents[2]
 
 # Same images as compose.yaml; tests/unit/test_compose_files.py fails if they drift apart.
-KAFKA_IMAGE = "apache/kafka:4.4.0"
-SEAWEEDFS_IMAGE = "chrislusf/seaweedfs:4.51"
-POSTGRES_IMAGE = "postgres:17-alpine"
+KAFKA_IMAGE = (
+    "apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f"
+)
+SEAWEEDFS_IMAGE = (
+    "chrislusf/seaweedfs:4.51"
+    "@sha256:f7a49e3f3972ebed5be2ed4befa4a0c68eb7bdddba6e692d42729ceb545134b8"
+)
+POSTGRES_IMAGE = (
+    "postgres:17-alpine@sha256:a77aa70e641402a21411b92b721c58d10f23b50ae5fdd2333efd22d166e1e5f7"
+)
 
 STARTUP_TIMEOUT_S = 120
 
@@ -133,6 +142,13 @@ class SeaweedFSContainer(DockerContainer):
     # Alphanumeric only: the entrypoint refuses anything else.
     ACCESS_KEY = "accesoDePrueba"
     SECRET_KEY = "claveDePrueba"
+    IDENTITIES: ClassVar[dict[str, tuple[str, str]]] = {
+        "lakehouse": ("accesoLake", "claveLake"),
+        "api": ("accesoApi", "claveApi"),
+        "signer": ("accesoSign", "claveSign"),
+        "dashboard": ("accesoDash", "claveDash"),
+        "tasks": ("accesoTask", "claveTask"),
+    }
     REGION = "us-east-1"
     BUCKETS = ("lakehouse", "exports", "quality")
 
@@ -143,6 +159,10 @@ class SeaweedFSContainer(DockerContainer):
             self.with_command(list(server_args))
         self.with_env("STREAMHOUSE_S3_ACCESS_KEY", self.ACCESS_KEY)
         self.with_env("STREAMHOUSE_S3_SECRET_KEY", self.SECRET_KEY)
+        for role, (role_access, role_secret) in self.IDENTITIES.items():
+            upper = role.upper()
+            self.with_env(f"STREAMHOUSE_S3_{upper}_ACCESS_KEY", role_access)
+            self.with_env(f"STREAMHOUSE_S3_{upper}_SECRET_KEY", role_secret)
         for name, value in SEAWEEDFS_TUNING.items():
             self.with_env(name, value)
         self.with_volume_mapping(
@@ -178,6 +198,20 @@ class SeaweedFSContainer(DockerContainer):
             lakehouse_bucket=lakehouse,
             exports_bucket=exports,
             quality_bucket=quality,
+        )
+
+    def identity_pair(self, name: str) -> tuple[str, str]:
+        """Return ``(access_key, secret_key)`` configured for the scoped S3 identity ``name``."""
+        return self.IDENTITIES[name]
+
+    def identity_settings(self, name: str) -> S3Settings:
+        """Return :class:`S3Settings` bound to the scoped S3 identity ``name``."""
+        access_key, secret_key = self.identity_pair(name)
+        return self.get_settings().model_copy(
+            update={
+                "access_key": SecretStr(access_key),
+                "secret_key": SecretStr(secret_key),
+            }
         )
 
     def create_buckets(self, names: Sequence[str]) -> None:

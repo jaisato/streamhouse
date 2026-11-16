@@ -1,0 +1,146 @@
+# Proxy inverso único de streamhouse en producción.
+# Cuatro sitios públicos sobre HTTP/1.1 y HTTP/2 (sin plazo global de escritura para no cortar
+# descargas grandes ni el WebSocket del cuadro de mando):
+#   - {$STREAMHOUSE_DOMAIN}          -> cuadro de mando (dashboard:8501) y artefactos (/quality/* -> api:8000)
+#   - api.{$STREAMHOUSE_DOMAIN}      -> API de portabilidad (api:8000, sin /metrics* ni /ready)
+#   - airflow.{$STREAMHOUSE_DOMAIN}  -> UI y API de Airflow en solo lectura (airflow-apiserver:8080)
+#   - files.{$STREAMHOUSE_DOMAIN}    -> descargas firmadas de exportaciones (objectstore:8333)
+# El registro de acceso escribe JSON en stdout sustituyendo la cadena de consulta por `?REDACTED`
+# para que ni las firmas S3 (`X-Amz-Signature`) ni los cursores lleguen a los logs.
+{
+	email {$ACME_EMAIL}
+	servers {
+		protocols h1 h2
+		timeouts {
+			read_header 10s
+			read_body 30s
+			idle 2m
+		}
+		max_header_size 16KB
+	}
+}
+
+(tls_acme) {
+}
+
+(tls_internal) {
+	tls internal
+}
+
+(common) {
+	import tls_{$STREAMHOUSE_TLS_MODE}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		?Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()"
+		Cross-Origin-Opener-Policy "same-origin"
+		-Server
+	}
+	request_body {
+		max_size 1MB
+	}
+	log {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				request>uri regexp "\?.*$" "?REDACTED"
+			}
+		}
+	}
+}
+
+{$STREAMHOUSE_DOMAIN} {
+	import common
+	route {
+		respond /metrics* 404
+
+		@foreign_ws expression `({path}.startsWith('/_stcore/stream') || {http.request.header.Upgrade} == 'websocket' || {http.request.header.Upgrade} == 'WebSocket') && {http.request.header.Origin} != 'https://' + {http.request.hostport}`
+		respond @foreign_ws 403
+
+		redir /quality /quality/ 307
+		handle /quality/* {
+			reverse_proxy api:8000
+		}
+
+		handle {
+			header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-THxz9J9+wf7rhwR2YkXJoSZ13UCmYyC+3lNDv2+8ugA='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' wss://{http.request.hostport}; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+			reverse_proxy dashboard:8501
+		}
+	}
+}
+
+api.{$STREAMHOUSE_DOMAIN} {
+	import common
+	route {
+		header ?Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
+		respond /metrics* 404
+		respond /ready 404
+		respond /ready/* 404
+		reverse_proxy api:8000
+	}
+}
+
+airflow.{$STREAMHOUSE_DOMAIN} {
+	import common
+	route {
+		header ?Content-Security-Policy "frame-ancestors 'none'"
+		@execution path /execution /execution/*
+		respond @execution 404
+		@airflow_write {
+			not method GET HEAD
+			not {
+				method POST
+				path /auth/token
+			}
+		}
+		respond @airflow_write 405
+		reverse_proxy airflow-apiserver:8080
+	}
+}
+
+files.{$STREAMHOUSE_DOMAIN} {
+	import common
+	route {
+		header {
+			Referrer-Policy "no-referrer"
+			defer
+		}
+		header ?Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
+		@not_read not method GET HEAD
+		respond @not_read 405
+		@not_exports not path /{$STREAMHOUSE_S3_EXPORTS_BUCKET:exports}/*
+		respond @not_exports 404
+		reverse_proxy objectstore:8333
+	}
+}
+
+# Relé interno para entregas firmadas de alertas desde airflow-scheduler (red `streamhouse` sin
+# salida directa a Internet; puerto 8099 nunca publicado en el anfitrión).
+http://:8099 {
+	request_body {
+		max_size 64KB
+	}
+	log {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				request>uri replace "/REDACTED"
+			}
+		}
+	}
+	route {
+		@not_post not method POST
+		respond @not_post 405
+		@unsigned not header X-Streamhouse-Signature sha256=*
+		respond @unsigned 403
+		@disabled expression `{env.STREAMHOUSE_ALERTS_WEBHOOK_UPSTREAM} == ""`
+		respond @disabled 503
+		reverse_proxy {$STREAMHOUSE_ALERTS_WEBHOOK_UPSTREAM:127.0.0.1:9} {
+			header_up Host {upstream_hostport}
+		}
+	}
+}

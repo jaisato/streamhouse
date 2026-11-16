@@ -998,9 +998,9 @@ no reescribe las particiones que ya están en un solo fichero). En las que decla
    los ficheros pequeños que haya dejado algún [backfill](#el-backfill) tardío y salta sin reescribir las particiones
    que ya quedaron en un fichero.
 
-Así ni la reescritura nocturna ni las copias pendientes de `VACUUM` crecen con la historia de Silver (que no tiene
-retención por antigüedad, a diferencia de Bronze y la cuarentena; reordenar toda la tabla cada noche reescribiría un día
-más cada día y dejaría siete copias en el almacén hasta el `VACUUM` semanal). El resultado suma los dos commits de la
+Así ni la reescritura nocturna ni las copias pendientes de `VACUUM` crecen con la historia de Silver (sin retención en
+local y con 90 días en producción; reordenar toda la tabla cada noche reescribiría un día más cada día y dejaría siete
+copias en el almacén hasta el `VACUUM` semanal). El resultado suma los dos commits de la
 tabla en `files_added` y `files_removed`. Sus commits llevan `dataChange=false`: las fuentes Delta de las queries no los
 releen. Los ficheros sustituidos dejan de estar vivos, pero siguen en el almacén hasta un `VACUUM`.
 
@@ -1106,11 +1106,16 @@ once tablas en compose, sobre un stack recién creado.
 ### Retención
 
 Borra las particiones `ingest_date` más antiguas que `STREAMHOUSE_STREAMING_BRONZE_RETENTION_DAYS` (30) en Bronze y que
-`STREAMHOUSE_STREAMING_QUARANTINE_RETENTION_DAYS` (90) en la cuarentena, y devuelve `rows_deleted` por tabla. El
-predicado va solo sobre la columna de partición, así que es un borrado de metadatos: quita ficheros enteros, sin
-reescribir nada ni dejar *deletion vectors*. Silver lo ignora (`ignoreDeletes`). Una ejecución sin nada que borrar no
-añade commit. Lánzala a diario. El espacio se recupera con el `VACUUM` de 7 días después. En compose, sobre datos
-recién creados: `rows_deleted` 0 en las dos tablas, en 8 s.
+`STREAMHOUSE_STREAMING_QUARANTINE_RETENTION_DAYS` (90) en la cuarentena, y devuelve `rows_deleted` por tabla. Si además
+`STREAMHOUSE_STREAMING_SILVER_RETENTION_DAYS` es mayor que `0` (`0` por defecto en local, sin retención; `90` en
+`compose.prod.yaml`, y siempre `0` o mayor que `STREAMHOUSE_STREAMING_BRONZE_RETENTION_DAYS` para que Bronze nunca
+sobreviva a las particiones de Silver que alimenta), borra en la misma pasada las particiones `event_date < hoy − N` en
+las seis tablas tipadas de Silver, en `cp_metrics_1m` y en `site_power_15m`, y `start_date < hoy − N` en
+`charging_sessions` con `SESSIONS_MERGE_LOCK` tomado (la partición `start_date IS NULL`, sesiones cuyo inicio aún no se
+conoce, nunca se toca). El predicado va siempre sobre la columna de partición, así que es un borrado de metadatos: quita
+ficheros enteros, sin reescribir nada ni dejar *deletion vectors*. Las queries que leen Bronze, Silver o `cp_metrics_1m`
+como flujo lo ignoran (`ignoreDeletes`). Una ejecución sin nada que borrar no añade commit. Lánzala a diario. El espacio
+se recupera con el `VACUUM` de 7 días después. En compose, sobre datos recién creados: `rows_deleted` 0, en 8 s.
 
 ### El backfill
 
@@ -1263,6 +1268,7 @@ valores por defecto que sirven en local):
 | `STREAMHOUSE_STREAMING_DRIVER_HOST` | `streaming` | Nombre con el que los ejecutores llegan al driver |
 | `STREAMHOUSE_STREAMING_UI` | `${STREAMHOUSE_STREAMING_UI:-false}` | UI del driver en `127.0.0.1:4040` |
 | `STREAMHOUSE_STREAMING_EXECUTOR_MEMORY`, `_EXECUTOR_CORES`, `_CORES_MAX` | por defecto `1500m`, `2`, `2` | Tamaño de los ejecutores (heap de la JVM) (solo con un master `spark://`) |
+| `STREAMHOUSE_STREAMING_SILVER_RETENTION_DAYS` | por defecto `0` (`90` en `compose.prod.yaml`) | Días que se conservan en Silver, los agregados y `charging_sessions` (`0` = sin retención; si no es `0`, mayor que `BRONZE_RETENTION_DAYS`) |
 | `STREAMHOUSE_STREAMING_CHECKPOINT_PREFIX`, `_SILVER_CHECKPOINT_NAME` | `${…:-_checkpoints}`, `${…:-silver}` | Ubicación de los checkpoints; cambiarla los reinicia ([cómo](#idempotencia-y-reinicio-del-checkpoint)) |
 | `SPARK_LOCAL_DIRS` | `/tmp/spark` | Derrames de shuffle y bloques, en el volumen `streaming-tmp` |
 

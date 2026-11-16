@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Fake ``docker`` CLI for unit tests of ``deploy/scripts/*.sh``."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+from typing import Any
+
+
+def _load_config() -> dict[str, Any]:
+    cfg_path = os.environ.get("FAKE_SCRIPT", "")
+    if cfg_path and Path(cfg_path).is_file():
+        data: dict[str, Any] = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+        return data
+    return {}
+
+
+def _record(argv: list[str], stdin_data: str, extra: dict[str, Any] | None = None) -> None:
+    log_path = os.environ.get("FAKE_LOG", "")
+    if not log_path:
+        return
+    tracked_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        in {
+            "COMPOSE_PROJECT_NAME",
+            "COMPOSE_FILE",
+            "IMAGE_TAG",
+            "STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS",
+            "STREAMHOUSE_APP_DIGEST",
+            "STREAMHOUSE_SPARK_DIGEST",
+            "STREAMHOUSE_AIRFLOW_DIGEST",
+            "STREAMHOUSE_CADDY_CONFIG_SHA256",
+            "STREAMHOUSE_SEAWEEDFS_CONFIG_SHA256",
+            "STREAMHOUSE_SEAWEEDFS_INIT_SHA256",
+        }
+    }
+    entry: dict[str, Any] = {
+        "tool": "docker",
+        "argv": argv,
+        "stdin": stdin_data,
+        "env": tracked_env,
+    }
+    if extra:
+        entry.update(extra)
+    with Path(log_path).open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+
+def _active_tag() -> str:
+    if os.environ.get("IMAGE_TAG"):
+        return os.environ["IMAGE_TAG"]
+    root = os.environ.get("STREAMHOUSE_DEPLOY_ROOT", "")
+    if root:
+        cur = Path(root) / "current"
+        if cur.exists():
+            return cur.resolve().name
+    return ""
+
+
+def _handle_compose(argv: list[str], stdin_data: str, cfg: dict[str, Any]) -> int:
+    # Strip leading compose global flags (--env-file X, -f X, --profile X, -p X)
+    idx = 0
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok in {"--env-file", "-f", "--profile", "-p", "--project-name", "--project-directory"}:
+            idx += 2
+        elif tok.startswith(("--env-file=", "--profile=", "--project-name=")):
+            idx += 1
+        else:
+            break
+    sub = argv[idx:]
+    if not sub:
+        return 0
+    cmd = sub[0]
+    tag = _active_tag()
+
+    if cmd == "config" and "--services" in sub:
+        sys.stdout.write("kafka\nobjectstore\npostgres\nstreaming\napi\ndashboard\ncaddy\n")
+        return 0
+
+    if cmd == "ps":
+        if "--format" in sub:
+            for svc in (
+                "kafka",
+                "objectstore",
+                "postgres",
+                "streaming",
+                "api",
+                "dashboard",
+                "caddy",
+            ):
+                sys.stdout.write(f"{svc} running healthy 0 streamhouse-{svc}-1\n")
+        else:
+            sys.stdout.write("NAME STATUS\nstreamhouse-api-1 Up (healthy)\n")
+        return 0
+
+    if cmd == "logs":
+        sys.stdout.write("fake container logs\n")
+        return 0
+
+    if cmd == "up":
+        if tag in cfg.get("fail_up_tags", []):
+            sys.stderr.write(f"compose up failed for {tag}\n")
+            return 1
+        return 0
+
+    if cmd == "exec":
+        # e.g. exec -T api ... or exec -T postgres pg_dump ...
+        rest = [x for x in sub[1:] if x != "-T"]
+        if not rest:
+            return 0
+        service = rest[0]
+        inner = rest[1:]
+        joined = " ".join(inner)
+        if service == "api":
+            if "/ready" in joined:
+                if tag in cfg.get("fail_ready_tags", []):
+                    sys.stderr.write(f"ready failed for {tag}\n")
+                    return 1
+                sys.stdout.write('{"status":"ok"}\n')
+                return 0
+            if "/health" in joined:
+                if tag in cfg.get("fail_health_tags", []):
+                    sys.stderr.write(f"health failed for {tag}\n")
+                    return 1
+                sys.stdout.write('{"status":"ok"}\n')
+                return 0
+            if "audit" in inner and "verify" in inner:
+                rc = int(cfg.get("audit_verify_rc", 0))
+                if rc != 0:
+                    sys.stderr.write("audit chain verification failed\n")
+                return rc
+        if service == "postgres":
+            if "pg_dump" in inner:
+                rc = int(cfg.get("pg_dump_rc", 0))
+                if rc == 0:
+                    db_name = inner[-1]
+                    sys.stdout.write(f"PGDUMP:{db_name}\n")
+                return rc
+            if "pg_restore" in inner:
+                return int(cfg.get("pg_restore_rc", 0))
+        return 0
+
+    return 0
+
+
+def _handle_rclone_run(argv: list[str], stdin_data: str, cfg: dict[str, Any]) -> int:
+    env_file_mode: int | None = None
+    env_file_keys: list[str] = []
+    mounts: dict[str, Path] = {}
+
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--env-file" and i + 1 < len(argv):
+            ef = Path(argv[i + 1])
+            if ef.exists():
+                env_file_mode = stat.S_IMODE(ef.stat().st_mode)
+                for line in ef.read_text(encoding="utf-8").splitlines():
+                    if "=" in line and not line.startswith("#"):
+                        env_file_keys.append(line.split("=", 1)[0])
+            i += 2
+            continue
+        if tok == "-v" and i + 1 < len(argv):
+            parts = argv[i + 1].split(":")
+            if len(parts) >= 2:
+                mounts[parts[1]] = Path(parts[0])
+            i += 2
+            continue
+        i += 1
+
+    _record(
+        argv,
+        stdin_data,
+        extra={"env_file_mode": env_file_mode, "env_file_keys": env_file_keys},
+    )
+
+    joined = " ".join(argv)
+    if "lakehouse" in joined and cfg.get("fail_rclone_lakehouse"):
+        sys.stderr.write("rclone sync lakehouse failed\n")
+        return 1
+
+    # Materialize files on the mounted backup directory only when syncing S3 -> local RW backup
+    is_ro_backup = any(a.endswith(":/backup:ro") for a in argv)
+    backup_mount = mounts.get("/backup")
+    if backup_mount is not None and not is_ro_backup:
+        if "s3:quality" in joined:
+            target = backup_mount / "quality" / "audit" / "anchors"
+            target.mkdir(parents=True, exist_ok=True)
+            anchor = target / "000001.json"
+            if not anchor.exists():
+                anchor.write_text('{"seq":1}\n', encoding="utf-8")
+        if "s3:lakehouse" in joined:
+            target = backup_mount / "lakehouse" / "silver"
+            target.mkdir(parents=True, exist_ok=True)
+            part = target / "part-00000.parquet"
+            if not part.exists():
+                part.write_text("PAR1\n", encoding="utf-8")
+
+    return 0
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    stdin_data = "" if sys.stdin.isatty() else sys.stdin.read()
+    cfg = _load_config()
+
+    if argv and argv[0] == "run" and any("rclone/rclone:" in a for a in argv):
+        return _handle_rclone_run(argv, stdin_data, cfg)
+
+    _record(argv, stdin_data)
+
+    if not argv:
+        return 0
+
+    if argv[0] == "compose":
+        return _handle_compose(argv[1:], stdin_data, cfg)
+
+    if argv[:2] == ["image", "inspect"]:
+        # Return image ID for each inspected reference
+        refs = [a for a in argv[2:] if not a.startswith("-")]
+        mapping: dict[str, str] = cfg.get("image_ids_by_ref", {})
+        out: list[str] = []
+        for ref in refs:
+            if ref in mapping:
+                out.append(mapping[ref])
+            else:
+                return 1
+        sys.stdout.write("\n".join(out) + ("\n" if out else ""))
+        return 0
+
+    if argv[:2] == ["image", "ls"] or argv[0] == "images":
+        # Return image IDs for repository filter or all repo images
+        repo_map: dict[str, list[str]] = cfg.get("repo_image_ids", {})
+        # Find repository positional arg or --filter reference=...
+        repo = ""
+        for idx, tok in enumerate(argv[1:], start=1):
+            if tok == "--filter" and idx + 1 < len(argv) and argv[idx + 1].startswith("reference="):
+                repo = argv[idx + 1].removeprefix("reference=").split(":", 1)[0]
+            elif (
+                not tok.startswith("-")
+                and tok not in {"image", "ls", "images"}
+                and idx > 0
+                and argv[idx - 1] not in {"--format", "-f", "--filter"}
+            ):
+                repo = tok
+        ids = repo_map.get(repo, [])
+        if ids:
+            sys.stdout.write("\n".join(ids) + "\n")
+        return 0
+
+    if argv[:2] == ["image", "rm"]:
+        return 0
+
+    if argv[:2] == ["image", "prune"]:
+        return 0
+
+    if argv[0] == "stats":
+        sys.stdout.write("NAME CPU % MEM USAGE / LIMIT\nstreamhouse-api-1 0.5% 220MiB / 1.5GiB\n")
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

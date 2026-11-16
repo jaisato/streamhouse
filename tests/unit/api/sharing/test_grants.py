@@ -8,18 +8,23 @@ from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, event, func, select
 
 from streamhouse.api.audit import AuditLog
 from streamhouse.api.auth import Principal
 from streamhouse.api.db import grants
 from streamhouse.api.portability.records import GRANT_SCOPES
+from streamhouse.api.sharing import grants as grants_module
 from streamhouse.api.sharing.grants import (
     DEFAULT_GRANT_DAYS,
+    GRANT_REQUESTS_LOCK,
     MAX_GRANT_DAYS,
+    MAX_GRANTS_PER_DAY,
     Grant,
+    GrantQuotaExceeded,
     GrantRequest,
     GrantStore,
+    grant_requests_lock_sql,
 )
 from tests.unit.api.support import HOLDER, ORGANISATION, START, FakeClock, stored_grant
 
@@ -507,3 +512,77 @@ def test_only_the_expiry_of_a_grant_marks_it_as_done(store: GrantStore, engine: 
 
     assert store.expire_due(START + timedelta(days=1)) == [grant.id]
     assert actions(engine) == ["grant.created", "grant.expired"]
+
+
+# --- daily quota and advisory lock ------------------------------------------------------------
+
+
+def test_the_grant_requests_lock_is_by_holder_on_postgres_alone() -> None:
+    assert GRANT_REQUESTS_LOCK == 7245
+    statements = grant_requests_lock_sql("postgresql", HOLDER, timeout_ms=5_000)
+    assert statements[0] == "SET LOCAL lock_timeout = '5000ms'"
+    assert statements[1].startswith("SELECT pg_advisory_xact_lock(7245, ")
+    assert statements[2] == "SET LOCAL lock_timeout = DEFAULT"
+    assert grant_requests_lock_sql("sqlite", HOLDER) == []
+    with pytest.raises(ValueError, match="at least 1 ms"):
+        grant_requests_lock_sql("postgresql", HOLDER, timeout_ms=0)
+
+
+def test_creating_a_grant_takes_the_holders_lock_before_counting(
+    engine: Engine, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[tuple[str, str, int]] = []
+
+    def lock_sql(dialect: str, holder: str, timeout_ms: int) -> list[str]:
+        asked.append((dialect, holder, timeout_ms))
+        return ["SELECT 'grant requests lock'"]
+
+    monkeypatch.setattr(grants_module, "grant_requests_lock_sql", lock_sql)
+    statements: list[str] = []
+    event.listen(engine, "before_cursor_execute", lambda *args: statements.append(args[2]))
+
+    GrantStore(engine, AuditLog(clock, lock_timeout_ms=250), clock).create(
+        HOLDER, a_request(), ACTOR
+    )
+
+    assert asked == [("sqlite", HOLDER, 250)]
+    assert statements[0] == "SELECT 'grant requests lock'"
+    assert "created_at" in statements[1]
+
+
+def test_the_twenty_first_grant_in_a_day_is_refused_with_when_to_come_back(
+    engine: Engine, clock: FakeClock
+) -> None:
+    ten_am = START.replace(hour=10, minute=0, second=0, microsecond=0)
+    clock.set(ten_am)
+    store = GrantStore(engine, AuditLog(clock), clock)
+    assert MAX_GRANTS_PER_DAY == 20
+    first = store.create(HOLDER, a_request(expires_at=ten_am + timedelta(minutes=10)), ACTOR)
+    second = store.create(HOLDER, a_request(), ACTOR)
+    store.revoke(second.id, HOLDER, ACTOR)
+    for _ in range(18):
+        store.create(HOLDER, a_request(), ACTOR)
+
+    clock.set(ten_am + timedelta(hours=1))
+    assert store.expire_due(clock.now()) == [first.id]  # revoked and expired still count
+    grants_before = store.for_holder(HOLDER)
+    audit_before = audit_rows(engine)
+
+    with pytest.raises(GrantQuotaExceeded) as excinfo:
+        store.create(HOLDER, a_request(), ACTOR)
+
+    assert excinfo.value.retry_after_s == 82_800
+    assert store.for_holder(HOLDER) == grants_before
+    assert audit_rows(engine) == audit_before
+    assert store.create(OTHER_HOLDER, a_request(), OTHER_ACTOR).holder == OTHER_HOLDER
+
+    clock.set(ten_am + timedelta(days=1, seconds=1))
+    assert store.create(HOLDER, a_request(), ACTOR).holder == HOLDER
+
+
+@pytest.mark.parametrize("bad", [0, -1])
+def test_max_grants_per_day_must_be_at_least_one(
+    engine: Engine, clock: FakeClock, bad: int
+) -> None:
+    with pytest.raises(ValueError, match="at least one"):
+        GrantStore(engine, AuditLog(clock), clock, max_per_day=bad)

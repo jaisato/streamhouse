@@ -92,3 +92,35 @@ def test_the_client_is_made_once_and_only_when_a_link_is_asked_for(
     assert [settings.endpoint for settings in made] == ["https://descargas.example.com"]
     assert made[0].secret_key.get_secret_value() == SECRET  # the store's own credentials
     assert presigner.ttl_s == 900
+
+
+def test_links_are_signed_with_the_signing_identity() -> None:
+    signing_key = f"signer{secrets.token_hex(8)}"
+    signing_secret = f"sigsec{secrets.token_hex(16)}"
+    presigner = Presigner(
+        STORE,
+        "https://files.example.test",
+        900,
+        signing=(signing_key, signing_secret),
+    )
+
+    url = presigner.urls(PREFIX, ["sessions.parquet"])["sessions.parquet"]
+
+    parts = urlsplit(url)
+    assert (parts.scheme, parts.netloc) == ("https", "files.example.test")
+    credential = parse_qs(parts.query)["X-Amz-Credential"][0]
+    assert credential.startswith(f"{signing_key}/")
+    assert not credential.startswith(f"{STORE.access_key.get_secret_value()}/")
+    assert signing_secret not in url
+    assert SECRET not in url
+
+    default_url = Presigner(STORE, "https://files.example.test", 900, signing=None).urls(
+        PREFIX, ["sessions.parquet"]
+    )["sessions.parquet"]
+    assert parse_qs(urlsplit(default_url).query)["X-Amz-Credential"][0].startswith(
+        f"{STORE.access_key.get_secret_value()}/"
+    )
+
+    for bad_pair in (("", signing_secret), (signing_key, ""), ("   ", signing_secret)):
+        with pytest.raises(ValueError, match="signing"):
+            Presigner(STORE, "https://files.example.test", 900, signing=bad_pair)

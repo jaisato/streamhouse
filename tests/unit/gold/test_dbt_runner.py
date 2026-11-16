@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import pytest
+import yaml
 from dbt.parser.manifest import ManifestLoader
 from pydantic import SecretStr
 from structlog.testing import capture_logs
@@ -95,6 +96,24 @@ def test_every_credential_goes_in_a_variable_dbt_scrubs() -> None:
     profiles = (PROJECT / "profiles.yml").read_text()
     for name in carrying:
         assert f"env_var('{name}')" in profiles
+
+
+def test_the_prod_profile_bounds_duckdb_memory_threads_and_spill_for_task_containers() -> None:
+    """Task containers run without swap under 1 536 MiB: DuckDB must not size itself from host RAM
+    or host CPU count, nor run two delta_scan Rust readers concurrently."""
+    parsed = yaml.safe_load((PROJECT / "profiles.yml").read_text())
+    prod = parsed["streamhouse"]["outputs"]["prod"]
+
+    assert prod["threads"] == 1
+    cfg = prod["config_options"]
+    assert cfg["memory_limit"] == "768MB"
+    assert cfg["threads"] == 2
+    assert cfg["temp_directory"] == "/tmp/streamhouse_gold_spill"  # noqa: S108 - container scratch
+    assert cfg["allocator_background_threads"] is True
+    assert cfg["preserve_insertion_order"] is False
+    settings = prod["settings"]
+    assert settings["s3_uploader_max_filesize"] == "20GB"
+    assert settings["s3_uploader_thread_limit"] == 2
 
 
 def test_the_reference_prefix_is_passed_to_the_sources() -> None:

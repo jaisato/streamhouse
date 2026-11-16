@@ -72,6 +72,9 @@ def spark_conf(
         # for the decoder's imports (see ADR-0006, Consecuencias).
         conf["spark.executor.cores"] = str(settings.executor_cores)
         conf["spark.cores.max"] = str(settings.cores_max)
+        conf["spark.executor.logs.rolling.strategy"] = "size"
+        conf["spark.executor.logs.rolling.maxSize"] = "20971520"
+        conf["spark.executor.logs.rolling.maxRetainedFiles"] = "5"
     if not ui:
         conf["spark.ui.enabled"] = "false"
         conf["spark.ui.showConsoleProgress"] = "false"
