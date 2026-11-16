@@ -17,6 +17,7 @@ import http.client
 import json
 import math
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -308,7 +309,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def _own_spark_session() -> tuple[SparkSession, StreamingSettings]:
+def _own_spark_session() -> tuple[SparkSession, StreamingSettings, Path]:
     errors: list[str] = []
     s3 = load_settings(S3Settings, errors)
     if s3 is None:
@@ -325,7 +326,8 @@ def _own_spark_session() -> tuple[SparkSession, StreamingSettings]:
     os.environ.setdefault("PYSPARK_PYTHON", sys.executable)
     os.environ.setdefault("PYSPARK_DRIVER_PYTHON", sys.executable)
     packages = () if local_settings.jars_baked else SPARK_PACKAGES
-    warehouse = Path(tempfile.mkdtemp(prefix="streamhouse-history-seed-")) / "warehouse"
+    scratch_root = Path(tempfile.mkdtemp(prefix="streamhouse-history-seed-"))
+    warehouse = scratch_root / "warehouse"
     session = build_spark_session(
         local_settings,
         s3,
@@ -333,7 +335,7 @@ def _own_spark_session() -> tuple[SparkSession, StreamingSettings]:
         packages=packages,
         warehouse=warehouse,
     )
-    return session, local_settings
+    return session, local_settings, scratch_root
 
 
 def main(
@@ -352,9 +354,10 @@ def main(
         return 1
 
     owns_spark = spark is None
+    scratch_root: Path | None = None
     t0 = time.monotonic()
     if spark is None:
-        session, streaming_cfg = _own_spark_session()
+        session, streaming_cfg, scratch_root = _own_spark_session()
         default_base = f"s3a://{streaming_cfg.bucket}"
         default_ref = streaming_cfg.reference_prefix
     else:
@@ -430,12 +433,14 @@ def main(
         # Ensure exact column names and data types match lakehouse.specs before writing.
         expected_metrics = cast(StructType, StructType.fromDDL(CP_METRICS_1M.schema_ddl))
         expected_sessions = cast(StructType, StructType.fromDDL(CHARGING_SESSIONS.schema_ddl))
-        assert [(f.name, f.dataType) for f in metrics_df.schema] == [  # noqa: S101
+        if [(f.name, f.dataType) for f in metrics_df.schema] != [
             (f.name, f.dataType) for f in expected_metrics
-        ]
-        assert [(f.name, f.dataType) for f in sessions_df.schema] == [  # noqa: S101
+        ]:
+            raise RuntimeError("cp_metrics_1m schema mismatch against lakehouse.specs")
+        if [(f.name, f.dataType) for f in sessions_df.schema] != [
             (f.name, f.dataType) for f in expected_sessions
-        ]
+        ]:
+            raise RuntimeError("charging_sessions schema mismatch against lakehouse.specs")
 
         metrics_where = (
             f"event_date >= DATE '{start_date.isoformat()}' "
@@ -477,6 +482,8 @@ def main(
     finally:
         if owns_spark:
             session.stop()
+        if scratch_root is not None:
+            shutil.rmtree(scratch_root, ignore_errors=True)
 
 
 if __name__ == "__main__":

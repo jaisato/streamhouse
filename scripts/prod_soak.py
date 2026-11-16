@@ -46,6 +46,38 @@ MEMORY_MARGIN = 1.25
 ROUND_MIB = 64
 FLOOR_MIB = 128
 COMMAND_TIMEOUT_S = 60.0
+#: Secret-free container metadata template (never inspects ``.Config.Env`` or mounts).
+INSPECT_FORMAT = (
+    '{"id":{{json .Id}},'
+    '"service":{{json (index .Config.Labels "com.docker.compose.service")}},'
+    '"oneoff":{{json (index .Config.Labels "com.docker.compose.oneoff")}},'
+    '"restart_policy":{{json .HostConfig.RestartPolicy.Name}},'
+    '"status":{{json .State.Status}},'
+    '"exit_code":{{.State.ExitCode}},'
+    '"oom_killed":{{.State.OOMKilled}},'
+    '"pid":{{.State.Pid}},'
+    '"restarts":{{.RestartCount}},'
+    '"started_at":{{json .State.StartedAt}}}'
+)
+
+
+@dataclass(frozen=True)
+class ContainerMeta:
+    """Secret-free container identity and lifetime state from ``docker inspect``."""
+
+    container_id: str
+    service: str
+    restart_policy: str
+    status: str
+    exit_code: int
+    oom_killed: bool
+    pid: int
+    restarts: int
+    started_at: str
+
+    @property
+    def is_completed_init_job(self) -> bool:
+        return self.restart_policy in ("", "no") and self.status == "exited" and self.exit_code == 0
 
 
 @dataclass(frozen=True)
@@ -62,6 +94,11 @@ class ServicePoint:
     oom_kills: int | None
     swap_mib: float | None
     cpu_percent: float | None
+    container_id: str | None = None
+    restart_count: int | None = None
+    started_at: str | None = None
+    pid: int | None = None
+    state_oom_killed: bool | None = None
 
 
 def ceil64(mib: float) -> int:
@@ -110,8 +147,43 @@ def summarize_service(
         1
         for p in points
         if None
-        in (p.usage_mib, p.cgroup_peak_mib, p.limit_mib, p.max_events, p.oom_kills, p.swap_mib)
+        in (
+            p.usage_mib,
+            p.cgroup_peak_mib,
+            p.limit_mib,
+            p.max_events,
+            p.oom_kills,
+            p.swap_mib,
+            p.container_id,
+            p.restart_count,
+            p.started_at,
+            p.pid,
+            p.state_oom_killed,
+        )
+        or (p.pid is not None and p.pid <= 0)
     )
+    lifetimes = [
+        (p.container_id, p.restart_count, p.started_at, p.pid)
+        for p in points
+        if p.container_id is not None
+        and p.restart_count is not None
+        and p.started_at is not None
+        and p.pid is not None
+    ]
+    lifetime_changes = sum(1 for before, after in itertools.pairwise(lifetimes) if after != before)
+    restart_counts = [p.restart_count for p in points if p.restart_count is not None]
+    initial_restarts = restart_counts[0] if restart_counts else None
+    restarts = max(
+        lifetime_changes,
+        (max(restart_counts) - restart_counts[0]) if len(restart_counts) >= 2 else 0,
+    )
+    state_oom_killed = (
+        any(bool(p.state_oom_killed) for p in points)
+        if any(p.state_oom_killed is not None for p in points)
+        else None
+    )
+    if state_oom_killed and (oom_kills is None or oom_kills == 0):
+        oom_kills = 1
 
     return {
         "samples": len(points),
@@ -126,6 +198,10 @@ def summarize_service(
         "new_max_events": max(0, new_max_events) if new_max_events is not None else None,
         "oom_kills": oom_kills,
         "new_oom_kills": max(0, new_oom_kills) if new_oom_kills is not None else None,
+        "state_oom_killed": state_oom_killed,
+        "initial_restarts": initial_restarts,
+        "restarts": restarts,
+        "lifetime_changes": lifetime_changes,
         "peak_drops": _peak_drops(points),
         "cpu_mean_percent": _rounded(cpu_mean, 1),
         "proposed_mib": propose_limit_mib(peak) if peak is not None else None,
@@ -146,6 +222,10 @@ def verdict_ok(
         "oom_kills",
         "max_events",
         "swap_peak_mib",
+        "state_oom_killed",
+        "initial_restarts",
+        "restarts",
+        "lifetime_changes",
     )
     for summary in services.values():
         if (summary.get("samples") or 0) <= 0:
@@ -158,11 +238,19 @@ def verdict_ok(
             return False
         if any(summary.get(key) is None for key in required_keys):
             return False
+        if bool(summary["state_oom_killed"]):
+            return False
         if int(summary["oom_kills"]) > 0:
             return False
         if int(summary["max_events"]) > 0:
             return False
         if float(summary["swap_peak_mib"]) > 0.0:
+            return False
+        if int(summary["initial_restarts"]) > 0:
+            return False
+        if int(summary["restarts"]) > 0:
+            return False
+        if int(summary["lifetime_changes"]) > 0:
             return False
         if (summary.get("peak_drops") or 0) > 0:
             return False
@@ -178,12 +266,13 @@ def _labels_map(raw: str) -> dict[str, str]:
     return out
 
 
-def _running_containers(runner: Runner, project: str) -> dict[str, str]:
-    """Return ``{service: container_id}`` for running Compose service containers of ``project``."""
+def _project_containers(runner: Runner, project: str) -> dict[str, str]:
+    """Return ``{service: container_id}`` for Compose service containers of ``project``."""
     done = runner(
         [
             "docker",
             "ps",
+            "--all",
             "--filter",
             f"label=com.docker.compose.project={project}",
             "--format",
@@ -207,6 +296,44 @@ def _running_containers(runner: Runner, project: str) -> dict[str, str]:
         if service:
             found[service] = cid
     return found
+
+
+def _inspect_containers(
+    runner: Runner, containers: Mapping[str, str]
+) -> dict[str, ContainerMeta | None]:
+    """Inspect secret-free lifetime state for ``{service: container_id}``."""
+    if not containers:
+        return {}
+    ordered_services = list(containers.keys())
+    ordered_ids = [containers[svc] for svc in ordered_services]
+    done = runner(
+        ["docker", "inspect", "--format", INSPECT_FORMAT, *ordered_ids],
+        COMMAND_TIMEOUT_S,
+    )
+    if done.code != 0:
+        return {svc: None for svc in ordered_services}
+    parsed_rows = json_lines(done.stdout)
+    if len(parsed_rows) != len(ordered_services):
+        return {svc: None for svc in ordered_services}
+    out: dict[str, ContainerMeta | None] = {}
+    for svc, row in zip(ordered_services, parsed_rows, strict=True):
+        try:
+            if str(row.get("oneoff") or "") == "True":
+                continue
+            out[svc] = ContainerMeta(
+                container_id=str(row["id"]),
+                service=str(row.get("service") or svc),
+                restart_policy=str(row.get("restart_policy") or ""),
+                status=str(row.get("status") or ""),
+                exit_code=int(row.get("exit_code", 0)),
+                oom_killed=bool(row.get("oom_killed", False)),
+                pid=int(row.get("pid", 0)),
+                restarts=int(row.get("restarts", 0)),
+                started_at=str(row.get("started_at") or ""),
+            )
+        except (KeyError, TypeError, ValueError):
+            out[svc] = None
+    return out
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -243,21 +370,42 @@ def main(
     step = 0
     while True:
         elapsed = clk.monotonic() - t0
-        containers = _running_containers(runner, args.project)
+        containers = _project_containers(runner, args.project)
         if containers:
-            stats_done = runner(stats_command(*containers.values()), COMMAND_TIMEOUT_S)
-            usage_by_service = (
-                parse_stats(stats_done.stdout, args.project) if stats_done.code == 0 else {}
-            )
+            inspected = _inspect_containers(runner, containers)
+            active: dict[str, tuple[str, ContainerMeta | None]] = {}
             for service, cid in sorted(containers.items()):
-                usage = usage_by_service.get(service)
-                cg_done = runner(cgroup_command(cid), COMMAND_TIMEOUT_S)
+                if service not in inspected:
+                    continue
+                meta = inspected[service]
+                if meta is not None and meta.is_completed_init_job:
+                    continue
+                active[service] = (cid, meta)
+
+            running_ids = [
+                cid
+                for cid, meta in active.values()
+                if meta is not None and meta.status == "running"
+            ]
+            stats_done = (
+                runner(stats_command(*running_ids), COMMAND_TIMEOUT_S) if running_ids else None
+            )
+            usage_by_service = (
+                parse_stats(stats_done.stdout, args.project)
+                if stats_done is not None and stats_done.code == 0
+                else {}
+            )
+            for service, (cid, meta) in active.items():
+                is_running = meta is not None and meta.status == "running"
+                usage = usage_by_service.get(service) if is_running else None
                 cg = None
-                if cg_done.code == 0:
-                    try:
-                        cg = parse_cgroup(cg_done.stdout)
-                    except ValueError:
-                        cg = None
+                if is_running:
+                    cg_done = runner(cgroup_command(cid), COMMAND_TIMEOUT_S)
+                    if cg_done.code == 0:
+                        try:
+                            cg = parse_cgroup(cg_done.stdout)
+                        except ValueError:
+                            cg = None
                 point = ServicePoint(
                     t_s=round(elapsed, 1),
                     usage_mib=usage.memory_mib if usage is not None else None,
@@ -269,6 +417,11 @@ def main(
                     oom_kills=cg.oom_kills if cg is not None else None,
                     swap_mib=cg.swap_mib if cg is not None else None,
                     cpu_percent=usage.cpu_percent if usage is not None else None,
+                    container_id=meta.container_id if meta is not None else None,
+                    restart_count=meta.restarts if meta is not None else None,
+                    started_at=meta.started_at if meta is not None else None,
+                    pid=meta.pid if meta is not None else None,
+                    state_oom_killed=meta.oom_killed if meta is not None else None,
                 )
                 series.setdefault(service, []).append(point)
         sample_count += 1
