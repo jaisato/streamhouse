@@ -5,6 +5,7 @@ minutes: the rules the CI relies on are asserted here, where checking them is fr
 """
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -766,23 +767,27 @@ def test_image_smoke_runs_what_integration_runs() -> None:
         if line.strip().startswith("docker run ")
     ]
 
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("MAKE")}
     smoke_app = subprocess.run(
-        ["make", "-n", "image-smoke", "IMAGE=app", "TAG=ci"],
+        ["make", "--no-print-directory", "-n", "image-smoke", "IMAGE=app", "TAG=ci"],
         cwd=ROOT,
+        env=clean_env,
         capture_output=True,
         text=True,
         check=True,
     ).stdout.splitlines()
     smoke_spark = subprocess.run(
-        ["make", "-n", "image-smoke", "IMAGE=spark", "TAG=ci"],
+        ["make", "--no-print-directory", "-n", "image-smoke", "IMAGE=spark", "TAG=ci"],
         cwd=ROOT,
+        env=clean_env,
         capture_output=True,
         text=True,
         check=True,
     ).stdout.splitlines()
     smoke_airflow = subprocess.run(
-        ["make", "-n", "image-smoke", "IMAGE=airflow", "TAG=ci"],
+        ["make", "--no-print-directory", "-n", "image-smoke", "IMAGE=airflow", "TAG=ci"],
         cwd=ROOT,
+        env=clean_env,
         capture_output=True,
         text=True,
         check=True,
