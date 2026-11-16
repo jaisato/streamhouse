@@ -647,6 +647,13 @@ def test_prod_config_and_caddy_validate_run_in_repo_checks_and_ci() -> None:
     prod_step = next(step for step in steps if step.get("name") == "Ficheros compose (producción)")
     assert "-f compose.yaml -f compose.prod.yaml" in prod_step["run"]
     assert prod_step["env"]["STREAMHOUSE_DOMAIN"] == "streamhouse.example.test"
+    for digest_key in (
+        "STREAMHOUSE_APP_DIGEST",
+        "STREAMHOUSE_SPARK_DIGEST",
+        "STREAMHOUSE_AIRFLOW_DIGEST",
+    ):
+        assert prod_step["env"][digest_key].startswith("sha256:")
+        assert len(prod_step["env"][digest_key]) == 71
 
     caddy_step = next(step for step in steps if step.get("name") == "Caddyfile (caddy validate)")
     in_ci = CADDY_IMAGE.search(caddy_step["run"])
@@ -723,6 +730,7 @@ def test_makefile_defines_production_deploy_and_env_targets() -> None:
     ):
         assert re.search(rf"^\.PHONY:.* {re.escape(target)}( |$)", makefile, re.M)
         assert _recipe(target).strip()
+    assert "$(IMAGES)" in _recipe("deploy-sync")
 
 
 def test_the_release_targets_call_the_release_script() -> None:

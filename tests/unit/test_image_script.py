@@ -178,11 +178,7 @@ def _setup_workspace(tmp_path: Path, config: dict[str, Any]) -> tuple[Path, Path
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
     log_path = tmp_path / "fake.log"
 
-    clean_env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith("STREAMHOUSE_")
-    }
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("STREAMHOUSE_")}
     clean_env["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '')}"
     clean_env["FAKE_SCRIPT"] = str(cfg_path)
     clean_env["FAKE_LOG"] = str(log_path)
@@ -342,9 +338,7 @@ def test_publish_attaches_provenance_and_sbom_and_records_the_digest(tmp_path: P
     )
     proc_ctrd = _run_image(repo_ctrd, env_ctrd, "publish", "app", "v0.1.0", "ghcr.io/jaisato")
     assert proc_ctrd.returncode == 0, proc_ctrd.stderr
-    assert (
-        repo_ctrd / "dist" / "app.digest"
-    ).read_text(encoding="utf-8").strip() == DIGEST_PUSHED
+    assert (repo_ctrd / "dist" / "app.digest").read_text(encoding="utf-8").strip() == DIGEST_PUSHED
 
 
 def test_publish_fails_when_the_published_config_is_not_the_scanned_one(tmp_path: Path) -> None:
@@ -374,6 +368,7 @@ def test_publish_fails_when_the_tag_does_not_point_at_the_pushed_digest(tmp_path
 
 
 def test_the_builder_is_created_once_with_the_pinned_buildkit(tmp_path: Path) -> None:
+    buildkit_cfg = str(tmp_path / "buildkitd.toml")
     repo_missing, log_missing, env_missing = _setup_workspace(
         tmp_path / "missing", {"builder_exists": False}
     )
@@ -385,7 +380,7 @@ def test_the_builder_is_created_once_with_the_pinned_buildkit(tmp_path: Path) ->
         "scan",
         extra_env={
             "STREAMHOUSE_BUILDER_NETWORK": "host",
-            "STREAMHOUSE_BUILDKITD_CONFIG": "/tmp/buildkitd.toml",
+            "STREAMHOUSE_BUILDKITD_CONFIG": buildkit_cfg,
         },
     )
     assert proc_missing.returncode == 0, proc_missing.stderr
@@ -404,7 +399,7 @@ def test_the_builder_is_created_once_with_the_pinned_buildkit(tmp_path: Path) ->
         "--driver-opt",
         "network=host",
         "--buildkitd-config",
-        "/tmp/buildkitd.toml",
+        buildkit_cfg,
         "--bootstrap",
     ]
 

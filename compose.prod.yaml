@@ -1,7 +1,7 @@
 # streamhouse: superposición de producción (`docker compose -f compose.yaml -f compose.prod.yaml`).
 # Solo Caddy publica puertos (80 y 443 TCP) y sale a Internet (`edge`, para ACME); el resto corre en
 # la red interna `streamhouse` con subred fija. Las imágenes propias se descargan de GHCR por
-# etiqueta (sin `build`), cada servicio de larga duración fija `memswap_limit` igual a su límite de
+# digest (sin `build`), cada servicio de larga duración fija `memswap_limit` igual a su límite de
 # memoria, los logs rotan localmente y cada servicio recibe únicamente su identidad del almacén S3 y,
 # cuando accede a Postgres en tiempo de ejecución, el rol de mínimos privilegios `streamhouse_app`.
 
@@ -12,19 +12,19 @@ x-logging: &logging
     max-file: "5"
 
 x-prod-app-image: &prod-app-image
-  image: ${STREAMHOUSE_IMAGE:?define STREAMHOUSE_IMAGE en .env}:${IMAGE_TAG:?define IMAGE_TAG}
+  image: ${STREAMHOUSE_IMAGE:?define STREAMHOUSE_IMAGE en .env}:${IMAGE_TAG:?define IMAGE_TAG}@${STREAMHOUSE_APP_DIGEST:?define STREAMHOUSE_APP_DIGEST}
   pull_policy: missing
   cap_drop: [ALL]
   logging: *logging
 
 x-prod-spark-image: &prod-spark-image
-  image: ${STREAMHOUSE_SPARK_IMAGE:?define STREAMHOUSE_SPARK_IMAGE en .env}:${IMAGE_TAG:?define IMAGE_TAG}
+  image: ${STREAMHOUSE_SPARK_IMAGE:?define STREAMHOUSE_SPARK_IMAGE en .env}:${IMAGE_TAG:?define IMAGE_TAG}@${STREAMHOUSE_SPARK_DIGEST:?define STREAMHOUSE_SPARK_DIGEST}
   pull_policy: missing
   cap_drop: [ALL]
   logging: *logging
 
 x-prod-airflow-image: &prod-airflow-image
-  image: ${STREAMHOUSE_AIRFLOW_IMAGE:?define STREAMHOUSE_AIRFLOW_IMAGE en .env}:${IMAGE_TAG:?define IMAGE_TAG}
+  image: ${STREAMHOUSE_AIRFLOW_IMAGE:?define STREAMHOUSE_AIRFLOW_IMAGE en .env}:${IMAGE_TAG:?define IMAGE_TAG}@${STREAMHOUSE_AIRFLOW_DIGEST:?define STREAMHOUSE_AIRFLOW_DIGEST}
   pull_policy: missing
   cap_drop: [ALL]
   logging: *logging
@@ -234,7 +234,7 @@ services:
     environment:
       STREAMHOUSE_ENV: production
       AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: ${AIRFLOW_DAGS_PAUSED:-false}
-      STREAMHOUSE_APP_IMAGE: ${STREAMHOUSE_IMAGE:?define STREAMHOUSE_IMAGE en .env}:${IMAGE_TAG:?define IMAGE_TAG}
+      STREAMHOUSE_APP_IMAGE: ${STREAMHOUSE_IMAGE:?define STREAMHOUSE_IMAGE en .env}@${STREAMHOUSE_APP_DIGEST:?define STREAMHOUSE_APP_DIGEST}
       STREAMHOUSE_API_METRICS_TOKEN: ${STREAMHOUSE_API_METRICS_TOKEN:?define STREAMHOUSE_API_METRICS_TOKEN en .env}
       STREAMHOUSE_S3_ACCESS_KEY: ${STREAMHOUSE_S3_TASKS_ACCESS_KEY:?define STREAMHOUSE_S3_TASKS_ACCESS_KEY en .env}
       STREAMHOUSE_S3_SECRET_KEY: ${STREAMHOUSE_S3_TASKS_SECRET_KEY:?define STREAMHOUSE_S3_TASKS_SECRET_KEY en .env}

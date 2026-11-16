@@ -16,6 +16,9 @@ PROD_DUMMY_ENV := $(COMPOSE_DUMMY_ENV) \
 	STREAMHOUSE_IMAGE=ghcr.io/jaisato/streamhouse-app \
 	STREAMHOUSE_SPARK_IMAGE=ghcr.io/jaisato/streamhouse-spark \
 	STREAMHOUSE_AIRFLOW_IMAGE=ghcr.io/jaisato/streamhouse-airflow IMAGE_TAG=v0.0.0 \
+	STREAMHOUSE_APP_DIGEST=sha256:1111111111111111111111111111111111111111111111111111111111111111 \
+	STREAMHOUSE_SPARK_DIGEST=sha256:2222222222222222222222222222222222222222222222222222222222222222 \
+	STREAMHOUSE_AIRFLOW_DIGEST=sha256:3333333333333333333333333333333333333333333333333333333333333333 \
 	STREAMHOUSE_DB_APP_PASSWORD=x \
 	STREAMHOUSE_S3_LAKEHOUSE_ACCESS_KEY=x STREAMHOUSE_S3_LAKEHOUSE_SECRET_KEY=x \
 	STREAMHOUSE_S3_API_ACCESS_KEY=x STREAMHOUSE_S3_API_SECRET_KEY=x \
@@ -38,6 +41,7 @@ PROD_ENV ?= $(HOME)/.config/streamhouse/prod.env
 DEPLOY_HOST ?=
 GHCR_USER ?= jaisato
 DEPLOY_TAG ?=
+IMAGES ?=
 SSH_OPTS ?=
 # Imagen de Trivy fijada por digest para `make image-scan`.
 TRIVY_IMAGE := aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
@@ -79,6 +83,9 @@ E2E_DOMAIN ?= streamhouse.localhost
 E2E_PORT ?= 18443
 E2E_SUBNET ?= 10.231.19.0/24
 E2E_SCRATCH ?= /tmp/streamhouse-e2e
+E2E_REGISTRY_NAME ?= streamhouse-e2e-registry
+E2E_REGISTRY_VOLUME ?= streamhouse-e2e-registry-data
+E2E_REGISTRY_ADDR ?= 127.0.0.1:15000
 KEEP ?= 0
 SOAK_MINUTES ?= 60
 SOAK_OUT ?= docs/perf/perf-prod-local.json
@@ -137,7 +144,23 @@ e2e: ## Levanta el stack de producción aislado por el guardián SSH, ejecuta te
 	if [[ "$(KEEP)" != "1" ]]; then \
 		trap '$(MAKE) e2e-down E2E_SCRATCH="$(E2E_SCRATCH)" E2E_PROJECT="$(E2E_PROJECT)"' EXIT; \
 	fi; \
-	mkdir -p "$(E2E_SCRATCH)/deploy-root"; \
+	mkdir -p "$(E2E_SCRATCH)/deploy-root" "$(E2E_SCRATCH)/packages"; \
+	docker run -d --name "$(E2E_REGISTRY_NAME)" \
+		-p "$(E2E_REGISTRY_ADDR):5000" \
+		-v "$(E2E_REGISTRY_VOLUME):/var/lib/registry" \
+		$(REGISTRY_IMAGE) >/dev/null; \
+	for _ in $$(seq 1 30); do \
+		if $(UV) run python -c "import urllib.request; urllib.request.urlopen('http://$(E2E_REGISTRY_ADDR)/v2/', timeout=2).read()" >/dev/null 2>&1; then \
+			break; \
+		fi; \
+		sleep 0.5; \
+	done; \
+	./scripts/local-release.sh "$(E2E_TAG)" \
+		"$(E2E_IMAGE_PREFIX)-app:$(E2E_TAG)" \
+		"$(E2E_IMAGE_PREFIX)-spark:$(E2E_TAG)" \
+		"$(E2E_IMAGE_PREFIX)-airflow:$(E2E_TAG)" \
+		"$(E2E_REGISTRY_ADDR)" \
+		"$(E2E_SCRATCH)/packages"; \
 	( \
 		umask 077; \
 		./scripts/gen-env.sh --production \
@@ -145,18 +168,16 @@ e2e: ## Levanta el stack de producción aislado por el guardián SSH, ejecuta te
 			--domain "$(E2E_DOMAIN)" \
 			--acme-email "ops@$(E2E_DOMAIN)" \
 			--tls-mode internal \
-			--images "$(E2E_IMAGE_PREFIX)" \
+			--images "$(E2E_REGISTRY_ADDR)/streamhouse" \
 			--force; \
 		printf '\nSTREAMHOUSE_PROD_SUBNET=%s\n' "$(E2E_SUBNET)" >> "$(E2E_SCRATCH)/deploy-root/.env"; \
 	); \
-	git archive --format=tar HEAD compose.yaml compose.prod.yaml deploy scripts/wait-for-stack.sh \
-		| STREAMHOUSE_DEPLOY_ROOT="$(E2E_SCRATCH)/deploy-root" \
-			SSH_ORIGINAL_COMMAND="sync $(E2E_TAG)" \
-			./deploy/ssh/ssh-gate.sh; \
+	STREAMHOUSE_DEPLOY_ROOT="$(E2E_SCRATCH)/deploy-root" \
+		SSH_ORIGINAL_COMMAND="sync $(E2E_TAG)" \
+		./deploy/ssh/ssh-gate.sh < "$(E2E_SCRATCH)/packages/$(E2E_TAG).tar"; \
 	STREAMHOUSE_DEPLOY_ROOT="$(E2E_SCRATCH)/deploy-root" \
 		COMPOSE_PROJECT_NAME="$(E2E_PROJECT)" \
 		STREAMHOUSE_COMPOSE_EXTRA="$(CURDIR)/compose.e2e.yaml" \
-		STREAMHOUSE_SKIP_PULL=true \
 		STREAMHOUSE_PRUNE_DANGLING=false \
 		SSH_ORIGINAL_COMMAND="deploy $(E2E_TAG)" \
 		./deploy/ssh/ssh-gate.sh; \
@@ -195,6 +216,8 @@ e2e-down: ## Para y borra los contenedores, redes, volúmenes y el directorio te
 	@$(PROD_DUMMY_ENV) COMPOSE_PROJECT_NAME="$(E2E_PROJECT)" \
 		$(COMPOSE) -f compose.yaml -f compose.prod.yaml -f compose.e2e.yaml \
 		--profile '*' down --volumes --remove-orphans >/dev/null 2>&1 || true
+	@docker rm -f "$(E2E_REGISTRY_NAME)" >/dev/null 2>&1 || true
+	@docker volume rm "$(E2E_REGISTRY_VOLUME)" >/dev/null 2>&1 || true
 	@rm -rf "$(E2E_SCRATCH)"
 
 prod-soak: ## Muestrea durante SOAK_MINUTES (60) la memoria y los cgroups de E2E_PROJECT a 50 ev/s
@@ -321,9 +344,9 @@ deploy-env: ## Sube únicamente PROD_ENV a /opt/streamhouse/.env en DEPLOY_HOST 
 	@test -n "$(DEPLOY_HOST)" || { echo "uso: make deploy-env DEPLOY_HOST=<ip> [PROD_ENV=...]" >&2; exit 2; }
 	./deploy/scripts/bootstrap.sh --env-only "$(DEPLOY_HOST)" "$(PROD_ENV)"
 
-deploy-sync: ## Sincroniza el paquete de DEPLOY_TAG=vX.Y.Z en DEPLOY_HOST a través del guardián SSH
-	@test -n "$(DEPLOY_HOST)" -a -n "$(DEPLOY_TAG)" || { echo "uso: make deploy-sync DEPLOY_HOST=<ip> DEPLOY_TAG=vX.Y.Z" >&2; exit 2; }
-	./deploy/scripts/sync.sh "$(DEPLOY_HOST)" "$(DEPLOY_TAG)"
+deploy-sync: ## Sincroniza el paquete de DEPLOY_TAG=vX.Y.Z e IMAGES=<images.env> en DEPLOY_HOST a través del guardián SSH
+	@test -n "$(DEPLOY_HOST)" -a -n "$(DEPLOY_TAG)" -a -n "$(IMAGES)" || { echo "uso: make deploy-sync DEPLOY_HOST=<ip> DEPLOY_TAG=vX.Y.Z IMAGES=<images.env>" >&2; exit 2; }
+	./deploy/scripts/sync.sh "$(DEPLOY_HOST)" "$(DEPLOY_TAG)" "$(IMAGES)"
 
 deploy-run: ## Ejecuta el despliegue de DEPLOY_TAG=vX.Y.Z en DEPLOY_HOST a través del guardián SSH
 	@test -n "$(DEPLOY_HOST)" -a -n "$(DEPLOY_TAG)" || { echo "uso: make deploy-run DEPLOY_HOST=<ip> DEPLOY_TAG=vX.Y.Z" >&2; exit 2; }

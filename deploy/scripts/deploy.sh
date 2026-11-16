@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Despliega una versión sincronizada en /opt/streamhouse/releases/<tag> o vuelve a la anterior (`rollback`).
+# Corre desacoplado de la sesión SSH con `setsid` y escribe el registro en /opt/streamhouse/logs/.
 # Códigos de salida:
 #   0  versión desplegada y sana (o vuelta atrás manual completada)
 #   1  la versión nueva falló y se volvió automáticamente a la versión anterior sana
 #   3  la versión nueva falló y la vuelta atrás también falló
-#   4  no existe releases/<tag>, se pidió rollback sin versión anterior, o falló el primer despliegue
+#   4  no existe releases/<tag>, digests no válidos, rollback sin versión anterior, o falló el primer despliegue
 #   5  disco por encima del 85 % de uso
 #   6  otra operación (despliegue, copia o restauración) sostiene el cerrojo
 set -euo pipefail
@@ -27,7 +28,7 @@ if [[ "$order" == "rollback" ]]; then
     echo "No existe versión anterior (.previous-tag) a la que volver" >&2
     exit 4
   fi
-elif [[ "$order" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+elif [[ "$order" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
   target_tag="$order"
 else
   echo "Etiqueta de despliegue no válida: ${order}" >&2
@@ -43,6 +44,99 @@ fi
 if [[ ! -f "$STREAMHOUSE_ENV_FILE" ]]; then
   echo "Falta ${STREAMHOUSE_ENV_FILE}; ejecuta primero el arranque del servidor" >&2
   exit 4
+fi
+
+# Valida los digests de la versión pedida antes de tocar nada ni desacoplar.
+load_images "$target_dir" "$target_tag"
+
+prune_deploy_logs() {
+  local logs_dir="$1"
+  local -a existing=()
+  local f
+  shopt -s nullglob
+  existing=("${logs_dir}"/deploy-*.log)
+  shopt -u nullglob
+  local count=${#existing[@]}
+  if ((count > 20)); then
+    local to_delete=$((count - 20))
+    local i
+    for ((i = 0; i < to_delete; i++)); do
+      f="${existing[$i]}"
+      rm -f "$f" "${f}.rc" "${f}.pid"
+    done
+  fi
+}
+
+if [[ "${STREAMHOUSE_DEPLOY_DETACHED:-0}" != "1" ]]; then
+  logs_dir="${STREAMHOUSE_DEPLOY_ROOT}/logs"
+  mkdir -p "$logs_dir"
+  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  base_name="deploy-${ts}-${target_tag}"
+  log_file="${logs_dir}/${base_name}.log"
+  seq_n=2
+  while [[ -e "$log_file" ]]; do
+    log_file="${logs_dir}/${base_name}-${seq_n}.log"
+    seq_n=$((seq_n + 1))
+  done
+  pid_file="${log_file}.pid"
+  rc_file="${log_file}.rc"
+  : > "$log_file"
+  prune_deploy_logs "$logs_dir"
+
+  STREAMHOUSE_DEPLOY_DETACHED=1 \
+  STREAMHOUSE_DEPLOY_PID_FILE="$pid_file" \
+  STREAMHOUSE_DEPLOY_RC_FILE="$rc_file" \
+    setsid --fork "${BASH_SOURCE[0]}" "$order" </dev/null >>"$log_file" 2>&1
+
+  for _ in $(seq 1 100); do
+    if [[ -s "$pid_file" || -s "$rc_file" ]]; then
+      break
+    fi
+    sleep 0.02
+  done
+
+  (
+    while [[ ! -s "$rc_file" ]]; do
+      if [[ -s "$pid_file" ]]; then
+        dpid="$(<"$pid_file")"
+        if [[ ! -r "/proc/${dpid}/stat" ]] || grep -q ') Z ' "/proc/${dpid}/stat" 2>/dev/null; then
+          break
+        fi
+      fi
+      sleep 0.05
+    done
+  ) &
+  watcher_pid=$!
+  tail -n +1 -f -s 0.05 --pid="$watcher_pid" "$log_file" || true
+  wait "$watcher_pid" 2>/dev/null || true
+
+  for _ in $(seq 1 20); do
+    [[ -s "$rc_file" ]] && break
+    sleep 0.02
+  done
+
+  child_rc=1
+  if [[ -s "$rc_file" ]]; then
+    child_rc="$(<"$rc_file")"
+  fi
+  rm -f "$rc_file" "$pid_file"
+  exit "$child_rc"
+fi
+
+if [[ -n "${STREAMHOUSE_DEPLOY_PID_FILE:-}" ]]; then
+  printf '%s\n' "$$" > "${STREAMHOUSE_DEPLOY_PID_FILE}.tmp"
+  mv -f "${STREAMHOUSE_DEPLOY_PID_FILE}.tmp" "$STREAMHOUSE_DEPLOY_PID_FILE"
+fi
+
+record_detached_exit() {
+  local rc=$?
+  printf "%d\n" "$rc" > "${STREAMHOUSE_DEPLOY_RC_FILE}.tmp"
+  mv -f "${STREAMHOUSE_DEPLOY_RC_FILE}.tmp" "$STREAMHOUSE_DEPLOY_RC_FILE"
+  rm -f "${STREAMHOUSE_DEPLOY_PID_FILE:-}"
+}
+
+if [[ -n "${STREAMHOUSE_DEPLOY_RC_FILE:-}" ]]; then
+  trap record_detached_exit EXIT
 fi
 
 acquire_lock 0
@@ -82,15 +176,15 @@ bring_up_and_verify() {
 
   if [[ -d "${STREAMHOUSE_DEPLOY_ROOT}/current" && -n "$(deployed_tag)" ]]; then
     # Detiene primero el driver activo para garantizar un único escritor sobre Delta en todo instante.
-    activate_release_env "${STREAMHOUSE_DEPLOY_ROOT}/current" "$(deployed_tag)"
+    local current_dir_tag
+    current_dir_tag="$(basename "$(realpath "${STREAMHOUSE_DEPLOY_ROOT}/current")")"
+    activate_release_env "${STREAMHOUSE_DEPLOY_ROOT}/current" "$current_dir_tag"
     run_compose stop streaming >/dev/null 2>&1 || true
   fi
 
   switch_current_symlink "$rel_dir"
   activate_release_env "${STREAMHOUSE_DEPLOY_ROOT}/current" "$tag"
 
-  # En entornos locales con pull_policy=never o registro sin red se tolera si las imágenes ya existen;
-  # en producción `pull` descarga las imágenes antes de recrear servicios.
   if [[ "${STREAMHOUSE_SKIP_PULL:-false}" != "true" ]]; then
     run_compose pull || return 1
   fi
@@ -101,6 +195,19 @@ bring_up_and_verify() {
   return 0
 }
 
+inspect_ref_id() {
+  local ref="$1"
+  local id=""
+  id="$(docker image inspect --format '{{.Id}}' "$ref" 2>/dev/null || true)"
+  if [[ -z "$id" && "$ref" == *@* ]]; then
+    local before_at="${ref%@*}"
+    local repo_only="${before_at%:*}"
+    local digest_only="${ref#*@}"
+    id="$(docker image inspect --format '{{.Id}}' "${repo_only}@${digest_only}" 2>/dev/null || true)"
+  fi
+  printf '%s' "$id"
+}
+
 cleanup_old_images() {
   local active_tag="$1"
   local prev_keep_tag="$2"
@@ -109,14 +216,14 @@ cleanup_old_images() {
 
   while IFS= read -r ref; do
     [[ -z "$ref" ]] && continue
-    id="$(docker image inspect --format '{{.Id}}' "$ref" 2>/dev/null || true)"
+    id="$(inspect_ref_id "$ref")"
     [[ -n "$id" ]] && keep_ids["$id"]=1
   done < <(release_image_refs "${STREAMHOUSE_DEPLOY_ROOT}/releases/${active_tag}")
 
   if [[ -n "$prev_keep_tag" && -d "${STREAMHOUSE_DEPLOY_ROOT}/releases/${prev_keep_tag}" ]]; then
     while IFS= read -r ref; do
       [[ -z "$ref" ]] && continue
-      id="$(docker image inspect --format '{{.Id}}' "$ref" 2>/dev/null || true)"
+      id="$(inspect_ref_id "$ref")"
       [[ -n "$id" ]] && keep_ids["$id"]=1
     done < <(release_image_refs "${STREAMHOUSE_DEPLOY_ROOT}/releases/${prev_keep_tag}")
   fi
@@ -142,10 +249,11 @@ if [[ $is_manual_rollback -eq 0 && -n "$before_tag" && "$before_tag" != "$target
 fi
 
 if bring_up_and_verify "$target_tag"; then
-  printf '%s\n' "$target_tag" > "${STREAMHOUSE_DEPLOY_ROOT}/.deployed-tag"
   current_prev="$(previous_tag)"
   cleanup_old_images "$target_tag" "$current_prev"
   echo "Versión ${target_tag} desplegada y verificada"
+  printf '%s\n' "$target_tag" > "${STREAMHOUSE_DEPLOY_ROOT}/.deployed-tag.tmp"
+  mv -f "${STREAMHOUSE_DEPLOY_ROOT}/.deployed-tag.tmp" "${STREAMHOUSE_DEPLOY_ROOT}/.deployed-tag"
   exit 0
 fi
 

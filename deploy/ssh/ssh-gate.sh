@@ -111,6 +111,9 @@ try:
                 sys.exit(1)
         if seen_files == 0:
             sys.exit(1)
+    images_env_path = os.path.join(out_dir, "deploy", "images.env")
+    if not os.path.isfile(images_env_path) or os.path.islink(images_env_path):
+        sys.exit(1)
     os.chmod(out_dir, 0o755)
     for root, dirs, _ in os.walk(out_dir):
         for dirname in dirs:

@@ -11,7 +11,24 @@ prev_tag="$(previous_tag)"
 
 echo "=== Versiones ==="
 echo "Actual:   ${cur_tag:-ninguna}"
+if [[ -n "$cur_tag" && -f "${STREAMHOUSE_DEPLOY_ROOT}/releases/${cur_tag}/deploy/images.env" ]]; then
+  release_image_refs "${STREAMHOUSE_DEPLOY_ROOT}/releases/${cur_tag}" 2>/dev/null | sed 's/^/  /' || true
+fi
 echo "Anterior: ${prev_tag:-ninguna}"
+if [[ -n "$prev_tag" && -f "${STREAMHOUSE_DEPLOY_ROOT}/releases/${prev_tag}/deploy/images.env" ]]; then
+  release_image_refs "${STREAMHOUSE_DEPLOY_ROOT}/releases/${prev_tag}" 2>/dev/null | sed 's/^/  /' || true
+fi
+
+echo
+echo "=== Último registro de despliegue ==="
+shopt -s nullglob
+deploy_logs=("${STREAMHOUSE_DEPLOY_ROOT}/logs"/deploy-*.log)
+shopt -u nullglob
+if ((${#deploy_logs[@]} > 0)); then
+  echo "${deploy_logs[$((${#deploy_logs[@]} - 1))]}"
+else
+  echo "Sin registros de despliegue todavía"
+fi
 
 if [[ -n "$cur_tag" && -d "${STREAMHOUSE_DEPLOY_ROOT}/current" ]]; then
   activate_release_env "${STREAMHOUSE_DEPLOY_ROOT}/current" "$cur_tag"

@@ -182,6 +182,9 @@ jobs:
           STREAMHOUSE_SPARK_IMAGE: ghcr.io/jaisato/streamhouse-spark
           STREAMHOUSE_AIRFLOW_IMAGE: ghcr.io/jaisato/streamhouse-airflow
           IMAGE_TAG: v0.0.0
+          STREAMHOUSE_APP_DIGEST: sha256:1111111111111111111111111111111111111111111111111111111111111111
+          STREAMHOUSE_SPARK_DIGEST: sha256:2222222222222222222222222222222222222222222222222222222222222222
+          STREAMHOUSE_AIRFLOW_DIGEST: sha256:3333333333333333333333333333333333333333333333333333333333333333
         run: >-
           docker compose -f compose.yaml -f compose.prod.yaml
           --profile core --profile streaming --profile orchestration --profile serving

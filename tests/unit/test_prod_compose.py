@@ -59,6 +59,9 @@ PROD_DUMMY_ENV: dict[str, str] = {
     "STREAMHOUSE_SPARK_IMAGE": "ghcr.io/jaisato/streamhouse-spark",
     "STREAMHOUSE_AIRFLOW_IMAGE": "ghcr.io/jaisato/streamhouse-airflow",
     "IMAGE_TAG": "v0.0.0",
+    "STREAMHOUSE_APP_DIGEST": "sha256:" + ("1" * 64),
+    "STREAMHOUSE_SPARK_DIGEST": "sha256:" + ("2" * 64),
+    "STREAMHOUSE_AIRFLOW_DIGEST": "sha256:" + ("3" * 64),
     **{
         name: f"dummy-val-{idx:02d}-" + ("a" * 16)
         for idx, name in enumerate(_PROD_SECRET_NAMES, start=1)
@@ -193,16 +196,22 @@ def test_no_other_service_is_on_a_network_with_egress() -> None:
             assert set(svc["networks"]) == {"default"}, name
 
 
-def test_every_own_image_comes_from_ghcr_with_the_release_tag_and_is_never_built() -> None:
+def test_every_own_image_is_pulled_by_the_digest_of_the_release() -> None:
     services = prod_config()["services"]
+    app_digest = "sha256:" + ("1" * 64)
+    spark_digest = "sha256:" + ("2" * 64)
+    airflow_digest = "sha256:" + ("3" * 64)
 
     assert len(OWN_IMAGE_SERVICES) == 12
     for name in OWN_APP_SERVICES:
-        assert services[name]["image"] == "ghcr.io/jaisato/streamhouse-app:v0.0.0"
+        assert services[name]["image"] == f"ghcr.io/jaisato/streamhouse-app:v0.0.0@{app_digest}"
     for name in OWN_SPARK_SERVICES:
-        assert services[name]["image"] == "ghcr.io/jaisato/streamhouse-spark:v0.0.0"
+        assert services[name]["image"] == f"ghcr.io/jaisato/streamhouse-spark:v0.0.0@{spark_digest}"
     for name in OWN_AIRFLOW_SERVICES:
-        assert services[name]["image"] == "ghcr.io/jaisato/streamhouse-airflow:v0.0.0"
+        assert (
+            services[name]["image"]
+            == f"ghcr.io/jaisato/streamhouse-airflow:v0.0.0@{airflow_digest}"
+        )
 
     for name in OWN_IMAGE_SERVICES:
         assert "build" not in services[name], f"{name} conserva build en producción"
@@ -213,6 +222,14 @@ def test_every_own_image_comes_from_ghcr_with_the_release_tag_and_is_never_built
         if name not in OWN_IMAGE_SERVICES:
             assert PINNED_THIRD_PARTY.fullmatch(svc["image"]), f"{name}: {svc['image']}"
 
+    for digest_var in (
+        "STREAMHOUSE_APP_DIGEST",
+        "STREAMHOUSE_SPARK_DIGEST",
+        "STREAMHOUSE_AIRFLOW_DIGEST",
+    ):
+        missing = _run_compose_config(unset=(digest_var,))
+        assert missing.returncode != 0, f"config debería fallar sin {digest_var}"
+
     # Compose 2.38 strips `!reset` tags placed inside `<<:` merge anchors, so every own-image
     # service must carry `build: !reset null` directly on its service block.
     raw = (ROOT / "compose.prod.yaml").read_text(encoding="utf-8")
@@ -221,10 +238,11 @@ def test_every_own_image_comes_from_ghcr_with_the_release_tag_and_is_never_built
     assert len(re.findall(r"^\s+build:\s+!reset\s+null\s*$", services_section, re.M)) == 12
 
 
-def test_the_task_image_is_the_app_image_of_the_release() -> None:
+def test_the_task_image_is_the_app_image_by_digest() -> None:
     scheduler = prod_config()["services"]["airflow-scheduler"]["environment"]
+    app_digest = "sha256:" + ("1" * 64)
 
-    assert scheduler["STREAMHOUSE_APP_IMAGE"] == "ghcr.io/jaisato/streamhouse-app:v0.0.0"
+    assert scheduler["STREAMHOUSE_APP_IMAGE"] == f"ghcr.io/jaisato/streamhouse-app@{app_digest}"
     assert scheduler["STREAMHOUSE_ALERTS_WEBHOOK_RELAY"] == "http://caddy:8099"
 
 
@@ -561,7 +579,7 @@ def test_the_e2e_override_isolates_the_stack() -> None:
     ]
 
     for name in OWN_IMAGE_SERVICES:
-        assert services[name]["pull_policy"] == "never", name
+        assert services[name]["pull_policy"] == "missing", name
 
 
 def test_every_required_variable_of_production_is_in_the_template() -> None:
@@ -572,9 +590,14 @@ def test_every_required_variable_of_production_is_in_the_template() -> None:
     template_text = (ROOT / "deploy" / "env.production.example").read_text(encoding="utf-8")
     template_keys = set(re.findall(r"^([A-Z0-9_]+)=", template_text, re.M))
 
-    # IMAGE_TAG is exported dynamically by lib.sh from .deployed-tag, never stored in .env.
-    assert required_in_compose - template_keys == {"IMAGE_TAG"}
-    assert "IMAGE_TAG" not in template_keys
+    dynamic_release_keys = {
+        "IMAGE_TAG",
+        "STREAMHOUSE_APP_DIGEST",
+        "STREAMHOUSE_SPARK_DIGEST",
+        "STREAMHOUSE_AIRFLOW_DIGEST",
+    }
+    assert required_in_compose - template_keys == dynamic_release_keys
+    assert dynamic_release_keys.isdisjoint(template_keys)
 
 
 HOST_GIB: dict[str, int] = {"cx43": 16, "cax31": 16, "cx53": 32}

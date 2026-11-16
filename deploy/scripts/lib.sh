@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Biblioteca común de los guiones operativos en /opt/streamhouse.
-# Nunca hace `source` del `.env`: extrae claves individuales como texto plano y pasa el fichero
-# a Docker Compose mediante `--env-file` y `COMPOSE_ENV_FILES`.
+# Nunca hace `source` del `.env` ni de `deploy/images.env`: extrae y valida claves individuales
+# como texto plano y pasa `.env` a Docker Compose mediante `--env-file` y `COMPOSE_ENV_FILES`.
 
 export STREAMHOUSE_DEPLOY_ROOT="${STREAMHOUSE_DEPLOY_ROOT:-/opt/streamhouse}"
 export STREAMHOUSE_BACKUP_ROOT="${STREAMHOUSE_BACKUP_ROOT:-/var/backups/streamhouse}"
@@ -58,6 +58,68 @@ previous_tag() {
   fi
 }
 
+load_images() {
+  local release_dir="$1"
+  local expected_tag="$2"
+  local images_file="${release_dir}/deploy/images.env"
+  if [[ ! -f "$images_file" || -L "$images_file" ]]; then
+    echo "Falta el fichero de digests de la versión: ${images_file}" >&2
+    exit 4
+  fi
+
+  local tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+  local digest_re='^sha256:[0-9a-f]{64}$'
+  local rel_tag="" app_digest="" spark_digest="" airflow_digest=""
+  local line_count=0 line key val
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    line_count=$((line_count + 1))
+    if ((line_count > 4)) || [[ ! "$line" =~ ^([A-Z0-9_]+)=(.*)$ ]]; then
+      echo "Formato no válido en ${images_file} (línea ${line_count})" >&2
+      exit 4
+    fi
+    key="${BASH_REMATCH[1]}"
+    val="${BASH_REMATCH[2]}"
+    case "$key" in
+      STREAMHOUSE_RELEASE_TAG)
+        [[ -z "$rel_tag" ]] || { echo "Clave repetida en ${images_file}: ${key}" >&2; exit 4; }
+        rel_tag="$val"
+        ;;
+      STREAMHOUSE_APP_DIGEST)
+        [[ -z "$app_digest" ]] || { echo "Clave repetida en ${images_file}: ${key}" >&2; exit 4; }
+        app_digest="$val"
+        ;;
+      STREAMHOUSE_SPARK_DIGEST)
+        [[ -z "$spark_digest" ]] || { echo "Clave repetida en ${images_file}: ${key}" >&2; exit 4; }
+        spark_digest="$val"
+        ;;
+      STREAMHOUSE_AIRFLOW_DIGEST)
+        [[ -z "$airflow_digest" ]] || { echo "Clave repetida en ${images_file}: ${key}" >&2; exit 4; }
+        airflow_digest="$val"
+        ;;
+      *)
+        echo "Clave desconocida en ${images_file}: ${key}" >&2
+        exit 4
+        ;;
+    esac
+  done < "$images_file"
+
+  if ((line_count != 4)) \
+    || [[ ! "$rel_tag" =~ $tag_re ]] \
+    || [[ "$rel_tag" != "$expected_tag" ]] \
+    || [[ ! "$app_digest" =~ $digest_re ]] \
+    || [[ ! "$spark_digest" =~ $digest_re ]] \
+    || [[ ! "$airflow_digest" =~ $digest_re ]]; then
+    echo "Digests o etiqueta incoherentes en ${images_file} para ${expected_tag}" >&2
+    exit 4
+  fi
+
+  export STREAMHOUSE_APP_DIGEST="$app_digest"
+  export STREAMHOUSE_SPARK_DIGEST="$spark_digest"
+  export STREAMHOUSE_AIRFLOW_DIGEST="$airflow_digest"
+}
+
 hash_release_files() {
   local release_dir="$1"
   shift
@@ -80,6 +142,7 @@ hash_release_files() {
 activate_release_env() {
   local release_dir="$1"
   local tag="$2"
+  load_images "$release_dir" "$tag"
   export IMAGE_TAG="$tag"
   export COMPOSE_FILE
   COMPOSE_FILE="$(compose_files_for_dir "$release_dir")"
@@ -143,14 +206,18 @@ acquire_lock() {
 
 release_image_refs() {
   local release_dir="$1"
-  local tag
-  tag="$(basename "$release_dir")"
-  local app_repo spark_repo airflow_repo
-  app_repo="$(read_env_var STREAMHOUSE_IMAGE)"
-  spark_repo="$(read_env_var STREAMHOUSE_SPARK_IMAGE)"
-  airflow_repo="$(read_env_var STREAMHOUSE_AIRFLOW_IMAGE)"
-  [[ -n "$app_repo" ]] && printf '%s:%s\n' "$app_repo" "$tag"
-  [[ -n "$spark_repo" ]] && printf '%s:%s\n' "$spark_repo" "$tag"
-  [[ -n "$airflow_repo" ]] && printf '%s:%s\n' "$airflow_repo" "$tag"
-  return 0
+  local real_dir tag
+  real_dir="$(realpath "$release_dir" 2>/dev/null || printf '%s' "$release_dir")"
+  tag="$(basename "$real_dir")"
+  (
+    load_images "$real_dir" "$tag"
+    local app_repo spark_repo airflow_repo
+    app_repo="$(read_env_var STREAMHOUSE_IMAGE)"
+    spark_repo="$(read_env_var STREAMHOUSE_SPARK_IMAGE)"
+    airflow_repo="$(read_env_var STREAMHOUSE_AIRFLOW_IMAGE)"
+    [[ -n "$app_repo" ]] && printf '%s:%s@%s\n' "$app_repo" "$tag" "$STREAMHOUSE_APP_DIGEST"
+    [[ -n "$spark_repo" ]] && printf '%s:%s@%s\n' "$spark_repo" "$tag" "$STREAMHOUSE_SPARK_DIGEST"
+    [[ -n "$airflow_repo" ]] && printf '%s:%s@%s\n' "$airflow_repo" "$tag" "$STREAMHOUSE_AIRFLOW_DIGEST"
+    return 0
+  )
 }
