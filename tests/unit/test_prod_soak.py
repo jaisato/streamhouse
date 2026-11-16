@@ -319,3 +319,70 @@ def test_run_soak_fails_when_a_sampled_service_disappears_mid_run(
     assert report["services"]["api"]["missing_samples"] == 2
     assert report["services"]["caddy"]["samples"] == 3
     assert report["services"]["caddy"]["missing_samples"] == 0
+
+
+def test_unreadable_cgroup_or_stats_telemetry_fails_verdict_and_run(
+    soak: ModuleType, stack: ModuleType, tmp_path: Path
+) -> None:
+    empty_point = soak.ServicePoint(
+        t_s=0.0,
+        usage_mib=None,
+        anon_mib=None,
+        file_mib=None,
+        cgroup_peak_mib=None,
+        limit_mib=None,
+        max_events=None,
+        oom_kills=None,
+        swap_mib=None,
+        cpu_percent=None,
+    )
+    summary = soak.summarize_service([empty_point])
+    assert summary["unreadable_samples"] == 1
+    assert summary["oom_kills"] is None
+    assert summary["max_events"] is None
+    assert summary["swap_peak_mib"] is None
+    assert soak.verdict_ok({"api": summary}) is False
+    assert soak.verdict_ok({"api": summary}, expected_samples=1) is False
+
+    clock = FakeClock()
+
+    def failing_cgroup_runner(argv: Sequence[str], timeout_s: float) -> Any:
+        if argv[:2] == ["docker", "ps"]:
+            row = {
+                "ID": "cid-api",
+                "Names": "streamhouse-e2e-api-1",
+                "Labels": (
+                    "com.docker.compose.project=streamhouse-e2e,com.docker.compose.service=api"
+                ),
+            }
+            return stack.Completed(0, json.dumps(row) + "\n", "")
+        if argv[:2] == ["docker", "stats"]:
+            row = {
+                "Name": "streamhouse-e2e-api-1",
+                "MemUsage": "200MiB / 1536MiB",
+                "CPUPerc": "5.0%",
+            }
+            return stack.Completed(0, json.dumps(row) + "\n", "")
+        if argv[:3] == ["docker", "exec", "cid-api"]:
+            return stack.Completed(1, "", "cgroup unavailable")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    out_path = tmp_path / "unreadable.json"
+    exit_code = soak.main(
+        [
+            "--project",
+            "streamhouse-e2e",
+            "--minutes",
+            "1",
+            "--sample-seconds",
+            "60",
+            "--out",
+            str(out_path),
+        ],
+        runner=failing_cgroup_runner,
+        clock=clock,
+    )
+    assert exit_code == 1
+    report = json.loads(out_path.read_text(encoding="utf-8"))
+    assert report["ok"] is False
+    assert report["services"]["api"]["unreadable_samples"] == 2

@@ -99,26 +99,33 @@ def summarize_service(
     peak = max(usages) if usages else (max(cgroup_peaks) if cgroup_peaks else None)
     cgroup_peak = max(cgroup_peaks) if cgroup_peaks else None
     anon_peak = max(anons) if anons else None
-    swap_peak = max(swaps) if swaps else 0.0
-    max_events = max(max_ev) if max_ev else 0
+    swap_peak = max(swaps) if swaps else None
+    max_events = max(max_ev) if max_ev else None
     new_max_events = (max(max_ev) - max_ev[0]) if len(max_ev) >= 2 else max_events
-    oom_kills = max(oom_ev) if oom_ev else 0
+    oom_kills = max(oom_ev) if oom_ev else None
     new_oom_kills = (max(oom_ev) - oom_ev[0]) if len(oom_ev) >= 2 else oom_kills
     cpu_mean = sum(cpus) / len(cpus) if cpus else None
     missing_samples = max(0, expected_samples - len(points)) if expected_samples is not None else 0
+    unreadable_samples = sum(
+        1
+        for p in points
+        if None
+        in (p.usage_mib, p.cgroup_peak_mib, p.limit_mib, p.max_events, p.oom_kills, p.swap_mib)
+    )
 
     return {
         "samples": len(points),
         "missing_samples": missing_samples,
+        "unreadable_samples": unreadable_samples,
         "limit_mib": _rounded(limits[-1], 1) if limits else None,
         "peak_mib": _rounded(peak, 1),
         "cgroup_peak_mib": _rounded(cgroup_peak, 1),
         "anon_peak_mib": _rounded(anon_peak, 1),
         "swap_peak_mib": _rounded(swap_peak, 1),
         "max_events": max_events,
-        "new_max_events": max(0, new_max_events),
+        "new_max_events": max(0, new_max_events) if new_max_events is not None else None,
         "oom_kills": oom_kills,
-        "new_oom_kills": max(0, new_oom_kills),
+        "new_oom_kills": max(0, new_oom_kills) if new_oom_kills is not None else None,
         "peak_drops": _peak_drops(points),
         "cpu_mean_percent": _rounded(cpu_mean, 1),
         "proposed_mib": propose_limit_mib(peak) if peak is not None else None,
@@ -129,19 +136,33 @@ def summarize_service(
 def verdict_ok(
     services: Mapping[str, Mapping[str, Any]], *, expected_samples: int | None = None
 ) -> bool:
-    """True when at least one service was measured and none vanished, hit max, OOM, swap or drop."""
+    """True when at least one service was measured and every sample read clean cgroup/stats."""
     if not services:
         return False
+    required_keys = (
+        "peak_mib",
+        "cgroup_peak_mib",
+        "limit_mib",
+        "oom_kills",
+        "max_events",
+        "swap_peak_mib",
+    )
     for summary in services.values():
+        if (summary.get("samples") or 0) <= 0:
+            return False
         if (summary.get("missing_samples") or 0) > 0:
+            return False
+        if (summary.get("unreadable_samples") or 0) > 0:
             return False
         if expected_samples is not None and (summary.get("samples") or 0) < expected_samples:
             return False
-        if (summary.get("oom_kills") or 0) > 0:
+        if any(summary.get(key) is None for key in required_keys):
             return False
-        if (summary.get("max_events") or 0) > 0:
+        if int(summary["oom_kills"]) > 0:
             return False
-        if (summary.get("swap_peak_mib") or 0.0) > 0.0:
+        if int(summary["max_events"]) > 0:
+            return False
+        if float(summary["swap_peak_mib"]) > 0.0:
             return False
         if (summary.get("peak_drops") or 0) > 0:
             return False
