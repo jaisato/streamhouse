@@ -51,6 +51,9 @@ def render_cloud_init(
         "backup_timer": _indent(
             6, (SYSTEMD_DIR / "streamhouse-backup.timer").read_text(encoding="utf-8")
         ),
+        "backup_failed_service": _indent(
+            6, (SYSTEMD_DIR / "streamhouse-backup-failed.service").read_text(encoding="utf-8")
+        ),
         "ssh_gate": _indent(6, SSH_GATE.read_text(encoding="utf-8")),
     }
 
@@ -104,6 +107,7 @@ def test_rendered_cloud_init_is_valid_yaml_under_32kib_without_secrets() -> None
     assert "vm.swappiness=10" in files_by_path["/etc/sysctl.d/60-streamhouse.conf"]["content"]
     assert "/etc/systemd/system/streamhouse-backup.service" in files_by_path
     assert "/etc/systemd/system/streamhouse-backup.timer" in files_by_path
+    assert "/etc/systemd/system/streamhouse-backup-failed.service" in files_by_path
     gate_file = files_by_path["/usr/local/lib/streamhouse/ssh-gate"]
     assert gate_file["permissions"] == "0755"
     assert gate_file["content"].rstrip() == SSH_GATE.read_text(encoding="utf-8").rstrip()
@@ -206,3 +210,40 @@ def test_backup_timer_runs_at_04_50_utc_with_40_minute_timeout_before_reboot() -
     assert "User=deploy" in service
     assert "TimeoutStartSec=40min" in service
     assert "ExecStart=/opt/streamhouse/current/deploy/scripts/backup.sh" in service
+
+
+def _unit_entries(path: Path) -> dict[str, dict[str, str]]:
+    """``{section: {key: value}}`` of a systemd unit file (a repeated key keeps its last value)."""
+    sections: dict[str, dict[str, str]] = {}
+    current: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = sections.setdefault(line[1:-1], {})
+            continue
+        key, _, value = line.partition("=")
+        current[key.strip()] = value.strip()
+    return sections
+
+
+def test_a_failed_backup_leaves_an_error_in_the_journal() -> None:
+    backup = _unit_entries(SYSTEMD_DIR / "streamhouse-backup.service")
+    failed_path = SYSTEMD_DIR / "streamhouse-backup-failed.service"
+    failed = _unit_entries(failed_path)
+
+    assert backup["Unit"]["OnFailure"] == "streamhouse-backup-failed.service"
+    assert failed["Service"]["Type"] == "oneshot"
+    exec_start = failed["Service"]["ExecStart"]
+    assert exec_start.startswith("/usr/bin/logger -p daemon.err -t streamhouse-backup ")
+    assert "journalctl -u streamhouse-backup.service" in exec_start
+    # A fixed line: no environment variable ($) or unit specifier (%) is expanded into it.
+    assert not {"$", "%"} & set(exec_start)
+
+    rendered = render_cloud_init()
+    assert len(rendered.encode("utf-8")) < 32_768
+    files_by_path = {entry["path"]: entry for entry in yaml.safe_load(rendered)["write_files"]}
+    unit_file = files_by_path["/etc/systemd/system/streamhouse-backup-failed.service"]
+    assert unit_file["permissions"] == "0644"
+    assert unit_file["content"].rstrip() == failed_path.read_text(encoding="utf-8").rstrip()

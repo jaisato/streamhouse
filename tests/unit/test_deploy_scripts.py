@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -166,6 +167,7 @@ class Harness:
         stdin: str = "",
         extra_env: dict[str, str] | None = None,
         from_release: str | None = None,
+        umask: int = -1,
     ) -> subprocess.CompletedProcess[str]:
         script_path = (
             self.deploy_root / "releases" / from_release / "deploy" / "scripts" / script_name
@@ -191,6 +193,7 @@ class Harness:
             capture_output=True,
             text=True,
             check=False,
+            umask=umask,
         )
         self.outputs.append(res.stdout + res.stderr)
         return res
@@ -324,6 +327,26 @@ def test_the_first_deploy_needs_no_previous(tmp_path: Path) -> None:
     assert res.returncode == 0, res.stderr
     assert (h.deploy_root / ".deployed-tag").read_text(encoding="utf-8").strip() == "v0.1.0"
     assert not (h.deploy_root / ".previous-tag").exists()
+
+
+def test_deploy_creates_the_state_directory_before_the_stack_comes_up(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0")
+    state_dir = h.deploy_root / "state"
+
+    # The driver reads the directory as another user, whatever the umask the deploy runs with.
+    res = h.run("deploy.sh", "v0.1.0", from_release="v0.1.0", umask=0o077)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert state_dir.is_dir()
+    assert stat.S_IMODE(state_dir.stat().st_mode) == 0o755
+    [up] = [
+        c
+        for c in h.calls("docker")
+        if c["argv"][:1] == ["compose"] and _compose_subcommand(c["argv"]) == "up"
+    ]
+    assert up["env"]["STREAMHOUSE_STATE_DIR"] == str(state_dir)
+    assert up["state_dir_exists"] is True
 
 
 def test_a_first_deploy_that_fails_exits_4(tmp_path: Path) -> None:
@@ -571,6 +594,42 @@ def test_backup_never_puts_credentials_in_arguments(tmp_path: Path) -> None:
     rclone_calls = [c for c in h.calls("docker") if "env_file_mode" in c]
     assert rclone_calls
     assert all(c["env_file_mode"] == 0o600 for c in rclone_calls)
+
+
+def test_backup_records_its_success_in_the_state_directory(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0", make_current=True, deployed=True)
+    state_dir = h.deploy_root / "state"
+
+    # The driver reads both as another user, whatever the umask the copy runs with.
+    res = h.run("backup.sh", from_release="v0.1.0", umask=0o077)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    marker = state_dir / "backup.json"
+    assert stat.S_IMODE(marker.stat().st_mode) == 0o644
+    assert marker.read_text(encoding="utf-8") == res.stdout.splitlines()[-1] + "\n"
+    assert [p.name for p in state_dir.iterdir()] == ["backup.json"]
+    assert stat.S_IMODE(state_dir.stat().st_mode) == 0o755
+
+
+def test_a_failed_backup_leaves_the_state_directory_untouched(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0", make_current=True, deployed=True)
+    state_dir = h.deploy_root / "state"
+    state_dir.mkdir()
+    marker = state_dir / "backup.json"
+    marker.write_text('{"snapshot":"2001-09-09"}\n', encoding="utf-8")
+    os.utime(marker, (1_000_000_100, 1_000_000_100))
+    os.utime(state_dir, (1_000_000_000, 1_000_000_000))
+    h.set_config({"fail_rclone_lakehouse": True})
+
+    res = h.run("backup.sh", from_release="v0.1.0")
+
+    assert res.returncode != 0
+    assert marker.stat().st_mtime == 1_000_000_100
+    assert state_dir.stat().st_mtime == 1_000_000_000
+    assert [p.name for p in state_dir.iterdir()] == ["backup.json"]
+    assert marker.read_text(encoding="utf-8") == '{"snapshot":"2001-09-09"}\n'
 
 
 def test_restore_needs_yes_and_a_date(tmp_path: Path) -> None:

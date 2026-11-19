@@ -39,6 +39,7 @@ def _record(argv: list[str], stdin_data: str, extra: dict[str, Any] | None = Non
             "STREAMHOUSE_CADDY_CONFIG_SHA256",
             "STREAMHOUSE_SEAWEEDFS_CONFIG_SHA256",
             "STREAMHOUSE_SEAWEEDFS_INIT_SHA256",
+            "STREAMHOUSE_STATE_DIR",
         }
     }
     entry: dict[str, Any] = {
@@ -47,6 +48,11 @@ def _record(argv: list[str], stdin_data: str, extra: dict[str, Any] | None = Non
         "stdin": stdin_data,
         "env": tracked_env,
     }
+    # The production driver mounts this directory without creating it: whether it already exists
+    # when each command runs is what tells a test that the deploy created it in time.
+    state_dir = os.environ.get("STREAMHOUSE_STATE_DIR", "")
+    if state_dir:
+        entry["state_dir_exists"] = Path(state_dir).is_dir()
     if extra:
         entry.update(extra)
     with Path(log_path).open("a", encoding="utf-8") as fh:

@@ -3,7 +3,8 @@
 #   1) bucket `quality` (anclas de auditoría antes que la base),
 #   2) `pg_dump -Fc` de `streamhouse` y `airflow`,
 #   3) parada de `streaming`, `rclone sync` de `lakehouse`, arranque garantizado por `trap`,
-#   4) instantánea diaria por enlaces duros (`snapshots/<AAAA-MM-DD>`) y purga de > 7 días.
+#   4) instantánea diaria por enlaces duros (`snapshots/<AAAA-MM-DD>`) y purga de > 7 días,
+#   5) solo si todo fue bien, el resumen en /opt/streamhouse/state/backup.json para la alerta.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,6 +29,7 @@ total_t0=$SECONDS
 driver_stopped=0
 driver_stopped_s=0
 rclone_env=""
+state_tmp=""
 
 cleanup() {
   local rc=$?
@@ -36,6 +38,9 @@ cleanup() {
   fi
   if [[ -n "$rclone_env" && -f "$rclone_env" ]]; then
     rm -f "$rclone_env"
+  fi
+  if [[ -n "$state_tmp" && -f "$state_tmp" ]]; then
+    rm -f "$state_tmp"
   fi
   exit "$rc"
 }
@@ -126,4 +131,15 @@ mkdir -p "${STREAMHOUSE_BACKUP_ROOT}/logs"
 summary="$(printf '{"started_at":"%s","duration_s":%d,"driver_stopped_s":%d,"bytes":%s,"snapshot":"%s"}' \
   "$started_at" "$duration_s" "$driver_stopped_s" "$bytes_snap" "$snap_date")"
 printf '%s\n' "$summary" >> "${STREAMHOUSE_BACKUP_ROOT}/logs/backup.jsonl"
+
+# 5. The marker whose age the driver reports. Nothing else ever writes in the state directory: the
+# marker is prepared outside it (same filesystem) and enters with a single rename, so a failed or
+# cut-short run leaves the directory, and the age counted from it, untouched.
+ensure_state_dir
+state_tmp="$(mktemp "${STREAMHOUSE_DEPLOY_ROOT}/.backup-state.XXXXXX")"
+printf '%s\n' "$summary" > "$state_tmp"
+chmod 0644 "$state_tmp"
+mv -f "$state_tmp" "${STREAMHOUSE_STATE_DIR}/backup.json"
+state_tmp=""
+
 printf '%s\n' "$summary"

@@ -422,7 +422,8 @@ medir) y pide la máquina sin otra suite ni otro stack. Con `--baseline docs/per
 memoria de cada contenedor frente al informe de referencia (`memory_drift`) sin alterar su código de salida. La medición
 de 190 minutos del 13-11 salió con 1 porque el backfill de 4 horas murió por heap en el ejecutor
 ([El resultado: salida 1](performance.md#el-resultado-salida-1)); con el backfill cacheado en disco y el Z-order
-nocturno limitado, la carga de verificación de 40 minutos salió limpia
+nocturno limitado, la carga de verificación de 40 minutos terminó con salida 0 y sin fallos registrados, aunque su
+`backfill` de 4 horas empezó con un ejecutor muerto por el cgroup, que Spark reintentó en otro
 ([Esta PR frente al día simulado](performance.md#esta-pr-frente-al-día-simulado)). Qué mide y lo medido, en
 [performance.md](performance.md#la-compactación-horaria-un-día-simulado).
 
@@ -538,8 +539,8 @@ Códigos de salida de `deploy/scripts/deploy.sh` (`<vX.Y.Z>` o `rollback`):
 | `0` | Despliegue o vuelta atrás completados y `/ready` en `200` | Nada |
 | `1` | Falló la versión pedida (la nueva, o la anterior en un `rollback`) y el servidor volvió a la última versión verificada (`.deployed-tag`), que tras un despliegue cortado puede no ser la que corría | Confirmar con `status` que sigue sana y revisar en `/opt/streamhouse/logs/` el registro del intento fallido antes de publicar otra etiqueta |
 | `2` | Orden rechazada por `ssh-gate` o uso/etiqueta no válidos | Revisar la sintaxis de la orden y `vMAJOR.MINOR.PATCH` |
-| `3` | Falló la versión pedida **y también** la vuelta a la que estaba en marcha | Entrar por SSH, inspeccionar `compose.sh ps` y logs de `postgres` / `objectstore` / `api` y restaurar si procede |
-| `4` | No existe `releases/<tag>`, falta `/opt/streamhouse/.env`, se pidió `rollback` sin `.previous-tag`, no se pudieron descargar las imágenes de la versión pedida (nada se tocó) o falló el primer despliegue | Verificar `sync`, `make deploy-bootstrap`, credenciales de GHCR y el acceso al registro; resuelto, relanzar la misma etiqueta |
+| `3` | Falló la versión pedida **y también** la vuelta a la última versión verificada (`.deployed-tag`) | Entrar por SSH, inspeccionar `compose.sh ps` y logs de `postgres` / `objectstore` / `api` y restaurar si procede |
+| `4` | No existe `releases/<tag>`, falta `/opt/streamhouse/.env`, se pidió `rollback` sin `.previous-tag` o sin `.deployed-tag` (nada se tocó), no se pudieron descargar las imágenes de la versión pedida (nada se tocó) o falló el primer despliegue | Verificar `sync`, `make deploy-bootstrap`, credenciales de GHCR y el acceso al registro; resuelto, relanzar la misma etiqueta |
 | `5` | Disco por encima del **85 %** de uso (`deploy/scripts/disk-check.sh`) | Liberar espacio (ver [Disco lleno](#disco-lleno-umbral-del-85-)) |
 | `6` | Cerrojo `/opt/streamhouse/.lock` ocupado por otra operación en curso | Esperar a que termine la copia o el despliegue (ver [Salida 6: cerrojo ocupado](#salida-6-cerrojo-ocupado)) |
 
@@ -559,6 +560,14 @@ dominical), con `TimeoutStartSec=40min` y hasta 600 s de espera sobre `/opt/stre
 - **Qué NO entra en la copia:** el bucket `exports` (artefactos efímeros regenerables por el titular), los segmentos de
   `kafka`, los volúmenes temporales de derrame (`api-spill`, `dashboard-spill`, `spark-worker-tmp`) y `caddy-data` (si
   se recrea el servidor desde cero, Caddy solicita certificados nuevos).
+- **Qué deja en `/opt/streamhouse/state/backup.json`:** solo si todo fue bien, el mismo resumen JSON que acaba de
+  añadir a `/var/backups/streamhouse/logs/backup.jsonl` (`started_at`, `duration_s`, `driver_stopped_s`, `bytes` y
+  `snapshot`). Lo prepara fuera de ese directorio y lo mete con un único `mv`, así que una copia fallida o cortada no
+  toca nada ahí. `streaming` monta el directorio de solo lectura en `/host-state` y `/health` enseña en
+  `host.backup.last_success_age_s` los segundos desde la fecha de modificación de `backup.json` (hasta la primera copia,
+  desde la del propio directorio), que es lo que vigila `backup_stale`. Lo crea `deploy.sh` antes de levantar el stack,
+  del usuario `deploy` y con permisos `0755` (el driver lo lee con otro usuario): no lo crees como root ni escribas ni
+  borres nada dentro, porque cualquier cambio reinicia esa edad.
 - **Cómo restaurar una copia (`restore.sh`):**
 
   ```bash
@@ -583,6 +592,29 @@ dominical), con `TimeoutStartSec=40min` y hasta 600 s de espera sobre `/opt/stre
   `audit/anchors-set-aside/restore-20261115T235737Z/2026-11-15.json`, restauró exactamente los mismos recuentos en las
   once tablas y el mismo hash de cabeza de `audit_log` (`audit verify` `0`), reconcilió sin pérdidas y dejó `streaming`
   con `FAIL_ON_DATA_LOSS=true`.
+
+#### Si la copia falla
+
+- **La unidad queda en `failed` y el fallo deja una línea de error en el journal.** `systemctl status
+  streamhouse-backup.service` enseña el estado y el código de salida (`status=<n>`). Su `OnFailure=` lanza
+  `streamhouse-backup-failed.service`, que escribe una línea fija de prioridad `daemon.err` con la etiqueta
+  `streamhouse-backup` (sin datos del entorno) que remite a la salida del intento:
+
+  ```bash
+  ssh -i ~/.ssh/streamhouse_admin deploy@<ipv4> 'journalctl -t streamhouse-backup -p err -n 5; journalctl -u streamhouse-backup.service -n 100'
+  ```
+
+- **La alerta llega después:** `backup_stale` salta en el DAG `streaming_health` y en la página Salud cuando la última
+  copia completada pasa de 26 h (`STREAMHOUSE_ALERTS_MAX_BACKUP_AGE_S`), unas dos horas después de la hora a la que
+  falló la primera copia. Como un intento fallido no toca `/opt/streamhouse/state/`, no la retrasa.
+- **Qué mirar según la salida:** `5`, el disco de `/var/backups/streamhouse` pasa del 85 % ([Disco
+  lleno](#disco-lleno-umbral-del-85-)); `6`, el cerrojo seguía ocupado tras 600 s por un despliegue o una restauración
+  ([Salida 6](#salida-6-cerrojo-ocupado)); `4`, falta `current` o su `images.env` no es válido (`status`); cualquier
+  otra, el paso que falló (`rclone`, `pg_dump` o `docker compose`) está en el journal de la unidad. Si el fallo llegó
+  con `streaming` parado, el `trap` de `backup.sh` lo vuelve a arrancar: confírmalo con `status`.
+- **Resuelta la causa, relánzala a mano** (`ssh -i ~/.ssh/streamhouse_admin deploy@<ipv4>
+  /opt/streamhouse/current/deploy/scripts/backup.sh`): al terminar bien reescribe `backup.json` y `backup_stale` se va
+  en la siguiente evaluación.
 
 ### Salida 6: cerrojo ocupado
 
@@ -613,7 +645,9 @@ Caddy obtiene y renueva certificados ACME (Let's Encrypt / ZeroSSL) automáticam
 
 Tanto `deploy/scripts/deploy.sh` como `deploy/scripts/backup.sh` (y `deploy/scripts/status.sh` en modo informativo)
 ejecutan `/opt/streamhouse/current/deploy/scripts/disk-check.sh` sobre `/opt/streamhouse` y `/var/backups/streamhouse` y
-abortan con código **`5`** si el uso supera el **85 %**.
+abortan con código **`5`** si el uso supera el **85 %**. La alerta `disk_high` avisa antes: `warning` por encima del
+**75 %** (`STREAMHOUSE_ALERTS_MAX_DISK_USED_PCT`) y `critical` por encima de ese 85 %, en el DAG `streaming_health` y
+en la página Salud.
 
 - En régimen permanente a 90 días a 50 ev/s, el uso previsto ronda **85–95 GB** (el 27–30 % de los 320 GB de `cx53`;
   desglose en [Proyección de disco a 90 días](performance.md#proyección-de-disco-a-90-días-en-el-servidor)).

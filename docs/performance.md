@@ -869,7 +869,7 @@ si algún día se bajara a `cx43`):
 | Kafka (retención 2 / 7 / 30 días por topic) + Postgres en vivo (`audit_log`, Airflow) | **~8–12 GB** | ~6–8 GB de segmentos KRaft + ~2–4 GB en Postgres |
 | Imágenes Docker (actual + `.previous-tag` + terceras partes) | **~15 GB** | `2 × (1,85 + 3,3 + 1,1 GB)` propias + Kafka, SeaweedFS, Postgres, Caddy y proxy |
 | Volúmenes de derrame (`api-spill` ≤ 8 GB, `dashboard-spill` ≤ 2 GB, `spark-worker-tmp`) + sistema y logs rotados | **~8–10 GB** | `json-file` acotado (`20m × 5`), journald (`500M`) y logs de ejecutores podados a 7 días |
-| **Total estimado en régimen permanente** | **~85–95 GB** | **27–30 % de los 320 GB de `cx53`** (53–59 % sobre 160 GB; umbral de aviso: 85 %) |
+| **Total estimado en régimen permanente** | **~85–95 GB** | **27–30 % de los 320 GB de `cx53`** (53–59 % sobre 160 GB; `disk_high` avisa al 75 % y por encima del 85 % no se hacen copias ni despliegues) |
 
 ## Proyección a ×10 (20 000 ev/s)
 

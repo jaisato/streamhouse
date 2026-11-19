@@ -90,12 +90,13 @@ resource "hcloud_server" "app" {
   }
 
   user_data = templatefile("${path.module}/cloud-init.yaml.tftpl", {
-    admin_authorized_key = local.admin_authorized_key
-    ci_authorized_key    = local.ci_authorized_key
-    docker_version       = var.docker_version
-    backup_service       = indent(6, file("${local.systemd_dir}/streamhouse-backup.service"))
-    backup_timer         = indent(6, file("${local.systemd_dir}/streamhouse-backup.timer"))
-    ssh_gate             = indent(6, file(local.ssh_gate))
+    admin_authorized_key  = local.admin_authorized_key
+    ci_authorized_key     = local.ci_authorized_key
+    docker_version        = var.docker_version
+    backup_service        = indent(6, file("${local.systemd_dir}/streamhouse-backup.service"))
+    backup_timer          = indent(6, file("${local.systemd_dir}/streamhouse-backup.timer"))
+    backup_failed_service = indent(6, file("${local.systemd_dir}/streamhouse-backup-failed.service"))
+    ssh_gate              = indent(6, file(local.ssh_gate))
   })
 
   delete_protection = true

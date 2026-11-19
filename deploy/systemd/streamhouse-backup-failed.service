@@ -1,0 +1,8 @@
+[Unit]
+Description=Aviso en el journal de que la copia nocturna de StreamHouse ha fallado
+
+[Service]
+Type=oneshot
+User=deploy
+Group=deploy
+ExecStart=/usr/bin/logger -p daemon.err -t streamhouse-backup "La copia nocturna ha fallado: revisa journalctl -u streamhouse-backup.service"

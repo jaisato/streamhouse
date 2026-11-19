@@ -2,6 +2,7 @@
 Description=Copia nocturna de StreamHouse (anclas, Postgres y lakehouse)
 After=docker.service
 Requires=docker.service
+OnFailure=streamhouse-backup-failed.service
 
 [Service]
 Type=oneshot

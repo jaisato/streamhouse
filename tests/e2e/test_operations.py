@@ -7,6 +7,7 @@ import secrets
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import pytest
 
@@ -124,6 +125,46 @@ def test_eleventh_export_in_a_day_returns_409_quota_exceeded(e2e_stack: E2EStack
         body = eleventh.json()
         assert body["error"] == "export_quota_exceeded"
         assert int(eleventh.headers["retry-after"]) > 0
+
+
+def _driver_health(stack: E2EStack) -> dict[str, Any]:
+    """The body of the driver's ``/health``, read from the dashboard as ``_driver_state`` does."""
+    read_token = stack.read_env("STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN")
+    probe = (
+        "import os, urllib.error, urllib.request\n"
+        "hdr = {'Authorization': 'Bearer ' + os.environ['CTRL_READ_TOK']}\n"
+        "req = urllib.request.Request('http://streaming:8090/health', headers=hdr)\n"
+        "try:\n"
+        "    with urllib.request.urlopen(req, timeout=5) as rh:\n"
+        "        raw = rh.read()\n"
+        "except urllib.error.HTTPError as err:\n"
+        "    raw = err.read()\n"
+        "print(raw.decode('utf-8'))\n"
+    )
+    res = stack.compose(
+        "exec",
+        "-T",
+        "-e",
+        f"CTRL_READ_TOK={read_token}",
+        "dashboard",
+        "python",
+        "-c",
+        probe,
+        timeout=60.0,
+    )
+    body = json.loads(res.stdout.strip().splitlines()[-1])
+    assert isinstance(body, dict), res.stdout
+    return body
+
+
+def test_driver_health_reports_the_host_disk_and_the_backup_age(e2e_stack: E2EStack) -> None:
+    """``/health.host`` has the disk use and, with no backup yet, the state directory's age."""
+    host = _driver_health(e2e_stack)["host"]
+
+    assert 0 < host["disk"]["used_percent"] < 100
+    # No nightly backup runs in the e2e stack: the age counts from when the deploy created the
+    # state directory that production mounts read-only into the driver.
+    assert 0 <= host["backup"]["last_success_age_s"] < 86_400
 
 
 def test_z_eleven_bad_keys_throttle_client_ip_only(e2e_stack: E2EStack) -> None:

@@ -7,6 +7,10 @@ export STREAMHOUSE_DEPLOY_ROOT="${STREAMHOUSE_DEPLOY_ROOT:-/opt/streamhouse}"
 export STREAMHOUSE_BACKUP_ROOT="${STREAMHOUSE_BACKUP_ROOT:-/var/backups/streamhouse}"
 export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-streamhouse}"
 export STREAMHOUSE_ENV_FILE="${STREAMHOUSE_DEPLOY_ROOT}/.env"
+# Host state the production driver mounts read-only at /host-state (the nightly backup's marker).
+# Every production `docker compose` call goes through this file, so all of them mount the same
+# path; a different one would make Compose recreate `streaming`.
+export STREAMHOUSE_STATE_DIR="${STREAMHOUSE_STATE_DIR:-${STREAMHOUSE_DEPLOY_ROOT}/state}"
 
 compose_files_for_dir() {
   local release_dir="$1"
@@ -195,6 +199,13 @@ require_deployed() {
 
 run_compose() {
   docker compose --env-file "$STREAMHOUSE_ENV_FILE" "$@"
+}
+
+# Creates the host state directory (or fixes its mode) whatever the caller's umask: the driver reads
+# it as another user, so it must be open to others. The mount never creates it: Docker would make
+# it root's and the nightly backup could not write its marker.
+ensure_state_dir() {
+  install -d -m 0755 "$STREAMHOUSE_STATE_DIR"
 }
 
 acquire_lock() {

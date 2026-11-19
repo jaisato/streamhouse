@@ -97,6 +97,11 @@ write_files:
     content: |
       ${backup_timer}
 
+  - path: /etc/systemd/system/streamhouse-backup-failed.service
+    permissions: "0644"
+    content: |
+      ${backup_failed_service}
+
   - path: /usr/local/lib/streamhouse/ssh-gate
     permissions: "0755"
     content: |

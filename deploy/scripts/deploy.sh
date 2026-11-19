@@ -3,8 +3,9 @@
 # Corre desacoplado de la sesión SSH con `setsid` y escribe el registro en /opt/streamhouse/logs/.
 # Códigos de salida:
 #   0  versión desplegada y sana (o vuelta atrás manual completada)
-#   1  la versión pedida falló (también en `rollback`) y el servidor volvió a la que tenía
-#   3  la versión pedida falló y también falló la vuelta a la que tenía
+#   1  la versión pedida falló (también en `rollback`) y el servidor volvió a la última versión
+#      verificada (`.deployed-tag`)
+#   3  la versión pedida falló y también falló la vuelta a la última versión verificada
 #   4  no existe releases/<tag>, digests no válidos, rollback sin versión anterior o sin versión verificada,
 #      no se pudieron descargar las imágenes (nada se tocó) o falló el primer despliegue
 #   5  disco por encima del 85 % de uso
@@ -206,6 +207,8 @@ bring_up_and_verify() {
   switch_current_symlink "$rel_dir"
   activate_release_env "${STREAMHOUSE_DEPLOY_ROOT}/current" "$tag"
 
+  # The driver's read-only mount of the host state requires the directory to exist, owned by deploy.
+  ensure_state_dir || return 1
   run_compose up -d --remove-orphans || return 1
   WAIT_TIMEOUT="${STREAMHOUSE_WAIT_TIMEOUT:-600}" "${STREAMHOUSE_DEPLOY_ROOT}/current/scripts/wait-for-stack.sh" || return 1
   wait_http_endpoint "/health" "${STREAMHOUSE_HEALTH_TIMEOUT_S:-300}" || return 1

@@ -1042,7 +1042,7 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   descargar: con el registro inaccesible acababa en salida `3` con el driver parado. Ahora descarga la versión pedida
   antes de tocar nada y, si no puede, sale con `4` dejando la versión en marcha como estaba; la vuelta atrás
   automática y `rollback` usan las imágenes que ya están en disco, y un `rollback` que no pasa las comprobaciones
-  vuelve a levantar la versión que corría y sale con `1` (`3` si tampoco vuelve). Un despliegue cortado entre mover
+  vuelve a levantar la última versión verificada (`.deployed-tag`) y sale con `1` (`3` si tampoco vuelve). Un despliegue cortado entre mover
   `current` y escribir `.deployed-tag` ya no deja `compose.sh`, `status.sh`, `restore.sh` ni la copia nocturna en
   salida `4`: siguen a `current` y avisan de la diferencia; la copia toma además el cerrojo antes de comprobar el
   despliegue, y `remote.sh` ya no da por sano el servidor con la salida `1`
@@ -1057,3 +1057,12 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   (`STREAMHOUSE_ALERTS_MAX_DISK_USED_PCT`; en local mira el disco del desarrollador y `0` la apaga), y
   `backup_stale`, aviso si la última copia tiene más de 26 h o no se puede leer cuándo fue
   (`STREAMHOUSE_ALERTS_MAX_BACKUP_AGE_S`) ([Reglas de alerta](docs/observability.md#reglas-de-alerta)).
+- **La copia nocturna deja constancia para la alerta y un fallo queda en el journal.** Nada en el servidor guardaba
+  cuándo terminó bien la última copia, y una copia fallida solo dejaba la unidad en `failed`. Ahora `deploy.sh` crea
+  `/opt/streamhouse/state/` (del usuario `deploy`, `0755`) antes de levantar el stack, porque el driver lo monta de
+  solo lectura sin crearlo; `backup.sh`, solo si todo fue bien, deja ahí `backup.json` con el mismo resumen que añade a
+  `backup.jsonl`, preparado fuera del directorio y movido de una vez, así que un intento fallido no rejuvenece la edad
+  que vigila `backup_stale`; y `streamhouse-backup.service` lanza al fallar `streamhouse-backup-failed.service`, que
+  escribe una línea fija `daemon.err` con la etiqueta `streamhouse-backup`. Todas las órdenes de compose de
+  producción toman la ruta del directorio de `lib.sh`, también en el e2e, donde cae en su raíz temporal
+  ([Si la copia falla](docs/runbook.md#si-la-copia-falla)).
