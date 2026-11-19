@@ -254,6 +254,14 @@ def test_integration_seaweedfs_starts_through_the_entrypoint_of_compose() -> Non
     )
 
 
+def test_integration_seaweedfs_waits_with_the_healthcheck_of_compose() -> None:
+    # Only the S3 gateway listens outside the loopback of the container, so the master can only be
+    # asked from inside: the tests wait by running the very command of the healthcheck there.
+    objectstore = _load("compose.yaml")["services"]["objectstore"]
+
+    assert objectstore["healthcheck"]["test"] == ["CMD-SHELL", containers.SEAWEEDFS_HEALTHCHECK]
+
+
 def test_objectstore_grows_one_volume_per_bucket() -> None:
     # Each bucket is a SeaweedFS collection. The default growth of 7 volumes per collection runs
     # out of volume slots on small disks (slots = free disk / 1 GB): a CI runner failed the first

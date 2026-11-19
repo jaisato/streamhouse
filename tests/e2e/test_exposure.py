@@ -297,3 +297,71 @@ def test_internal_containers_have_no_internet_egress(e2e_stack: E2EStack) -> Non
     )
     res = e2e_stack.compose("exec", "-T", "api", "python", "-c", probe, timeout=20.0)
     assert res.stdout.strip().splitlines()[-1] == "isolated"
+
+
+#: Master, volume server and filer (HTTP, then gRPC), then Iceberg and Lance of the S3 gateway.
+OBJECTSTORE_INTERNAL_PORTS = (8888, 9333, 8080, 18888, 19333, 18080, 8181, 9101)
+
+_OBJECTSTORE_PROBE = """
+import json, socket, urllib.error, urllib.request
+outcomes = {}
+for port in PORTS:
+    try:
+        socket.create_connection(("objectstore", port), timeout=3).close()
+        outcomes[port] = "open"
+    except OSError as exc:
+        outcomes[port] = type(exc).__name__
+try:
+    urllib.request.urlopen("http://objectstore:8333/", timeout=10)
+    s3_status = 200
+except urllib.error.HTTPError as exc:
+    s3_status = exc.code
+print(json.dumps({"ports": outcomes, "s3_status": s3_status}))
+"""
+
+
+def test_only_the_s3_gateway_of_the_object_store_answers_other_containers(
+    e2e_stack: E2EStack,
+) -> None:
+    # Master, volume server and filer answer without credentials, so they only listen on the
+    # loopback of their container: from another one, nothing is there to accept the connection.
+    probe = f"PORTS = {OBJECTSTORE_INTERNAL_PORTS!r}\n{_OBJECTSTORE_PROBE}"
+    res = e2e_stack.compose("exec", "-T", "api", "python", "-c", probe, timeout=60.0)
+    seen = json.loads(res.stdout.strip().splitlines()[-1])
+
+    assert seen["ports"] == {
+        str(port): "ConnectionRefusedError" for port in OBJECTSTORE_INTERNAL_PORTS
+    }
+    assert seen["s3_status"] == 403
+
+    # The gRPC port of the gateway stays open, and refuses administration from outside it. An
+    # empty gRPC message is five zero bytes: no compression, zero length.
+    grpc_call = e2e_stack.compose(
+        "run",
+        "--rm",
+        "--no-deps",
+        "-T",
+        "--entrypoint",
+        "curl",
+        "objectstore-init",
+        "-s",
+        "-m",
+        "5",
+        "--http2-prior-knowledge",
+        "-X",
+        "POST",
+        "-H",
+        "content-type: application/grpc",
+        "-H",
+        "te: trailers",
+        "--data-binary",
+        "@-",
+        "-D",
+        "-",
+        "-o",
+        "/dev/null",
+        "http://objectstore:18333/messaging_pb.SeaweedS3IamCache/ListPolicies",
+        input_text="\x00" * 5,
+        timeout=60.0,
+    )
+    assert "grpc-status: 16" in grpc_call.stdout

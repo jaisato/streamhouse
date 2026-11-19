@@ -983,6 +983,14 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Corregido
 
+- **De SeaweedFS solo la pasarela S3 escucha en la red.** El master, el servidor de volúmenes y el filer (y sus puertos
+  gRPC) atendían sin credenciales a cualquier contenedor de la red interna: a través del filer se podía leer y escribir
+  en cualquier bucket sin pasar por las identidades S3, y su gRPC dejaba crear usuarios y políticas. Ahora escuchan
+  solo en el loopback de su contenedor (`-ip=127.0.0.1` y `-ip.bind=127.0.0.1`: con solo la segunda el almacén pasa el
+  healthcheck, pero el primer `PUT` falla con 500); la pasarela sigue en el `8333` para toda la red, su gRPC (`18333`)
+  rechaza las llamadas de administración que no sean locales y los puertos de Iceberg (`8181`) y Lance (`9101`), que
+  abría por defecto, se apagan. Los datos ya escritos se leen igual, sin recrear el volumen. En producción el
+  despliegue recrea el contenedor al cambiar su entrypoint; en local hay que recrearlo (`make down` y `make up`).
 - **El backfill ya no se queda sin memoria con una ventana de millones de registros.** Cacheaba la lectura decodificada
   de Bronze en el heap del ejecutor (la caché por defecto de `persist()`), y en el día simulado un backfill de 4 horas a
   500 ev/s (5,7 millones de registros) murió por `OutOfMemoryError`. Ahora cachea esa lectura y cada `append` en el

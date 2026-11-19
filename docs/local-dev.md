@@ -509,7 +509,8 @@ COMPOSE_PROFILES=core,streaming,serving make up   # dashboard queda healthy tras
 
 Todos se publican solo en `127.0.0.1` (`compose.override.yaml`): no se alcanzan desde otras máquinas. Los demás
 puertos de los contenedores (el master, el servidor de volúmenes y el filer de SeaweedFS, y los listeners internos de
-Kafka) no se publican.
+Kafka) no se publican. Los de SeaweedFS, además, escuchan solo en el loopback de su contenedor, así que tampoco se
+alcanzan desde los otros: entre contenedores, del almacén solo responde la pasarela S3, en `objectstore:8333`.
 
 ## Credenciales y buckets
 

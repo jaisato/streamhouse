@@ -79,6 +79,11 @@ def test_without_extra_pairs_generates_single_admin_identity_with_0600_mode(
         "-s3",
         "-s3.port=8333",
         f"-s3.config={s3_json}",
+        "-ip=127.0.0.1",
+        "-ip.bind=127.0.0.1",
+        "-s3.ip.bind=0.0.0.0",
+        "-s3.port.iceberg=0",
+        "-s3.port.lance=0",
         "-dir=/data",
     ]
 

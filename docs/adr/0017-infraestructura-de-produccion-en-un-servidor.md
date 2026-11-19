@@ -60,7 +60,9 @@ intervención manual exigía resolver seis problemas a la vez:
 - En producción SeaweedFS genera seis identidades S3 distintas: `admin` (arranque y copias), `lakehouse` (productor y
   streaming), `api` (lectura de `lakehouse` y `quality`, lectura/escritura de `exports`), `signer` (solo
   `Read:exports`, dedicada exclusivamente a firmar enlaces de descarga), `dashboard` (solo lectura de `lakehouse` y
-  `quality`) y `tasks` (tareas de Airflow).
+  `quality`) y `tasks` (tareas de Airflow). Master, volúmenes y filer (y sus gRPC) escuchan solo en el loopback del
+  contenedor: desde la red interna solo responde la pasarela S3 (`8333`), y su gRPC (`18333`) rechaza la
+  administración que no sea local.
 - `deploy/postgres/init/02-app-role.sh` crea el rol `streamhouse_app` cuando recibe `STREAMHOUSE_DB_APP_PASSWORD`, y la
   migración `0003` revoca sobre él `UPDATE, DELETE, TRUNCATE` en `audit_log` e `INSERT, UPDATE, DELETE` en
   `alembic_version`. `api` y el barrido corren como `streamhouse_app` (que tampoco es propietario y no puede borrar los

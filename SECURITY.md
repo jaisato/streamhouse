@@ -111,7 +111,10 @@ operación en [docs/runbook.md](docs/runbook.md#producción) y diseño en el
     sale a Internet ni publica puertos en el host; `docker-socket-proxy` aislado en `docker-api` solo para el scheduler.
   - **Separación de privilegios en datos**: seis identidades S3 (`admin`, `lakehouse`, `api`, `signer` de solo lectura
     sobre `exports`, `dashboard` y `tasks`) y rol PostgreSQL `streamhouse_app` sin propiedad de tablas ni permiso para
-    borrar o truncar `audit_log` ni alterar `alembic_version`.
+    borrar o truncar `audit_log` ni alterar `alembic_version`. El master, el servidor de volúmenes y el filer de
+    SeaweedFS (y sus gRPC), que no piden credenciales, escuchan solo en el loopback de su contenedor: desde la red
+    interna solo responde la pasarela S3 (`8333`, con las seis identidades), y su gRPC (`18333`) rechaza las llamadas
+    de administración que no sean locales.
   - **Endurecimiento de contenedores e imágenes**: imágenes base y de terceros fijadas por digest SHA-256, constraints
     de Airflow verificadas por suma SHA-256, escaneo con Trivy (cero HIGH/CRITICAL sin corregir en `app` y `airflow`,
     cero CRITICAL en `spark`), usuarios no root, `cap_drop: ALL`, `no-new-privileges`, `memswap_limit = memory` (cero
