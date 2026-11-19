@@ -967,9 +967,12 @@ el volumen `/tmp` del driver, en el disco del anfitrión: el de los volúmenes d
 es también el de las copias), o `null` si no se puede leer. `backup` es `null` donde no se vigilan copias, como en
 local; en producción `compose.prod.yaml` monta de solo lectura en `/host-state` el directorio de estado de la copia
 nocturna del anfitrión (`STREAMHOUSE_STREAMING_BACKUP_STATE_DIR`), y `last_success_age_s` son los segundos desde la
-última copia completada (la fecha de modificación de su marcador `backup.json`) o, hasta la primera, desde que se creó
-el directorio; `null` si no se puede leer. Ninguno de los dos cambia el 200 o el 503: los vigilan las reglas
-`disk_high` y `backup_stale` ([observability.md](observability.md#reglas-de-alerta)).
+última copia completada (la fecha de modificación de su marcador `backup.json`) o, hasta la primera, desde la fecha de
+modificación del propio directorio (su `mtime`); `null` si no se puede leer, también si el driver no puede consultar el
+marcador. Esa fecha es la de su creación solo mientras nada se crea, se borra o se renombra dentro: cualquier cambio la
+rejuvenece y retrasaría la alerta, así que en ese directorio solo escribe la copia que termina bien. Ninguno de los dos
+cambia el 200 o el 503: los vigilan las reglas `disk_high` y `backup_stale`
+([observability.md](observability.md#reglas-de-alerta)).
 `maintenance.last` guarda la última operación (`op`, `started_at`, `duration_ms` y `result` o `error`), y vuelve a
 `null` al reiniciar el driver, como en el ejemplo (tomado tras un reinicio y recortado a dos de las cinco queries).
 `maintenance.last_by_op` guarda lo

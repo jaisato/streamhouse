@@ -54,9 +54,12 @@ def backup_age_s(state_dir: Path, *, now: Callable[[], float] = time.time) -> fl
     """Seconds since the last completed backup; ``None`` without ``state_dir``.
 
     The age counts from the modification time of :data:`BACKUP_MARKER` in ``state_dir`` or, until
-    the first backup writes it, from that of ``state_dir`` itself: a host that never completed a
-    backup ages from the day its state directory was created. Never negative, even with a clock
-    behind the marker.
+    the first backup writes it, from that of ``state_dir`` itself. That ``mtime`` is the
+    directory's creation only while nothing is added to it, removed or renamed in it: any such
+    change makes a host that never completed a backup look younger, so only a completed backup
+    may write there. Never negative, even with a clock behind the marker. Only a missing file
+    moves on to the next candidate: a marker whose state cannot be read (``PermissionError``)
+    raises, since the directory's age would then be a false one.
     """
     for path in (state_dir / BACKUP_MARKER, state_dir):
         try:

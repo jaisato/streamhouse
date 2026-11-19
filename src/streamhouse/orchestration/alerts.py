@@ -419,7 +419,9 @@ def _evaluate_host(
 ) -> None:
     """``disk_high`` and ``backup_stale`` from ``host`` in the driver's ``/health``.
 
-    A driver without ``host``, or with a disk it cannot read, says nothing of the disk. Backups are
+    A driver without ``host``, or with a disk it cannot read, says nothing of the disk. Above
+    :data:`DISK_BLOCKING_PCT` the disk is ``critical`` whatever the warning threshold, since the
+    scripts already refuse to run; the threshold ``0`` alone turns the rule off. Backups are
     watched only where ``host.backup`` is an object: there, an age that cannot be read alerts too,
     since it may hide a backup that never completes.
     """
@@ -429,20 +431,32 @@ def _evaluate_host(
     disk = host.get("disk")
     used = _finite(disk.get("used_percent")) if isinstance(disk, Mapping) else None
     limit = thresholds.max_disk_used_pct
-    if limit > 0.0 and used is not None and used > limit:
-        blocking = used > DISK_BLOCKING_PCT
-        summary = f"El disco del servidor está al {used:.1f} % de uso (umbral: {limit:.0f} %)."
-        if blocking:
-            summary += (
-                f" Por encima del {DISK_BLOCKING_PCT:.0f} % no se hacen copias ni despliegues."
+    if limit > 0.0 and used is not None:
+        if used > DISK_BLOCKING_PCT:
+            # A warning threshold above the blocking level is not the one that was crossed.
+            shown = min(limit, DISK_BLOCKING_PCT)
+            out.append(
+                Alert(
+                    rule="disk_high",
+                    severity="critical",
+                    summary=(
+                        f"El disco del servidor está al {used:.1f} % de uso "
+                        f"(umbral: {shown:.0f} %). Por encima del {DISK_BLOCKING_PCT:.0f} % "
+                        "no se hacen copias ni despliegues."
+                    ),
+                )
             )
-        out.append(
-            Alert(
-                rule="disk_high",
-                severity="critical" if blocking else "warning",
-                summary=summary,
+        elif used > limit:
+            out.append(
+                Alert(
+                    rule="disk_high",
+                    severity="warning",
+                    summary=(
+                        f"El disco del servidor está al {used:.1f} % de uso "
+                        f"(umbral: {limit:.0f} %)."
+                    ),
+                )
             )
-        )
 
     backup = host.get("backup")
     max_age = thresholds.max_backup_age_s

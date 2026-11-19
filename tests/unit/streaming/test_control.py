@@ -7,6 +7,7 @@ talks HTTP to the real :class:`~streamhouse.streaming.control.ControlServer` in 
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import socket
 import threading
@@ -30,7 +31,7 @@ from streamhouse.observability.exposition import CONTENT_TYPE, parse
 from streamhouse.streaming import control
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.control import ControlServer, control_plane
-from streamhouse.streaming.host import DiskUsage
+from streamhouse.streaming.host import BACKUP_MARKER, DiskUsage
 from streamhouse.streaming.maintenance import BackfillResult, MaintenanceBusyError, MaintenanceOps
 from streamhouse.streaming.metrics import JvmMemory
 
@@ -993,6 +994,34 @@ def test_control_plane_wires_the_read_only_token_of_the_settings(
         "backup": {"last_success_age_s": 42.0},
     }
     assert watched == [tmp_path]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a directory without permissions")
+def test_a_backup_state_the_driver_cannot_read_is_an_unreadable_age(
+    ctx: StreamingContext, tmp_path: Path
+) -> None:
+    # The real reading of the state, refused by the file system: /health keeps watching the
+    # backup and says its age cannot be read, so backup_stale tells the operator.
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / BACKUP_MARKER).write_text("{}", encoding="utf-8")
+    settings = ctx.settings.model_copy(update={"heartbeat_path": None, "backup_state_dir": state})
+    server = control_plane(
+        StreamingContext(settings, ctx.kafka, ctx.s3), MagicMock(), MagicMock(), {}, WITHIN, []
+    )
+    token = settings.control_token.get_secret_value()
+
+    state.chmod(0)
+    try:
+        status, body, _ = server.handle("GET", "/health", f"Bearer {token}")
+    finally:
+        state.chmod(0o755)
+
+    assert status == 503  # no query started: only the queries decide the status
+    assert cast(dict[str, Any], body)["host"] == {
+        "disk": None,
+        "backup": {"last_success_age_s": None},
+    }
 
 
 # --- edges: the scheme, methods and requests that are not served, health at start ------------

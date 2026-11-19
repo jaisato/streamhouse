@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import secrets
 import socket
 import subprocess
@@ -51,6 +52,7 @@ from tests.unit.orchestration.webhook_receiver import WebhookReceiver, verify_si
 
 __all__ = ["closed_url", "stub"]
 
+ROOT = Path(__file__).resolve().parents[3]
 SECRET = secrets.token_hex(24)  # 48 hex chars >= 32, generated at runtime
 API_TOKEN = secrets.token_hex(16)
 NOW = datetime(2026, 11, 14, 18, 30, 0, tzinfo=UTC)
@@ -314,6 +316,37 @@ def test_disk_high_warns_above_its_threshold_and_is_critical_above_the_blocking_
         {"disk": {"used_percent": float("nan")}},
     ):
         assert evaluate(_on_host(host), thresholds) == [], host
+
+
+def test_disk_high_is_critical_whenever_the_scripts_refuse_even_with_a_higher_threshold() -> None:
+    # A warning threshold above the blocking level must not hide that backups and deploys stop.
+    lenient = AlertThresholds(max_disk_used_pct=90)
+
+    assert _alerts(_on_host(_disk(87.0)), lenient) == [
+        (
+            "disk_high",
+            "critical",
+            "El disco del servidor está al 87.0 % de uso (umbral: 85 %). "
+            "Por encima del 85 % no se hacen copias ni despliegues.",
+        )
+    ]
+    assert evaluate(_on_host(_disk(84.0)), lenient) == []
+    assert evaluate(_on_host(_disk(99.0)), AlertThresholds(max_disk_used_pct=0)) == []
+
+
+def test_the_blocking_level_is_the_one_the_deploy_and_backup_scripts_refuse_at() -> None:
+    # Both scripts call `disk-check.sh <path> <max % used>` and stop above it: the critical
+    # summary says so, so it must quote their level.
+    scripts = ROOT / "deploy" / "scripts"
+    levels = {
+        name: re.findall(
+            r'disk-check\.sh"\s+"\$\{?[A-Z_]+\}?"\s+(\d+)', (scripts / name).read_text("utf-8")
+        )
+        for name in ("deploy.sh", "backup.sh")
+    }
+
+    assert levels == {name: [f"{DISK_BLOCKING_PCT:.0f}"] for name in levels}
+    assert float(levels["deploy.sh"][0]) == DISK_BLOCKING_PCT
 
 
 def test_backup_stale_fires_only_where_backups_are_watched() -> None:

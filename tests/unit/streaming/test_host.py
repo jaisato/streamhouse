@@ -66,8 +66,9 @@ def test_backup_age_counts_from_the_marker(tmp_path: Path) -> None:
 
 
 def test_backup_age_counts_from_the_directory_until_the_first_backup(tmp_path: Path) -> None:
-    # Before the first backup, the age counts from the creation of the state directory; anything
-    # a failed attempt left there must not count as a backup.
+    # Before the first backup, the age counts from the directory's modification time (mtime): its
+    # creation only while nothing is added to it, removed or renamed in it. Any such change makes
+    # it younger, so only a completed backup may write there.
     os.utime(tmp_path, (1000, 1000))
 
     assert BACKUP_MARKER == "backup.json"
@@ -76,6 +77,23 @@ def test_backup_age_counts_from_the_directory_until_the_first_backup(tmp_path: P
 
 def test_backup_age_is_none_without_the_directory(tmp_path: Path) -> None:
     assert backup_age_s(tmp_path / "missing", now=lambda: 4600.0) is None
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a directory without permissions")
+def test_a_marker_that_cannot_be_read_raises_instead_of_ageing_from_the_directory(
+    tmp_path: Path,
+) -> None:
+    # A state directory the driver's user cannot search: the marker may well be there, so the age
+    # of the directory would be a false one. The error goes up, and /health reads it as unknown.
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / BACKUP_MARKER).write_text("{}", encoding="utf-8")
+    state.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            backup_age_s(state, now=lambda: 4600.0)
+    finally:
+        state.chmod(0o755)
 
 
 def test_backup_age_reads_the_wall_clock_by_default(tmp_path: Path) -> None:
