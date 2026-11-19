@@ -23,7 +23,10 @@ from streamhouse.observability.exposition import parse
 from streamhouse.orchestration.alerts import (
     ALERTS_API_URL_ENV,
     API_METRICS_TOKEN_ENV,
+    DISK_BLOCKING_PCT,
     MAX_ANCHOR_AGE_S_ENV,
+    MAX_BACKUP_AGE_S_ENV,
+    MAX_DISK_USED_PCT_ENV,
     MAX_EXPORT_BUCKET_BYTES_ENV,
     MAX_EXPORT_WAIT_S_ENV,
     MAX_IDLE_S_ENV,
@@ -255,6 +258,92 @@ def test_bronze_lag_and_idle_are_read_from_nested_last_progress_too() -> None:
     ]
 
 
+def _on_host(host: Any) -> Observation:
+    """A healthy platform whose driver reports ``host`` in its ``/health``."""
+    body = _healthy_driver()
+    body["host"] = host
+    return _healthy_observation(health=body)
+
+
+def _disk(used_percent: Any) -> dict[str, Any]:
+    disk = {"total_bytes": 1000, "available_bytes": 100, "used_percent": used_percent}
+    return {"disk": disk, "backup": None}
+
+
+def _backup(age_s: Any) -> dict[str, Any]:
+    return {"disk": None, "backup": {"last_success_age_s": age_s}}
+
+
+def _alerts(observation: Observation, thresholds: AlertThresholds) -> list[tuple[str, str, str]]:
+    """Each alert as ``(rule, severity, summary)``; the host rules carry no labels."""
+    alerts = evaluate(observation, thresholds)
+    assert all(not alert.labels for alert in alerts)
+    return [(alert.rule, alert.severity, alert.summary) for alert in alerts]
+
+
+def test_disk_high_warns_above_its_threshold_and_is_critical_above_the_blocking_level() -> None:
+    thresholds = AlertThresholds()
+    assert (thresholds.max_disk_used_pct, DISK_BLOCKING_PCT) == (75.0, 85.0)
+
+    assert evaluate(_on_host(_disk(74.9)), thresholds) == []
+    assert _alerts(_on_host(_disk(75.1)), thresholds) == [
+        ("disk_high", "warning", "El disco del servidor está al 75.1 % de uso (umbral: 75 %).")
+    ]
+    assert _alerts(_on_host(_disk(85.0)), thresholds) == [
+        ("disk_high", "warning", "El disco del servidor está al 85.0 % de uso (umbral: 75 %).")
+    ]
+    assert _alerts(_on_host(_disk(85.2)), thresholds) == [
+        (
+            "disk_high",
+            "critical",
+            "El disco del servidor está al 85.2 % de uso (umbral: 75 %). "
+            "Por encima del 85 % no se hacen copias ni despliegues.",
+        )
+    ]
+
+    assert evaluate(_on_host(_disk(99.0)), AlertThresholds(max_disk_used_pct=0)) == []
+    # No `host` (a driver older than the rule) or a disk that cannot be read: nothing to say.
+    assert evaluate(_healthy_observation(), thresholds) == []
+    assert evaluate(_on_host({"disk": None, "backup": None}), thresholds) == []
+    for host in (
+        "full",
+        {"disk": "90 %"},
+        {"disk": {}},
+        {"disk": {"used_percent": "90"}},
+        {"disk": {"used_percent": True}},
+        {"disk": {"used_percent": float("nan")}},
+    ):
+        assert evaluate(_on_host(host), thresholds) == [], host
+
+
+def test_backup_stale_fires_only_where_backups_are_watched() -> None:
+    thresholds = AlertThresholds()
+    assert thresholds.max_backup_age_s == 93_600.0  # 26 h: one nightly backup may be late
+
+    # `backup: null` is a driver that watches no backup (the local stack).
+    assert evaluate(_on_host({"disk": None, "backup": None}), thresholds) == []
+    assert evaluate(_on_host({"disk": None, "backup": "nightly"}), thresholds) == []
+    assert evaluate(_on_host(_backup(93_599.0)), thresholds) == []
+    stale = "La última copia nocturna completada tiene 26.0 h (umbral: 26.0 h)."
+    assert _alerts(_on_host(_backup(93_601.0)), thresholds) == [("backup_stale", "warning", stale)]
+
+    # Watched, but the age cannot be read: as bad as an old backup, with its own summary.
+    unreadable = "No se puede leer cuándo se completó la última copia nocturna."
+    for backup in (
+        _backup(None),
+        _backup("yesterday"),
+        _backup(True),
+        _backup(float("inf")),
+        {"disk": None, "backup": {}},
+    ):
+        expected = [("backup_stale", "warning", unreadable)]
+        assert _alerts(_on_host(backup), thresholds) == expected, backup
+
+    disabled = AlertThresholds(max_backup_age_s=0)
+    assert evaluate(_on_host(_backup(200_000.0)), disabled) == []
+    assert evaluate(_on_host(_backup(None)), disabled) == []
+
+
 def test_maintenance_failed_emits_one_warning_per_failed_op_without_raw_error_text() -> None:
     body = _healthy_driver(
         last_by_op={
@@ -466,11 +555,15 @@ streamhouse_api_audit_anchor_age_seconds 9000
 
 
 def test_thresholds_from_the_environment() -> None:
+    assert MAX_DISK_USED_PCT_ENV == "STREAMHOUSE_ALERTS_MAX_DISK_USED_PCT"
+    assert MAX_BACKUP_AGE_S_ENV == "STREAMHOUSE_ALERTS_MAX_BACKUP_AGE_S"
     assert AlertThresholds.from_env({}) == AlertThresholds(
         max_offsets_behind=100_000,
         max_idle_s=1800.0,
         max_export_wait_s=1800.0,
         max_anchor_age_s=7200.0,
+        max_disk_used_pct=75.0,
+        max_backup_age_s=93_600.0,
     )
     assert AlertThresholds.from_env({MAX_OFFSETS_BEHIND_ENV: "  "}) == AlertThresholds()
     assert AlertThresholds.from_env(
@@ -479,12 +572,16 @@ def test_thresholds_from_the_environment() -> None:
             MAX_IDLE_S_ENV: "0",
             MAX_EXPORT_WAIT_S_ENV: "600.5",
             MAX_ANCHOR_AGE_S_ENV: "3600",
+            MAX_DISK_USED_PCT_ENV: "80.5",
+            MAX_BACKUP_AGE_S_ENV: "0",
         }
     ) == AlertThresholds(
         max_offsets_behind=5000,
         max_idle_s=0.0,
         max_export_wait_s=600.5,
         max_anchor_age_s=3600.0,
+        max_disk_used_pct=80.5,
+        max_backup_age_s=0.0,
     )
 
     for variable, bad in (
@@ -494,6 +591,8 @@ def test_thresholds_from_the_environment() -> None:
         (MAX_IDLE_S_ENV, "-5"),
         (MAX_EXPORT_WAIT_S_ENV, "nan"),
         (MAX_ANCHOR_AGE_S_ENV, "inf"),
+        (MAX_DISK_USED_PCT_ENV, "75 %"),
+        (MAX_BACKUP_AGE_S_ENV, "-1"),
     ):
         with pytest.raises(ValueError, match=variable):
             AlertThresholds.from_env({variable: bad})
@@ -506,6 +605,10 @@ def test_thresholds_from_the_environment() -> None:
         AlertThresholds(max_idle_s=float("nan"))
     with pytest.raises(ValueError, match="max_idle_s"):
         AlertThresholds(max_idle_s=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_disk_used_pct"):
+        AlertThresholds(max_disk_used_pct=-1.0)
+    with pytest.raises(ValueError, match="max_backup_age_s"):
+        AlertThresholds(max_backup_age_s=float("nan"))
 
 
 # --- Observation collection ---------------------------------------------------------------------

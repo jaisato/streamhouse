@@ -455,6 +455,21 @@ def test_an_empty_driver_host_means_none(monkeypatch: pytest.MonkeyPatch) -> Non
     assert StreamingSettings().driver_host is None
 
 
+def test_the_backup_state_directory_is_read_from_the_environment_and_empty_means_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Only production mounts the host's backup state: without it, no backup is watched.
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_CONTROL_TOKEN", secrets.token_hex(8))
+
+    assert StreamingSettings().backup_state_dir is None
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_BACKUP_STATE_DIR", "/host-state")
+    assert StreamingSettings().backup_state_dir == Path("/host-state")
+    monkeypatch.setenv("STREAMHOUSE_STREAMING_BACKUP_STATE_DIR", "")
+    assert StreamingSettings().backup_state_dir is None
+    monkeypatch.delenv("STREAMHOUSE_STREAMING_BACKUP_STATE_DIR")
+    assert StreamingSettings(backup_state_dir="").backup_state_dir is None
+
+
 def test_the_silver_checkpoint_name_is_read_from_the_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

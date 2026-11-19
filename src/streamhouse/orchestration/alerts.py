@@ -34,6 +34,8 @@ MAX_IDLE_S_ENV = "STREAMHOUSE_ALERTS_MAX_IDLE_S"
 MAX_EXPORT_WAIT_S_ENV = "STREAMHOUSE_ALERTS_MAX_EXPORT_WAIT_S"
 MAX_ANCHOR_AGE_S_ENV = "STREAMHOUSE_ALERTS_MAX_ANCHOR_AGE_S"
 MAX_EXPORT_BUCKET_BYTES_ENV = "STREAMHOUSE_ALERTS_MAX_EXPORT_BUCKET_BYTES"
+MAX_DISK_USED_PCT_ENV = "STREAMHOUSE_ALERTS_MAX_DISK_USED_PCT"
+MAX_BACKUP_AGE_S_ENV = "STREAMHOUSE_ALERTS_MAX_BACKUP_AGE_S"
 ALERTS_API_URL_ENV = "STREAMHOUSE_ALERTS_API_URL"
 API_METRICS_TOKEN_ENV = "STREAMHOUSE_API_METRICS_TOKEN"  # noqa: S105 - env var name
 WEBHOOK_URL_ENV = "STREAMHOUSE_ALERTS_WEBHOOK_URL"
@@ -41,6 +43,9 @@ WEBHOOK_SECRET_ENV = "STREAMHOUSE_ALERTS_WEBHOOK_SECRET"  # noqa: S105 - env var
 WEBHOOK_RELAY_ENV = "STREAMHOUSE_ALERTS_WEBHOOK_RELAY"
 
 MIN_WEBHOOK_SECRET_LEN = 32
+#: The disk use above which ``deploy.sh`` and ``backup.sh`` refuse to run: ``disk_high`` is
+#: ``critical`` past it.
+DISK_BLOCKING_PCT = 85.0
 
 _log = logging.getLogger(__name__)
 
@@ -85,20 +90,32 @@ class Alert:
 
 @dataclass(frozen=True)
 class AlertThresholds:
-    """Numeric thresholds shared by the ``streaming_health`` DAG and the dashboard."""
+    """Numeric thresholds shared by the ``streaming_health`` DAG and the dashboard.
+
+    ``0`` turns off ``ingest_idle``, ``export_bucket_large``, ``disk_high`` and ``backup_stale``.
+    ``max_backup_age_s`` is 26 h: a nightly backup may run late, not miss a night.
+    """
 
     max_offsets_behind: int = 100_000
     max_idle_s: float = 1800.0
     max_export_wait_s: float = 1800.0
     max_anchor_age_s: float = 7200.0
     max_export_bucket_bytes: int = 10_737_418_240
+    max_disk_used_pct: float = 75.0
+    max_backup_age_s: float = 93_600.0
 
     def __post_init__(self) -> None:
         for int_attr in ("max_offsets_behind", "max_export_bucket_bytes"):
             int_val = getattr(self, int_attr)
             if isinstance(int_val, bool) or int_val < 0:
                 raise ValueError(f"{int_attr} must be a non-negative integer")
-        for attr in ("max_idle_s", "max_export_wait_s", "max_anchor_age_s"):
+        for attr in (
+            "max_idle_s",
+            "max_export_wait_s",
+            "max_anchor_age_s",
+            "max_disk_used_pct",
+            "max_backup_age_s",
+        ):
             val = getattr(self, attr)
             if isinstance(val, bool) or not math.isfinite(val) or val < 0.0:
                 raise ValueError(f"{attr} must be a finite non-negative number")
@@ -120,6 +137,12 @@ class AlertThresholds:
             ),
             max_export_bucket_bytes=_parse_int_env(
                 environ, MAX_EXPORT_BUCKET_BYTES_ENV, defaults.max_export_bucket_bytes
+            ),
+            max_disk_used_pct=_parse_float_env(
+                environ, MAX_DISK_USED_PCT_ENV, defaults.max_disk_used_pct
+            ),
+            max_backup_age_s=_parse_float_env(
+                environ, MAX_BACKUP_AGE_S_ENV, defaults.max_backup_age_s
             ),
         )
 
@@ -384,6 +407,60 @@ def _evaluate_driver(
                 )
 
 
+def _finite(value: object) -> float | None:
+    """``value`` as a float if it is a finite number (a ``bool`` is not one), else ``None``."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return None
+
+
+def _evaluate_host(
+    health: Mapping[str, Any], thresholds: AlertThresholds, out: list[Alert]
+) -> None:
+    """``disk_high`` and ``backup_stale`` from ``host`` in the driver's ``/health``.
+
+    A driver without ``host``, or with a disk it cannot read, says nothing of the disk. Backups are
+    watched only where ``host.backup`` is an object: there, an age that cannot be read alerts too,
+    since it may hide a backup that never completes.
+    """
+    host = health.get("host")
+    if not isinstance(host, Mapping):
+        return
+    disk = host.get("disk")
+    used = _finite(disk.get("used_percent")) if isinstance(disk, Mapping) else None
+    limit = thresholds.max_disk_used_pct
+    if limit > 0.0 and used is not None and used > limit:
+        blocking = used > DISK_BLOCKING_PCT
+        summary = f"El disco del servidor está al {used:.1f} % de uso (umbral: {limit:.0f} %)."
+        if blocking:
+            summary += (
+                f" Por encima del {DISK_BLOCKING_PCT:.0f} % no se hacen copias ni despliegues."
+            )
+        out.append(
+            Alert(
+                rule="disk_high",
+                severity="critical" if blocking else "warning",
+                summary=summary,
+            )
+        )
+
+    backup = host.get("backup")
+    max_age = thresholds.max_backup_age_s
+    if max_age <= 0.0 or not isinstance(backup, Mapping):
+        return
+    age = _finite(backup.get("last_success_age_s"))
+    if age is None:
+        summary = "No se puede leer cuándo se completó la última copia nocturna."
+    elif age > max_age:
+        summary = (
+            f"La última copia nocturna completada tiene {age / 3600:.1f} h "
+            f"(umbral: {max_age / 3600:.1f} h)."
+        )
+    else:
+        return
+    out.append(Alert(rule="backup_stale", severity="warning", summary=summary))
+
+
 def _evaluate_api(observation: Observation, thresholds: AlertThresholds, out: list[Alert]) -> None:
     if observation.api_ready_status != 200:
         summary = (
@@ -483,6 +560,7 @@ def evaluate(observation: Observation, thresholds: AlertThresholds) -> list[Aler
         )
     elif observation.health is not None:
         _evaluate_driver(observation.health, thresholds, alerts)
+        _evaluate_host(observation.health, thresholds, alerts)
 
     if observation.api_watched:
         _evaluate_api(observation, thresholds, alerts)

@@ -1043,3 +1043,13 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   salida `4`: siguen a `current` y avisan de la diferencia; la copia toma además el cerrojo antes de comprobar el
   despliegue, y `remote.sh` ya no da por sano el servidor con la salida `1`
   ([Desplegar y volver atrás](docs/runbook.md#desplegar-y-volver-atrás)).
+- **Alertas de disco y de copia vieja, e ingesta parada desde el arranque.** Un disco lleno o una copia nocturna que
+  dejaba de completarse no avisaban en ningún sitio hasta que `deploy.sh` o `backup.sh` se negaban a correr, y un
+  driver que arrancaba sin recibir nunca una fila no disparaba `ingest_idle`, porque `last_input_age_s` seguía en
+  `null` hasta el primer lote con filas. Ahora cuenta desde el arranque de la query, `/health` añade `host` con el uso
+  del disco de los volúmenes de Docker y, en producción (que monta de solo lectura el estado de la copia del
+  anfitrión), la edad de la última copia completada, y dos reglas nuevas lo enseñan en `streaming_health` y en la
+  página Salud: `disk_high`, aviso por encima del 75 % y crítica por encima del 85 % al que se niegan los guiones
+  (`STREAMHOUSE_ALERTS_MAX_DISK_USED_PCT`; en local mira el disco del desarrollador y `0` la apaga), y
+  `backup_stale`, aviso si la última copia tiene más de 26 h o no se puede leer cuándo fue
+  (`STREAMHOUSE_ALERTS_MAX_BACKUP_AGE_S`) ([Reglas de alerta](docs/observability.md#reglas-de-alerta)).

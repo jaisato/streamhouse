@@ -954,12 +954,22 @@ Cada query de `--queries` aparece desde el arranque. Una que aún no ha arrancad
 `last_progress: null`, y la respuesta es 503 hasta que **todas** han arrancado y están sanas. También es 503 si una
 query arrancada se ha parado o lleva más que su ventana sin progresar. `batch_id`, `input_rows` y `batch_duration_ms`
 son `null` hasta el primer lote. La ventana de salud (`healthy`), `age_s` (segundos desde el último evento de progreso o
-inactividad) y `last_input_age_s` (segundos desde el último lote con filas) se miden con reloj monótono
-(`time.monotonic`), inmunes a saltos del reloj de pared. `last_progress` lleva también `max_offsets_behind_latest` y
+inactividad) y `last_input_age_s` (segundos desde el último lote con filas o, hasta el primero, desde el arranque de la
+query: nunca es `null` en una query arrancada) se miden con reloj monótono (`time.monotonic`), inmunes a saltos del
+reloj de pared. `last_progress` lleva también `max_offsets_behind_latest` y
 `offsets_behind_by_topic` (`{topic: offsets}` en `bronze`; `null` en las queries que leen tablas Delta), y en las tres
 queries con estado (`silver`, `cp_metrics_1m` y `site_power_15m`), `state_memory_bytes`, `state_rows` y
 `rows_dropped_by_watermark_total` (`null` en las demás; el ejemplo de arriba es anterior a estos campos). La raíz de
-`/health` añade `driver: {"jvm_heap_used_bytes": …, "jvm_heap_max_bytes": …}` (o `null` si la JVM no responde).
+`/health` añade `driver: {"jvm_heap_used_bytes": …, "jvm_heap_max_bytes": …}` (o `null` si la JVM no responde) y
+`host: {"disk": {"total_bytes": …, "available_bytes": …, "used_percent": …}, "backup": {"last_success_age_s": …}}`,
+solo cifras. `disk` es el uso, como lo da `df`, del sistema de ficheros del directorio del latido (en los contenedores,
+el volumen `/tmp` del driver, en el disco del anfitrión: el de los volúmenes de Docker, que en un servidor de un disco
+es también el de las copias), o `null` si no se puede leer. `backup` es `null` donde no se vigilan copias, como en
+local; en producción `compose.prod.yaml` monta de solo lectura en `/host-state` el directorio de estado de la copia
+nocturna del anfitrión (`STREAMHOUSE_STREAMING_BACKUP_STATE_DIR`), y `last_success_age_s` son los segundos desde la
+última copia completada (la fecha de modificación de su marcador `backup.json`) o, hasta la primera, desde que se creó
+el directorio; `null` si no se puede leer. Ninguno de los dos cambia el 200 o el 503: los vigilan las reglas
+`disk_high` y `backup_stale` ([observability.md](observability.md#reglas-de-alerta)).
 `maintenance.last` guarda la última operación (`op`, `started_at`, `duration_ms` y `result` o `error`), y vuelve a
 `null` al reiniciar el driver, como en el ejemplo (tomado tras un reinicio y recortado a dos de las cinco queries).
 `maintenance.last_by_op` guarda lo

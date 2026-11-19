@@ -548,6 +548,27 @@ def test_silver_keeps_ninety_days_in_production() -> None:
     assert streaming["STREAMHOUSE_STREAMING_SILVER_RETENTION_DAYS"] == "90"
 
 
+def test_the_driver_reads_the_backup_state_read_only() -> None:
+    # The driver reports the age of the last nightly backup from the host's state directory,
+    # which only `deploy.sh` creates: Docker must not create it (as root) when it mounts it.
+    streaming = prod_config()["services"]["streaming"]
+    [state] = [mount for mount in streaming["volumes"] if mount["target"] == "/host-state"]
+
+    assert streaming["environment"]["STREAMHOUSE_STREAMING_BACKUP_STATE_DIR"] == "/host-state"
+    assert state["type"] == "bind"
+    assert state["source"] == "/opt/streamhouse/state"
+    assert state["read_only"] is True
+    assert state["bind"]["create_host_path"] is False
+    # The driver's /tmp volume, whose disk it reports, is still there.
+    tmp = "/tmp"  # noqa: S108 - the target of the driver's own volume
+    assert {mount["target"] for mount in streaming["volumes"]} == {tmp, "/host-state"}
+
+    # The local stack watches no backup: neither the variable nor the mount.
+    local = _cached_config(("compose.yaml",))["services"]["streaming"]
+    assert "STREAMHOUSE_STREAMING_BACKUP_STATE_DIR" not in local["environment"]
+    assert [mount["target"] for mount in local["volumes"]] == [tmp]
+
+
 def test_the_airflow_api_server_trusts_only_the_proxy() -> None:
     apiserver = prod_config()["services"]["airflow-apiserver"]
     env = apiserver["environment"]

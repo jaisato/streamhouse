@@ -8,6 +8,7 @@ listener receives real events and that a failing batch ends the run; those wait 
 from __future__ import annotations
 
 import json
+import secrets
 import threading
 import time
 import uuid
@@ -35,6 +36,7 @@ from streamhouse.lakehouse.specs import (
     SITE_POWER_15M,
 )
 from streamhouse.lakehouse.tables import BRONZE_EVENTS, ProtocolError
+from streamhouse.orchestration.alerts import AlertThresholds, Observation, evaluate
 from streamhouse.streaming import driver
 from streamhouse.streaming.aggregations.cp_metrics_1m import start_cp_metrics
 from streamhouse.streaming.aggregations.sessions import start_sessions
@@ -45,6 +47,7 @@ from streamhouse.streaming.aggregations.site_power_15m import (
 )
 from streamhouse.streaming.bronze import start_bronze
 from streamhouse.streaming.context import StreamingContext
+from streamhouse.streaming.control import ControlServer
 from streamhouse.streaming.driver import ProgressListener, QueryStarter, StartupError, run_streaming
 from streamhouse.streaming.silver.query import start_silver
 from streamhouse.streaming.versions import SPARK_PACKAGES
@@ -1038,7 +1041,7 @@ def test_last_progress_is_json_ready_and_follows_the_events() -> None:
     assert listener.last_progress("silver") == {
         "at": T0.isoformat(),
         "age_s": 0.0,
-        "last_input_age_s": None,
+        "last_input_age_s": 0.0,
         "batch_id": None,
         "input_rows": None,
         "batch_duration_ms": None,
@@ -1206,7 +1209,7 @@ def test_last_input_age_counts_from_the_last_batch_with_rows() -> None:
     listener = ProgressListener(clock, monotonic=lambda: mono)
     query = FakeQuery("bronze")
     listener.register("bronze", str(query.id))
-    assert listener.last_progress("bronze")["last_input_age_s"] is None  # type: ignore[index]
+    assert listener.last_progress("bronze")["last_input_age_s"] == 0.0  # type: ignore[index]
 
     listener.onQueryProgress(progress_event(query, rows=12))  # batch with rows at m = 0
     mono = 40.0
@@ -1219,6 +1222,68 @@ def test_last_input_age_counts_from_the_last_batch_with_rows() -> None:
     assert last is not None
     assert last["last_input_age_s"] == 100.0
     assert last["age_s"] == 2.0
+
+
+def test_last_input_age_counts_from_the_start_until_the_first_batch_with_rows() -> None:
+    # A driver that starts without traffic is alive (idle events) but has never ingested a row:
+    # its input age grows from the start of the query, so the idle rule can see it.
+    clock = FakeClock()
+    mono = 0.0
+    listener = ProgressListener(clock, monotonic=lambda: mono)
+    query = FakeQuery("bronze")
+    listener.register("bronze", str(query.id))
+
+    for tick in range(1, 3601):  # ten hours of idle events, one every 10 s
+        mono = tick * 10.0
+        listener.onQueryIdle(cast(Any, SimpleNamespace(id=query.id)))
+
+    idle = listener.last_progress("bronze")
+    assert idle is not None
+    assert idle["last_input_age_s"] == 36_000.0
+    assert idle["age_s"] == 0.0
+    assert idle["healthy"] is True
+
+    listener.onQueryProgress(progress_event(query, rows=12))
+    fed = listener.last_progress("bronze")
+    assert fed is not None
+    assert fed["last_input_age_s"] == 0.0
+
+
+def test_a_driver_that_never_received_rows_raises_ingest_idle(ctx: StreamingContext) -> None:
+    clock = FakeClock()
+    mono = 0.0
+    listener = ProgressListener(clock, monotonic=lambda: mono)
+    query = FakeQuery("bronze")
+    listener.register("bronze", str(query.id))
+    for tick in range(1, 191):  # idle events every 10 s up to m = 1 900
+        mono = tick * 10.0
+        listener.onQueryIdle(cast(Any, SimpleNamespace(id=query.id)))
+    token = secrets.token_hex(8)
+    server = ControlServer(
+        ctx,
+        listener,
+        cast(Any, {"bronze": SimpleNamespace(isActive=True)}),
+        cast(Any, SimpleNamespace(running=None, last=None, last_by_op={})),
+        token,
+        listener.within,
+        queries=["bronze"],
+    )
+
+    status, health, _ = server.handle("GET", "/health", f"Bearer {token}")
+    observation = Observation(
+        health=cast(dict[str, Any], health),
+        health_failed=False,
+        api_ready_status=None,
+        api_watched=False,
+        api_metrics=None,
+        api_metrics_failed=False,
+    )
+
+    assert status == 200  # a healthy driver: every query alive and within its window
+    alerts = evaluate(observation, AlertThresholds())
+    assert [(a.rule, a.severity, dict(a.labels)) for a in alerts] == [
+        ("ingest_idle", "warning", {})
+    ]
 
 
 @pytest.mark.parametrize(

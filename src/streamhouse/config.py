@@ -268,6 +268,9 @@ class StreamingSettings(BaseSettings):
     cores_max: int = Field(default=2, gt=0)
     # The container's own filesystem: the file only has to be touched, never read back elsewhere.
     heartbeat_path: Path | None = Path("/tmp/heartbeat")  # noqa: S108
+    # The host's backup state, mounted read-only in production: /health then reports the age of
+    # the last nightly backup. None (empty) where no backup runs, as in the local stack.
+    backup_state_dir: Path | None = None
 
     @field_validator("silver_checkpoint_name", "reference_prefix")
     @classmethod
@@ -332,10 +335,14 @@ class StreamingSettings(BaseSettings):
             raise ValueError("must differ from STREAMHOUSE_STREAMING_CONTROL_TOKEN")
         return value
 
-    @field_validator("driver_host", mode="before")
+    @field_validator("driver_host", "backup_state_dir", mode="before")
     @classmethod
-    def _empty_driver_host_is_none(cls, value: object) -> object:
-        """``STREAMHOUSE_STREAMING_DRIVER_HOST=`` (as ``.env.example`` shows it) means no host."""
+    def _empty_is_none(cls, value: object) -> object:
+        """An empty variable means none.
+
+        ``STREAMHOUSE_STREAMING_DRIVER_HOST=`` (as ``.env.example`` shows it) means no host, and
+        an empty state directory means no backup to watch, not the working directory.
+        """
         return None if isinstance(value, str) and not value.strip() else value
 
     @field_validator("silver_retention_days")

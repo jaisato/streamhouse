@@ -10,9 +10,13 @@ the health with it and never holds the token that runs the maintenance.
 
 - ``GET /health``: per requested query ``healthy`` (started, active and progressing within the
   heartbeat's window), ``active``, ``last_progress`` and ``status``, plus ``maintenance.running``,
-  ``maintenance.last`` and ``maintenance.last_by_op`` (the last run of each operation), and
-  ``driver`` (``jvm_heap_used_bytes``, ``jvm_heap_max_bytes``). 200 when every requested query has
-  started and is healthy, 503 otherwise (so also during start-up, until the last one is up).
+  ``maintenance.last`` and ``maintenance.last_by_op`` (the last run of each operation),
+  ``driver`` (``jvm_heap_used_bytes``, ``jvm_heap_max_bytes``) and ``host``: ``disk``
+  (``total_bytes``, ``available_bytes``, ``used_percent``, or ``null`` if unreadable) and
+  ``backup`` (``null`` where no backup is watched, else ``last_success_age_s``, ``null`` if
+  unreadable; see :mod:`streamhouse.streaming.host`). 200 when every requested query has started
+  and is healthy, 503 otherwise (so also during start-up, until the last one is up): the host
+  never changes the status.
 - ``GET /queries``: the ``last_progress`` of each started query, with its ``status``.
 - ``GET /metrics``: Prometheus text exposition 0.0.4 of the driver's queries, Kafka lag per topic,
   maintenance state, withheld heartbeats, session merge lock waits and JVM heap; 200 even when
@@ -60,6 +64,7 @@ from streamhouse.logging import get_logger
 from streamhouse.observability.exposition import CONTENT_TYPE, render
 from streamhouse.streaming.aggregations.sessions import merge_lock_waits
 from streamhouse.streaming.context import StreamingContext
+from streamhouse.streaming.host import DiskUsage, backup_age_s, disk_usage
 from streamhouse.streaming.maintenance import (
     DEFAULT_RETAIN_HOURS,
     BackfillResult,
@@ -156,7 +161,8 @@ class ControlServer:
     started or not. ``within`` is the health window (the heartbeat's). ``port`` 0 picks a free port
     (tests); by default it is ``control_port``. It takes no Spark session: health reads only the
     listener and the handles, and the operations hold their own. ``read_token``, if given, is the
-    read-only token: not blank, and not ``token``.
+    read-only token: not blank, and not ``token``. ``disk`` and ``backup_age_s`` read the host on
+    each ``/health``; without ``backup_age_s`` no backup is watched (``host.backup`` is ``null``).
     """
 
     def __init__(
@@ -174,6 +180,8 @@ class ControlServer:
         read_token: str | None = None,
         jvm: Callable[[], JvmMemory | None] = lambda: None,
         merge_lock_waits: Callable[[], int] = lambda: 0,
+        disk: Callable[[], DiskUsage | None] = lambda: None,
+        backup_age_s: Callable[[], float | None] | None = None,
     ) -> None:
         if not token.strip():
             raise ValueError("the control token must not be empty")
@@ -193,6 +201,8 @@ class ControlServer:
         self._read_token = read_token
         self._jvm = jvm
         self._merge_lock_waits = merge_lock_waits
+        self._disk = disk
+        self._backup_age_s = backup_age_s
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         retain = _Param(DEFAULT_RETAIN_HOURS, DEFAULT_RETAIN_HOURS, MAX_RETAIN_HOURS)
@@ -284,6 +294,21 @@ class ControlServer:
         except Exception:
             return None
 
+    def _read_host(self) -> dict[str, Any]:
+        """The disk and the age of the last backup; a source that raises reads as unknown."""
+        try:
+            usage = self._disk()
+        except Exception:
+            usage = None
+        backup: dict[str, float | None] | None = None
+        if self._backup_age_s is not None:
+            try:
+                age = self._backup_age_s()
+            except Exception:
+                age = None
+            backup = {"last_success_age_s": age}
+        return {"disk": None if usage is None else asdict(usage), "backup": backup}
+
     def _query_snapshots(self) -> dict[str, dict[str, Any]]:
         queries: dict[str, dict[str, Any]] = {}
         handles = dict(self.handles)
@@ -316,6 +341,7 @@ class ControlServer:
                 "jvm_heap_used_bytes": None if heap is None else heap.used_bytes,
                 "jvm_heap_max_bytes": None if heap is None else heap.max_bytes,
             },
+            "host": self._read_host(),
         }
         return (200 if ok else 503), body, {}
 
@@ -492,10 +518,16 @@ def control_plane(
     within: timedelta,
     queries: Sequence[str],
 ) -> ControlServer:
-    """The control plane of a driver run: the real operations and the tokens of the settings."""
+    """The control plane of a driver run: the real operations and the tokens of the settings.
+
+    The disk it reports is that of the heartbeat's directory: in the containers, the driver's
+    ``/tmp`` volume, on the host's disk. The backups are watched only with ``backup_state_dir``.
+    """
     ops = MaintenanceOps(spark, ctx)
     token = ctx.settings.control_token.get_secret_value()
     read = ctx.settings.control_read_token
+    heartbeat = ctx.settings.heartbeat_path
+    state_dir = ctx.settings.backup_state_dir
     return ControlServer(
         ctx,
         listener,
@@ -507,4 +539,6 @@ def control_plane(
         read_token=None if read is None else read.get_secret_value(),
         jvm=partial(jvm_memory, spark),
         merge_lock_waits=merge_lock_waits,
+        disk=(lambda: None) if heartbeat is None else partial(disk_usage, heartbeat.parent),
+        backup_age_s=None if state_dir is None else partial(backup_age_s, state_dir),
     )

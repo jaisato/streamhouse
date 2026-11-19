@@ -128,6 +128,17 @@ services:
       STREAMHOUSE_S3_SECRET_KEY: ${STREAMHOUSE_S3_LAKEHOUSE_SECRET_KEY:?define STREAMHOUSE_S3_LAKEHOUSE_SECRET_KEY en .env}
       STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN: ${STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN:?define STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN en .env}
       STREAMHOUSE_STREAMING_SILVER_RETENTION_DAYS: ${STREAMHOUSE_STREAMING_SILVER_RETENTION_DAYS:-90}
+      # El estado de la copia nocturna del anfitrión: /health enseña la edad de la última completada.
+      STREAMHOUSE_STREAMING_BACKUP_STATE_DIR: /host-state
+    volumes:
+      # Solo lectura, y sin crearlo: si lo creara Docker al montarlo sería de root y la copia nocturna
+      # no podría escribir en él.
+      - type: bind
+        source: ${STREAMHOUSE_STATE_DIR:-/opt/streamhouse/state}
+        target: /host-state
+        read_only: true
+        bind:
+          create_host_path: false
     memswap_limit: 3712M
     deploy:
       resources:
