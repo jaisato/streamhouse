@@ -20,15 +20,9 @@ if [[ -n "${SSH_OPTS:-}" ]]; then
   read -r -a ssh_opts <<< "$SSH_OPTS"
 fi
 
-if ssh "${ssh_opts[@]}" -o BatchMode=yes -o ConnectTimeout=10 "root@${host}" true >/dev/null 2>&1; then
-  echo "FALLA ssh root@${host} aceptado"
-  failures=1
-else
-  echo "OK ssh root@${host} denegado"
-fi
-
 remote_out=""
-if ! remote_out="$(ssh "${ssh_opts[@]}" -o BatchMode=yes -o ConnectTimeout=10 "deploy@${host}" 'bash -s' <<'EOF'
+deploy_rc=0
+remote_out="$(ssh "${ssh_opts[@]}" -o BatchMode=yes -o ConnectTimeout=10 "deploy@${host}" 'bash -s' <<'EOF'
 set -u
 rc=0
 check() {
@@ -67,7 +61,24 @@ dir_meta="$(stat -c '%U:%G %a' /opt/streamhouse 2>/dev/null || true)"
 
 exit "$rc"
 EOF
-)"; then
+)" || deploy_rc=$?
+
+# ssh sale con 255 cuando no abre la sesión (las comprobaciones remotas solo salen con 0 o 1). Sin
+# sesión como deploy, que root no entre no prueba nada: con BatchMode, una clave con frase que no
+# está en el agente tampoco entra.
+if ((deploy_rc == 255)); then
+  echo "FALLA ssh deploy@${host}: no se pudo entrar (¿clave sin cargar? ssh-add <clave>)"
+  exit 1
+fi
+
+if ssh "${ssh_opts[@]}" -o BatchMode=yes -o ConnectTimeout=10 "root@${host}" true >/dev/null 2>&1; then
+  echo "FALLA ssh root@${host} aceptado"
+  failures=1
+else
+  echo "OK ssh root@${host} denegado"
+fi
+
+if ((deploy_rc != 0)); then
   failures=1
 fi
 

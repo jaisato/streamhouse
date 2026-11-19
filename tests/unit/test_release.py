@@ -787,6 +787,63 @@ def test_package_builds_deterministic_tar_and_guards_untracked_images_env_and_sy
     assert code == 1
 
 
+def test_package_accepts_an_annotated_tag(rel: ModuleType, tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    env = {
+        **os.environ,
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.test",
+    }
+    subprocess.run(
+        ["git", "tag", "-a", "v1.2.3", "-m", "streamhouse v1.2.3"], cwd=repo, env=env, check=True
+    )
+
+    images_file = tmp_path / "images.env"
+    code, _, err = _run_cli(
+        rel,
+        [
+            "images-env",
+            "--tag",
+            "v1.2.3",
+            "--app",
+            APP_DIGEST,
+            "--spark",
+            SPARK_DIGEST,
+            "--airflow",
+            AIRFLOW_DIGEST,
+            "--out",
+            str(images_file),
+        ],
+    )
+    assert code == 0, err
+
+    packed: dict[str, bytes] = {}
+    for ref in ("v1.2.3", "HEAD"):
+        out_tar = tmp_path / f"{ref}.tar"
+        code, _, err = _run_cli(
+            rel,
+            [
+                "package",
+                "--ref",
+                ref,
+                "--tag",
+                "v1.2.3",
+                "--images",
+                str(images_file),
+                "--out",
+                str(out_tar),
+                "--root",
+                str(repo),
+            ],
+        )
+        assert code == 0, err
+        packed[ref] = out_tar.read_bytes()
+
+    assert packed["v1.2.3"] == packed["HEAD"]
+
+
 def test_pick_manifest_and_config_digest(rel: ModuleType) -> None:
     amd64_digest = "sha256:" + ("a" * 64)
     att_digest = "sha256:" + ("b" * 64)

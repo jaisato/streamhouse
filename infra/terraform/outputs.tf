@@ -14,7 +14,7 @@ output "ssh" {
 }
 
 output "dns_records" {
-  description = "Required A and AAAA DNS records for the four public names."
+  description = "Required A DNS records for the four public names (the stack is served over IPv4 only)."
   value = {
     for host in [
       var.name,
@@ -22,8 +22,7 @@ output "dns_records" {
       "airflow.${var.name}",
       "files.${var.name}",
       ] : host => {
-      A    = hcloud_primary_ip.ipv4.ip_address
-      AAAA = hcloud_server.app.ipv6_address
+      A = hcloud_primary_ip.ipv4.ip_address
     }
   }
 }

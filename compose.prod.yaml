@@ -265,8 +265,8 @@ services:
     entrypoint: ["/bin/sh", "/opt/streamhouse/caddy-entrypoint.sh"]
     command: ["run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
     ports:
-      - "80:80"
-      - "443:443"
+      - "0.0.0.0:80:80"
+      - "0.0.0.0:443:443"
     networks: [default, edge]
     environment:
       STREAMHOUSE_DOMAIN: ${STREAMHOUSE_DOMAIN:?define STREAMHOUSE_DOMAIN en .env}

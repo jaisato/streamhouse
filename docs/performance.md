@@ -661,6 +661,13 @@ en total):
   sin swap (`memswap_limit = memory`), y `server_type` pasa por defecto a Hetzner `cx53` (32 GB de RAM; presupuesto de
   29 696 MiB tras reservar 3 GiB al anfitrión). Las medidas reales a 50 ev/s y con 30 y 90 días de historia están
   [más abajo](#producción-en-local-60-minutos-a-50-evs-y-presupuesto-de-memoria).
+- **Qué sigue abierto** (la prueba de 60 minutos a 50 ev/s no lo midió): (a) el desglose por proceso
+  (`worker_processes`) de `spark-worker` a 50 ev/s y si llega a meseta: en esos 60 minutos su memoria anónima pasó de
+  2 004 a 2 997 MiB sin estabilizarse; (b) el escalón y la rampa de `api` bajo lectura sostenida, porque esa prueba no
+  leía de la API (169 → 181 MiB); y (c) el encarecimiento del `MERGE` de sesiones (`charging_sessions`), del que no
+  registró la duración de los lotes. Queda pendiente una medida de ≥ 4 h a 50 ev/s con lectura sostenida de la API y
+  criterio de pendiente; hasta entonces, hay que vigilar la primera semana `memory.events` de `spark-worker` y de `api`
+  ([cómo leerlo](runbook.md#oom-y-memoria-sin-swap)).
 
 ### Esta PR frente al día simulado
 

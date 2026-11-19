@@ -89,7 +89,9 @@ stdout con la query string sustituida por `?REDACTED` (ni cursores ni `X-Amz-Sig
 
 La API confía en `X-Forwarded-For` y `X-Forwarded-Proto` exclusivamente desde la subred interna fija
 (`STREAMHOUSE_API_FORWARDED_ALLOW_IPS=10.231.18.0/24`), de modo que el limitador de fallos de autenticación por IP ve la
-dirección real del cliente que conectó a Caddy.
+dirección real del cliente que conectó a Caddy. Por eso `v0.1.0` se sirve solo por IPv4: Caddy publica `80` y `443` en
+`0.0.0.0` y no hay registros `AAAA`. Su contenedor solo tiene IPv4, así que Docker entregaría las conexiones IPv6 con la
+dirección del puente como origen, y el límite por IP vería a todos esos clientes como uno solo.
 
 ## Quién escribe dónde
 

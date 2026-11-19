@@ -777,7 +777,28 @@ def test_server_check_reports_ok_and_fails_when_a_check_breaks(
         assert "FALLA" in res.stdout
     else:
         assert res.returncode == 0
-        assert "OK" in res.stdout
+        assert res.stdout.splitlines() == [
+            "OK ssh root@203.0.113.10 denegado",
+            *good_report.splitlines(),
+        ]
+
+
+def test_server_check_fails_when_it_cannot_log_in_as_deploy(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.set_config(
+        {
+            "ssh_responses": {
+                "root@": {"rc": 255, "stderr": "Permission denied (publickey).\n"},
+                "deploy@": {"rc": 255, "stderr": "Permission denied (publickey).\n"},
+            }
+        }
+    )
+
+    res = h.run("server-check.sh", "203.0.113.10")
+
+    assert res.returncode == 1
+    assert "FALLA ssh deploy@203.0.113.10" in res.stdout
+    assert "OK ssh root@" not in res.stdout
 
 
 def test_no_output_ever_carries_a_secret(tmp_path: Path) -> None:

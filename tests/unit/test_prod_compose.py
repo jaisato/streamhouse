@@ -172,7 +172,8 @@ def test_only_caddy_publishes_ports_and_only_80_and_443() -> None:
         (port.get("host_ip", ""), int(port["published"]), int(port["target"]), port["protocol"])
         for port in publishing["caddy"]
     ]
-    assert sorted(ports) == [("", 80, 80, "tcp"), ("", 443, 443, "tcp")]
+    ipv4_any = "0.0.0.0"  # noqa: S104 - every IPv4 address of the host and no IPv6 one
+    assert sorted(ports) == [(ipv4_any, 80, 80, "tcp"), (ipv4_any, 443, 443, "tcp")]
 
 
 def test_no_other_service_is_on_a_network_with_egress() -> None:

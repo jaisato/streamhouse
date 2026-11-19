@@ -140,7 +140,10 @@ operación en [docs/runbook.md](docs/runbook.md#producción) y diseño en el
   - todo el sistema reside en un único servidor y tanto el disco vivo como las copias automáticas del proveedor están en
     la misma cuenta de Hetzner Cloud (aceptable para datos sintéticos de demostración);
   - publicar las credenciales de solo lectura del usuario `demo` de Airflow (o en el futuro una clave de demostración de
-    la API) expone esas vistas a cualquier visitante dentro de las cuotas configuradas.
+    la API) expone esas vistas a cualquier visitante dentro de las cuotas configuradas;
+  - el servicio solo se ofrece por IPv4 (sin registros `AAAA` y con Caddy publicado en `0.0.0.0`): con su contenedor
+    solo en IPv4, Docker entregaría las conexiones IPv6 con la dirección del puente y el límite de fallos de
+    autenticación por IP las vería como un único cliente.
 
 ### Release y despliegue
 

@@ -561,7 +561,7 @@ dominical), con `TimeoutStartSec=40min` y hasta 600 s de espera sobre `/opt/stre
 
   ```bash
   # Con el stack desplegado (por ejemplo, tras levantar un servidor limpio y hacer sync + deploy):
-  sudo -u deploy /opt/streamhouse/current/deploy/scripts/restore.sh 2026-11-15 --yes --fresh-kafka
+  /opt/streamhouse/current/deploy/scripts/restore.sh 2026-11-15 --yes --fresh-kafka
   ```
 
   1. Si Kafka está vacío o procede de otro volumen (como al reconstruir el servidor), pasa **`--fresh-kafka`**:
@@ -602,8 +602,8 @@ Caddy obtiene y renueva certificados ACME (Let's Encrypt / ZeroSSL) automáticam
 
 - **No borres `caddy-data` para depurar:** Let's Encrypt limita a 5 certificados duplicados por conjunto exacto de
   nombres cada 7 días; recrear el volumen varias veces seguidas bloquea la emisión.
-- **Si un subdominio no obtiene certificado:** comprueba desde fuera que los registros `A` y `AAAA` de `streamhouse.`,
-  `api.streamhouse.`, `airflow.streamhouse.` y `files.streamhouse.` resuelven a las IP primarias de `make tf-output`,
+- **Si un subdominio no obtiene certificado:** comprueba desde fuera que solo hay registros `A` de `streamhouse.`,
+  `api.streamhouse.`, `airflow.streamhouse.` y `files.streamhouse.`, que resuelven a la `ipv4` de `make tf-output`,
   que el cortafuegos de Hetzner tiene abiertos `80/tcp` y `443/tcp` y revisa:
   `/opt/streamhouse/current/deploy/scripts/compose.sh logs --tail=200 caddy`.
 

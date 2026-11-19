@@ -93,18 +93,24 @@ Ejecuta estos pasos en orden desde tu estación de trabajo:
    huella `ED25519` coincide y lanza la verificación remota:
 
    ```bash
+   ssh-add ~/.ssh/streamhouse_admin   # pide la frase una vez; sin agente, antes: eval "$(ssh-agent -s)"
    ssh -i ~/.ssh/streamhouse_admin deploy@<ipv4> true
    SSH_OPTS="-i ~/.ssh/streamhouse_admin" make server-check DEPLOY_HOST=<ipv4>
    ```
+
+   `server-check` entra con `BatchMode=yes`, que no puede pedir la frase: si la clave no está cargada en el agente,
+   imprime `FALLA ssh deploy@<ipv4>: no se pudo entrar (¿clave sin cargar? ssh-add <clave>)` y sale con `1` sin
+   comprobar nada más.
 
    **Qué se ve al acabar**: nueve líneas `OK` y código de salida `0` (`ssh root@<ipv4> denegado`, `docker 29.9.3`,
    `swap 2.0G` reservado al anfitrión, `sudo denegado` para `deploy`, `PasswordAuthentication no` en `sshd`, `fail2ban
    active`, temporizador `streamhouse-backup.timer` habilitado, zona horaria `Etc/UTC` y `/opt/streamhouse` con
    `deploy:deploy 750`). El cortafuegos perimetral de Hetzner restringe la entrada externa a `22/80/443` TCP e ICMP.
 
-7. **Registros DNS del dominio**: crea en tu proveedor DNS los registros `A` y `AAAA` de los cuatro nombres que muestra
+7. **Registros DNS del dominio**: crea en tu proveedor DNS solo los registros `A` de los cuatro nombres que muestra
    `make tf-output` (`streamhouse.<dominio>`, `api.streamhouse.<dominio>`, `airflow.streamhouse.<dominio>` y
-   `files.streamhouse.<dominio>`) apuntando a `ipv4` e `ipv6`:
+   `files.streamhouse.<dominio>`) apuntando a `ipv4`. No crees registros `AAAA`: `v0.1.0` se sirve solo por IPv4
+   (la `ipv6` del servidor queda reservada, sin anunciar):
 
    ```bash
    make tf-output
@@ -112,8 +118,8 @@ Ejecuta estos pasos en orden desde tu estación de trabajo:
      airflow.streamhouse.jasato.com files.streamhouse.jasato.com
    ```
 
-   **Qué se ve al acabar**: las cuatro consultas `dig +short A` devuelven la `ipv4` del servidor (y `dig +short AAAA`
-   devuelve la dirección `::1` dentro del `/64` asignado).
+   **Qué se ve al acabar**: las cuatro consultas `dig +short A` devuelven la `ipv4` del servidor, y
+   `dig +short AAAA` con los mismos nombres no devuelve nada.
 
 8. **Token de lectura de paquetes en GHCR**: en GitHub → *Settings* → *Developer settings* → *Personal access tokens
    (Tokens classic)* → genera un token con **solo** el permiso `read:packages` y caducidad de 90 días.

@@ -175,6 +175,13 @@ def test_variables_and_resources_enforce_validations_and_protections() -> None:
         assert record_host in outputs_tf
 
 
+def test_dns_records_publish_only_ipv4() -> None:
+    outputs_tf = (TF_DIR / "outputs.tf").read_text(encoding="utf-8")
+
+    assert "AAAA" not in outputs_tf
+    assert re.search(r"\bA\s*=\s*hcloud_primary_ip\.ipv4\.ip_address\b", outputs_tf)
+
+
 def test_lockfile_pins_hcloud_1_70_2_and_gitignore_excludes_state_plans_and_tfvars() -> None:
     lockfile = (TF_DIR / ".terraform.lock.hcl").read_text(encoding="utf-8")
     gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
