@@ -195,4 +195,7 @@ publicaciones).
   GHCR (cubiertos en el paso 14), publicación de etiquetas de versión y Releases en GHCR/GitHub, política del entorno
   `production`, conexión SSH del runner al guardián instalado por `cloud-init`, certificados públicos de Let's Encrypt
   contra DNS real, tiempos y memoria reales de despliegue en el CX53 y primera ejecución programada de
-  `streamhouse-backup.timer`.
+  `streamhouse-backup.timer`. También solo en el servidor: que `ss -ltn` enseñe a Caddy escuchando solo en
+  `0.0.0.0:80` y `0.0.0.0:443`, que exista `streamhouse-backup-failed.service`, que `deploy` (grupo
+  `systemd-journal`) lea `journalctl -t streamhouse-backup` y `journalctl -u streamhouse-backup.service`, y que
+  `/health` enseñe `host` con el uso del disco y la edad de la copia en cifras.

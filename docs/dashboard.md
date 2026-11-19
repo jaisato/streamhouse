@@ -46,7 +46,7 @@ recreaba, y la primera página, que monta la conexión y llena la caché, tardó
 
 - **Lo que recibe**: las variables del almacén (endpoint, claves, región y los buckets `lakehouse` y `quality`), la URL
   del plano de control (`STREAMHOUSE_ORCHESTRATION_CONTROL_URL=http://streaming:8090`), el token de solo lectura del
-  driver, el token de `/metrics` de la API (`STREAMHOUSE_API_METRICS_TOKEN`), los cuatro umbrales de alertas
+  driver, el token de `/metrics` de la API (`STREAMHOUSE_API_METRICS_TOKEN`), los siete umbrales de alertas
   (`STREAMHOUSE_ALERTS_MAX_*`, el mismo ancla `*alert-thresholds` que `streaming_health`), la clave de demostración y el
   enlace a las Data Docs (los tokens, la clave y el enlace con `:-`, vacíos si no están en `.env`). **No recibe** ni el
   pepper de las claves de la API, ni la contraseña de la base, ni el token completo del plano de control.
@@ -117,9 +117,10 @@ primera sesión tras arrancar recibía su menú antes que el de la aplicación
   64 `[a-z0-9._-]` en los topics); si no, «(nombre no válido)». El plano de control y `streamhouse streaming control`
   siguen dando el texto entero a quien opera.
 - **Las alertas de Salud** aplican exactamente las mismas reglas y umbrales (`streamhouse.orchestration.alerts`) que el
-  DAG `streaming_health`: las críticas (`driver_unreachable`, `query_unhealthy`, `api_not_ready` y
-  `audit_anchor_unreadable`) con `st.error`, las de aviso (`kafka_lag_high`, `ingest_idle`, `maintenance_failed`,
-  `api_metrics_unreadable`, `export_queue_stalled` y `sweep_stale`) con `st.warning`, y «Sin alertas.» cuando ninguna
+  DAG `streaming_health`: las críticas (`driver_unreachable`, `query_unhealthy`, `api_not_ready`,
+  `audit_anchor_unreadable` y `disk_high` por encima del 85 %) con `st.error`, las de aviso (`kafka_lag_high`,
+  `ingest_idle`, `maintenance_failed`, `api_metrics_unreadable`, `export_queue_stalled`, `export_bucket_large`,
+  `sweep_stale`, `disk_high` hasta ese 85 % y `backup_stale`) con `st.warning`, y «Sin alertas.» cuando ninguna
   salta ([observability.md](observability.md#reglas-de-alerta)). Sin `STREAMHOUSE_API_METRICS_TOKEN`, la API no se
   vigila en ese bloque y la página dice «Métricas de la API sin configurar.».
 

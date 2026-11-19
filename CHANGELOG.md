@@ -1039,14 +1039,19 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   como cualquier otro cuerpo que no es JSON, en vez de atravesar el cliente.
 - **El despliegue descarga las imágenes antes de parar el driver y ninguna vuelta atrás depende del registro.**
   `deploy.sh` paraba `streaming` y conmutaba `current` antes de descargar, y la vuelta atrás automática volvía a
-  descargar: con el registro inaccesible acababa en salida `3` con el driver parado. Ahora descarga la versión pedida
-  antes de tocar nada y, si no puede, sale con `4` dejando la versión en marcha como estaba; la vuelta atrás
-  automática y `rollback` usan las imágenes que ya están en disco, y un `rollback` que no pasa las comprobaciones
-  vuelve a levantar la última versión verificada (`.deployed-tag`) y sale con `1` (`3` si tampoco vuelve). Un despliegue cortado entre mover
-  `current` y escribir `.deployed-tag` ya no deja `compose.sh`, `status.sh`, `restore.sh` ni la copia nocturna en
-  salida `4`: siguen a `current` y avisan de la diferencia; la copia toma además el cerrojo antes de comprobar el
-  despliegue, y `remote.sh` ya no da por sano el servidor con la salida `1`
-  ([Desplegar y volver atrás](docs/runbook.md#desplegar-y-volver-atrás)).
+  descargar. Comprobado con Docker 29.10 y Compose 5.8: las imágenes propias que ya están en disco no se vuelven a
+  pedir al registro (llevan digest y `pull_policy: missing`), pero las cinco de terceros se consultan en Docker Hub en
+  cada descarga, así que con Docker Hub inaccesible la vuelta atrás fallaba igual y el despliegue acababa en salida
+  `3` con el driver ya parado. Ahora, tras el cerrojo y el disco, comprueba el directorio de estado y descarga la
+  versión pedida antes de parar nada; si alguna de las dos cosas falla, sale con `4` sin tocar la versión en marcha
+  (como mucho deja creado el directorio de estado). La vuelta atrás automática y `rollback` usan las imágenes que ya
+  están en disco; un `rollback` sin una versión verificada (`.deployed-tag`) a la que volver se rechaza con `4` sin
+  tocar nada, y uno que no pasa las comprobaciones vuelve a levantar la última versión verificada y sale con `1` (`3`
+  si tampoco vuelve). Un despliegue cortado entre mover `current` y escribir `.deployed-tag`, o un primer despliegue
+  fallido, ya no deja `compose.sh`, `status.sh` ni `restore.sh` en salida `4`, ni se salta la copia nocturna en
+  silencio: todos siguen a `current` y avisan de la diferencia. La copia toma además el cerrojo antes de comprobar el
+  despliegue, y `remote.sh` ya no da por sano el servidor con la salida `1` ni promete con la `4` que lo que estaba en
+  marcha sigue igual ([Desplegar y volver atrás](docs/runbook.md#desplegar-y-volver-atrás)).
 - **Alertas de disco y de copia vieja, e ingesta parada desde el arranque.** Un disco lleno o una copia nocturna que
   dejaba de completarse no avisaban en ningún sitio hasta que `deploy.sh` o `backup.sh` se negaban a correr, y un
   driver que arrancaba sin recibir nunca una fila no disparaba `ingest_idle`, porque `last_input_age_s` seguía en
@@ -1058,11 +1063,13 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   `backup_stale`, aviso si la última copia tiene más de 26 h o no se puede leer cuándo fue
   (`STREAMHOUSE_ALERTS_MAX_BACKUP_AGE_S`) ([Reglas de alerta](docs/observability.md#reglas-de-alerta)).
 - **La copia nocturna deja constancia para la alerta y un fallo queda en el journal.** Nada en el servidor guardaba
-  cuándo terminó bien la última copia, y una copia fallida solo dejaba la unidad en `failed`. Ahora `deploy.sh` crea
-  `/opt/streamhouse/state/` (del usuario `deploy`, `0755`) antes de levantar el stack, porque el driver lo monta de
-  solo lectura sin crearlo; `backup.sh`, solo si todo fue bien, deja ahí `backup.json` con el mismo resumen que añade a
-  `backup.jsonl`, preparado fuera del directorio y movido de una vez, así que un intento fallido no rejuvenece la edad
-  que vigila `backup_stale`; y `streamhouse-backup.service` lanza al fallar `streamhouse-backup-failed.service`, que
-  escribe una línea fija `daemon.err` con la etiqueta `streamhouse-backup`. Todas las órdenes de compose de
-  producción toman la ruta del directorio de `lib.sh`, también en el e2e, donde cae en su raíz temporal
-  ([Si la copia falla](docs/runbook.md#si-la-copia-falla)).
+  cuándo terminó bien la última copia, y una copia fallida solo dejaba la unidad en `failed`. Ahora `deploy.sh` y
+  `backup.sh` aseguran `/opt/streamhouse/state/` (del usuario `deploy`, `0755`) antes de parar nada, porque el driver
+  lo monta de solo lectura sin crearlo: lo crean si falta y, si no es un directorio, no es de `deploy` o no admite
+  escritura, se niegan con salida `4`. `backup.sh`, solo si todo fue bien, deja ahí `backup.json` con el mismo resumen
+  que añade a `backup.jsonl`, preparado en el directorio padre y movido de una vez, así que un intento fallido no
+  rejuvenece la edad que vigila `backup_stale`; si la copia termina pero no puede dejar esa marca, lo dice y sale con
+  `1`. `streamhouse-backup.service` lanza al fallar `streamhouse-backup-failed.service`, que escribe una línea fija
+  `daemon.err` con la etiqueta `streamhouse-backup`, y `deploy` entra en el grupo `systemd-journal` para poder leer el
+  journal sin `sudo`. Todas las órdenes de compose de producción toman la ruta del directorio de `lib.sh`, también en
+  el e2e, donde cae en su raíz temporal ([Si la copia falla](docs/runbook.md#si-la-copia-falla)).

@@ -57,7 +57,7 @@ Tanto el DAG `streaming_health` (cada 15 minutos) como la página Salud evalúan
 | `kafka_lag_high` | `warning` | `make streaming-metrics` (`streamhouse_kafka_offsets_behind{topic}`) y la duración de lote de `bronze` y `silver`. Comprueba si hubo una ráfaga o parada previa y si el retraso baja entre lotes; si no baja, revisa CPU/memoria de `spark-worker` y latencia de `objectstore`. |
 | `ingest_idle` | `warning` | `bronze` lleva más de `STREAMHOUSE_ALERTS_MAX_IDLE_S` (30 min por defecto) sin lotes con filas; si desde que arrancó la query no ha llegado ninguno, cuenta desde ese arranque, así que también salta un driver recién levantado al que nunca llega nada: mira `make ps` y `docker compose logs --no-log-prefix producer kafka`. En un entorno sin tráfico esperado, pon `STREAMHOUSE_ALERTS_MAX_IDLE_S=0` para apagar esta regla. |
 | `maintenance_failed` | `warning` | `make streaming-health` enseña en `maintenance.last_by_op.<op>.error` la clase y la primera línea del fallo (la alerta nunca expone ese texto). Revisa el intento fallido del DAG correspondiente en Airflow y relanza la operación (`make <op>`) cuando la causa esté resuelta: la alerta se limpia en cuanto `<op>` termina bien. |
-| `disk_high` | `warning`; `critical` por encima del 85 % | El sistema de ficheros de los volúmenes de Docker pasa de `STREAMHOUSE_ALERTS_MAX_DISK_USED_PCT` (75 % por defecto). Por encima del 85 %, `deploy.sh` y `backup.sh` se niegan a correr: haz sitio antes de la copia de las `04:50 UTC`. Mira `df -h /` y `du -xh --max-depth=2 /var/lib/docker /var/backups/streamhouse`; se pueden borrar las imágenes que no son de `.deployed-tag` ni de `.previous-tag` (`docker image ls`, `docker image rm`), y los DAG que podan los datos (`lakehouse_maintenance_daily`, `lakehouse_vacuum_weekly` y `portability_sweep`) no deberían estar en rojo ni pausados ([Disco lleno](#disco-lleno-umbral-del-85-)). En local la regla mira tu propio disco: `STREAMHOUSE_ALERTS_MAX_DISK_USED_PCT=0` la apaga. |
+| `disk_high` | `warning`; `critical` por encima del 85 % | El sistema de ficheros de los volúmenes de Docker pasa de `STREAMHOUSE_ALERTS_MAX_DISK_USED_PCT` (75 % por defecto; con un umbral por encima de 85, la alerta es crítica desde el 85 % y su resumen cita ese nivel). Por encima del 85 %, `deploy.sh` y `backup.sh` se niegan a correr: haz sitio antes de la copia de las `04:50 UTC`. Mira `df -h /` y `du -xh --max-depth=2 /var/lib/docker /var/backups/streamhouse`; se pueden borrar las imágenes que no son de `.deployed-tag` ni de `.previous-tag` (`docker image ls`, `docker image rm`), y los DAG que podan los datos (`lakehouse_maintenance_daily`, `lakehouse_vacuum_weekly` y `portability_sweep`) no deberían estar en rojo ni pausados ([Disco lleno](#disco-lleno-umbral-del-85-)). En local la regla mira tu propio disco: `STREAMHOUSE_ALERTS_MAX_DISK_USED_PCT=0` la apaga. |
 | `backup_stale` | `warning` | Solo en producción: la última copia nocturna completada tiene más de `STREAMHOUSE_ALERTS_MAX_BACKUP_AGE_S` (26 h por defecto) o el driver no puede leer cuándo fue. Mira por qué no terminó con `ssh -i ~/.ssh/streamhouse_admin deploy@<ipv4> 'journalctl -u streamhouse-backup.service -n 100'` (salida `5`: disco; `6`: cerrojo ocupado) y, resuelta la causa, relánzala a mano: `ssh -i ~/.ssh/streamhouse_admin deploy@<ipv4> /opt/streamhouse/current/deploy/scripts/backup.sh` ([Copia nocturna y restauración](#copia-nocturna-y-restauración)). La alerta se va en cuanto una copia termina bien. |
 | `api_not_ready` | `critical` | `curl -i http://127.0.0.1:8000/ready` y `docker compose logs --no-log-prefix api postgres objectstore`. Si el stack acaba de arrancar sin sesiones aún, `lakehouse: no Delta table` desaparece tras el primer minuto de `streaming`; si falla `postgres`, comprueba `make api-migrate`. |
 | `api_metrics_unreadable` | `warning` | Comprueba que `STREAMHOUSE_API_METRICS_TOKEN` coincide en `api`, `dashboard` y `airflow-scheduler` (`docker compose up -d api dashboard airflow-scheduler` tras editar `.env`) y que `api` responde en `/health`. |
@@ -505,8 +505,12 @@ Tanto la automatización de CI como los despliegues desde la máquina del propie
 - `deploy vX.Y.Z`: valida sin `source` las cuatro líneas de `deploy/images.env` (salida `4` si no casan con `vX.Y.Z`),
   se desacopla de la sesión SSH con `setsid --fork` escribiendo en `/opt/streamhouse/logs/deploy-<UTC>-vX.Y.Z.log`
   (mientras el padre sigue el fichero con `tail --pid`), toma `/opt/streamhouse/.lock`, comprueba disco
-  (`disk-check.sh`) y descarga por digest las imágenes de la versión pedida **antes de parar nada**: si la descarga
-  falla (registro caído, sin red, token de GHCR caducado), sale con **`4`** sin haber tocado la versión en marcha.
+  (`disk-check.sh`) y el directorio de estado `/opt/streamhouse/state` (lo crea si falta; si no es un directorio, no
+  es de `deploy` o `deploy` no puede escribir en él, sale con **`4`**) y descarga por digest las imágenes de la versión
+  pedida **antes de parar nada**: si la descarga falla (registro caído, sin red, token de GHCR caducado), sale con
+  **`4`** sin haber tocado la versión en marcha. La descarga solo pide a GHCR las imágenes propias que aún no están en
+  disco (llevan digest y `pull_policy: missing`), pero consulta Docker Hub en cada `deploy` por las cinco imágenes de
+  terceros: con Docker Hub inaccesible, también redesplegar una versión que ya está en disco sale con `4`.
   Después para `streaming` antes de recrear para respetar el escritor único de Delta, ejecuta `api-migrate` (solo hacia
   delante) y levanta la pila completa esperando a `healthy`, `/health = 200` y `/ready = 200`. Si algo falla tras haber
   tocado contenedores y existía `.deployed-tag`, vuelve sola a la última versión verificada (la de `.deployed-tag`)
@@ -517,9 +521,9 @@ Tanto la automatización de CI como los despliegues desde la máquina del propie
 - `rollback`: invoca `deploy/scripts/deploy.sh rollback` para activar la etiqueta guardada en
   `/opt/streamhouse/.previous-tag` sin bajar la base de datos ni contactar con el registro (las imágenes de
   `.previous-tag` se conservan en disco). Como las migraciones son aditivas (`0001` → `0002` → `0003`), el código
-  anterior arranca con la base por delante y `/ready` responde `200` con `revision 0003 ahead of code 0002`. Si la
-  versión anterior no pasa las comprobaciones, vuelve a levantar la que estaba en marcha y sale con **`1`** (con `3`
-  si tampoco esa vuelve).
+  anterior arranca con la base por delante y `/ready` responde `200` con `revision 0003 ahead of code 0002`. Antes de
+  parar nada comprueba el directorio de estado igual que `deploy`. Si la versión anterior no pasa las comprobaciones,
+  vuelve a la última versión verificada (`.deployed-tag`) y sale con **`1`** (con `3` si tampoco esa vuelve).
 - `status`: ejecuta `deploy/scripts/status.sh` (muestra `.deployed-tag`, `.previous-tag`, `compose.sh ps`, `docker stats
   --no-stream`, el uso de disco y la última línea de `backup.jsonl`). Si `current` apunta a otra versión que
   `.deployed-tag` (un despliegue en curso o cortado a medias), lo avisa y enseña los servicios de la de `current`;
@@ -540,7 +544,7 @@ Códigos de salida de `deploy/scripts/deploy.sh` (`<vX.Y.Z>` o `rollback`):
 | `1` | Falló la versión pedida (la nueva, o la anterior en un `rollback`) y el servidor volvió a la última versión verificada (`.deployed-tag`), que tras un despliegue cortado puede no ser la que corría | Confirmar con `status` que sigue sana y revisar en `/opt/streamhouse/logs/` el registro del intento fallido antes de publicar otra etiqueta |
 | `2` | Orden rechazada por `ssh-gate` o uso/etiqueta no válidos | Revisar la sintaxis de la orden y `vMAJOR.MINOR.PATCH` |
 | `3` | Falló la versión pedida **y también** la vuelta a la última versión verificada (`.deployed-tag`) | Entrar por SSH, inspeccionar `compose.sh ps` y logs de `postgres` / `objectstore` / `api` y restaurar si procede |
-| `4` | No existe `releases/<tag>`, falta `/opt/streamhouse/.env`, se pidió `rollback` sin `.previous-tag` o sin `.deployed-tag` (nada se tocó), no se pudieron descargar las imágenes de la versión pedida (nada se tocó) o falló el primer despliegue | Verificar `sync`, `make deploy-bootstrap`, credenciales de GHCR y el acceso al registro; resuelto, relanzar la misma etiqueta |
+| `4` | No existe `releases/<tag>`, falta `/opt/streamhouse/.env`, se pidió `rollback` sin `.previous-tag` o sin `.deployed-tag`, el directorio de estado `/opt/streamhouse/state` no sirve (no es un directorio, no es de `deploy` o `deploy` no puede escribir en él), no se pudieron descargar las imágenes de la versión pedida o falló el primer despliegue. Salvo en el primer despliegue fallido no se ha parado nada (como mucho, se ha creado el directorio de estado), y la salida `4` nunca toca la última versión verificada | Verificar `sync`, `make deploy-bootstrap`, `ls -ld /opt/streamhouse/state`, credenciales de GHCR y el acceso a GHCR y a Docker Hub; resuelto, relanzar la misma etiqueta |
 | `5` | Disco por encima del **85 %** de uso (`deploy/scripts/disk-check.sh`) | Liberar espacio (ver [Disco lleno](#disco-lleno-umbral-del-85-)) |
 | `6` | Cerrojo `/opt/streamhouse/.lock` ocupado por otra operación en curso | Esperar a que termine la copia o el despliegue (ver [Salida 6: cerrojo ocupado](#salida-6-cerrojo-ocupado)) |
 
@@ -562,12 +566,14 @@ dominical), con `TimeoutStartSec=40min` y hasta 600 s de espera sobre `/opt/stre
   se recrea el servidor desde cero, Caddy solicita certificados nuevos).
 - **Qué deja en `/opt/streamhouse/state/backup.json`:** solo si todo fue bien, el mismo resumen JSON que acaba de
   añadir a `/var/backups/streamhouse/logs/backup.jsonl` (`started_at`, `duration_s`, `driver_stopped_s`, `bytes` y
-  `snapshot`). Lo prepara fuera de ese directorio y lo mete con un único `mv`, así que una copia fallida o cortada no
-  toca nada ahí. `streaming` monta el directorio de solo lectura en `/host-state` y `/health` enseña en
-  `host.backup.last_success_age_s` los segundos desde la fecha de modificación de `backup.json` (hasta la primera copia,
-  desde la del propio directorio), que es lo que vigila `backup_stale`. Lo crea `deploy.sh` antes de levantar el stack,
-  del usuario `deploy` y con permisos `0755` (el driver lo lee con otro usuario): no lo crees como root ni escribas ni
-  borres nada dentro, porque cualquier cambio reinicia esa edad.
+  `snapshot`). Lo prepara en el directorio padre (`/opt/streamhouse`) y lo mete con un único `mv`, así que una copia
+  fallida o cortada no toca nada ahí. `streaming` monta el directorio de solo lectura en `/host-state` y `/health`
+  enseña en `host.backup.last_success_age_s` los segundos desde la fecha de modificación de `backup.json` (hasta la
+  primera copia, desde la del propio directorio), que es lo que vigila `backup_stale`. Lo crean, si falta, `deploy.sh`
+  (antes de descargar nada) y `backup.sh` (antes de parar `streaming`, que sin él no volvería a arrancar), del usuario
+  `deploy` y con permisos `0755` (el driver lo lee con otro usuario); si no es un directorio, no es de `deploy` o no
+  admite escritura, los dos salen con `4` sin parar nada. No lo crees como root, no lo borres y no escribas ni borres
+  nada dentro, porque cualquier cambio reinicia esa edad.
 - **Cómo restaurar una copia (`restore.sh`):**
 
   ```bash
@@ -606,12 +612,17 @@ dominical), con `TimeoutStartSec=40min` y hasta 600 s de espera sobre `/opt/stre
 
 - **La alerta llega después:** `backup_stale` salta en el DAG `streaming_health` y en la página Salud cuando la última
   copia completada pasa de 26 h (`STREAMHOUSE_ALERTS_MAX_BACKUP_AGE_S`), unas dos horas después de la hora a la que
-  falló la primera copia. Como un intento fallido no toca `/opt/streamhouse/state/`, no la retrasa.
+  falló la primera copia. Como un intento fallido no toca `/opt/streamhouse/state/`, no la retrasa. La excepción es
+  un `state/` borrado: la copia lo vuelve a crear antes de parar `streaming`, y si después falla, la edad cuenta desde
+  esa creación y la alerta tarda unas 26 h más en saltar.
 - **Qué mirar según la salida:** `5`, el disco de `/var/backups/streamhouse` pasa del 85 % ([Disco
   lleno](#disco-lleno-umbral-del-85-)); `6`, el cerrojo seguía ocupado tras 600 s por un despliegue o una restauración
-  ([Salida 6](#salida-6-cerrojo-ocupado)); `4`, falta `current` o su `images.env` no es válido (`status`); cualquier
-  otra, el paso que falló (`rclone`, `pg_dump` o `docker compose`) está en el journal de la unidad. Si el fallo llegó
-  con `streaming` parado, el `trap` de `backup.sh` lo vuelve a arrancar: confírmalo con `status`.
+  ([Salida 6](#salida-6-cerrojo-ocupado)); `4`, `current` o su `images.env` no son válidos (`status`), o el directorio
+  de estado no sirve (no es un directorio, no es de `deploy` o no admite escritura: `ls -ld /opt/streamhouse/state`);
+  cualquier otra, el paso que falló (`rclone`, `pg_dump` o `docker compose`) está en el journal de la unidad. Si dice
+  «La copia se completó, pero no se pudo dejar constancia en /opt/streamhouse/state/backup.json», la copia está hecha
+  y falló el `mv` del marcador (permisos de `/opt/streamhouse` o de `state/`), y `backup_stale` seguirá contando. Si el
+  fallo llegó con `streaming` parado, el `trap` de `backup.sh` lo vuelve a arrancar: confírmalo con `status`.
 - **Resuelta la causa, relánzala a mano** (`ssh -i ~/.ssh/streamhouse_admin deploy@<ipv4>
   /opt/streamhouse/current/deploy/scripts/backup.sh`): al terminar bien reescribe `backup.json` y `backup_stale` se va
   en la siguiente evaluación.
@@ -684,7 +695,7 @@ PROD_ENV=~/.config/streamhouse/prod.env`** (`bootstrap.sh --env-only`) y recrea 
 | `STREAMHOUSE_STREAMING_CONTROL_TOKEN` / `_READ_TOKEN` y `STREAMHOUSE_API_METRICS_TOKEN` | Ningún dato persistido; deben coincidir entre emisor y lector para no disparar `driver_unreachable` ni `api_metrics_unreadable`. | `streaming`, `api`, `dashboard`, `airflow-scheduler` |
 | `AIRFLOW_ADMIN_PASSWORD`, `AIRFLOW_DEMO_PASSWORD`, `AIRFLOW_JWT_SECRET`, `AIRFLOW_API_SECRET_KEY`, `AIRFLOW_FERNET_KEY` | Sesiones web activas de Airflow (y variables cifradas con Fernet si las hubiera; los DAG de este repositorio no guardan secretos en Airflow). Para cambiar contraseñas de `SimpleAuthManager`, ejecuta `airflow-init` de nuevo (`compose.sh run --rm airflow-init`). | `airflow-apiserver`, `airflow-scheduler`, `airflow-dag-processor` |
 | `STREAMHOUSE_ALERTS_WEBHOOK_SECRET` / `STREAMHOUSE_ALERTS_WEBHOOK_URL` | Solo la firma HMAC-SHA256 y el origen HTTPS del relé interno `caddy:8099` para entregas futuras al receptor del webhook. | `airflow-scheduler`, `caddy` |
-| Token PAT de GHCR (`/home/deploy/.docker/config.json`) | Solo futuras descargas `docker compose pull`: caducado, impide desplegar versiones nuevas (salida `4`, sin tocar la que está en marcha), pero no la vuelta atrás ni el servicio en caliente; renuévalo antes de los 90 días con `make deploy-bootstrap`. | Ninguno en caliente |
+| Token PAT de GHCR (`/home/deploy/.docker/config.json`) | Solo futuras descargas `docker compose pull`: caducado, impide desplegar versiones cuyas imágenes propias aún no están en disco (salida `4`, sin tocar la que está en marcha), pero no la vuelta atrás, que no descarga, ni el servicio en caliente. Las imágenes de terceros se consultan en Docker Hub en cada `deploy`, con o sin token: si Docker Hub no responde, `deploy` también sale con `4`. Renuévalo antes de los 90 días con `make deploy-bootstrap`. | Ninguno en caliente |
 
 ### Reinicio automático tras actualizaciones de seguridad (`05:45 UTC`)
 
@@ -736,6 +747,9 @@ Procedimiento completo de publicación y tabla por job en [release.md](release.m
 
 - **Por GitHub Actions (recomendado)**: `gh workflow run release.yml --repo jaisato/streamhouse --ref v<anterior>`
   resuelve los digests publicados en GHCR y despliega esa versión reutilizando las capas locales de `.previous-tag`.
+  Es una orden `deploy`, que descarga antes de parar nada: con el registro inaccesible sale con `4` sin tocar la
+  versión en marcha.
+  La vía que no contacta con ningún registro es `rollback` (abajo).
 - **Sin GitHub Actions (con la clave SSH del propietario)**:
   1. Para volver a la versión guardada en `.previous-tag`:
      `ssh -i ~/.ssh/streamhouse_admin deploy@<ipv4> /opt/streamhouse/current/deploy/scripts/deploy.sh rollback`.
@@ -758,3 +772,8 @@ Procedimiento completo de publicación y tabla por job en [release.md](release.m
   propietario `root:root` (`0755`) fuera de `/opt/streamhouse`, y `deploy` no tiene `sudo`. Un cambio en
   `deploy/ssh/ssh-gate.sh` requiere aplicarlo como `root` desde la consola de Hetzner o recrear el servidor con
   Terraform.
+- **Las unidades de systemd tampoco**: `cloud-init` escribe `streamhouse-backup.service`,
+  `streamhouse-backup.timer` y `streamhouse-backup-failed.service` en `/etc/systemd/system/` solo al crear el
+  servidor, y Terraform ignora después los cambios de `user_data`. Un cambio en `deploy/systemd/` se aplica igual que el
+  del guardián: como `root` desde la consola de Hetzner (copiar las unidades y `systemctl daemon-reload`) o recreando
+  el servidor con Terraform.

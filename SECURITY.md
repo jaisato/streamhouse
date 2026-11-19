@@ -126,7 +126,8 @@ operación en [docs/runbook.md](docs/runbook.md#producción) y diseño en el
     `/usr/local/lib/streamhouse/ssh-gate` (`root:root`, fuera del árbol sincronizado), que solo admite `sync`, `deploy`,
     `rollback` y `status`; cerrojo `flock` entre despliegue y copia nocturna; copias de 7 días con anclas verificadas.
 - **Riesgos aceptados en `v0.1.0`**:
-  - pertenecer al grupo `docker` en el servidor equivale en la práctica a `root` local para el usuario `deploy`;
+  - pertenecer al grupo `docker` en el servidor equivale en la práctica a `root` local para el usuario `deploy`
+    (también está en `systemd-journal`, que solo le da lectura del journal para revisar la copia nocturna sin `sudo`);
   - `~deploy/.docker/config.json` guarda sin cifrar en el servidor un PAT clásico de GHCR limitado a `read:packages` y
     90 días de validez;
   - el puerto `22/tcp` permanece abierto en el cortafuegos de Hetzner (mitigado con solo `ed25519`, `fail2ban`, `from=`

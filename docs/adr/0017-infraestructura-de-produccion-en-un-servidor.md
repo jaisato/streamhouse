@@ -139,10 +139,11 @@ intervención manual exigía resolver seis problemas a la vez:
 - El guardián acepta `sync vX.Y.Z` (idempotente si el contenido coincide; código `2` si difiere en la versión activa),
   `deploy vX.Y.Z`, `rollback` y `status` tanto por `SSH_ORIGINAL_COMMAND` como por argumentos. `deploy.sh`, `backup.sh`
   y `restore.sh` comparten un cerrojo `flock` (`deploy` y `restore` fallan al instante con código `6`; `backup` espera
-  hasta `600 s`), leen la etiqueta desplegada de `.deployed-tag`, preservan `.previous-tag` al redesplegar la misma
-  versión, vuelven atrás automáticamente sin migrar la base hacia abajo si fallan `/health` o `/ready`, y limpian
-  imágenes antiguas conservando por ID la actual y la anterior. `restore.sh` aparta en
-  `audit/anchors-set-aside/restore-<UTC>/` cualquier ancla posterior a la copia, soporta `--fresh-kafka` con
+  hasta `600 s`). `backup.sh` y `restore.sh` trabajan con la versión a la que apunta `current`, y `deploy.sh` para el
+  driver de `current` antes de cambiarla; `.deployed-tag` solo guarda la última versión verificada, a la que vuelve
+  `deploy.sh` sin migrar la base hacia abajo si fallan `/health` o `/ready`. `deploy.sh` preserva `.previous-tag` al
+  redesplegar la misma versión y limpia imágenes antiguas conservando por ID la actual y la anterior. `restore.sh`
+  aparta en `audit/anchors-set-aside/restore-<UTC>/` cualquier ancla posterior a la copia, soporta `--fresh-kafka` con
   `FAIL_ON_DATA_LOSS=false` solo hasta el primer progreso y cierra ejecutando `api audit verify`.
 
 ## Alternativas consideradas

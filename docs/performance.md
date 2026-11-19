@@ -657,8 +657,9 @@ en total):
     `producer` 320 MiB)**: `14 528 + 3 648 + 1 536 = 19 712 MiB` (**19,25 GiB**) → **no cabe**, se pasa en
     **+6 400 MiB (+6,25 GiB)** (sin `producer`, 19 392 MiB / 18,94 GiB, +6 080 MiB).
 - **Resolución en el stack de producción** (`compose.prod.yaml` e `infra/terraform/variables.tf`,
-  [ADR-0017](adr/0017-infraestructura-de-produccion-en-un-servidor.md)): los límites de `compose.prod.yaml` fijan el
-  suelo de `spark-worker` (`5 760 MiB`), `streaming` (`3 712 MiB`), `objectstore` (`4 736 MiB`) y `kafka` (`1 728 MiB`),
+  [ADR-0017](adr/0017-infraestructura-de-produccion-en-un-servidor.md)): los límites de `compose.prod.yaml`,
+  provisionales hasta la medida de ≥ 4 h que sigue pendiente («Qué sigue abierto», más abajo), fijan el suelo de
+  `spark-worker` (`5 760 MiB`), `streaming` (`3 712 MiB`), `objectstore` (`4 736 MiB`) y `kafka` (`1 728 MiB`),
   sin swap (`memswap_limit = memory`), y `server_type` pasa por defecto a Hetzner `cx53` (32 GB de RAM; presupuesto de
   29 696 MiB tras reservar 3 GiB al anfitrión). Las medidas reales a 50 ev/s y con 30 y 90 días de historia están
   [más abajo](#producción-en-local-60-minutos-a-50-evs-y-presupuesto-de-memoria).
