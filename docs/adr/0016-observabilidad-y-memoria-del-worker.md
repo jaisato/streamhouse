@@ -164,7 +164,7 @@ marcha, faltaban cuatro piezas antes de preparar el despliegue de producción en
   el `backfill` en disco completó 1,24–1,34 millones de filas en 27,3–43,3 s y `worker_processes` descartó al demonio
   (~328 MiB) y a los trabajadores Python (~427 MiB): **toda la subida (~2,3 GiB, hasta 3 412 MiB en streaming y
   3 797 MiB en la compactación) es memoria nativa fuera del heap dentro de `CoarseGrainedExecutorBackend`**. El
-  relleno de 4 h de esa carga empezó con el ejecutor muerto por el cgroup: `memory.peak` en 4 608,1 MiB (el techo de
+  `backfill` de 4 h de esa carga empezó con el ejecutor muerto por el cgroup: `memory.peak` en 4 608,1 MiB (el techo de
   medida de 4,5 GB) y `oom_kill = 1` a los ~2 s de arrancar; Spark lo reintentó en un ejecutor nuevo. Por eso esa carga
   no cumple su propio criterio de parada (que ningún ejecutor muera por memoria).
 - Siguen abiertos, con la instrumentación ya desplegada para medirlos a 50 ev/s (la hora a 50 ev/s del stack de
@@ -172,6 +172,6 @@ marcha, faltaban cuatro piezas antes de preparar el despliegue de producción en
   qué subsistema nativo de `CoarseGrainedExecutorBackend` retiene esa memoria fuera del heap y cuánto ocupa a 50 ev/s;
   (b) la causa del escalón y la rampa de memoria de `api` (`ProcessCollector` y `arrow_allocated`); y (c) si el
   encarecimiento de ~0,29 s/h del `MERGE` de `charging_sessions` a 500 ev/s es apreciable a 50 ev/s
-  (`streamhouse_query_batch_duration_seconds{query="charging_sessions"}`). El ajuste final de límites y cuotas de
-  memoria lo fijó el [ADR-0017](0017-infraestructura-de-produccion-en-un-servidor.md), que renuncia a encajar el stack
-  bajo 13 GiB en el servidor de 16 GB y pasa a `cx53`.
+  (`streamhouse_query_batch_duration_seconds{query="charging_sessions"}`). El encaje del stack bajo 13 GiB en el
+  servidor de 16 GB lo descartó el [ADR-0017](0017-infraestructura-de-produccion-en-un-servidor.md), que pasa a `cx53`
+  con límites provisionales; su ajuste depende de (a), (b) y (c).

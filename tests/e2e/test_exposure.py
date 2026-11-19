@@ -316,6 +316,8 @@ try:
     s3_status = 200
 except urllib.error.HTTPError as exc:
     s3_status = exc.code
+except OSError as exc:  # URLError, a refused connection or a timeout: keep it for the assertion
+    s3_status = f"{type(exc).__name__}: {exc}"
 print(json.dumps({"ports": outcomes, "s3_status": s3_status}))
 """
 

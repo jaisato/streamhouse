@@ -249,9 +249,9 @@ Queda abierto:
   42 MiB en Silver, con 93 de pico) y no crecía. En la verificación de la PR 17, el desglose `worker_processes` aisló el
   crecimiento dentro del contenedor: el demonio (~328 MiB) y los trabajadores Python (~427 MiB) permanecen planos, y
   toda la subida (~2,3 GiB en 40 min, de 1 148 a 3 412 MiB, y 3 797 MiB durante la compactación) es memoria nativa fuera
-  del heap en `CoarseGrainedExecutorBackend` (`-Xmx1500m`). Qué subsistema nativo la retiene y el recorte de límites a
-  50 ev/s pasan a la PR 18
-  ([Dimensionamiento para producción](performance.md#dimensionamiento-para-producción),
+  del heap en `CoarseGrainedExecutorBackend` (`-Xmx1500m`). Qué subsistema nativo la retiene y el ajuste de límites a
+  50 ev/s siguen abiertos («Qué sigue abierto», en
+  [Dimensionamiento para producción](performance.md#dimensionamiento-para-producción);
   [Esta PR frente al día simulado](performance.md#esta-pr-frente-al-día-simulado), [Memoria](#memoria)).
 - **El retraso de Kafka en offsets (cerrado en la PR 17).** Además de `max_offsets_behind_latest`, `bronze` expone ahora
   en `query_progress`, `/queries` y `/health` el desglose exacto por topic (`offsets_behind_by_topic`, suma por
@@ -1372,8 +1372,10 @@ en el [ADR-0016](adr/0016-observabilidad-y-memoria-del-worker.md). El muestreado
 carga de 40 minutos ([Esta PR frente al día simulado](performance.md#esta-pr-frente-al-día-simulado)) que el demonio
 (~328 MiB) y los trabajadores Python (~427 MiB; 553 MiB durante el `backfill`) permanecen planos y que todo el
 crecimiento (~2,3 GiB, hasta 3 412 MiB en streaming y 3 797 MiB en la compactación) es memoria nativa fuera del heap en
-`CoarseGrainedExecutorBackend`; la PR 18 fija los límites finales midiendo a 50 ev/s. Vigílalo con `docker stats` y
-`make streaming-metrics`.
+`CoarseGrainedExecutorBackend`. Los límites de producción
+([ADR-0017](adr/0017-infraestructura-de-produccion-en-un-servidor.md)) son provisionales y su ajuste a 50 ev/s sigue
+abierto («Qué sigue abierto», en [Dimensionamiento para producción](performance.md#dimensionamiento-para-producción)).
+Vigílalo con `docker stats` y `make streaming-metrics`.
 
 El driver es de solo lectura salvo `/tmp`, que es un volumen con nombre (`streaming-tmp`) y no un `tmpfs`: ahí van el
 latido, los directorios locales del driver y, solo con un master `local[*]`, el estado de RocksDB, y un `tmpfs` contaría

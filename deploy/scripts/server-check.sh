@@ -63,11 +63,14 @@ exit "$rc"
 EOF
 )" || deploy_rc=$?
 
-# ssh sale con 255 cuando no abre la sesión (las comprobaciones remotas solo salen con 0 o 1). Sin
-# sesión como deploy, que root no entre no prueba nada: con BatchMode, una clave con frase que no
-# está en el agente tampoco entra.
+# ssh sale con 255 cuando no abre la sesión o se le corta a medias (las comprobaciones remotas solo
+# salen con 0 o 1). Sin sesión completa como deploy, que root no entre no prueba nada: con BatchMode,
+# una clave con frase que no está en el agente tampoco entra. Lo que llegara antes del corte se enseña.
 if ((deploy_rc == 255)); then
-  echo "FALLA ssh deploy@${host}: no se pudo entrar (¿clave sin cargar? ssh-add <clave>)"
+  if [[ -n "$remote_out" ]]; then
+    printf '%s\n' "$remote_out"
+  fi
+  echo "FALLA ssh deploy@${host}: no se pudo entrar o la sesión se cortó (¿clave sin cargar? ssh-add <clave>)"
   exit 1
 fi
 

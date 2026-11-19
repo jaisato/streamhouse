@@ -173,8 +173,8 @@ intervención manual exigía resolver seis problemas a la vez:
   duración corrieron una hora completa con **0 eventos `max`, 0 `oom_kill` y 0 MiB de swap** (`spark-worker` pico de
   `3 412,0 MiB` sobre `5 760 MiB`, `streaming` `2 669,6 MiB` sobre `3 712 MiB`, `api` `180,9 MiB` sobre `1 536 MiB`).
 - **Memoria aún abierta:** en esa hora la anónima de `spark-worker` subió de 2 004 a 2 997 MiB sin meseta, `api` no tuvo
-  lecturas (169 → 181 MiB) y no se midió el `MERGE` de sesiones. Falta medir ≥ 4 h a 50 ev/s con lectura sostenida y
-  criterio de pendiente; hasta entonces, vigilar la primera semana `memory.events` de `spark-worker` y `api`.
+  lecturas (169 → 181 MiB en `docker stats`) y no se midió el `MERGE` de sesiones. Falta medir ≥ 4 h a 50 ev/s con
+  lectura sostenida y criterio de pendiente; hasta entonces, vigilar la primera semana `memory.events` de los dos.
 - **Historia de 90 días dentro del presupuesto (`docs/perf/perf-history.json`):** con `46 656 000` lecturas de un minuto
   y `1 892 160` sesiones sembradas, `gold build --target prod` completó los 104 nodos en **`163,2 s`** con pico anónimo
   de **`1 085,6 MiB`** (`70,7 %` de `1 536 MiB`, `0` `oom_kill`, `0` swap), las seis páginas del cuadro de mando

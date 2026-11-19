@@ -99,8 +99,8 @@ Ejecuta estos pasos en orden desde tu estación de trabajo:
    ```
 
    `server-check` entra con `BatchMode=yes`, que no puede pedir la frase: si la clave no está cargada en el agente,
-   imprime `FALLA ssh deploy@<ipv4>: no se pudo entrar (¿clave sin cargar? ssh-add <clave>)` y sale con `1` sin
-   comprobar nada más.
+   imprime `FALLA ssh deploy@<ipv4>: no se pudo entrar o la sesión se cortó (¿clave sin cargar? ssh-add <clave>)` y
+   sale con `1` sin comprobar nada más (si la sesión se cortó a medias, antes enseña las líneas que llegaron).
 
    **Qué se ve al acabar**: nueve líneas `OK` y código de salida `0` (`ssh root@<ipv4> denegado`, `docker 29.9.3`,
    `swap 2.0G` reservado al anfitrión, `sudo denegado` para `deploy`, `PasswordAuthentication no` en `sshd`, `fail2ban

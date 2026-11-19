@@ -791,14 +791,28 @@ def test_package_accepts_an_annotated_tag(rel: ModuleType, tmp_path: Path) -> No
     repo = tmp_path / "repo"
     repo.mkdir()
     _init_git_repo(repo)
+    # The tag object carries a date of its own, years after the commit: the package has to use the
+    # date of the commit, as it does for ``--ref HEAD``.
+    tag_date = 1_893_456_000  # 2030-01-01T00:00:00Z
     env = {
         **os.environ,
         "GIT_COMMITTER_NAME": "Test",
         "GIT_COMMITTER_EMAIL": "test@example.test",
+        "GIT_COMMITTER_DATE": f"{tag_date} +0000",
     }
     subprocess.run(
         ["git", "tag", "-a", "v1.2.3", "-m", "streamhouse v1.2.3"], cwd=repo, env=env, check=True
     )
+    commit_date = int(
+        subprocess.run(
+            ["git", "log", "-1", "--format=%ct", "HEAD"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert commit_date != tag_date
 
     images_file = tmp_path / "images.env"
     code, _, err = _run_cli(
@@ -842,6 +856,63 @@ def test_package_accepts_an_annotated_tag(rel: ModuleType, tmp_path: Path) -> No
         packed[ref] = out_tar.read_bytes()
 
     assert packed["v1.2.3"] == packed["HEAD"]
+    with tarfile.open(fileobj=io.BytesIO(packed["v1.2.3"]), mode="r") as tf:
+        assert {member.mtime for member in tf.getmembers()} == {commit_date}
+
+
+@pytest.mark.parametrize(
+    ("ref", "message"),
+    [
+        ("v9.9.9", "Referencia git no válida (v9.9.9)"),
+        # Refused before git sees it, so it can never be read as an option.
+        ("-x", "Referencia git no válida: '-x'"),
+    ],
+)
+def test_package_rejects_a_missing_ref_and_one_that_looks_like_an_option(
+    rel: ModuleType, tmp_path: Path, ref: str, message: str
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    images_file = tmp_path / "images.env"
+    code, _, err = _run_cli(
+        rel,
+        [
+            "images-env",
+            "--tag",
+            "v1.2.3",
+            "--app",
+            APP_DIGEST,
+            "--spark",
+            SPARK_DIGEST,
+            "--airflow",
+            AIRFLOW_DIGEST,
+            "--out",
+            str(images_file),
+        ],
+    )
+    assert code == 0, err
+
+    out_tar = tmp_path / "out.tar"
+    code, _, err = _run_cli(
+        rel,
+        [
+            "package",
+            f"--ref={ref}",
+            "--tag",
+            "v1.2.3",
+            "--images",
+            str(images_file),
+            "--out",
+            str(out_tar),
+            "--root",
+            str(repo),
+        ],
+    )
+
+    assert code == 1
+    assert message in err
+    assert not out_tar.exists()
 
 
 def test_pick_manifest_and_config_digest(rel: ModuleType) -> None:

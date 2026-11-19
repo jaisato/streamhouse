@@ -984,25 +984,29 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 ### Corregido
 
 - **El paquete de una versión se construye desde una etiqueta anotada, `server-check` ya no da por bueno un servidor en
-  el que no pudo entrar y el servicio se publica solo por IPv4.** `release.py package --ref vX.Y.Z` fallaba con una
-  etiqueta anotada (`git tag -a`) porque leía la fecha del objeto etiqueta: ahora la lee del commit al que apunta y el
-  paquete sale byte a byte igual que con `--ref HEAD`. `server-check.sh` entra primero como `deploy`; si `ssh` no abre
-  la sesión (con `BatchMode`, una clave con frase que no está en el agente no entra), imprime
-  `FALLA ssh deploy@<host>: no se pudo entrar (¿clave sin cargar? ssh-add <clave>)` y sale con 1, en vez de dar por
-  buena la línea `OK ssh root@<host> denegado`, que sin la clave cargada sale siempre. Caddy publica `80` y `443` solo
-  en `0.0.0.0` y la salida `dns_records` de Terraform da solo registros `A`: con el contenedor de Caddy solo en IPv4,
-  Docker entregaría las conexiones IPv6 con la dirección del puente como origen y el límite de fallos de autenticación
-  por IP vería a todos esos clientes como uno solo. La IPv6 primaria del servidor se conserva, sin anunciar.
+  el que no pudo entrar y el servicio se publica solo por IPv4.** Con una etiqueta anotada (`git tag -a`),
+  `git show -s --format=%ct <etiqueta>` imprime primero la cabecera y el mensaje del objeto etiqueta (`tag vX.Y.Z`,
+  `Tagger: …`) y después la fecha del commit, así que `release.py package --ref vX.Y.Z` fallaba al convertir esa salida
+  en número. Ahora pide la fecha del commit al que apunta la etiqueta (`<ref>^{commit}`), y el paquete sale byte a byte
+  igual que con `--ref HEAD`. `server-check.sh` entra primero como `deploy`; si `ssh` no abre la sesión o se le corta
+  (con `BatchMode`, una clave con frase que no está en el agente no entra), enseña lo que hubiera llegado, imprime
+  `FALLA ssh deploy@<host>: no se pudo entrar o la sesión se cortó (¿clave sin cargar? ssh-add <clave>)` y sale con 1,
+  en vez de dar por buena la línea `OK ssh root@<host> denegado`, que sin la clave cargada sale siempre. Caddy publica
+  `80` y `443` solo en `0.0.0.0` y la salida `dns_records` de Terraform da solo registros `A`: con el contenedor de
+  Caddy solo en IPv4, Docker entregaría las conexiones IPv6 con la dirección del puente como origen y el límite de
+  fallos de autenticación por IP vería a todos esos clientes como uno solo. La IPv6 primaria del servidor se conserva,
+  sin anunciar.
 - **Órdenes de la guía y del runbook que fallaban tal como estaban escritas, y textos de memoria al día con las medidas
   publicadas.** La restauración del runbook ya no lleva `sudo -u deploy`: en el servidor solo entra `deploy`, que no
   tiene `sudo`. La guía de despliegue carga la clave de administración con `ssh-add` antes de `server-check`, dice qué
-  imprime si no está cargada y pide solo registros `A`. El ADR-0016 cuenta que el relleno de 4 h de la carga aislada a
-  500 ev/s empezó con el ejecutor muerto por el cgroup (`memory.peak` en 4 608,1 MiB y `oom_kill = 1` a los ~2 s; Spark
-  lo reintentó en un ejecutor nuevo), así que esa carga no cumple su propio criterio de parada. Lo que la hora a 50 ev/s
-  del stack de producción no midió (el desglose y la meseta de `spark-worker`, la rampa de `api` bajo lectura sostenida
-  y el encarecimiento del `MERGE` de sesiones) consta como abierto en el ADR-0016, el ADR-0017 y `docs/performance.md`:
-  falta una medida de ≥ 4 h a 50 ev/s con lectura sostenida y criterio de pendiente, y hasta entonces hay que vigilar
-  la primera semana `memory.events` de `spark-worker` y de `api`.
+  imprime si no está cargada y pide solo registros `A`. El ADR-0016 y el resumen de esa carga en `docs/performance.md`
+  cuentan que el `backfill` de 4 h de la carga aislada a 500 ev/s empezó con el ejecutor muerto por el cgroup
+  (`memory.peak` en 4 608,1 MiB y `oom_kill = 1` a los ~2 s; Spark lo reintentó en un ejecutor nuevo), así que esa
+  carga no cumple su propio criterio de parada. Lo que la hora a 50 ev/s del stack de producción no midió (el desglose
+  y la meseta de `spark-worker`, la rampa de `api` bajo lectura sostenida y el encarecimiento del `MERGE` de sesiones)
+  consta como abierto en los ADR-0016 y ADR-0017, `docs/performance.md` y `docs/streaming.md`, con los límites de
+  producción como provisionales: falta una medida de ≥ 4 h a 50 ev/s con lectura sostenida y criterio de pendiente, y
+  hasta entonces hay que vigilar la primera semana `memory.events` de `spark-worker` y de `api`.
 - **De SeaweedFS solo la pasarela S3 escucha en la red.** El master, el servidor de volúmenes y el filer (y sus puertos
   gRPC) atendían sin credenciales a cualquier contenedor de la red interna: a través del filer se podía leer y escribir
   en cualquier bucket sin pasar por las identidades S3, y su gRPC dejaba crear usuarios y políticas. Ahora escuchan

@@ -773,8 +773,12 @@ def test_server_check_reports_ok_and_fails_when_a_check_breaks(
 
     res = h.run("server-check.sh", "203.0.113.10")
     if broken:
+        # A failed check (exit 1) keeps the report line by line, unlike a session that never opened.
         assert res.returncode == 1
-        assert "FALLA" in res.stdout
+        assert res.stdout.splitlines() == [
+            "OK ssh root@203.0.113.10 denegado",
+            *report.splitlines(),
+        ]
     else:
         assert res.returncode == 0
         assert res.stdout.splitlines() == [
@@ -799,6 +803,33 @@ def test_server_check_fails_when_it_cannot_log_in_as_deploy(tmp_path: Path) -> N
     assert res.returncode == 1
     assert "FALLA ssh deploy@203.0.113.10" in res.stdout
     assert "OK ssh root@" not in res.stdout
+    assert len(res.stdout.splitlines()) == 1
+
+
+def test_server_check_shows_what_arrived_when_the_deploy_session_drops(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.set_config(
+        {
+            "ssh_responses": {
+                "root@": {"rc": 255, "stderr": "Permission denied (publickey).\n"},
+                "deploy@": {
+                    "rc": 255,
+                    "stdout": "OK docker 29.9.3\nOK swap 2.0G\n",
+                    "stderr": "Connection to 203.0.113.10 closed by remote host.\n",
+                },
+            }
+        }
+    )
+
+    res = h.run("server-check.sh", "203.0.113.10")
+
+    assert res.returncode == 1
+    assert res.stdout.splitlines() == [
+        "OK docker 29.9.3",
+        "OK swap 2.0G",
+        "FALLA ssh deploy@203.0.113.10: no se pudo entrar o la sesión se cortó"
+        " (¿clave sin cargar? ssh-add <clave>)",
+    ]
 
 
 def test_no_output_ever_carries_a_secret(tmp_path: Path) -> None:
