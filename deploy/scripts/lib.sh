@@ -168,19 +168,29 @@ activate_release_env() {
   fi
 }
 
-require_deployed() {
-  local tag
-  tag="$(deployed_tag)"
-  if [[ -z "$tag" ]]; then
-    echo "No hay ninguna versión desplegada en ${STREAMHOUSE_DEPLOY_ROOT}/.deployed-tag" >&2
-    exit 4
-  fi
+# Prints the name of the release directory `current` points to; nothing when it does not exist.
+active_release_tag() {
   local current_dir="${STREAMHOUSE_DEPLOY_ROOT}/current"
-  if [[ ! -d "$current_dir" ]]; then
+  [[ -d "$current_dir" ]] || return 0
+  basename "$(realpath "$current_dir")"
+}
+
+# Activates the environment of the release that `current` points to. `.deployed-tag` only says
+# which release was last verified: a deploy in progress or cut short leaves them apart, and the
+# containers in that case run from `current`, so a mismatch is reported and does not stop the caller.
+require_deployed() {
+  local current_dir="${STREAMHOUSE_DEPLOY_ROOT}/current"
+  local active recorded
+  active="$(active_release_tag)"
+  if [[ -z "$active" ]]; then
     echo "Falta el enlace o directorio activo ${current_dir}" >&2
     exit 4
   fi
-  activate_release_env "$current_dir" "$tag"
+  recorded="$(deployed_tag)"
+  if [[ "$recorded" != "$active" ]]; then
+    echo "Aviso: current apunta a ${active} y .deployed-tag dice ${recorded:-nada}; se usa ${active}" >&2
+  fi
+  activate_release_env "$current_dir" "$active"
 }
 
 run_compose() {

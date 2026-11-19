@@ -105,10 +105,10 @@ fi
 
 explain_code() {
   case "$1" in
-    1) printf 'El despliegue falló y el servidor volvió automáticamente a la versión anterior sana (salida 1).' ;;
+    1) printf 'El despliegue no terminó bien (salida 1): lo habitual es que la versión nueva fallara y el servidor volviera solo a la anterior; confírmalo con `status` y con el último registro de /opt/streamhouse/logs/.' ;;
     2) printf 'El guardián SSH rechazó la orden o el contenido del paquete (salida 2).' ;;
     3) printf 'Fallo crítico: falló la nueva versión y también falló la vuelta atrás automática (salida 3).' ;;
-    4) printf 'Falta la versión pedida, sus digests no son válidos o no existe versión anterior (salida 4).' ;;
+    4) printf 'No se desplegó (salida 4): falta la versión pedida, sus digests no son válidos, no hay versión anterior o no se pudieron descargar sus imágenes; si había una versión en marcha, sigue igual.' ;;
     5) printf 'Espacio libre en disco insuficiente en el servidor (> 85 %% ocupado, salida 5).' ;;
     6) printf 'Otra operación sostiene el cerrojo del servidor (copia nocturna, restauración o despliegue en curso, salida 6).' ;;
     255) printf 'Fallo de transporte o autenticación SSH (host, huella known_hosts o clave rechazada, salida 255).' ;;

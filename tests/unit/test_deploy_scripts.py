@@ -211,6 +211,40 @@ def _assert_no_secret_leaked(text: str) -> None:
         assert secret not in text, f"Secreto filtrado ({name})"
 
 
+_COMPOSE_FLAGS_WITH_VALUE = frozenset(
+    {"--env-file", "-f", "--profile", "-p", "--project-name", "--project-directory"}
+)
+_COMPOSE_STEP_COMMANDS = frozenset({"pull", "stop", "up", "start"})
+
+
+def _compose_subcommand(argv: list[str]) -> str:
+    """Return the subcommand of a recorded ``docker compose`` call, past its global flags."""
+    idx = 1
+    while idx < len(argv) and argv[idx] in _COMPOSE_FLAGS_WITH_VALUE:
+        idx += 2
+    return argv[idx] if idx < len(argv) else ""
+
+
+def _compose_steps(h: Harness) -> list[tuple[str, str]]:
+    """``(subcommand, IMAGE_TAG)`` of each compose pull/stop/up/start call, in order."""
+    steps: list[tuple[str, str]] = []
+    for call in h.calls("docker"):
+        if call["argv"][:1] != ["compose"]:
+            continue
+        sub = _compose_subcommand(call["argv"])
+        if sub in _COMPOSE_STEP_COMMANDS:
+            steps.append((sub, call["env"].get("IMAGE_TAG", "")))
+    return steps
+
+
+def _current_tag(h: Harness) -> str:
+    return (h.deploy_root / "current").resolve().name
+
+
+def _read_tag_file(h: Harness, name: str) -> str:
+    return (h.deploy_root / name).read_text(encoding="utf-8").strip()
+
+
 def test_scripts_read_the_tag_from_the_deployed_file(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     h.install_release("v0.2.0", make_current=True, deployed=True)
@@ -991,3 +1025,223 @@ def test_status_shows_the_digests_in_use(tmp_path: Path) -> None:
     for digest in (*d2.values(), *d1.values()):
         assert digest in status.stdout
     assert str(h.deploy_root / "logs" / "deploy-") in status.stdout
+
+
+def test_deploy_pulls_the_new_release_before_stopping_the_driver(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0", make_current=True, deployed=True)
+    rel_v2 = h.install_release("v0.2.0")
+
+    res = h.run("deploy.sh", "v0.2.0", from_release="v0.2.0")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert _compose_steps(h) == [("pull", "v0.2.0"), ("stop", "v0.1.0"), ("up", "v0.2.0")]
+    pull_call = next(
+        c
+        for c in h.calls("docker")
+        if c["argv"][:1] == ["compose"] and _compose_subcommand(c["argv"]) == "pull"
+    )
+    assert pull_call["env"]["COMPOSE_FILE"] == (
+        f"{rel_v2 / 'compose.yaml'}:{rel_v2 / 'compose.prod.yaml'}"
+    )
+    assert pull_call["env"]["STREAMHOUSE_APP_DIGEST"] == _default_digests_for("v0.2.0")["app"]
+
+
+def test_a_failed_pull_exits_4_and_touches_nothing(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0", make_current=True, deployed=True)
+    h.install_release("v0.2.0")
+    h.set_config({"fail_pull_tags": ["v0.2.0"]})
+
+    res = h.run("deploy.sh", "v0.2.0", from_release="v0.2.0")
+
+    assert res.returncode == 4, res.stdout + res.stderr
+    assert _compose_steps(h) == [("pull", "v0.2.0")]
+    assert _current_tag(h) == "v0.1.0"
+    assert _read_tag_file(h, ".deployed-tag") == "v0.1.0"
+    assert not (h.deploy_root / ".previous-tag").exists()
+    assert "no se pudieron descargar las imágenes de v0.2.0" in (res.stdout + res.stderr).lower()
+
+
+def test_a_first_deploy_whose_pull_fails_leaves_no_current(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0")
+    h.set_config({"fail_pull_tags": ["v0.1.0"]})
+
+    res = h.run("deploy.sh", "v0.1.0", from_release="v0.1.0")
+
+    assert res.returncode == 4, res.stdout + res.stderr
+    current = h.deploy_root / "current"
+    assert not current.exists()
+    assert not current.is_symlink()
+    assert not (h.deploy_root / ".deployed-tag").exists()
+
+
+def test_the_automatic_rollback_never_pulls(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0", make_current=True, deployed=True)
+    h.install_release("v0.2.0")
+    h.set_config({"fail_ready_tags": ["v0.2.0"], "fail_pull_tags": ["v0.1.0"]})
+
+    res = h.run("deploy.sh", "v0.2.0", from_release="v0.2.0")
+
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert _compose_steps(h) == [
+        ("pull", "v0.2.0"),
+        ("stop", "v0.1.0"),
+        ("up", "v0.2.0"),
+        ("stop", "v0.2.0"),
+        ("up", "v0.1.0"),
+    ]
+    assert _current_tag(h) == "v0.1.0"
+    assert _read_tag_file(h, ".deployed-tag") == "v0.1.0"
+
+
+def test_a_manual_rollback_never_pulls(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0")
+    h.install_release("v0.2.0", make_current=True, deployed=True, previous="v0.1.0")
+    h.set_config({"fail_pull_tags": ["v0.1.0", "v0.2.0"]})
+
+    res = h.run("deploy.sh", "rollback", from_release="v0.2.0")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert _compose_steps(h) == [("stop", "v0.2.0"), ("up", "v0.1.0")]
+
+
+def test_a_failed_manual_rollback_returns_to_the_running_release(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0")
+    h.install_release("v0.2.0", make_current=True, deployed=True, previous="v0.1.0")
+    h.set_config({"fail_ready_tags": ["v0.1.0"]})
+
+    res = h.run("deploy.sh", "rollback", from_release="v0.2.0")
+
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert _compose_steps(h) == [
+        ("stop", "v0.2.0"),
+        ("up", "v0.1.0"),
+        ("stop", "v0.1.0"),
+        ("up", "v0.2.0"),
+    ]
+    assert _current_tag(h) == "v0.2.0"
+    assert _read_tag_file(h, ".deployed-tag") == "v0.2.0"
+    assert _read_tag_file(h, ".previous-tag") == "v0.1.0"
+
+
+def test_a_manual_rollback_that_cannot_return_exits_3_with_current_where_it_was(
+    tmp_path: Path,
+) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0")
+    h.install_release("v0.2.0", make_current=True, deployed=True, previous="v0.1.0")
+    h.set_config({"fail_ready_tags": ["v0.1.0", "v0.2.0"]})
+
+    res = h.run("deploy.sh", "rollback", from_release="v0.2.0")
+
+    assert res.returncode == 3, res.stdout + res.stderr
+    assert _current_tag(h) == "v0.2.0"
+    assert _read_tag_file(h, ".deployed-tag") == "v0.2.0"
+
+
+def _install_an_interrupted_deploy(h: Harness) -> None:
+    """``.deployed-tag`` says v0.1.0 but the worker died after pointing ``current`` at v0.2.0."""
+    h.install_release("v0.1.0", deployed=True)
+    h.install_release("v0.2.0", make_current=True)
+
+
+def test_a_deploy_after_an_interrupted_one_returns_to_the_last_verified_release(
+    tmp_path: Path,
+) -> None:
+    h = Harness(tmp_path)
+    _install_an_interrupted_deploy(h)
+    h.install_release("v0.3.0")
+    h.set_config({"fail_ready_tags": ["v0.3.0"]})
+
+    res = h.run("deploy.sh", "v0.3.0", from_release="v0.3.0")
+
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert _compose_steps(h) == [
+        ("pull", "v0.3.0"),
+        ("stop", "v0.2.0"),
+        ("up", "v0.3.0"),
+        ("stop", "v0.3.0"),
+        ("up", "v0.1.0"),
+    ]
+    assert _current_tag(h) == "v0.1.0"
+    assert _read_tag_file(h, ".deployed-tag") == "v0.1.0"
+
+
+def test_status_and_compose_work_while_current_and_the_deployed_tag_differ(
+    tmp_path: Path,
+) -> None:
+    h = Harness(tmp_path)
+    _install_an_interrupted_deploy(h)
+
+    ps = h.run("compose.sh", "ps", from_release="v0.2.0")
+
+    assert ps.returncode == 0, ps.stderr
+    docker_calls = h.calls("docker")
+    assert len(docker_calls) == 1
+    assert docker_calls[0]["env"]["IMAGE_TAG"] == "v0.2.0"
+    assert "Aviso: current apunta a v0.2.0 y .deployed-tag dice v0.1.0; se usa v0.2.0" in ps.stderr
+
+    status = h.run("status.sh", from_release="v0.2.0")
+
+    assert status.returncode == 0, status.stderr
+    assert "Aviso: current apunta a v0.2.0" in status.stdout
+    assert "=== Servicios" in status.stdout
+    assert "=== Última copia nocturna" in status.stdout
+
+
+def test_status_reports_to_the_end_when_the_release_under_current_is_broken(
+    tmp_path: Path,
+) -> None:
+    h = Harness(tmp_path)
+    h.install_release(
+        "v0.1.0",
+        make_current=True,
+        deployed=True,
+        images_env="STREAMHOUSE_RELEASE_TAG=v0.1.0\n",
+    )
+
+    res = h.run("status.sh", from_release="v0.1.0")
+
+    assert res.returncode == 0, res.stderr
+    assert "=== Servicios" in res.stdout
+    assert "=== Uso de disco" in res.stdout
+    assert "=== Última copia nocturna" in res.stdout
+    assert h.calls("docker") == []
+
+
+def test_backup_runs_after_an_interrupted_deploy_and_says_so(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    _install_an_interrupted_deploy(h)
+
+    res = h.run("backup.sh", from_release="v0.2.0")
+
+    assert res.returncode == 0, res.stderr
+    assert "Aviso: current apunta a v0.2.0" in res.stderr
+    compose_calls = [c for c in h.calls("docker") if c["argv"][:1] == ["compose"]]
+    assert compose_calls
+    assert {c["env"].get("IMAGE_TAG") for c in compose_calls} == {"v0.2.0"}
+
+
+def test_backup_takes_the_lock_before_checking_the_deployment(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0", deployed=True)
+
+    lock_path = h.deploy_root / ".lock"
+    with lock_path.open("w", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            res = h.run(
+                "backup.sh",
+                from_release="v0.1.0",
+                extra_env={"STREAMHOUSE_LOCK_WAIT_S": "1"},
+            )
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+    assert res.returncode == 6, res.stdout + res.stderr
+    assert h.calls("docker") == []

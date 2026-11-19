@@ -17,8 +17,9 @@ if [[ -z "$(deployed_tag)" ]]; then
   exit 0
 fi
 
-require_deployed
+# The lock comes first: a deploy in progress holds it while `current` and `.deployed-tag` differ.
 acquire_lock "${STREAMHOUSE_LOCK_WAIT_S:-600}"
+require_deployed
 "${SCRIPT_DIR}/disk-check.sh" "$STREAMHOUSE_BACKUP_ROOT" 85 >/dev/null
 
 started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"

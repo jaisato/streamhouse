@@ -8,11 +8,15 @@ source "${SCRIPT_DIR}/lib.sh"
 
 cur_tag="$(deployed_tag)"
 prev_tag="$(previous_tag)"
+active_tag="$(active_release_tag)"
 
 echo "=== Versiones ==="
 echo "Actual:   ${cur_tag:-ninguna}"
 if [[ -n "$cur_tag" && -f "${STREAMHOUSE_DEPLOY_ROOT}/releases/${cur_tag}/deploy/images.env" ]]; then
   release_image_refs "${STREAMHOUSE_DEPLOY_ROOT}/releases/${cur_tag}" 2>/dev/null | sed 's/^/  /' || true
+fi
+if [[ -n "$active_tag" && "$active_tag" != "$cur_tag" ]]; then
+  echo "Aviso: current apunta a ${active_tag} (despliegue en curso o interrumpido)"
 fi
 echo "Anterior: ${prev_tag:-ninguna}"
 if [[ -n "$prev_tag" && -f "${STREAMHOUSE_DEPLOY_ROOT}/releases/${prev_tag}/deploy/images.env" ]]; then
@@ -30,14 +34,17 @@ else
   echo "Sin registros de despliegue todavía"
 fi
 
-if [[ -n "$cur_tag" && -d "${STREAMHOUSE_DEPLOY_ROOT}/current" ]]; then
-  activate_release_env "${STREAMHOUSE_DEPLOY_ROOT}/current" "$cur_tag"
+if [[ -n "$active_tag" ]]; then
   echo
   echo "=== Servicios (docker compose ps) ==="
-  run_compose ps
-  echo
-  echo "=== Memoria y CPU (docker stats --no-stream) ==="
-  docker stats --no-stream
+  # A subshell, so that a broken `images.env` under `current` does not cut the rest of the report.
+  (
+    activate_release_env "${STREAMHOUSE_DEPLOY_ROOT}/current" "$active_tag"
+    run_compose ps
+    echo
+    echo "=== Memoria y CPU (docker stats --no-stream) ==="
+    docker stats --no-stream
+  ) || true
 fi
 
 echo

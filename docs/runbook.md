@@ -502,18 +502,25 @@ Tanto la automatización de CI como los despliegues desde la máquina del propie
 - `deploy vX.Y.Z`: valida sin `source` las cuatro líneas de `deploy/images.env` (salida `4` si no casan con `vX.Y.Z`),
   se desacopla de la sesión SSH con `setsid --fork` escribiendo en `/opt/streamhouse/logs/deploy-<UTC>-vX.Y.Z.log`
   (mientras el padre sigue el fichero con `tail --pid`), toma `/opt/streamhouse/.lock`, comprueba disco
-  (`disk-check.sh`), descarga imágenes por digest, para `streaming` antes de recrear para respetar el escritor único de
-  Delta, ejecuta `api-migrate` (solo hacia delante) y levanta la pila completa esperando a `healthy`, `/health = 200` y
-  `/ready = 200`. Si algo falla tras haber tocado contenedores y existía `.deployed-tag`, vuelve solo a la etiqueta
-  anterior y sale con **`1`** (para que el flujo de despliegue marque fallo aunque el servicio haya recuperado la
-  versión previa). Redesplegar la misma etiqueta activa no pisa `.previous-tag`. Al cerrar en verde, poda por ID las
-  imágenes propias que no referencian ni `.deployed-tag` ni `.previous-tag`.
+  (`disk-check.sh`) y descarga por digest las imágenes de la versión pedida **antes de parar nada**: si la descarga
+  falla (registro caído, sin red, token de GHCR caducado), sale con **`4`** sin haber tocado la versión en marcha.
+  Después para `streaming` antes de recrear para respetar el escritor único de Delta, ejecuta `api-migrate` (solo hacia
+  delante) y levanta la pila completa esperando a `healthy`, `/health = 200` y `/ready = 200`. Si algo falla tras haber
+  tocado contenedores y existía `.deployed-tag`, vuelve sola a la última versión verificada (la de `.deployed-tag`)
+  con las imágenes que ya tiene en disco, sin contactar con el registro, y sale con **`1`** (para que el flujo de
+  despliegue marque fallo aunque el servicio haya recuperado la versión previa). Redesplegar la misma etiqueta activa
+  no pisa `.previous-tag`. Al cerrar en verde, poda por ID las imágenes propias que no referencian ni `.deployed-tag`
+  ni `.previous-tag`.
 - `rollback`: invoca `deploy/scripts/deploy.sh rollback` para activar la etiqueta guardada en
-  `/opt/streamhouse/.previous-tag` sin bajar la base de datos ni descargar capas nuevas (las de `.previous-tag` se
-  conservan en disco). Como las migraciones son aditivas (`0001` → `0002` → `0003`), el código anterior arranca con la
-  base por delante y `/ready` responde `200` con `revision 0003 ahead of code 0002`.
+  `/opt/streamhouse/.previous-tag` sin bajar la base de datos ni contactar con el registro (las imágenes de
+  `.previous-tag` se conservan en disco). Como las migraciones son aditivas (`0001` → `0002` → `0003`), el código
+  anterior arranca con la base por delante y `/ready` responde `200` con `revision 0003 ahead of code 0002`. Si la
+  versión anterior no pasa las comprobaciones, vuelve a levantar la que estaba en marcha y sale con **`1`** (con `3`
+  si tampoco esa vuelve).
 - `status`: ejecuta `deploy/scripts/status.sh` (muestra `.deployed-tag`, `.previous-tag`, `compose.sh ps`, `docker stats
-  --no-stream`, el uso de disco y la última línea de `backup.jsonl`).
+  --no-stream`, el uso de disco y la última línea de `backup.jsonl`). Si `current` apunta a otra versión que
+  `.deployed-tag` (un despliegue en curso o cortado a medias), lo avisa y enseña los servicios de la de `current`;
+  `compose.sh`, `restore.sh` y la copia nocturna también siguen a `current` y solo lo avisan.
 - **Tiempos medidos en el ensayo local por el guardián y con digests** (productor continuo en marcha, cero
   perdidos/duplicados, nunca dos `start` de `streaming` seguidos y los doce contenedores verificados con su
   `@sha256:…`): rechazo `2` de un paquete sin `images.env`, despliegue inicial `v0.0.1` (`59,3 s`), subida a `v0.0.2`
@@ -527,10 +534,10 @@ Códigos de salida de `deploy/scripts/deploy.sh` (`<vX.Y.Z>` o `rollback`):
 | Código | Significado | Qué hacer |
 |---:|---|---|
 | `0` | Despliegue o vuelta atrás completados y `/ready` en `200` | Nada |
-| `1` | Falló la nueva versión; la vuelta atrás automática dejó sana la versión previa | Revisar logs del intento fallido antes de publicar otra etiqueta |
+| `1` | Falló la versión pedida (la nueva, o la anterior en un `rollback`) y el servidor volvió a la que tenía en marcha | Confirmar con `status` que sigue sana y revisar en `/opt/streamhouse/logs/` el registro del intento fallido antes de publicar otra etiqueta |
 | `2` | Orden rechazada por `ssh-gate` o uso/etiqueta no válidos | Revisar la sintaxis de la orden y `vMAJOR.MINOR.PATCH` |
-| `3` | Falló la nueva versión **y también** la vuelta atrás automática | Entrar por SSH, inspeccionar `compose.sh ps` y logs de `postgres` / `objectstore` / `api` y restaurar si procede |
-| `4` | No existe `releases/<tag>`, falta `/opt/streamhouse/.env`, se pidió `rollback` sin `.previous-tag` o falló el primer despliegue | Verificar `sync`, `make deploy-bootstrap` y credenciales de GHCR |
+| `3` | Falló la versión pedida **y también** la vuelta a la que estaba en marcha | Entrar por SSH, inspeccionar `compose.sh ps` y logs de `postgres` / `objectstore` / `api` y restaurar si procede |
+| `4` | No existe `releases/<tag>`, falta `/opt/streamhouse/.env`, se pidió `rollback` sin `.previous-tag`, no se pudieron descargar las imágenes de la versión pedida (nada se tocó) o falló el primer despliegue | Verificar `sync`, `make deploy-bootstrap`, credenciales de GHCR y el acceso al registro; resuelto, relanzar la misma etiqueta |
 | `5` | Disco por encima del **85 %** de uso (`deploy/scripts/disk-check.sh`) | Liberar espacio (ver [Disco lleno](#disco-lleno-umbral-del-85-)) |
 | `6` | Cerrojo `/opt/streamhouse/.lock` ocupado por otra operación en curso | Esperar a que termine la copia o el despliegue (ver [Salida 6: cerrojo ocupado](#salida-6-cerrojo-ocupado)) |
 
@@ -641,7 +648,7 @@ PROD_ENV=~/.config/streamhouse/prod.env`** (`bootstrap.sh --env-only`) y recrea 
 | `STREAMHOUSE_STREAMING_CONTROL_TOKEN` / `_READ_TOKEN` y `STREAMHOUSE_API_METRICS_TOKEN` | Ningún dato persistido; deben coincidir entre emisor y lector para no disparar `driver_unreachable` ni `api_metrics_unreadable`. | `streaming`, `api`, `dashboard`, `airflow-scheduler` |
 | `AIRFLOW_ADMIN_PASSWORD`, `AIRFLOW_DEMO_PASSWORD`, `AIRFLOW_JWT_SECRET`, `AIRFLOW_API_SECRET_KEY`, `AIRFLOW_FERNET_KEY` | Sesiones web activas de Airflow (y variables cifradas con Fernet si las hubiera; los DAG de este repositorio no guardan secretos en Airflow). Para cambiar contraseñas de `SimpleAuthManager`, ejecuta `airflow-init` de nuevo (`compose.sh run --rm airflow-init`). | `airflow-apiserver`, `airflow-scheduler`, `airflow-dag-processor` |
 | `STREAMHOUSE_ALERTS_WEBHOOK_SECRET` / `STREAMHOUSE_ALERTS_WEBHOOK_URL` | Solo la firma HMAC-SHA256 y el origen HTTPS del relé interno `caddy:8099` para entregas futuras al receptor del webhook. | `airflow-scheduler`, `caddy` |
-| Token PAT de GHCR (`/home/deploy/.docker/config.json`) | Solo futuras descargas `docker compose pull`; renuévalo antes de los 90 días con `make deploy-bootstrap`. | Ninguno en caliente |
+| Token PAT de GHCR (`/home/deploy/.docker/config.json`) | Solo futuras descargas `docker compose pull`: caducado, impide desplegar versiones nuevas (salida `4`, sin tocar la que está en marcha), pero no la vuelta atrás ni el servicio en caliente; renuévalo antes de los 90 días con `make deploy-bootstrap`. | Ninguno en caliente |
 
 ### Reinicio automático tras actualizaciones de seguridad (`05:45 UTC`)
 

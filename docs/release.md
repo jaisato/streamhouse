@@ -145,13 +145,16 @@ gh run watch --repo jaisato/streamhouse
    del terminal SSH y vuelca toda su salida a `/opt/streamhouse/logs/deploy-<UTC>-<tag>.log` (conservando los 20
    últimos). La sesión SSH sigue el registro con `tail --pid` y devuelve el código de salida del hijo; si el runner se
    cancela o cae la red, el despliegue termina igual en el servidor.
-4. **Cerrojo compartido (`flock`) y escritor único de Delta**: el trabajador adquiere `/opt/streamhouse/.lock` sin
-   espera (salida `6` si `backup.sh`, `restore.sh` u otro despliegue están en curso), comprueba que el disco no supere
-   el 85 % (salida `5`), detiene `streaming` antes de conmutar `current` para no solapar dos drivers sobre Delta,
-   descarga las imágenes por digest y levanta la pila esperando a todos los healthchecks, `/health` y `/ready`.
-5. **Vuelta atrás automática**: si el arranque o `/ready` fallan y existía `.deployed-tag`, restaura `current` a la
-   versión previa sana, verifica que vuelve a responder y termina con salida **`1`** (el job `deploy` queda en rojo con
-   mensaje explicativo, dejando el servicio operativo en la versión anterior).
+4. **Cerrojo compartido (`flock`), descarga previa y escritor único de Delta**: el trabajador adquiere
+   `/opt/streamhouse/.lock` sin espera (salida `6` si `backup.sh`, `restore.sh` u otro despliegue están en curso),
+   comprueba que el disco no supere el 85 % (salida `5`), descarga las imágenes de la versión pedida por digest (si
+   falla, salida `4` sin haber tocado la versión en marcha), y solo entonces detiene `streaming` y conmuta `current`
+   para no solapar dos drivers sobre Delta, y levanta la pila esperando a todos los healthchecks, `/health` y `/ready`.
+5. **Vuelta atrás automática**: si el arranque o `/ready` fallan y existía `.deployed-tag`, vuelve a la última
+   versión verificada (la de `.deployed-tag`) con las imágenes que ya tiene en disco, sin contactar con el registro,
+   verifica que vuelve a responder y termina con salida **`1`** (el job `deploy` queda en rojo con mensaje
+   explicativo; lo habitual es que el servicio siga operativo en la versión anterior, y `status` lo confirma). Si
+   tampoco esa vuelve, sale con **`3`**.
 
 ## Imágenes, SBOM, procedencia e integridad sin firma
 
@@ -201,8 +204,8 @@ por nombre sin aceptarla en argumentos ni imprimirla nunca y sale con `1` si fal
 | `images` (una leg publicó y otra falló en `publish`) | Etiqueta parcial en GHCR; `release` y `deploy` no arrancan | Preparar y etiquetar la siguiente versión (`vX.Y.(Z+1)`): nada despliega etiquetas parciales |
 | `release` | Imágenes publicadas (y `deploy` en curso o verde) | Relanzar el job fallido en la interfaz de Actions (`gh release` usa `--clobber` y edición idempotente) |
 | `deploy` (salida `6`: cerrojo ocupado) | Imágenes y Release listos; el servidor estaba ejecutando la copia nocturna u otro despliegue | Esperar unos minutos a que libere `/opt/streamhouse/.lock` y lanzar `gh workflow run release.yml --ref vX.Y.Z` |
-| `deploy` (salida `1`: volvió sola a la anterior) | El servidor sigue sano en la versión previa | Leer `/opt/streamhouse/logs/deploy-*-vX.Y.Z.log` por SSH, corregir el defecto en una versión nueva `vX.Y.(Z+1)` |
-| `deploy` (salida `4` en el primer despliegue o `255` SSH) | Sin versión previa en el servidor o fallo de entorno/red | Revisar `/opt/streamhouse/.env`, login en GHCR, variables `DEPLOY_HOST`/`DEPLOY_KNOWN_HOSTS` y `/opt/streamhouse/logs/`; resuelto, lanzar `gh workflow run release.yml --ref vX.Y.Z` |
+| `deploy` (salida `1`: volvió sola a la que tenía) | Lo habitual es que el servidor siga sano en la versión previa; confírmalo con `make deploy-status` | Leer `/opt/streamhouse/logs/deploy-*-vX.Y.Z.log` por SSH, corregir el defecto en una versión nueva `vX.Y.(Z+1)` |
+| `deploy` (salida `4`: imágenes sin descargar, primer despliegue fallido o entorno; o `255` SSH) | Si había una versión en marcha, sigue igual: la salida `4` nunca toca la última versión verificada (en un primer despliegue no la hay). Con `255`, fallo de red o SSH | Revisar `/opt/streamhouse/.env`, login en GHCR (token caducado), acceso al registro, variables `DEPLOY_HOST`/`DEPLOY_KNOWN_HOSTS` y `/opt/streamhouse/logs/`; resuelto, lanzar `gh workflow run release.yml --ref vX.Y.Z` |
 
 ## Cifras de producción
 

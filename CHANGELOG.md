@@ -1005,3 +1005,13 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   cliente de la demostración.
 - **Un cuerpo JSON anidado de más no rompe el cliente del plano de control**: el `RecursionError` de su lectura sale
   como cualquier otro cuerpo que no es JSON, en vez de atravesar el cliente.
+- **El despliegue descarga las imágenes antes de parar el driver y ninguna vuelta atrás depende del registro.**
+  `deploy.sh` paraba `streaming` y conmutaba `current` antes de descargar, y la vuelta atrás automática volvía a
+  descargar: con el registro inaccesible acababa en salida `3` con el driver parado. Ahora descarga la versión pedida
+  antes de tocar nada y, si no puede, sale con `4` dejando la versión en marcha como estaba; la vuelta atrás
+  automática y `rollback` usan las imágenes que ya están en disco, y un `rollback` que no pasa las comprobaciones
+  vuelve a levantar la versión que corría y sale con `1` (`3` si tampoco vuelve). Un despliegue cortado entre mover
+  `current` y escribir `.deployed-tag` ya no deja `compose.sh`, `status.sh`, `restore.sh` ni la copia nocturna en
+  salida `4`: siguen a `current` y avisan de la diferencia; la copia toma además el cerrojo antes de comprobar el
+  despliegue, y `remote.sh` ya no da por sano el servidor con la salida `1`
+  ([Desplegar y volver atrás](docs/runbook.md#desplegar-y-volver-atrás)).

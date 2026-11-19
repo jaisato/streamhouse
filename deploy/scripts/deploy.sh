@@ -3,9 +3,10 @@
 # Corre desacoplado de la sesión SSH con `setsid` y escribe el registro en /opt/streamhouse/logs/.
 # Códigos de salida:
 #   0  versión desplegada y sana (o vuelta atrás manual completada)
-#   1  la versión nueva falló y se volvió automáticamente a la versión anterior sana
-#   3  la versión nueva falló y la vuelta atrás también falló
-#   4  no existe releases/<tag>, digests no válidos, rollback sin versión anterior, o falló el primer despliegue
+#   1  la versión pedida falló (también en `rollback`) y el servidor volvió a la que tenía
+#   3  la versión pedida falló y también falló la vuelta a la que tenía
+#   4  no existe releases/<tag>, digests no válidos, rollback sin versión anterior, no se pudieron
+#      descargar las imágenes (nada se tocó) o falló el primer despliegue
 #   5  disco por encima del 85 % de uso
 #   6  otra operación (despliegue, copia o restauración) sostiene el cerrojo
 set -euo pipefail
@@ -142,6 +143,16 @@ fi
 acquire_lock 0
 "${SCRIPT_DIR}/disk-check.sh" "$STREAMHOUSE_DEPLOY_ROOT" 85
 
+# The new images are fetched while the running release is still untouched, so an unreachable
+# registry or an expired token never stops the driver. Rollbacks reuse the images kept on disk.
+if [[ $is_manual_rollback -eq 0 && "${STREAMHOUSE_SKIP_PULL:-false}" != "true" ]]; then
+  activate_release_env "$target_dir" "$target_tag"
+  if ! run_compose pull; then
+    echo "No se pudieron descargar las imágenes de ${target_tag}: no se ha tocado nada y la versión en marcha sigue igual" >&2
+    exit 4
+  fi
+fi
+
 before_tag="$(deployed_tag)"
 saved_prev_tag="$(previous_tag)"
 
@@ -173,21 +184,18 @@ wait_http_endpoint() {
 bring_up_and_verify() {
   local tag="$1"
   local rel_dir="${STREAMHOUSE_DEPLOY_ROOT}/releases/${tag}"
+  local running_tag
+  running_tag="$(active_release_tag)"
 
-  if [[ -d "${STREAMHOUSE_DEPLOY_ROOT}/current" && -n "$(deployed_tag)" ]]; then
+  if [[ -n "$running_tag" ]]; then
     # Detiene primero el driver activo para garantizar un único escritor sobre Delta en todo instante.
-    local current_dir_tag
-    current_dir_tag="$(basename "$(realpath "${STREAMHOUSE_DEPLOY_ROOT}/current")")"
-    activate_release_env "${STREAMHOUSE_DEPLOY_ROOT}/current" "$current_dir_tag"
+    activate_release_env "${STREAMHOUSE_DEPLOY_ROOT}/current" "$running_tag"
     run_compose stop streaming >/dev/null 2>&1 || true
   fi
 
   switch_current_symlink "$rel_dir"
   activate_release_env "${STREAMHOUSE_DEPLOY_ROOT}/current" "$tag"
 
-  if [[ "${STREAMHOUSE_SKIP_PULL:-false}" != "true" ]]; then
-    run_compose pull || return 1
-  fi
   run_compose up -d --remove-orphans || return 1
   WAIT_TIMEOUT="${STREAMHOUSE_WAIT_TIMEOUT:-600}" "${STREAMHOUSE_DEPLOY_ROOT}/current/scripts/wait-for-stack.sh" || return 1
   wait_http_endpoint "/health" "${STREAMHOUSE_HEALTH_TIMEOUT_S:-300}" || return 1
@@ -259,25 +267,27 @@ fi
 
 echo "Fallo al desplegar ${target_tag}" >&2
 
-if [[ $is_manual_rollback -eq 1 ]]; then
-  echo "La vuelta atrás manual a ${target_tag} no superó las comprobaciones" >&2
-  exit 3
-fi
-
 if [[ -z "$before_tag" ]]; then
-  echo "Fallo en el primer despliegue (${target_tag}) y no existe versión anterior a la que volver" >&2
+  echo "No existe ninguna versión verificada (.deployed-tag) a la que volver tras el fallo de ${target_tag}" >&2
   exit 4
 fi
 
-if [[ -n "$saved_prev_tag" ]]; then
-  printf '%s\n' "$saved_prev_tag" > "${STREAMHOUSE_DEPLOY_ROOT}/.previous-tag"
+# Both directions return to the last verified release, `.deployed-tag`, which is not necessarily
+# the one `current` pointed to when this run started (a previous deploy may have been cut short).
+if [[ $is_manual_rollback -eq 1 ]]; then
+  echo "La vuelta atrás manual a ${target_tag} no superó las comprobaciones; se vuelve a ${before_tag}" >&2
 else
-  rm -f "${STREAMHOUSE_DEPLOY_ROOT}/.previous-tag"
+  if [[ -n "$saved_prev_tag" ]]; then
+    printf '%s\n' "$saved_prev_tag" > "${STREAMHOUSE_DEPLOY_ROOT}/.previous-tag"
+  else
+    rm -f "${STREAMHOUSE_DEPLOY_ROOT}/.previous-tag"
+  fi
+  echo "Iniciando vuelta atrás automática a ${before_tag} (sin deshacer migraciones)" >&2
 fi
 
-echo "Iniciando vuelta atrás automática a ${before_tag} (sin deshacer migraciones)" >&2
 if bring_up_and_verify "$before_tag"; then
-  printf '%s\n' "$before_tag" > "${STREAMHOUSE_DEPLOY_ROOT}/.deployed-tag"
+  printf '%s\n' "$before_tag" > "${STREAMHOUSE_DEPLOY_ROOT}/.deployed-tag.tmp"
+  mv -f "${STREAMHOUSE_DEPLOY_ROOT}/.deployed-tag.tmp" "${STREAMHOUSE_DEPLOY_ROOT}/.deployed-tag"
   echo "Vuelta atrás a ${before_tag} completada tras el fallo de ${target_tag}" >&2
   exit 1
 fi

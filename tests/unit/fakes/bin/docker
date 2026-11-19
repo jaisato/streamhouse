@@ -105,6 +105,12 @@ def _handle_compose(argv: list[str], stdin_data: str, cfg: dict[str, Any]) -> in
         sys.stdout.write("fake container logs\n")
         return 0
 
+    if cmd == "pull":
+        if tag in cfg.get("fail_pull_tags", []):
+            sys.stderr.write(f"compose pull failed for {tag}\n")
+            return 1
+        return 0
+
     if cmd == "up":
         sleep_s = float(cfg.get("up_sleep_s", 0.0))
         if sleep_s > 0:
