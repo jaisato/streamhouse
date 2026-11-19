@@ -13,7 +13,9 @@ source "${SCRIPT_DIR}/lib.sh"
 
 RCLONE_IMAGE="rclone/rclone:1.76.0@sha256:7cbeec24a44f206067597c0368be4de90ae19a64d5113c7d1938bd737a81e466"
 
-if [[ -z "$(deployed_tag)" ]]; then
+# Like every other script, this one follows `current`: a first deploy that failed leaves it, and
+# perhaps part of the stack, without `.deployed-tag`, and that is copied too (with a warning).
+if [[ -z "$(active_release_tag)" ]]; then
   echo "Nada desplegado todavía en ${STREAMHOUSE_DEPLOY_ROOT}; se omite la copia nocturna"
   exit 0
 fi
@@ -22,6 +24,12 @@ fi
 acquire_lock "${STREAMHOUSE_LOCK_WAIT_S:-600}"
 require_deployed
 "${SCRIPT_DIR}/disk-check.sh" "$STREAMHOUSE_BACKUP_ROOT" 85 >/dev/null
+# The driver's mount needs the state directory: without it, starting `streaming` again after the
+# copy would fail and leave it stopped. Checked before anything is stopped.
+if ! ensure_state_dir; then
+  echo "Directorio de estado inservible: no se ha tocado nada y no se hace la copia" >&2
+  exit 4
+fi
 
 started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 snap_date="$(date -u +%Y-%m-%d)"
@@ -133,13 +141,19 @@ summary="$(printf '{"started_at":"%s","duration_s":%d,"driver_stopped_s":%d,"byt
 printf '%s\n' "$summary" >> "${STREAMHOUSE_BACKUP_ROOT}/logs/backup.jsonl"
 
 # 5. The marker whose age the driver reports. Nothing else ever writes in the state directory: the
-# marker is prepared outside it (same filesystem) and enters with a single rename, so a failed or
-# cut-short run leaves the directory, and the age counted from it, untouched.
-ensure_state_dir
-state_tmp="$(mktemp "${STREAMHOUSE_DEPLOY_ROOT}/.backup-state.XXXXXX")"
-printf '%s\n' "$summary" > "$state_tmp"
-chmod 0644 "$state_tmp"
-mv -f "$state_tmp" "${STREAMHOUSE_STATE_DIR}/backup.json"
+# marker is prepared in its parent (the same filesystem wherever the directory lives, unless it is a
+# mount point itself) and enters with a single rename, so a failed or cut-short run leaves the
+# directory, and the age counted from it, untouched.
+marker="${STREAMHOUSE_STATE_DIR}/backup.json"
+if ! {
+  state_tmp="$(mktemp "$(dirname "$STREAMHOUSE_STATE_DIR")/.backup-state.XXXXXX")" \
+    && printf '%s\n' "$summary" > "$state_tmp" \
+    && chmod 0644 "$state_tmp" \
+    && mv -f "$state_tmp" "$marker"
+}; then
+  echo "La copia se completó, pero no se pudo dejar constancia en ${marker}" >&2
+  exit 1
+fi
 state_tmp=""
 
 printf '%s\n' "$summary"

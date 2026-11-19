@@ -201,11 +201,33 @@ run_compose() {
   docker compose --env-file "$STREAMHOUSE_ENV_FILE" "$@"
 }
 
-# Creates the host state directory (or fixes its mode) whatever the caller's umask: the driver reads
-# it as another user, so it must be open to others. The mount never creates it: Docker would make
-# it root's and the nightly backup could not write its marker.
+# Creates the host state directory (or fixes its mode) whatever the caller's umask, and requires it
+# to belong to, and be writable by, the user running the script. The driver reads it as another
+# user, so it must be open to others; the mount never creates it (Docker would make it root's) and
+# the nightly backup writes its marker there as this user. Says what is wrong and returns 1
+# otherwise, so callers can refuse before they stop or change anything.
 ensure_state_dir() {
-  install -d -m 0755 "$STREAMHOUSE_STATE_DIR"
+  local dir="$STREAMHOUSE_STATE_DIR"
+  local user
+  user="$(id -un)"
+  if [[ -e "$dir" || -L "$dir" ]]; then
+    if [[ ! -d "$dir" ]]; then
+      echo "La ruta del directorio de estado ${dir} existe y no es un directorio" >&2
+      return 1
+    fi
+    if [[ ! -O "$dir" ]]; then
+      echo "El directorio de estado ${dir} no es de ${user}, que es quien ejecuta los guiones" >&2
+      return 1
+    fi
+  fi
+  if ! install -d -m 0755 "$dir"; then
+    echo "No se pudo crear el directorio de estado ${dir} con modo 0755" >&2
+    return 1
+  fi
+  if [[ ! -w "$dir" ]]; then
+    echo "${user} no puede escribir en el directorio de estado ${dir}" >&2
+    return 1
+  fi
 }
 
 acquire_lock() {

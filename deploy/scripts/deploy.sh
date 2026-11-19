@@ -7,7 +7,8 @@
 #      verificada (`.deployed-tag`)
 #   3  la versión pedida falló y también falló la vuelta a la última versión verificada
 #   4  no existe releases/<tag>, digests no válidos, rollback sin versión anterior o sin versión verificada,
-#      no se pudieron descargar las imágenes (nada se tocó) o falló el primer despliegue
+#      directorio de estado inservible, no se pudieron descargar las imágenes (en estos casos no se paró
+#      nada; como mucho se creó el directorio de estado) o falló el primer despliegue
 #   5  disco por encima del 85 % de uso
 #   6  otra operación (despliegue, copia o restauración) sostiene el cerrojo
 set -euo pipefail
@@ -148,12 +149,19 @@ fi
 acquire_lock 0
 "${SCRIPT_DIR}/disk-check.sh" "$STREAMHOUSE_DEPLOY_ROOT" 85
 
+# The driver mounts the host state directory without creating it and the nightly backup writes its
+# marker there: one that cannot serve is refused now, before anything is downloaded or stopped.
+if ! ensure_state_dir; then
+  echo "Directorio de estado inservible: no se ha tocado la versión en marcha" >&2
+  exit 4
+fi
+
 # The new images are fetched while the running release is still untouched, so an unreachable
 # registry or an expired token never stops the driver. Rollbacks reuse the images kept on disk.
 if [[ $is_manual_rollback -eq 0 && "${STREAMHOUSE_SKIP_PULL:-false}" != "true" ]]; then
   activate_release_env "$target_dir" "$target_tag"
   if ! run_compose pull; then
-    echo "No se pudieron descargar las imágenes de ${target_tag}: no se ha tocado nada y la versión en marcha sigue igual" >&2
+    echo "No se pudieron descargar las imágenes de ${target_tag}: no se ha tocado la versión en marcha" >&2
     exit 4
   fi
 fi
@@ -207,8 +215,6 @@ bring_up_and_verify() {
   switch_current_symlink "$rel_dir"
   activate_release_env "${STREAMHOUSE_DEPLOY_ROOT}/current" "$tag"
 
-  # The driver's read-only mount of the host state requires the directory to exist, owned by deploy.
-  ensure_state_dir || return 1
   run_compose up -d --remove-orphans || return 1
   WAIT_TIMEOUT="${STREAMHOUSE_WAIT_TIMEOUT:-600}" "${STREAMHOUSE_DEPLOY_ROOT}/current/scripts/wait-for-stack.sh" || return 1
   wait_http_endpoint "/health" "${STREAMHOUSE_HEALTH_TIMEOUT_S:-300}" || return 1

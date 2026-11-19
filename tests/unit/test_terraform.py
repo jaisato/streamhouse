@@ -88,7 +88,9 @@ def test_rendered_cloud_init_is_valid_yaml_under_32kib_without_secrets() -> None
 
     [deploy_user] = parsed["users"]
     assert deploy_user["name"] == "deploy"
-    assert deploy_user["groups"] == ["docker"]
+    # `deploy` has no sudo and root never logs in over SSH: it is the one who reads the backup's
+    # journal. `systemd-journal` only grants that read; `docker` already amounts to root.
+    assert deploy_user["groups"] == ["docker", "systemd-journal"]
     assert deploy_user["shell"] == "/bin/bash"
     assert deploy_user["lock_passwd"] is True
 

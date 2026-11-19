@@ -248,7 +248,7 @@ def _read_tag_file(h: Harness, name: str) -> str:
     return (h.deploy_root / name).read_text(encoding="utf-8").strip()
 
 
-def test_scripts_read_the_tag_from_the_deployed_file(tmp_path: Path) -> None:
+def test_compose_runs_with_the_digests_and_files_of_the_current_release(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     h.install_release("v0.2.0", make_current=True, deployed=True)
 
@@ -329,10 +329,11 @@ def test_the_first_deploy_needs_no_previous(tmp_path: Path) -> None:
     assert not (h.deploy_root / ".previous-tag").exists()
 
 
-def test_deploy_creates_the_state_directory_before_the_stack_comes_up(tmp_path: Path) -> None:
+def test_deploy_creates_the_state_directory_before_touching_anything(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     h.install_release("v0.1.0")
     state_dir = h.deploy_root / "state"
+    assert not state_dir.exists()
 
     # The driver reads the directory as another user, whatever the umask the deploy runs with.
     res = h.run("deploy.sh", "v0.1.0", from_release="v0.1.0", umask=0o077)
@@ -340,13 +341,93 @@ def test_deploy_creates_the_state_directory_before_the_stack_comes_up(tmp_path: 
     assert res.returncode == 0, res.stdout + res.stderr
     assert state_dir.is_dir()
     assert stat.S_IMODE(state_dir.stat().st_mode) == 0o755
-    [up] = [
+    steps = [
         c
         for c in h.calls("docker")
-        if c["argv"][:1] == ["compose"] and _compose_subcommand(c["argv"]) == "up"
+        if c["argv"][:1] == ["compose"] and _compose_subcommand(c["argv"]) in _COMPOSE_STEP_COMMANDS
     ]
-    assert up["env"]["STREAMHOUSE_STATE_DIR"] == str(state_dir)
-    assert up["state_dir_exists"] is True
+    assert [_compose_subcommand(c["argv"]) for c in steps] == ["pull", "up"]
+    assert all(c["env"]["STREAMHOUSE_STATE_DIR"] == str(state_dir) for c in steps)
+    assert all(c["state_dir_exists"] is True for c in steps)
+
+
+_AS_ROOT = os.geteuid() == 0
+
+
+def _a_directory_of_another_user(tmp_path: Path) -> Path:
+    """The nearest ancestor of ``tmp_path`` this user does not own (``/tmp`` or ``/``, root's)."""
+    return next(p for p in tmp_path.parents if p.stat().st_uid != os.geteuid())
+
+
+def _make_state_path_unusable(h: Harness, kind: str) -> Path:
+    """Leave the state path in a state the deploy and the backup cannot use; return that path."""
+    if kind == "a-file":
+        state_path = h.deploy_root / "state"
+        state_path.write_text("not a directory\n", encoding="utf-8")
+    elif kind == "an-unwritable-parent":
+        parent = h.tmp_path / "read-only-parent"
+        parent.mkdir(mode=0o555)
+        state_path = parent / "state"
+    else:
+        state_path = _a_directory_of_another_user(h.tmp_path)
+    return state_path
+
+
+_UNUSABLE_STATE_PATHS = [
+    "a-file",
+    pytest.param(
+        "an-unwritable-parent",
+        marks=pytest.mark.skipif(_AS_ROOT, reason="root writes in a 0555 directory"),
+    ),
+    pytest.param(
+        "a-directory-of-another-user",
+        marks=pytest.mark.skipif(_AS_ROOT, reason="root owns every directory it may use"),
+    ),
+]
+
+
+@pytest.mark.parametrize("kind", _UNUSABLE_STATE_PATHS)
+def test_an_unusable_state_directory_stops_the_deploy_before_the_download(
+    tmp_path: Path, kind: str
+) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0", make_current=True, deployed=True)
+    h.install_release("v0.2.0")
+    state_path = _make_state_path_unusable(h, kind)
+
+    res = h.run(
+        "deploy.sh",
+        "v0.2.0",
+        from_release="v0.2.0",
+        extra_env={"STREAMHOUSE_STATE_DIR": str(state_path)},
+    )
+
+    assert res.returncode == 4, res.stdout + res.stderr
+    assert _compose_steps(h) == []
+    assert _current_tag(h) == "v0.1.0"
+    assert _read_tag_file(h, ".deployed-tag") == "v0.1.0"
+    assert not (h.deploy_root / ".previous-tag").exists()
+    # The detached deploy writes to its log, which the session relays on stdout.
+    output = res.stdout + res.stderr
+    assert f"directorio de estado {state_path}" in output
+    assert "no se ha tocado la versión en marcha" in output
+
+
+def test_a_rollback_with_an_unusable_state_directory_exits_4_and_touches_nothing(
+    tmp_path: Path,
+) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0")
+    h.install_release("v0.2.0", make_current=True, deployed=True, previous="v0.1.0")
+    _make_state_path_unusable(h, "a-file")
+
+    res = h.run("deploy.sh", "rollback", from_release="v0.2.0")
+
+    assert res.returncode == 4, res.stdout + res.stderr
+    assert _compose_steps(h) == []
+    assert _current_tag(h) == "v0.2.0"
+    assert _read_tag_file(h, ".deployed-tag") == "v0.2.0"
+    assert _read_tag_file(h, ".previous-tag") == "v0.1.0"
 
 
 def test_a_first_deploy_that_fails_exits_4(tmp_path: Path) -> None:
@@ -630,6 +711,112 @@ def test_a_failed_backup_leaves_the_state_directory_untouched(tmp_path: Path) ->
     assert state_dir.stat().st_mtime == 1_000_000_000
     assert [p.name for p in state_dir.iterdir()] == ["backup.json"]
     assert marker.read_text(encoding="utf-8") == '{"snapshot":"2001-09-09"}\n'
+
+
+def test_backup_recreates_a_missing_state_directory_before_stopping_the_driver(
+    tmp_path: Path,
+) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0", make_current=True, deployed=True)
+    state_dir = h.deploy_root / "state"
+    assert not state_dir.exists()
+
+    res = h.run("backup.sh", from_release="v0.1.0")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    # The driver's mount needs it: without it, starting `streaming` again would fail.
+    driver_calls = [
+        c
+        for c in h.calls("docker")
+        if c["argv"][:1] == ["compose"] and c["argv"][-1:] == ["streaming"]
+    ]
+    assert [_compose_subcommand(c["argv"]) for c in driver_calls] == ["stop", "start"]
+    assert all(c["state_dir_exists"] is True for c in driver_calls)
+    assert (state_dir / "backup.json").is_file()
+
+
+def test_backup_refuses_a_state_path_that_is_not_a_directory_before_touching_anything(
+    tmp_path: Path,
+) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0", make_current=True, deployed=True)
+    state_path = _make_state_path_unusable(h, "a-file")
+
+    res = h.run("backup.sh", from_release="v0.1.0")
+
+    assert res.returncode == 4, res.stdout + res.stderr
+    assert h.calls("docker") == []
+    assert state_path.read_text(encoding="utf-8") == "not a directory\n"
+    assert not (h.backup_root / "logs" / "backup.jsonl").exists()
+    assert f"directorio de estado {state_path}" in res.stderr
+
+
+def test_a_backup_that_cannot_leave_its_marker_says_so_and_leaves_the_state_directory_untouched(
+    tmp_path: Path,
+) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0", make_current=True, deployed=True)
+    # The state directory may live on another disk: the marker is prepared next to it, never in it.
+    state_dir = tmp_path / "host-state-disk" / "state"
+    state_dir.mkdir(parents=True, mode=0o755)
+    marker = state_dir / "backup.json"
+    marker.write_text('{"snapshot":"2001-09-09"}\n', encoding="utf-8")
+    os.utime(marker, (1_000_000_100, 1_000_000_100))
+    os.utime(state_dir, (1_000_000_000, 1_000_000_000))
+    # A `mv` that fails only on the marker's last step, after the copy itself is complete.
+    failing_bin = tmp_path / "failing-bin"
+    failing_bin.mkdir()
+    attempts = tmp_path / "marker-moves.txt"
+    fake_mv = failing_bin / "mv"
+    fake_mv.write_text(
+        "#!/bin/sh\n"
+        'for arg in "$@"; do\n'
+        '  case "$arg" in\n'
+        f"    *.backup-state.*) printf '%s\\n' \"$arg\" >> '{attempts}'; exit 1 ;;\n"
+        "  esac\n"
+        "done\n"
+        f'exec {shutil.which("mv")} "$@"\n',
+        encoding="utf-8",
+    )
+    fake_mv.chmod(0o755)
+
+    res = h.run(
+        "backup.sh",
+        from_release="v0.1.0",
+        extra_env={
+            "PATH": f"{failing_bin}{os.pathsep}{FAKES_BIN}{os.pathsep}/usr/bin{os.pathsep}/bin",
+            "STREAMHOUSE_STATE_DIR": str(state_dir),
+        },
+    )
+
+    assert res.returncode not in (0, 4, 5, 6), res.stdout + res.stderr
+    assert (
+        f"la copia se completó, pero no se pudo dejar constancia en {state_dir}"
+        in res.stderr.lower()
+    )
+    assert (h.backup_root / "logs" / "backup.jsonl").is_file()
+    [attempted] = attempts.read_text(encoding="utf-8").splitlines()
+    assert Path(attempted).parent == state_dir.parent
+    assert [p.name for p in state_dir.iterdir()] == ["backup.json"]
+    assert state_dir.stat().st_mtime == 1_000_000_000
+    assert marker.stat().st_mtime == 1_000_000_100
+    assert marker.read_text(encoding="utf-8") == '{"snapshot":"2001-09-09"}\n'
+    for parent in (state_dir.parent, h.deploy_root):
+        assert list(parent.glob(".backup-state.*")) == []
+
+
+def test_backup_runs_when_current_exists_without_a_verified_release(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    # A first deploy that failed (exit 4) leaves `current` and part of the stack, but no tag.
+    h.install_release("v0.1.0", make_current=True)
+
+    res = h.run("backup.sh", from_release="v0.1.0")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "nada desplegado" not in (res.stdout + res.stderr).lower()
+    assert "Aviso: current apunta a v0.1.0 y .deployed-tag dice nada; se usa v0.1.0" in res.stderr
+    compose_calls = [c for c in h.calls("docker") if c["argv"][:1] == ["compose"]]
+    assert {c["env"].get("IMAGE_TAG") for c in compose_calls} == {"v0.1.0"}
 
 
 def test_restore_needs_yes_and_a_date(tmp_path: Path) -> None:
@@ -1162,6 +1349,13 @@ def test_a_failed_pull_exits_4_and_touches_nothing(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     h.install_release("v0.1.0", make_current=True, deployed=True)
     h.install_release("v0.2.0")
+    # A server where v0.1.0 is deployed already has its state directory, with the backup's marker.
+    state_dir = h.deploy_root / "state"
+    state_dir.mkdir(mode=0o755)
+    marker = state_dir / "backup.json"
+    marker.write_text('{"snapshot":"2001-09-09"}\n', encoding="utf-8")
+    os.utime(marker, (1_000_000_100, 1_000_000_100))
+    os.utime(state_dir, (1_000_000_000, 1_000_000_000))
     h.set_config({"fail_pull_tags": ["v0.2.0"]})
 
     res = h.run("deploy.sh", "v0.2.0", from_release="v0.2.0")
@@ -1171,21 +1365,31 @@ def test_a_failed_pull_exits_4_and_touches_nothing(tmp_path: Path) -> None:
     assert _current_tag(h) == "v0.1.0"
     assert _read_tag_file(h, ".deployed-tag") == "v0.1.0"
     assert not (h.deploy_root / ".previous-tag").exists()
+    assert [p.name for p in state_dir.iterdir()] == ["backup.json"]
+    assert state_dir.stat().st_mtime == 1_000_000_000
+    assert marker.stat().st_mtime == 1_000_000_100
     assert "no se pudieron descargar las imágenes de v0.2.0" in (res.stdout + res.stderr).lower()
 
 
-def test_a_first_deploy_whose_pull_fails_leaves_no_current(tmp_path: Path) -> None:
+def test_a_first_deploy_whose_pull_fails_leaves_no_current_and_an_empty_state_directory(
+    tmp_path: Path,
+) -> None:
     h = Harness(tmp_path)
     h.install_release("v0.1.0")
     h.set_config({"fail_pull_tags": ["v0.1.0"]})
+    state_dir = h.deploy_root / "state"
 
-    res = h.run("deploy.sh", "v0.1.0", from_release="v0.1.0")
+    res = h.run("deploy.sh", "v0.1.0", from_release="v0.1.0", umask=0o077)
 
     assert res.returncode == 4, res.stdout + res.stderr
     current = h.deploy_root / "current"
     assert not current.exists()
     assert not current.is_symlink()
     assert not (h.deploy_root / ".deployed-tag").exists()
+    # The state directory is checked, and so created, before the download: nothing was running.
+    assert state_dir.is_dir()
+    assert list(state_dir.iterdir()) == []
+    assert stat.S_IMODE(state_dir.stat().st_mode) == 0o755
 
 
 def test_the_automatic_rollback_never_pulls(tmp_path: Path) -> None:
@@ -1220,7 +1424,7 @@ def test_a_manual_rollback_never_pulls(tmp_path: Path) -> None:
     assert _compose_steps(h) == [("stop", "v0.2.0"), ("up", "v0.1.0")]
 
 
-def test_a_failed_manual_rollback_returns_to_the_running_release(tmp_path: Path) -> None:
+def test_a_failed_manual_rollback_returns_to_the_last_verified_release(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     h.install_release("v0.1.0")
     h.install_release("v0.2.0", make_current=True, deployed=True, previous="v0.1.0")
@@ -1369,7 +1573,13 @@ def test_backup_runs_after_an_interrupted_deploy_and_says_so(tmp_path: Path) -> 
 
 def test_backup_takes_the_lock_before_checking_the_deployment(tmp_path: Path) -> None:
     h = Harness(tmp_path)
-    h.install_release("v0.1.0", deployed=True)
+    # `current` points at a release whose digests are broken: checking it exits 4.
+    h.install_release(
+        "v0.1.0",
+        make_current=True,
+        deployed=True,
+        images_env="STREAMHOUSE_RELEASE_TAG=v0.1.0\n",
+    )
 
     lock_path = h.deploy_root / ".lock"
     with lock_path.open("w", encoding="utf-8") as lock_fh:
@@ -1382,6 +1592,39 @@ def test_backup_takes_the_lock_before_checking_the_deployment(tmp_path: Path) ->
             )
         finally:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+    unlocked = h.run("backup.sh", from_release="v0.1.0")
 
     assert res.returncode == 6, res.stdout + res.stderr
+    assert unlocked.returncode == 4, unlocked.stdout + unlocked.stderr
     assert h.calls("docker") == []
+
+
+def test_every_script_runs_compose_with_the_state_directory_of_the_deploy(
+    tmp_path: Path,
+) -> None:
+    # The driver's mount comes from this variable: another value in any script would make Compose
+    # recreate `streaming` with a different host directory.
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0")
+    _prepare_backup_for_restore(h, "2026-11-15")
+    runs = [
+        ("deploy.sh", "v0.1.0"),
+        ("compose.sh", "ps"),
+        ("status.sh",),
+        ("backup.sh",),
+        ("restore.sh", "2026-11-15", "--yes"),
+    ]
+
+    state_dirs_by_script: dict[str, set[str | None]] = {}
+    for script, *args in runs:
+        seen = len(h.calls("docker"))
+        res = h.run(script, *args, from_release="v0.1.0")
+        assert res.returncode == 0, f"{script}: {res.stdout}{res.stderr}"
+        state_dirs_by_script[script] = {
+            c["env"].get("STREAMHOUSE_STATE_DIR")
+            for c in h.calls("docker")[seen:]
+            if c["argv"][:1] == ["compose"]
+        }
+
+    expected = {str(h.deploy_root / "state")}
+    assert state_dirs_by_script == {script: expected for script, *_ in runs}

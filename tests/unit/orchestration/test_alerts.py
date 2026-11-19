@@ -335,18 +335,20 @@ def test_disk_high_is_critical_whenever_the_scripts_refuse_even_with_a_higher_th
 
 
 def test_the_blocking_level_is_the_one_the_deploy_and_backup_scripts_refuse_at() -> None:
-    # Both scripts call `disk-check.sh <path> <max % used>` and stop above it: the critical
-    # summary says so, so it must quote their level.
+    # The deploy and the backup call `disk-check.sh <path> <max % used>` and stop above it, and
+    # `status.sh` reports against that same level: the critical summary must quote it.
     scripts = ROOT / "deploy" / "scripts"
     levels = {
-        name: re.findall(
-            r'disk-check\.sh"\s+"\$\{?[A-Z_]+\}?"\s+(\d+)', (scripts / name).read_text("utf-8")
+        name: set(
+            re.findall(
+                r'disk-check\.sh"\s+"\$\{?[A-Z_]+\}?"\s+(\d+)', (scripts / name).read_text("utf-8")
+            )
         )
-        for name in ("deploy.sh", "backup.sh")
+        for name in ("deploy.sh", "backup.sh", "status.sh")
     }
 
-    assert levels == {name: [f"{DISK_BLOCKING_PCT:.0f}"] for name in levels}
-    assert float(levels["deploy.sh"][0]) == DISK_BLOCKING_PCT
+    assert levels == {name: {f"{DISK_BLOCKING_PCT:.0f}"} for name in levels}
+    assert float(next(iter(levels["deploy.sh"]))) == DISK_BLOCKING_PCT
 
 
 def test_backup_stale_fires_only_where_backups_are_watched() -> None:
