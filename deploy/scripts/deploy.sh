@@ -5,8 +5,8 @@
 #   0  versión desplegada y sana (o vuelta atrás manual completada)
 #   1  la versión pedida falló (también en `rollback`) y el servidor volvió a la que tenía
 #   3  la versión pedida falló y también falló la vuelta a la que tenía
-#   4  no existe releases/<tag>, digests no válidos, rollback sin versión anterior, no se pudieron
-#      descargar las imágenes (nada se tocó) o falló el primer despliegue
+#   4  no existe releases/<tag>, digests no válidos, rollback sin versión anterior o sin versión verificada,
+#      no se pudieron descargar las imágenes (nada se tocó) o falló el primer despliegue
 #   5  disco por encima del 85 % de uso
 #   6  otra operación (despliegue, copia o restauración) sostiene el cerrojo
 set -euo pipefail
@@ -27,6 +27,10 @@ if [[ "$order" == "rollback" ]]; then
   target_tag="$(previous_tag)"
   if [[ -z "$target_tag" ]]; then
     echo "No existe versión anterior (.previous-tag) a la que volver" >&2
+    exit 4
+  fi
+  if [[ -z "$(deployed_tag)" ]]; then
+    echo "No hay ninguna versión verificada (.deployed-tag) a la que volver si falla la vuelta atrás: no se ha tocado nada" >&2
     exit 4
   fi
 elif [[ "$order" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
@@ -163,6 +167,12 @@ switch_current_symlink() {
   mv -Tf "$tmp_link" "${STREAMHOUSE_DEPLOY_ROOT}/current"
 }
 
+record_deployed_tag() {
+  local tag="$1"
+  printf '%s\n' "$tag" > "${STREAMHOUSE_DEPLOY_ROOT}/.deployed-tag.tmp"
+  mv -f "${STREAMHOUSE_DEPLOY_ROOT}/.deployed-tag.tmp" "${STREAMHOUSE_DEPLOY_ROOT}/.deployed-tag"
+}
+
 wait_http_endpoint() {
   local endpoint="$1"
   local timeout_s="$2"
@@ -260,15 +270,15 @@ if bring_up_and_verify "$target_tag"; then
   current_prev="$(previous_tag)"
   cleanup_old_images "$target_tag" "$current_prev"
   echo "Versión ${target_tag} desplegada y verificada"
-  printf '%s\n' "$target_tag" > "${STREAMHOUSE_DEPLOY_ROOT}/.deployed-tag.tmp"
-  mv -f "${STREAMHOUSE_DEPLOY_ROOT}/.deployed-tag.tmp" "${STREAMHOUSE_DEPLOY_ROOT}/.deployed-tag"
+  record_deployed_tag "$target_tag"
   exit 0
 fi
 
 echo "Fallo al desplegar ${target_tag}" >&2
 
+# Only a first deploy gets here without `.deployed-tag`: a rollback without one is refused above.
 if [[ -z "$before_tag" ]]; then
-  echo "No existe ninguna versión verificada (.deployed-tag) a la que volver tras el fallo de ${target_tag}" >&2
+  echo "Fallo en el primer despliegue (${target_tag}) y no existe versión anterior a la que volver" >&2
   exit 4
 fi
 
@@ -286,8 +296,7 @@ else
 fi
 
 if bring_up_and_verify "$before_tag"; then
-  printf '%s\n' "$before_tag" > "${STREAMHOUSE_DEPLOY_ROOT}/.deployed-tag.tmp"
-  mv -f "${STREAMHOUSE_DEPLOY_ROOT}/.deployed-tag.tmp" "${STREAMHOUSE_DEPLOY_ROOT}/.deployed-tag"
+  record_deployed_tag "$before_tag"
   echo "Vuelta atrás a ${before_tag} completada tras el fallo de ${target_tag}" >&2
   exit 1
 fi

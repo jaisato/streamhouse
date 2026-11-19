@@ -1165,6 +1165,35 @@ def test_a_manual_rollback_that_cannot_return_exits_3_with_current_where_it_was(
     assert _read_tag_file(h, ".deployed-tag") == "v0.2.0"
 
 
+def test_a_rollback_without_a_verified_release_exits_4_and_touches_nothing(
+    tmp_path: Path,
+) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0")
+    h.install_release("v0.2.0", make_current=True, previous="v0.1.0")
+
+    res = h.run("deploy.sh", "rollback", from_release="v0.2.0")
+
+    assert res.returncode == 4, res.stdout + res.stderr
+    assert _compose_steps(h) == []
+    assert _current_tag(h) == "v0.2.0"
+    assert not (h.deploy_root / ".deployed-tag").exists()
+    assert "versión verificada" in (res.stdout + res.stderr).lower()
+
+
+def test_deploy_stops_the_driver_under_current_even_without_a_deployed_tag(
+    tmp_path: Path,
+) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0", make_current=True)
+    h.install_release("v0.2.0")
+
+    res = h.run("deploy.sh", "v0.2.0", from_release="v0.2.0")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert _compose_steps(h) == [("pull", "v0.2.0"), ("stop", "v0.1.0"), ("up", "v0.2.0")]
+
+
 def _install_an_interrupted_deploy(h: Harness) -> None:
     """``.deployed-tag`` says v0.1.0 but the worker died after pointing ``current`` at v0.2.0."""
     h.install_release("v0.1.0", deployed=True)

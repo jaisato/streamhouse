@@ -536,7 +536,7 @@ Códigos de salida de `deploy/scripts/deploy.sh` (`<vX.Y.Z>` o `rollback`):
 | Código | Significado | Qué hacer |
 |---:|---|---|
 | `0` | Despliegue o vuelta atrás completados y `/ready` en `200` | Nada |
-| `1` | Falló la versión pedida (la nueva, o la anterior en un `rollback`) y el servidor volvió a la que tenía en marcha | Confirmar con `status` que sigue sana y revisar en `/opt/streamhouse/logs/` el registro del intento fallido antes de publicar otra etiqueta |
+| `1` | Falló la versión pedida (la nueva, o la anterior en un `rollback`) y el servidor volvió a la última versión verificada (`.deployed-tag`), que tras un despliegue cortado puede no ser la que corría | Confirmar con `status` que sigue sana y revisar en `/opt/streamhouse/logs/` el registro del intento fallido antes de publicar otra etiqueta |
 | `2` | Orden rechazada por `ssh-gate` o uso/etiqueta no válidos | Revisar la sintaxis de la orden y `vMAJOR.MINOR.PATCH` |
 | `3` | Falló la versión pedida **y también** la vuelta a la que estaba en marcha | Entrar por SSH, inspeccionar `compose.sh ps` y logs de `postgres` / `objectstore` / `api` y restaurar si procede |
 | `4` | No existe `releases/<tag>`, falta `/opt/streamhouse/.env`, se pidió `rollback` sin `.previous-tag`, no se pudieron descargar las imágenes de la versión pedida (nada se tocó) o falló el primer despliegue | Verificar `sync`, `make deploy-bootstrap`, credenciales de GHCR y el acceso al registro; resuelto, relanzar la misma etiqueta |
