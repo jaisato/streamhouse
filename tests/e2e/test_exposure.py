@@ -364,6 +364,8 @@ def test_only_the_s3_gateway_of_the_object_store_answers_other_containers(
         "/dev/null",
         "http://objectstore:18333/messaging_pb.SeaweedS3IamCache/ListPolicies",
         input_text="\x00" * 5,
-        timeout=60.0,
+        # Creating and removing a throwaway container can exceed a minute on a loaded machine;
+        # the probe itself takes seconds.
+        timeout=180.0,
     )
     assert "grpc-status: 16" in grpc_call.stdout
