@@ -49,6 +49,7 @@ from streamhouse.streaming.aggregations.site_power_15m import site_power, site_r
 from streamhouse.streaming.batch import SilverFrames, aggregate_batch
 
 _IDENT = re.compile(r"^[A-Za-z0-9_]+$")
+_SAMPLE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _AGGREGATE_NAMES = frozenset(spec.name for spec in AGGREGATE_TABLES)
 
 
@@ -251,8 +252,12 @@ def main(argv: Sequence[str] | None = None, *, spark: SparkSession | None = None
         print(str(error), file=sys.stderr)
         return 2
 
-    if args.command != "probe" and not str(args.sample_id).strip():
-        print("Falta --sample-id (no puede ir vacío)", file=sys.stderr)
+    sample_id = str(args.sample_id).strip()
+    if args.command != "probe" and not _SAMPLE_ID.fullmatch(sample_id):
+        print(
+            "Valor no válido en --sample-id (solo [A-Za-z0-9_-], de 1 a 64 caracteres)",
+            file=sys.stderr,
+        )
         return 2
 
     session = spark if spark is not None else SparkSession.builder.getOrCreate()
@@ -262,7 +267,7 @@ def main(argv: Sequence[str] | None = None, *, spark: SparkSession | None = None
         return _run_probe(session)
 
     _ensure_schemas(session, catalog, (sample_schema, aggregates_schema, gold_schema))
-    sample_dir = Path(args.volume_root) / str(args.sample_id)
+    sample_dir = Path(args.volume_root) / sample_id
 
     if args.command == "load":
         return _run_load(

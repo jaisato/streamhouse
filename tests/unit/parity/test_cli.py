@@ -227,3 +227,18 @@ def test_parity_report_cli_prints_or_updates_doc(tmp_path: Path) -> None:
     )
     assert updated.exit_code == 0, updated.output
     assert "https://example.test/run/42" in doc.read_text(encoding="utf-8")
+
+    wrong = ParityResult(
+        ok=True,
+        rows=[ParityRow("cp_metrics_1m", "rows", 1, 1, "ok")],
+        expected_engine="local",
+        actual_engine="databricks",
+        manifest_sha256="0" * 64,
+    )
+    wrong_path = tmp_path / "wrong.json"
+    wrong_path.write_text(json.dumps({"result": wrong.to_dict()}), encoding="utf-8")
+    mismatch = runner.invoke(
+        app, ["parity", "report", "--parity", str(wrong_path), "--manifest", str(manifest_path)]
+    )
+    assert mismatch.exit_code == 3
+    assert "manifest_sha256" in mismatch.output

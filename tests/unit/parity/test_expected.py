@@ -36,7 +36,7 @@ def test_compute_expected_matches_fixture_sessions_and_is_timezone_invariant(
         source="fixtures",
     )
 
-    # First run with an explicit non-UTC session timezone (Review Focus 1) and pre-set dbt env vars.
+    # First run with an explicit non-UTC session timezone and pre-set dbt env vars.
     monkeypatch.setenv("DBT_TARGET_PATH", str(tmp_path / "prev-target"))
     monkeypatch.setenv("DBT_LOG_PATH", str(tmp_path / "prev-logs"))
     spark.conf.set("spark.sql.session.timeZone", "Europe/Madrid")

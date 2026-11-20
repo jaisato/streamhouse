@@ -199,6 +199,13 @@ def parity_report(
     result_data = raw.get("result", raw)
     result = ParityResult.from_dict(result_data)
     loaded_manifest = SampleManifest.read(manifest)
+    if result.manifest_sha256 != loaded_manifest.sha256():
+        typer.echo(
+            "El manifest_sha256 de parity.json no coincide con manifest.json: "
+            f"{result.manifest_sha256} != {loaded_manifest.sha256()}",
+            err=True,
+        )
+        raise typer.Exit(code=3)
     table = render_table(result, loaded_manifest, run_url=run_url)
     if doc is not None:
         update_doc(doc, table)

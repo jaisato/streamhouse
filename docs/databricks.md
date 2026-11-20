@@ -197,7 +197,7 @@ ejecuta sus cuatro tareas en serie (`load` → `aggregate` → `gold` → `parit
 - **SQL warehouse parado o con otro nombre**: en Free Edition el warehouse arranca bajo demanda al llegar `dbt_task`;
   si el nombre en tu cuenta no es `Serverless Starter Warehouse`, pasa `--var warehouse_name="<nombre>"` a `bundle
   validate`/`deploy`.
-- **Fallo al instalar el wheel en el entorno `spark`**: comprueba que `uv build --wheel --out-dir databricks/dist`
-  genera un único `.whl` limpio y que no quedan ruedas antiguas en `databricks/dist/`.
+- **Fallo al instalar el wheel en el entorno `spark`**: comprueba que `uv build --wheel --clear` genera un único
+  `.whl` limpio en `dist/` y que no quedan ruedas antiguas.
 - **Código de salida `3` en `parity` (`manifest_sha256` distinto)**: el `expected.json` del volume pertenece a otra
   exportación. Vuelve a ejecutar `make dab-expected SAMPLE_ID=<id>` y `make dab-upload SAMPLE_ID=<id>`.

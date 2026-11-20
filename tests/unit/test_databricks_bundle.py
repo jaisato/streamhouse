@@ -79,6 +79,8 @@ def test_bundle_environments_tasks_and_sync_paths_match_contract() -> None:
     spark_deps = " ".join(envs["spark"]["dependencies"]).lower()
     for forbidden in ("pyspark", "delta-spark", "databricks-connect", "duckdb"):
         assert forbidden not in spark_deps
+    assert "../dist/*.whl" in envs["spark"]["dependencies"]
+    assert "--clear" in bundle["artifacts"]["streamhouse"]["build"]
 
     dbt_deps = set(envs["dbt"]["dependencies"])
     assert "dbt-databricks==1.13.0" in dbt_deps

@@ -13,7 +13,7 @@ artifacts:
   streamhouse:
     type: whl
     path: ..
-    build: uv build --wheel --out-dir databricks/dist
+    build: uv build --wheel --clear
     dynamic_version: true
 
 variables:
@@ -61,7 +61,7 @@ resources:
           spec:
             environment_version: "6"
             dependencies:
-              - ./dist/*.whl
+              - ../dist/*.whl
         - environment_key: dbt
           spec:
             environment_version: "6"

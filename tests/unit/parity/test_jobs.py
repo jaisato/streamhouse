@@ -65,6 +65,9 @@ def test_validation_rejects_empty_sample_id_and_invalid_identifier(
     assert jobs.main(["load", "--sample-id", "   "]) == 2
     assert "--sample-id" in capsys.readouterr().err
 
+    assert jobs.main(["load", "--sample-id", "../escape"]) == 2
+    assert "--sample-id" in capsys.readouterr().err
+
     assert jobs.main(["probe", "--catalog", "bad;drop"]) == 2
     assert "Identificador SQL no válido" in capsys.readouterr().err
 

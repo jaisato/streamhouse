@@ -601,7 +601,7 @@ dab-cli: ## Instala el Databricks CLI fijado por SHA-256 en .tools/bin/databrick
 	./scripts/install-databricks-cli.sh
 
 dab-sample: ## Exporta una muestra de paridad (SOURCE=fixtures|lakehouse [FROM=... TO=...]) en target/parity/<sample_id>/
-	$(UV) run streamhouse parity sample --source "$(SOURCE)" --out "$(PARITY_DIR)" \
+	@$(UV) run streamhouse parity sample --source "$(SOURCE)" --out "$(PARITY_DIR)" \
 		$(if $(FROM),--from "$(FROM)",) $(if $(TO),--to "$(TO)",)
 
 dab-expected: ## Calcula expected.json en local (Spark + dbt-duckdb) para SAMPLE_ID=<id>
@@ -614,11 +614,15 @@ dab-validate: ## Valida databricks/databricks.yml para TARGET=dev|free
 dab-deploy: ## Despliega el bundle y el wheel en Databricks para TARGET=dev|free
 	cd databricks && "$(DATABRICKS_CLI)" bundle deploy -t "$(TARGET)"
 
-dab-upload: ## Sube target/parity/<SAMPLE_ID>/ (incluido expected.json) al volume de Unity Catalog de TARGET=dev|free
+dab-upload: ## Sube silver/, reference/, manifest.json y expected.json al volume de Unity Catalog de TARGET=dev|free
 	@test -n "$(SAMPLE_ID)" || { echo "uso: make dab-upload SAMPLE_ID=<id> [TARGET=dev|free]" >&2; exit 2; }
 	@set -euo pipefail; \
 	schema="$$(cd databricks && "$(DATABRICKS_CLI)" bundle summary -t "$(TARGET)" -o json | $(UV) run python -c "import json, sys; print(json.load(sys.stdin)['resources']['schemas']['sample']['name'])")"; \
-	"$(DATABRICKS_CLI)" fs cp -r --overwrite "$(PARITY_DIR)/$(SAMPLE_ID)/" "dbfs:/Volumes/$(CATALOG)/$${schema}/samples/$(SAMPLE_ID)/"
+	dest="dbfs:/Volumes/$(CATALOG)/$${schema}/samples/$(SAMPLE_ID)"; \
+	"$(DATABRICKS_CLI)" fs cp -r --overwrite "$(PARITY_DIR)/$(SAMPLE_ID)/silver" "$${dest}/silver"; \
+	"$(DATABRICKS_CLI)" fs cp -r --overwrite "$(PARITY_DIR)/$(SAMPLE_ID)/reference" "$${dest}/reference"; \
+	"$(DATABRICKS_CLI)" fs cp --overwrite "$(PARITY_DIR)/$(SAMPLE_ID)/manifest.json" "$${dest}/manifest.json"; \
+	"$(DATABRICKS_CLI)" fs cp --overwrite "$(PARITY_DIR)/$(SAMPLE_ID)/expected.json" "$${dest}/expected.json"
 
 dab-run: ## Ejecuta el job streamhouse_parity en Databricks para SAMPLE_ID=<id> y TARGET=dev|free
 	@test -n "$(SAMPLE_ID)" || { echo "uso: make dab-run SAMPLE_ID=<id> [TARGET=dev|free]" >&2; exit 2; }
