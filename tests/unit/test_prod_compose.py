@@ -18,6 +18,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[2]
 
 PROD_PROFILES = ("core", "streaming", "orchestration", "serving")
@@ -137,6 +139,22 @@ def _run_compose_config(
         text=True,
         check=False,
     )
+
+
+class _ComposeTagLoader(yaml.SafeLoader):
+    """Safe loader that keeps the value of Compose's own tags (``!reset``, ``!override``)."""
+
+
+def _untagged(loader: yaml.SafeLoader, tag_suffix: str, node: yaml.Node) -> Any:
+    if isinstance(node, yaml.ScalarNode):
+        return loader.construct_scalar(node)
+    if isinstance(node, yaml.SequenceNode):
+        return loader.construct_sequence(node, deep=True)
+    assert isinstance(node, yaml.MappingNode)
+    return loader.construct_mapping(node, deep=True)
+
+
+_ComposeTagLoader.add_multi_constructor("!", _untagged)
 
 
 @functools.lru_cache(maxsize=4)
@@ -558,7 +576,16 @@ def test_the_driver_reads_the_backup_state_read_only() -> None:
     assert state["type"] == "bind"
     assert state["source"] == "/opt/streamhouse/state"
     assert state["read_only"] is True
-    assert state["bind"]["create_host_path"] is False
+    # `create_host_path` is checked in the source file: `docker compose config` cannot tell it
+    # apart, since Compose 2.38 omits `false` and Compose 5 omits `true` (each one's default).
+    # The behavior itself is checked with real Docker in the e2e.
+    source = yaml.load((ROOT / "compose.prod.yaml").read_text(), Loader=_ComposeTagLoader)  # noqa: S506 - safe subclass
+    [source_state] = [
+        mount
+        for mount in source["services"]["streaming"]["volumes"]
+        if mount["target"] == "/host-state"
+    ]
+    assert source_state["bind"]["create_host_path"] is False
     # The driver's /tmp volume, whose disk it reports, is still there.
     tmp = "/tmp"  # noqa: S108 - the target of the driver's own volume
     assert {mount["target"] for mount in streaming["volumes"]} == {tmp, "/host-state"}
