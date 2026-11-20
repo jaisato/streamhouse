@@ -50,7 +50,6 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
-from typing import cast
 
 from delta.exceptions import (
     ConcurrentAppendException,
@@ -63,10 +62,9 @@ from delta.exceptions import (
     ProtocolChangedException,
 )
 from delta.tables import DeltaTable
-from pyspark.sql import Column, DataFrame, SparkSession
+from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.streaming.query import StreamingQuery
-from pyspark.sql.types import StructType
 
 from streamhouse.lakehouse.specs import (
     CHARGING_SESSIONS,
@@ -76,6 +74,24 @@ from streamhouse.lakehouse.specs import (
 )
 from streamhouse.logging import get_logger
 from streamhouse.streaming.aggregations import delta_stream
+from streamhouse.streaming.aggregations.session_rows import (
+    ENDED as ENDED,
+)
+from streamhouse.streaming.aggregations.session_rows import (
+    RECEIPT as RECEIPT,
+)
+from streamhouse.streaming.aggregations.session_rows import (
+    STARTED as STARTED,
+)
+from streamhouse.streaming.aggregations.session_rows import (
+    charging_sessions_schema as charging_sessions_schema,
+)
+from streamhouse.streaming.aggregations.session_rows import (
+    session_rows as session_rows,
+)
+from streamhouse.streaming.aggregations.session_rows import (
+    union_kinds as union_kinds,
+)
 from streamhouse.streaming.aggregations.site_power_15m import charge_points_reference
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.writes import checkpoint_location, txn_app_id
@@ -117,26 +133,11 @@ def merge_lock_waits() -> int:
         return _merge_lock_waits[0]
 
 
-STARTED, ENDED, RECEIPT = "started", "ended", "receipt"
 #: Columns an update does not fill: the key, and ``updated_at``, which every update sets. The
 #: partition ``start_date`` is filled like any other column: set once, when first known.
 _NOT_FILLED = frozenset({"session_id", "updated_at"})
 
 _log = get_logger(__name__)
-
-
-def _schema() -> StructType:
-    """The table's schema (parsing DDL needs the JVM, so not at import time)."""
-    return cast(StructType, StructType.fromDDL(CHARGING_SESSIONS.schema_ddl))
-
-
-def union_kinds(started: DataFrame, ended: DataFrame, receipts: DataFrame) -> DataFrame:
-    """The rows of the three Silver session tables in one frame, with their ``kind``."""
-    return (
-        started.withColumn("kind", F.lit(STARTED))
-        .unionByName(ended.withColumn("kind", F.lit(ENDED)), allowMissingColumns=True)
-        .unionByName(receipts.withColumn("kind", F.lit(RECEIPT)), allowMissingColumns=True)
-    )
 
 
 def sessions_source(spark: SparkSession, ctx: StreamingContext) -> DataFrame:
@@ -149,69 +150,10 @@ def sessions_source(spark: SparkSession, ctx: StreamingContext) -> DataFrame:
     )
 
 
-def _of(column: str, *kinds: str) -> Column:
-    """The first non-null ``column`` of the session's events of ``kinds``."""
-    return F.first(F.when(F.col("kind").isin(*kinds), F.col(column)), ignorenulls=True)
-
-
-def session_rows(batch: DataFrame, charge_points: DataFrame) -> DataFrame:
-    """One row per ``session_id`` of ``batch``, with the columns of ``charging_sessions``.
-
-    ``batch`` has the columns of :func:`union_kinds`; ``charge_points`` those of
-    :func:`~streamhouse.streaming.aggregations.site_power_15m.charge_points_reference`. The
-    events of a session agree on what they share, so any non-null value is the value; the
-    envelope (charge point, connector, region) comes from any of them, a receipt included.
-    ``started_at`` prefers the start's ``event_time`` to the end's copy of it, and
-    ``driver_pseudo_id`` the start's pseudonym, then the end's, then the receipt's (after a pepper
-    rotation it stays the one ``pepper_version`` describes). That preference holds within a
-    batch: across batches the first value merged stays (fill-only), so a receipt merged before
-    its start keeps its pseudonym while ``pepper_version`` comes from the start. MERGE rejects two
-    source rows for one target row, hence the collapse and a reference with each charge point once.
-    """
-    collapsed = batch.groupBy("session_id").agg(
-        _of("charge_point_id", STARTED, ENDED, RECEIPT).alias("charge_point_id"),
-        _of("connector_id", STARTED, ENDED, RECEIPT).alias("connector_id"),
-        _of("region", STARTED, ENDED, RECEIPT).alias("region"),
-        F.coalesce(
-            _of("driver_pseudo_id", STARTED),
-            _of("driver_pseudo_id", ENDED),
-            _of("driver_pseudo_id", RECEIPT),
-        ).alias("driver_pseudo_id"),
-        _of("pepper_version", STARTED).alias("pepper_version"),
-        _of("id_tag_type", STARTED).alias("id_tag_type"),
-        _of("tariff_id", STARTED, RECEIPT).alias("tariff_id"),
-        F.coalesce(_of("event_time", STARTED), _of("started_at", ENDED)).alias("started_at"),
-        _of("event_time", ENDED).alias("ended_at"),
-        _of("stop_reason", ENDED).alias("stop_reason"),
-        _of("meter_start_wh", STARTED).alias("meter_start_wh"),
-        _of("meter_stop_wh", ENDED).alias("meter_stop_wh"),
-        *(
-            _of(name, RECEIPT).alias(name)
-            for name in (
-                "energy_kwh",
-                "price_energy",
-                "price_time",
-                "price_total",
-                "vat_rate",
-                "payment_method",
-            )
-        ),
-        _of("status", RECEIPT).alias("payment_status"),
-        _of("receipt_id", RECEIPT).alias("receipt_id"),
-    )
-    sites = charge_points.select("charge_point_id", "site_id").dropDuplicates(["charge_point_id"])
-    rows = (
-        collapsed.join(F.broadcast(sites), "charge_point_id", "left")
-        .withColumn("updated_at", F.current_timestamp())
-        .withColumn("start_date", F.to_date("started_at"))
-    )
-    return rows.select(*(F.col(f.name).cast(f.dataType).alias(f.name) for f in _schema().fields))
-
-
 def _merge(spark: SparkSession, ctx: StreamingContext, source: DataFrame) -> None:
     fill = {
         name: F.coalesce(F.col(f"t.{name}"), F.col(f"s.{name}"))
-        for name in _schema().fieldNames()
+        for name in charging_sessions_schema().fieldNames()
         if name not in _NOT_FILLED
     }
     (
