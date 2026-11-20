@@ -1,0 +1,81 @@
+# Validación, despliegue y lanzamiento manual del bundle de paridad en Databricks Free Edition.
+# Solo workflow_dispatch (~3 min por ejecución): nunca corre en PR ni al fusionar en main.
+name: Databricks
+
+on:
+  workflow_dispatch:
+    inputs:
+      sample_id:
+        description: Identificador de la muestra ya subida al volume (ej. fixtures-20261101-06d307bf)
+        required: true
+        type: string
+      run:
+        description: Lanzar el job streamhouse_parity tras desplegar (--no-wait)
+        required: false
+        default: true
+        type: boolean
+
+permissions: {}
+
+jobs:
+  bundle:
+    name: Databricks bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: databricks
+    permissions:
+      contents: read
+    concurrency:
+      group: databricks
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.7"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Validar sample_id
+        env:
+          SAMPLE_ID: ${{ inputs.sample_id }}
+        run: |
+          if [[ ! "$SAMPLE_ID" =~ ^[a-z0-9-]{1,64}$ ]]; then
+            echo "sample_id no válido (solo [a-z0-9-], de 1 a 64 caracteres)" >&2
+            exit 2
+          fi
+
+      - name: Instalar Databricks CLI (fijado por SHA-256)
+        run: |
+          ./scripts/install-databricks-cli.sh "$RUNNER_TEMP/databricks-bin"
+          echo "$RUNNER_TEMP/databricks-bin" >> "$GITHUB_PATH"
+
+      - name: Validar y desplegar bundle (objetivo free)
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+        run: |
+          cd databricks
+          databricks bundle validate -t free
+          databricks bundle deploy -t free
+
+      - name: Lanzar job streamhouse_parity (--no-wait)
+        if: ${{ inputs.run }}
+        env:
+          SAMPLE_ID: ${{ inputs.sample_id }}
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+        run: |
+          cd databricks
+          out="$(databricks bundle run -t free streamhouse_parity --no-wait --params "sample_id=$SAMPLE_ID")"
+          {
+            echo "### Databricks parity job"
+            echo "- Muestra: \`$SAMPLE_ID\`"
+            echo '```text'
+            printf '%s\n' "$out"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

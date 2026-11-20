@@ -35,7 +35,12 @@ def _load(name: str) -> dict[str, Any]:
 
 
 def test_the_workflows_are_found() -> None:
-    assert {path.name for path in WORKFLOWS} >= {"ci.yml", "integration.yml", "release.yml"}
+    assert {path.name for path in WORKFLOWS} >= {
+        "ci.yml",
+        "databricks.yml",
+        "integration.yml",
+        "release.yml",
+    }
 
 
 @all_workflows
@@ -813,3 +818,44 @@ def test_deploy_check_reads_the_key_from_the_environment_by_name() -> None:
     assert "scripts/deploy_check.py" in e2e_recipe
     assert "--connect 127.0.0.1:$(E2E_PORT)" in e2e_recipe
     assert "--ca $(E2E_SCRATCH)/caddy-root.crt" in e2e_recipe
+
+
+def test_databricks_workflow_follows_security_and_cost_rules() -> None:
+    wf = _load("databricks.yml")
+    assert set(wf["on"]) == {"workflow_dispatch"}
+    inputs = wf["on"]["workflow_dispatch"]["inputs"]
+    assert set(inputs) == {"sample_id", "run"}
+    assert inputs["sample_id"]["required"] is True
+    assert inputs["sample_id"]["type"] == "string"
+    assert inputs["run"]["type"] == "boolean"
+    assert inputs["run"]["default"] is True
+
+    assert wf["permissions"] == {}
+    assert list(wf["jobs"]) == ["bundle"]
+    job = wf["jobs"]["bundle"]
+    assert job["environment"] == "databricks"
+    assert job["permissions"] == {"contents": "read"}
+    assert job["timeout-minutes"] <= 15
+    assert job["concurrency"] == {"group": "databricks", "cancel-in-progress": False}
+
+    ci_actions = {
+        step["uses"].split("@", 1)[0]: step["uses"]
+        for ci_job in _load("ci.yml")["jobs"].values()
+        for step in ci_job.get("steps", [])
+        if "uses" in step
+    }
+    steps = job["steps"]
+    for step in steps:
+        uses = step.get("uses", "")
+        if uses:
+            assert not uses.startswith("databricks/"), uses
+            repo = uses.split("@", 1)[0]
+            assert uses == ci_actions[repo], f"{uses} differs from ci.yml ({ci_actions[repo]})"
+        assert "${{" not in step.get("run", "")
+
+    run_texts = "\n".join(step.get("run", "") for step in steps)
+    assert "./scripts/install-databricks-cli.sh" in run_texts
+    assert "databricks bundle validate -t free" in run_texts
+    assert "databricks bundle deploy -t free" in run_texts
+    assert "databricks bundle run -t free streamhouse_parity --no-wait" in run_texts
+    assert "^[a-z0-9-]{1,64}$" in run_texts
