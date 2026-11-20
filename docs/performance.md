@@ -658,7 +658,7 @@ en total):
     **+6 400 MiB (+6,25 GiB)** (sin `producer`, 19 392 MiB / 18,94 GiB, +6 080 MiB).
 - **Resolución en el stack de producción** (`compose.prod.yaml` e `infra/terraform/variables.tf`,
   [ADR-0017](adr/0017-infraestructura-de-produccion-en-un-servidor.md)): los límites de `compose.prod.yaml`,
-  provisionales hasta la medida de ≥ 4 h que sigue pendiente («Qué sigue abierto», más abajo), fijan el suelo de
+  iniciales de producción y revisables tras la medida de ≥ 4 h que sigue abierta («Qué sigue abierto», más abajo), fijan el suelo de
   `spark-worker` (`5 760 MiB`), `streaming` (`3 712 MiB`), `objectstore` (`4 736 MiB`) y `kafka` (`1 728 MiB`),
   sin swap (`memswap_limit = memory`), y `server_type` pasa por defecto a Hetzner `cx53` (32 GB de RAM; presupuesto de
   29 696 MiB tras reservar 3 GiB al anfitrión). Las medidas reales a 50 ev/s y con 30 y 90 días de historia están
@@ -967,3 +967,21 @@ referencia medida en el propio runner. Solo compara con la misma arquitectura y 
 avisa y sale con 0); el modelo de CPU puede cambiar entre runners de GitHub (EPYC o Xeon) y el umbral de 3 veces lo
 absorbe, así que solo se anota. Cómo regenerarla:
 [CONTRIBUTING](../CONTRIBUTING.md#micro-benchmarks-y-su-referencia).
+
+## Tiempos del CI
+
+Medidos el 20-11-2026 sobre las quince ejecuciones exitosas más recientes de `.github/workflows/ci.yml` en `ubuntu-24.04`
+(del 08-11-2026 al 20-11-2026, obtenidas con
+`gh run list --workflow ci.yml --limit 25 --json databaseId,headBranch,conclusion,createdAt,updatedAt`):
+
+| Métrica | Valor medido | Detalle |
+|---|---:|---|
+| Duración total del workflow (mediana, 15 runs) | **20 min 39 s** | Rango **14 min 05 s – 32 min 59 s**; p95 **32 min 40 s** |
+| Job `Calidad` (ruta crítica) | ~18–22 min típicos | `uv sync`, `ruff`, `mypy` (174 ficheros), `6 204` tests unitarios (`≥ 85 %` exigido, ramas incluidas), `241` tests de DAG de Airflow, `104` nodos de `dbt build`, micro-benchmarks y `pip-audit` |
+| Job `Repositorio` (en paralelo) | ~1–3 min | `scripts/check_docs.py` (`< 1 s`), `actionlint`, `shellcheck`, `compose config`, `caddy validate`, `hadolint`, `gitleaks` (y Terraform + `cloud-init` cuando cambian `infra/` o `deploy/`) |
+| Suites bajo demanda (`integration`, `e2e`) | `76` integración + `12` e2e | `make test-integration` (Kafka, SeaweedFS y Postgres reales con Testcontainers) y `make e2e` (stack completo tras Caddy y `ssh-gate`) |
+
+El tiempo dominante de `Calidad` son los tests de PySpark con Spark local (`local[2]`) y la compilación de los fixtures
+de los benchmarks; `docs-check` añade menos de un segundo al job ligero `Repositorio`. El CI solo corre en pull
+requests (y como flujo llamado desde `release.yml`), nunca en `push` a `main`, para contener el gasto de minutos
+([ADR-0002](adr/0002-ci-en-un-solo-job-con-uv.md)).

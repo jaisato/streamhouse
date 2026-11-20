@@ -117,6 +117,11 @@ producción, durante los despliegues y durante las copias nocturnas:
   el rol de servicio `streamhouse_app`, que no es propietario de las tablas, no puede eliminar los disparadores de
   `audit_log` y carece de permisos `UPDATE`/`DELETE`/`TRUNCATE` sobre `audit_log` y de escritura sobre
   `alembic_version`.
+- **Databricks Free Edition (Unity Catalog, aislado)**: el bundle declarativo (`databricks/databricks.yml`) escribe
+  únicamente en sus propios schemas de Unity Catalog (`streamhouse_sample`, `streamhouse_aggregates` y
+  `streamhouse_gold`) y en su volume `samples` a partir de muestras Parquet exportadas en solo lectura
+  ([databricks.md](databricks.md), [ADR-0019](adr/0019-databricks-free-edition-y-paridad.md)). Nunca accede a
+  `s3://lakehouse` ni al servidor de producción.
 
 ## Identidades del almacén S3 y de PostgreSQL
 
@@ -148,3 +153,27 @@ arranque. En `compose.prod.yaml`, `deploy/seaweedfs/entrypoint.sh` genera seis i
 | Certificados TLS y cuenta ACME | Volumen Docker `caddy-data` | Gestionado automáticamente por Caddy; persistente entre despliegues |
 | Datos vivos y derrames a disco | Volúmenes Docker `kafka-data`, `objectstore-data`, `postgres-data`, `spark-work`, `spark-worker-tmp`, `streaming-tmp`, `api-spill`, `dashboard-spill` | En `/var/lib/docker/volumes/`; los contenedores de larga duración tienen `memswap_limit = memory` (cero swap) |
 | Copias nocturnas locales | `/var/backups/streamhouse/{current,snapshots,postgres,logs}/` | `deploy:deploy`, modo `0750`; instantáneas de 7 días con enlaces duros a las 04:50 UTC + Hetzner Backups del disco |
+
+## Camino de un evento de Kafka al dashboard y a la API
+
+1. **Emisión y contrato.** El simulador (`producer`) modela una flota de puntos de carga en seis regiones de España,
+   seudonimiza a cada conductor con HMAC-SHA256 (`STREAMHOUSE_PRODUCER_PEPPER`), inyecta defectos configurables
+   (`config/faults.yaml`) y publica mensajes conformes a `schemas/*.v1.json` en los cinco topics `ev.*` de Kafka con
+   productor idempotente (`acks=all`).
+2. **Ingesta Bronze.** La query `bronze` del driver único `streaming` lee Kafka cada 5 s y escribe `bronze_events`
+   (Delta Lake protocolo 1/2 en SeaweedFS) conservando carga útil cruda, coordenadas de Kafka y cabeceras.
+3. **Validación, deduplicación y cuarentena en Silver.** La query `silver` lee Bronze como flujo, decodifica cada
+   mensaje con el mismo validador Pydantic v2 del contrato (`mapInArrow`), deduplica por `event_id` con marca de agua de
+   1 h en RocksDB y escribe de forma idempotente (`txnAppId`/`txnVersion`) en las seis tablas tipadas de Silver; los
+   mensajes malformados van a `silver_quarantine` y al topic `ev.dlq`. Los eventos más tardíos que la marca de agua los
+   recupera cada hora el backfill idempotente de Airflow (`streaming_backfill`).
+4. **Agregados y Gold.** Otras tres queries del mismo driver mantienen `cp_metrics_1m`, `site_power_15m` y
+   `charging_sessions` (`MERGE` bajo candado compartido con la compactación). Cada hora, al completar el backfill, el
+   DAG `silver_to_gold_dbt` ejecuta `dbt build` sobre DuckDB para reconstruir los ocho marts Parquet del esquema en
+   estrella (`s3://lakehouse/gold/`), y cada noche los DAG de Great Expectations y del Art. 10 validan las cuatro capas
+   y publican resultados, Data Docs e informe de sesgos en `s3://quality/`.
+5. **Consumo en vivo.** El cuadro de mando (`dashboard`, tras Caddy en `<dominio>`) lee Gold y `quality/` con DuckDB,
+   consulta `/health` y `/metrics` del driver con token de solo lectura y muestra la demostración de portabilidad; la API
+   (`api`, tras Caddy en `api.<dominio>`) sirve al titular y a terceros autorizados directamente desde Silver y
+   `charging_sessions` en JSON, NDJSON, CSV, Parquet o exportaciones firmadas (`files.<dominio>/exports/*`), dejando cada
+   acceso encadenado en `audit_log` con ancla horaria en `s3://quality/audit/anchors/`.
