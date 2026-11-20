@@ -143,9 +143,9 @@ Qué cubre exactamente-una-vez y qué queda fuera: [Garantías y límites](docs/
   Edition (`0 €`).
 - **GitHub Actions y GHCR**: CI de PR `≈ 0,14 $` por ejecución (mediana `20 min 39 s`, solo en PR) y publicación de una
   versión `≈ 0,30–0,37 $` ([release.md](docs/release.md#coste-estimado-en-github-actions)).
-- **Proyección a ×10 (20 000 ev/s, 9 servidores + 10 TB Object Storage en Hetzner)**: **189,51 €/mes sin IVA**
-  (**229,31 €/mes** con 21 % IVA). Desglose pieza a pieza, fechas de consulta de tarifas y exclusiones en
-  [docs/costs.md](docs/costs.md).
+- **Proyección a ×10 (20 000 ev/s, 9 servidores + 1,5 TB Cloud Volumes Kafka 24 h + 10 TB Object Storage en Hetzner)**:
+  **275,31 €/mes sin IVA** (**333,13 €/mes** con 21 % IVA). Desglose pieza a pieza, fechas de consulta de tarifas y
+  exclusiones en [docs/costs.md](docs/costs.md).
 
 ## 🚀 Ejecutarlo en local
 

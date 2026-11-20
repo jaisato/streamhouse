@@ -20,7 +20,7 @@ de cartera con cifras trazables, proyección de costes a ×10 y guion de demostr
   en el job `Repositorio` del CI que verifica enlaces relativos, anclas de GitHub, columna `Fuente` en cada fila de
   «Cifras medidas», ausencia de frases caducadas y posibles secretos en `< 1 s`; `README.md` reescrito con trazabilidad
   completa y los 20 ADR; desglose de coste real en `CX53` (`35,89 €/mes` sin IVA) y proyección razonada a `20 000 ev/s`
-  (`189,51 €/mes` sin IVA en Hetzner); tiempos medidos del CI (`20 min 39 s` de mediana sobre 15 runs); y guion de vídeo
+  (`275,31 €/mes` sin IVA en Hetzner); tiempos medidos del CI (`20 min 39 s` de mediana sobre 15 runs); y guion de vídeo
   de 3 min 30 s.
 - **Paridad DuckDB–Databricks y bundle de Databricks Free Edition** (`src/streamhouse/streaming/batch.py`,
   `src/streamhouse/streaming/aggregations/session_rows.py`, `src/streamhouse/parity/`, `databricks/`,
