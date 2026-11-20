@@ -276,3 +276,9 @@ def test_main_exit_codes_and_output_format(
     assert check_docs.main(["--root", str(tmp_path)]) == 1
     out = capsys.readouterr().out
     assert "README.md:3:" in out
+
+
+def test_real_repository_documentation_passes_check_docs(check_docs: ModuleType) -> None:
+    findings = check_docs.check_repo(ROOT)
+    details = [f"{f.path.relative_to(ROOT).as_posix()}:{f.line}: {f.message}" for f in findings]
+    assert details == []

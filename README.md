@@ -112,6 +112,7 @@ Todas las decisiones con alternativas reales viven en [docs/adr/](docs/adr/READM
 | [0017](docs/adr/0017-infraestructura-de-produccion-en-un-servidor.md) | Producción en Hetzner `CX53`, Caddy, 6 identidades S3, rol `streamhouse_app` y retención 90 d | Sube de `CX43` (16 GB) a `CX53` (32 GB) para cumplir el presupuesto sin swap (`24 512 MiB`) |
 | [0018](docs/adr/0018-release-por-etiqueta-y-despliegue-por-digest.md) | Release por etiqueta `v*`, digests SHA-256, SBOM/SLSA, `ssh-gate` y vuelta atrás sin registro | Sin firma `cosign` sin claves (evita exponer repo privado en Rekor); depende de la huella SSH fijada |
 | [0019](docs/adr/0019-databricks-free-edition-y-paridad.md) | Databricks Free Edition aislado con bundle declarativo y 0 dependencias de Databricks en `uv.lock` | Sin cuenta de pago ni OIDC (PAT de 90 días en Actions); cuotas diarias sin SLA en Free Edition |
+| [0020](docs/adr/0020-demo-publica-y-cifras-trazables.md) | Cifras del README trazables por CI (`make docs-check`), demo sin secretos en git y coste ×10 verificado | Exige actualizar antes el doc/JSON fuente de cada medición y no publica insignias de CI en repo privado |
 
 ## 📏 Cifras medidas
 
@@ -174,7 +175,7 @@ Guía completa de perfiles, puertos, credenciales y `make e2e`: [docs/local-dev.
 ├── schemas/               # JSON Schema Draft 2020-12 de los 6 eventos OCPP (verificados contra deriva en CI)
 ├── scripts/               # Herramientas operativas y verificación: chaos, perf, prod_soak, release, deploy_check, check_docs
 ├── tests/                 # 6 204 unitarios, 241 DAG, 76 integración, 12 e2e, micro-benchmarks y fixtures deterministas
-└── docs/                  # Arquitectura, rendimiento (+ JSON en docs/perf/), costes, cumplimiento, runbook, 19 ADR y OpenAPI
+└── docs/                  # Arquitectura, rendimiento (+ JSON en docs/perf/), costes, cumplimiento, runbook, guion de demo, 20 ADR y OpenAPI
 ```
 
 ## 🧭 Límites y hoja de ruta
@@ -227,7 +228,8 @@ Lo que queda abiertamente acotado o fuera del alcance actual:
   [dashboard.md](docs/dashboard.md), [data-act-compliance.md](docs/data-act-compliance.md) y
   [ai-act-art10-audit.md](docs/ai-act-art10-audit.md).
 - **Rendimiento y calidad del repo**: [performance.md](docs/performance.md), [docs/perf/](docs/perf/README.md),
-  [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) y [CHANGELOG.md](CHANGELOG.md).
+  [guion del vídeo de demo](docs/video-script.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) y
+  [CHANGELOG.md](CHANGELOG.md).
 
 ## 📄 Licencia
 

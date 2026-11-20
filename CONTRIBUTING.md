@@ -132,6 +132,20 @@ rendimiento a propósito (o la referencia se queda vieja tras cambiar de tipo de
 `make bench-save` genera el mismo fichero en local; sirve para mirar los números, no para hacer commit de ellos
 (salvo que se ejecute en un runner equivalente).
 
+## Cifras del README: siempre con fuente
+
+Toda cifra medida que aparezca en la tabla `## 📏 Cifras medidas` de [README.md](README.md#-cifras-medidas) debe llevar
+en su columna `Fuente` al menos un enlace relativo que resuelva a la sección donde se documenta la medición
+(`docs/**/*.md#ancla`) o al informe JSON correspondiente (`docs/perf/*.json`). Lo que no se haya medido no se añade
+como medición; las extrapolaciones se marcan explícitamente como proyección.
+
+- `make docs-check` (`python3 scripts/check_docs.py`) valida en menos de un segundo todos los enlaces relativos y anclas
+  de GitHub, las fuentes de `Cifras medidas`, la ausencia de frases caducadas (`en construcción`, `provisional`, `TODO`,
+  `TBD`, etc.) y posibles secretos en los ficheros Markdown. Forma parte de `make repo-checks` y del job **Repositorio**
+  del CI.
+- Para comprobar también enlaces `https://` externos desde local (nunca en el CI):
+  `python3 scripts/check_docs.py --external`.
+
 ## Estilo
 
 - Python 3.12, ruff con `line-length = 100` y mypy estricto sobre `src/`, `tests/e2e` y los guiones `scripts/_stack.py`,
