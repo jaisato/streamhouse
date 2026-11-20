@@ -389,3 +389,17 @@ def test_external_check_handles_non_ascii_url_501_fallback_and_http_exception(
     assert "error de red" in findings[0].message
     assert ("GET", "https://example.org/not-impl") in seen
     assert all("::1" not in url for _, url in seen)
+
+
+def test_links_handles_balanced_and_escaped_parentheses_in_destinations(
+    check_docs: ModuleType, tmp_path: Path
+) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "guide(v2).md").write_text("# Guía\n\n## Sección\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text(
+        "# Proyecto\n\n"
+        '- [normal](docs/guide(v2).md#sección "título")\n'
+        "- [escapado](docs/guide\\(v2\\).md#sección)\n",
+        encoding="utf-8",
+    )
+    assert check_docs.check_repo(tmp_path) == []

@@ -50,10 +50,10 @@ separar Kafka, Spark, los servicios web/orquestación y el almacenamiento de obj
 | Ejecutores Spark | 4 workers con disco local NVMe para estado RocksDB y derrame de `backfill` (32 vCPU / 64 GB RAM, holgura sobre los 12–16 núcleos mínimos y la compactación horaria) | `4 × CX43` (8 vCPU, 16 GB RAM, 160 GB NVMe, 16,49 €/u) | 65,96 € |
 | Plano de control Spark y orquestación | `spark-master`, driver `streaming` y Airflow (`apiserver`, `scheduler`, `dag-processor` y tareas dbt/GX) | `1 × CX43` (8 vCPU, 16 GB RAM, 160 GB NVMe) | 16,49 € |
 | API, cuadro de mando, PostgreSQL y Caddy | Tráfico público HTTPS, `audit_log` en Postgres, exportaciones y Dashboard (incluye Hetzner Backups 20 % sobre base = 3,20 €) | `1 × CX43` + Backups | 19,69 € |
-| Almacén S3 (Hetzner Object Storage) | ~4 TB en régimen permanente (90 días de Silver + agregados + 30 días de Bronze + `quality` + `exports` a ×10; `6,49 €` base 1 TB + `3 × 5,99 €/TB`; ingress y llamadas API sin coste) | Hetzner Object Storage (4 TB, ≤ 1 TB egress/mes) | 24,46 € |
-| **Total estimado ×10 (Hetzner)** | 9 servidores + 4 TB Object Storage | | **153,57 €** |
+| Almacén S3 (Hetzner Object Storage) | ~10 TB en régimen permanente escalando ×400 la línea base de `50 ev/s` (`~12 GB` Silver 90 d → `4,8 TB`, `~9 GB` Bronze 30 d + margen `VACUUM` → `3,6 TB`, `~3,6 GB` agregados + Gold 90 d → `1,44 TB`, más `quality` y `exports`; `6,49 €` base 1 TB + `9 × 5,99 €/TB`; ingress y llamadas API sin coste) | Hetzner Object Storage (10 TB, ≤ 1 TB egress/mes) | 60,40 € |
+| **Total estimado ×10 (Hetzner)** | 9 servidores + 10 TB Object Storage | | **189,51 €** |
 
-Con el 21 % de IVA, la proyección ×10 suma **185,82 €/mes**.
+Con el 21 % de IVA, la proyección ×10 suma **229,31 €/mes**.
 
 > Si el proyecto se moviera a servicios gestionados de una nube mayor (Kafka gestionado tipo MSK/Confluent Cloud, clúster
 > Spark/Databricks gestionado, PostgreSQL gestionado y S3 estándar con peticiones por millar), el coste fijo de

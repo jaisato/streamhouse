@@ -75,9 +75,7 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 INLINE_CODE_RE = re.compile(r"(`+)(.+?)\1")
-INLINE_LINK_RE = re.compile(
-    r"!?\[((?:[^\[\]]|\[[^\]]*\])*)\]\(\s*(?:<([^>]+)>|([^)\s]+))(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)"
-)
+LINK_OPEN_RE = re.compile(r"!?\[((?:[^\[\]]|\[[^\]]*\])*)\]\(")
 REF_DEF_RE = re.compile(r"^\s{0,3}\[([^\]]+)\]:\s*<?(\S+?)>?(?:\s+.*)?$")
 MD_LINK_IN_HEADING_RE = re.compile(r"!?\[([^\]]*)\]\([^)]+\)")
 HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -189,6 +187,89 @@ def headings(md: Path) -> set[str]:
     return slugs
 
 
+def _parse_link_destination(line: str, start: int) -> tuple[str, int] | None:
+    """Parse a Markdown inline link destination starting right after ``(``."""
+    length = len(line)
+    pos = start
+    while pos < length and line[pos].isspace():
+        pos += 1
+    if pos >= length:
+        return None
+
+    if line[pos] == "<":
+        end_angle = line.find(">", pos + 1)
+        if end_angle == -1:
+            return None
+        target = line[pos + 1 : end_angle]
+        close = line.find(")", end_angle + 1)
+        return (target, close + 1) if close != -1 else None
+
+    dest_chars: list[str] = []
+    depth = 0
+    while pos < length:
+        ch = line[pos]
+        if ch == "\\" and pos + 1 < length:
+            dest_chars.append(line[pos + 1])
+            pos += 2
+            continue
+        if ch == "(":
+            depth += 1
+            dest_chars.append(ch)
+            pos += 1
+            continue
+        if ch == ")":
+            if depth == 0:
+                return "".join(dest_chars), pos + 1
+            depth -= 1
+            dest_chars.append(ch)
+            pos += 1
+            continue
+        if ch.isspace():
+            break
+        dest_chars.append(ch)
+        pos += 1
+
+    if depth != 0:
+        return None
+    while pos < length and line[pos].isspace():
+        pos += 1
+    if pos < length and line[pos] in ('"', "'"):
+        quote = line[pos]
+        pos += 1
+        while pos < length:
+            if line[pos] == "\\" and pos + 1 < length:
+                pos += 2
+                continue
+            if line[pos] == quote:
+                pos += 1
+                break
+            pos += 1
+        while pos < length and line[pos].isspace():
+            pos += 1
+    if pos < length and line[pos] == ")":
+        return "".join(dest_chars), pos + 1
+    return None
+
+
+def _iter_inline_links(line: str) -> list[tuple[str, str]]:
+    """Return ``[(text, target), ...]`` for inline links/images in ``line``."""
+    results: list[tuple[str, str]] = []
+    pos = 0
+    while True:
+        match = LINK_OPEN_RE.search(line, pos)
+        if match is None:
+            break
+        parsed = _parse_link_destination(line, match.end())
+        if parsed is None:
+            pos = match.end()
+            continue
+        target, next_pos = parsed
+        if target:
+            results.append((match.group(1), target))
+        pos = next_pos
+    return results
+
+
 def links(md: Path) -> list[Link]:
     """Extract inline links, images, and reference definitions outside code blocks."""
     found: list[Link] = []
@@ -198,10 +279,8 @@ def links(md: Path) -> list[Link]:
             found.append(Link(line=lineno, target=ref_match.group(2), text=ref_match.group(1)))
             continue
         stripped = _strip_inline_code(line)
-        for match in INLINE_LINK_RE.finditer(stripped):
-            target = match.group(2) or match.group(3) or ""
-            if target:
-                found.append(Link(line=lineno, target=target, text=match.group(1)))
+        for text, target in _iter_inline_links(stripped):
+            found.append(Link(line=lineno, target=target, text=text))
     return found
 
 
@@ -325,8 +404,7 @@ def check_metrics(readme: Path, root: Path, heading_cache: dict[Path, set[str]])
     findings: list[Finding] = []
     for row in rows:
         cell_links = [
-            m.group(2) or m.group(3) or ""
-            for m in INLINE_LINK_RE.finditer(_strip_inline_code(row.source_cell))
+            target for _, target in _iter_inline_links(_strip_inline_code(row.source_cell))
         ]
         valid_sources = [t for t in cell_links if _is_valid_metric_source(readme, root, t)]
         if not valid_sources:

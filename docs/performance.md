@@ -977,7 +977,7 @@ Medidos el 20-11-2026 sobre las quince ejecuciones exitosas más recientes de `.
 | Métrica | Valor medido | Detalle |
 |---|---:|---|
 | Duración total del workflow (mediana, 15 runs) | **20 min 39 s** | Rango **14 min 05 s – 32 min 59 s**; p95 **32 min 40 s** |
-| Job `Calidad` (ruta crítica) | ~18–22 min típicos | `uv sync`, `ruff`, `mypy` (174 ficheros), `6 209` tests unitarios (`≥ 85 %` exigido, ramas incluidas), `241` tests de DAG de Airflow, `104` nodos de `dbt build`, micro-benchmarks y `pip-audit` |
+| Job `Calidad` (ruta crítica) | ~18–22 min típicos | `uv sync`, `ruff`, `mypy` (174 ficheros), `6 210` tests unitarios (`≥ 85 %` exigido, ramas incluidas), `241` tests de DAG de Airflow, `104` nodos de `dbt build`, micro-benchmarks y `pip-audit` |
 | Job `Repositorio` (en paralelo) | ~1–3 min | `scripts/check_docs.py` (`< 1 s`), `actionlint`, `shellcheck`, `compose config`, `caddy validate`, `hadolint`, `gitleaks` (y Terraform + `cloud-init` cuando cambian `infra/` o `deploy/`) |
 | Suites bajo demanda (`integration`, `e2e`) | `76` integración + `12` e2e | `make test-integration` (Kafka, SeaweedFS y Postgres reales con Testcontainers) y `make e2e` (stack completo tras Caddy y `ssh-gate`) |
 

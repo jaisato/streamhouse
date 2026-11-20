@@ -132,7 +132,7 @@ como proyección:
 | API `/me`, carga concurrente y exportaciones | `/me`: **435–521 req/s** (`p95 136–155 ms`); 450 000 filas exportadas en **1,06 s** (Parquet, `35,3 MiB`) / **1,52 s** (CSV, `135,8 MiB`); cerrojo `audit_log` **p95 2,2 ms** | 50 clientes `/me`; trabajador DuckDB con derrame en `api-spill` (`576,8–590,5 MiB` pico, sin swap) | [api.md](docs/api.md#memoria-y-rendimiento), [performance.md](docs/performance.md#esta-pr-frente-al-día-simulado) |
 | Cuadro de mando bajo concurrencia | **0 páginas fallidas**, pico **465 MiB / 768 MiB** (`p50 0,30 s`, `p95 0,47 s`), parada del driver visible en **≤ 11,2 s** | 6 sesiones WebSocket simultáneas durante 4 min sobre 30 días de Gold (4 740 páginas) | [dashboard.md](docs/dashboard.md#lo-medido-con-un-mes-de-gold) |
 | Paridad DuckDB–Spark / Databricks | **11 / 11 tablas `ok`** (`92` métricas exactas o dentro de `1e-9`) | Muestra determinista `fixtures-20261101-06d307bf` (`sample 0,50 s`, `expected 25,97 s`, `load 7,45 s`, `aggregate 6,25 s`, `parity 4,32 s`) | [databricks.md](docs/databricks.md#tabla-de-paridad) |
-| Tiempos del CI y baterías de tests | Mediana **20 min 39 s** (15 runs, `14m05s–32m59s`); **6 209** unitarios (`≥ 85 %` cobertura) + **241** DAG + **104** dbt + **76** integración + **12** e2e | `ubuntu-24.04` (`Calidad` + `Repositorio`, `docs-check < 1 s`); medido el 20-11-2026 | [performance.md](docs/performance.md#tiempos-del-ci) |
+| Tiempos del CI y baterías de tests | Mediana **20 min 39 s** (15 runs, `14m05s–32m59s`); **6 210** unitarios (`≥ 85 %` cobertura) + **241** DAG + **104** dbt + **76** integración + **12** e2e | `ubuntu-24.04` (`Calidad` + `Repositorio`, `docs-check < 1 s`); medido el 20-11-2026 | [performance.md](docs/performance.md#tiempos-del-ci) |
 
 Qué cubre exactamente-una-vez y qué queda fuera: [Garantías y límites](docs/streaming.md#garantías-y-límites).
 
@@ -143,8 +143,8 @@ Qué cubre exactamente-una-vez y qué queda fuera: [Garantías y límites](docs/
   Edition (`0 €`).
 - **GitHub Actions y GHCR**: CI de PR `≈ 0,14 $` por ejecución (mediana `20 min 39 s`, solo en PR) y publicación de una
   versión `≈ 0,30–0,37 $` ([release.md](docs/release.md#coste-estimado-en-github-actions)).
-- **Proyección a ×10 (20 000 ev/s, 9 servidores + 4 TB Object Storage en Hetzner)**: **153,57 €/mes sin IVA**
-  (**185,82 €/mes** con 21 % IVA). Desglose pieza a pieza, fechas de consulta de tarifas y exclusiones en
+- **Proyección a ×10 (20 000 ev/s, 9 servidores + 10 TB Object Storage en Hetzner)**: **189,51 €/mes sin IVA**
+  (**229,31 €/mes** con 21 % IVA). Desglose pieza a pieza, fechas de consulta de tarifas y exclusiones en
   [docs/costs.md](docs/costs.md).
 
 ## 🚀 Ejecutarlo en local
@@ -174,7 +174,7 @@ Guía completa de perfiles, puertos, credenciales y `make e2e`: [docs/local-dev.
 ├── infra/terraform/       # Provisión declarativa del servidor CX53, IP primaria, cortafuegos y cloud-init en Hetzner
 ├── schemas/               # JSON Schema Draft 2020-12 de los 6 eventos OCPP (verificados contra deriva en CI)
 ├── scripts/               # Herramientas operativas y verificación: chaos, perf, prod_soak, release, deploy_check, check_docs
-├── tests/                 # 6 209 unitarios, 241 DAG, 76 integración, 12 e2e, micro-benchmarks y fixtures deterministas
+├── tests/                 # 6 210 unitarios, 241 DAG, 76 integración, 12 e2e, micro-benchmarks y fixtures deterministas
 └── docs/                  # Arquitectura, rendimiento (+ JSON en docs/perf/), costes, cumplimiento, runbook, guion de demo, 20 ADR y OpenAPI
 ```
 
