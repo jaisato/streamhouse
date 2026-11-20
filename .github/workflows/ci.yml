@@ -125,6 +125,9 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      - name: Documentación (check_docs)
+        run: python3 scripts/check_docs.py
+
       - name: Workflows (actionlint con shellcheck)
         run: pipx run --spec 'actionlint-py==1.7.12.25' actionlint -no-color
 

@@ -47,8 +47,9 @@ make ci                      # lo mismo que el CI: lint, tipos, tests (también 
 - `.github/workflows/ci.yml` corre en cada PR (y como flujo reutilizable `workflow_call` invocado desde `release.yml`,
   nunca en `push` a ramas) con dos jobs, que son los checks obligatorios de `main`: **Calidad** (uv, ruff, mypy, tests
   con cobertura ≥ 85 %, tests de los DAG de Airflow y pip-audit, que avisa sin bloquear) y **Repositorio** (hadolint,
-  actionlint, shellcheck sobre los scripts, validación de los ficheros compose, Caddyfile, Terraform y `cloud-init`, y
-  gitleaks sobre todo el historial). Motivos del diseño en el [ADR-0002](docs/adr/0002-ci-en-un-solo-job-con-uv.md) y el
+  actionlint, shellcheck sobre los scripts, validación de los ficheros compose, Caddyfile, Terraform, `cloud-init`,
+  documentación con `scripts/check_docs.py` y gitleaks sobre todo el historial). Motivos del diseño en el
+  [ADR-0002](docs/adr/0002-ci-en-un-solo-job-con-uv.md) y el
   [ADR-0018](docs/adr/0018-release-por-etiqueta-y-despliegue-por-digest.md).
 - `make ci` reproduce en local las mismas comprobaciones, con una diferencia: en local la auditoría de dependencias
   bloquea y en el CI solo avisa.
@@ -135,8 +136,8 @@ rendimiento a propósito (o la referencia se queda vieja tras cambiar de tipo de
 
 - Python 3.12, ruff con `line-length = 100` y mypy estricto sobre `src/`, `tests/e2e` y los guiones `scripts/_stack.py`,
   `scripts/_perf_day.py`, `scripts/chaos.py`, `scripts/perf.py`, `scripts/prod_soak.py`, `scripts/history_seed.py`,
-  `scripts/release.py`, `scripts/deploy_check.py`, `scripts/bench_compare.py` y `scripts/lakehouse_fixtures.py`
-  (`files` de `[tool.mypy]` en `pyproject.toml`).
+  `scripts/release.py`, `scripts/deploy_check.py`, `scripts/check_docs.py`, `scripts/bench_compare.py` y
+  `scripts/lakehouse_fixtures.py` (`files` de `[tool.mypy]` en `pyproject.toml`).
 - Identificadores, docstrings y comentarios de código en inglés; documentación y mensajes de commit en castellano.
 - Cobertura mínima del 85 % de líneas y ramas sobre `tests/unit`.
 - Ningún secreto en el repositorio: `.env` está ignorado y gitleaks revisa cada commit cuando los ganchos de
