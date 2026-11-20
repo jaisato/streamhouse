@@ -20,7 +20,7 @@ de cartera con cifras trazables, proyección de costes a ×10 y guion de demostr
   en el job `Repositorio` del CI que verifica enlaces relativos, anclas de GitHub, columna `Fuente` en cada fila de
   «Cifras medidas», ausencia de frases caducadas y posibles secretos en `< 1 s`; `README.md` reescrito con trazabilidad
   completa y los 20 ADR; desglose de coste real en `CX53` (`35,89 €/mes` sin IVA) y proyección razonada a `20 000 ev/s`
-  (`153,67 €/mes` sin IVA en Hetzner); tiempos medidos del CI (`20 min 39 s` de mediana sobre 15 runs); y guion de vídeo
+  (`153,57 €/mes` sin IVA en Hetzner); tiempos medidos del CI (`20 min 39 s` de mediana sobre 15 runs); y guion de vídeo
   de 3 min 30 s.
 - **Paridad DuckDB–Databricks y bundle de Databricks Free Edition** (`src/streamhouse/streaming/batch.py`,
   `src/streamhouse/streaming/aggregations/session_rows.py`, `src/streamhouse/parity/`, `databricks/`,
@@ -1101,6 +1101,3 @@ de cartera con cifras trazables, proyección de costes a ×10 y guion de demostr
   línea fija `daemon.err` con la etiqueta `streamhouse-backup`, y `deploy` entra en el grupo `systemd-journal` para
   poder leer el journal sin `sudo`. Todas las órdenes de compose de producción toman la ruta del directorio de
   `lib.sh`, también en el e2e, donde cae en su raíz temporal ([Si la copia falla](docs/runbook.md#si-la-copia-falla)).
-
-[Unreleased]: https://github.com/jaisato/streamhouse/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/jaisato/streamhouse/releases/tag/v0.1.0

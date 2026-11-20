@@ -5,8 +5,8 @@
 
 Plataforma de streaming en tiempo real (Kafka + Spark Structured Streaming) con lakehouse Delta Lake, esquema en
 estrella con dbt y DuckDB, calidad de datos con Great Expectations e informe de sesgos (AI Act Art. 10), API de
-portabilidad alineada con el EU Data Act y el RGPD, cuadro de mando en Streamlit, paridad verificada con Databricks Free
-Edition y despliegue reproducible en un único servidor Linux.
+portabilidad alineada con el EU Data Act y el RGPD, cuadro de mando en Streamlit, paridad verificada en local con bundle
+listo para Databricks Free Edition y despliegue reproducible en un único servidor Linux.
 
 ## 🎯 El problema
 
@@ -124,15 +124,15 @@ como proyección:
 | Latencia Kafka → Silver (matriz) | p50 **16,5–17,9 s**, p95 **23,5–24,4 s** (plana) | 500, 1 000, 2 000 y 2 450 ev/s (techo del simulador), 6 min, worker 2 núcleos, SeaweedFS | [performance.md](docs/performance.md#la-matriz-500-1-000-y-2-000-evs-y-2-450-el-techo-del-simulador), [perf-2000.json](docs/perf/perf-2000.json) |
 | Lote de Silver (antes / después) | **42,7 s → 7,2 s** de mediana (latencia p95 **85,9 s → 24,1 s**) | 1 000 ev/s, 6 min, misma semilla (`42`), commits paralelos y `snapshotPartitions=4` | [performance.md](docs/performance.md#las-optimizaciones-de-silver-antes-y-después), [perf-1000-despues.json](docs/perf/perf-1000-despues.json) |
 | Caos (`make chaos` y `make chaos-store`) | **0 perdidos / 0 duplicados** (`68 220` y `69 232` ev; `92 502` ev en corte S3 de 60 s) | `SIGKILL` a worker (`6,0–8,3 s`), driver (`30,7–41,9 s`) y broker (`23,4–24,0 s`); parada S3 (`46,5 s`) | [runbook.md](docs/runbook.md#caos-reproducible) |
-| Resistencia (45 min) y día simulado (190 min) | 45 min: latencia plana, driver `2,65 GiB`, worker `3,45 GiB`; 190 min: compactación `483 → 29` ficheros (`0` `busy` en `7 600` lecturas), pero 4 OOM de ejecutor → subió a `CX53` | 500 ev/s; verificación posterior de 40 min con backfill en disco cerró `ok: true` (`0/0` reconciliación, `OPTIMIZE` 2.ª pasada `1,8 s`) | [performance.md](docs/performance.md#prueba-de-resistencia-45-minutos-a-500-evs), [perf-day.json](docs/perf/perf-day.json), [perf-verify-observability.json](docs/perf/perf-verify-observability.json) |
+| Resistencia (45 min) y día simulado (190 min) | 45 min: latencia plana, driver `2,65 GiB`, worker `3,45 GiB`; 190 min: compactación `483 → 29` ficheros (`0` `busy` en `7 600` lecturas), pero 4 OOM de ejecutor → subió a `CX53` | 500 ev/s; verificación posterior de 40 min con backfill en disco cerró `ok: true` (`0/0` reconciliación, `OPTIMIZE` 2.ª pasada `1,8 s`, con 1 `oom_kill` de ejecutor al iniciar el backfill reintentado por Spark) | [performance.md](docs/performance.md#prueba-de-resistencia-45-minutos-a-500-evs), [perf-day.json](docs/perf/perf-day.json), [perf-verify-observability.json](docs/perf/perf-verify-observability.json) |
 | Stack de producción en local (60 min, 14 servicios) | **`0` `max_events`, `0` OOM, `0,0 MiB` swap** (`spark-worker` `3 412 MiB`, `streaming` `2 670 MiB`, suma picos `9 171 MiB` sobre `24 512 MiB`) | `compose.prod.yaml` sin swap (`memswap_limit = memory`), 50 ev/s, 11 DAG despausados | [performance.md](docs/performance.md#producción-en-local-60-minutos-a-50-evs-y-presupuesto-de-memoria), [perf-prod-local.json](docs/perf/perf-prod-local.json) |
 | Historia a 90 días (`dbt build`, dashboard, API) | `gold build --target prod`: **163,2 s** (`1 085,6 MiB` anón., `104/104` PASS); dashboard 6 págs: **3,15 s** (`637,5 / 768 MiB`); `/me/sessions` sin `since`: **402,8 ms** p50 / **473,2 ms** p95 | 90 días sembrados (`46,7 M` filas `cp_metrics_1m`, `1,89 M` sesiones, `2,84 GiB` Gold), contenedor de tarea `1 536 MiB` sin swap | [performance.md](docs/performance.md#historia-sembrada-30-y-90-días-y-proyección-de-disco-a-90-días), [perf-history.json](docs/perf/perf-history.json) |
 | Micro-benchmarks (`make bench`, runner CI) | Decodificador **264 ms** (`37 900 msg/s`), Silver 20k **7,8 s**, hash auditoría **9,5 µs**, página 1k sobre 1 M filas **18,9–19,1 ms** | Runner `ubuntu-24.04` AMD EPYC 9V74 (`tests/perf/baseline.json`, umbral CI `3×`) | [performance.md](docs/performance.md#micro-benchmarks-make-bench) |
 | `dbt build` en CI y en stack local | En local: tarea Airflow **6,3–8,2 s** (`1,9–2,5 s` dbt, `227 MiB` pico, `0` errores en `21 332` lecturas concurrentes) | 8 marts Parquet, `104` nodos (86 tests de datos + 5 unitarios), DuckDB | [data-model.md](docs/data-model.md#medido) |
-| API `/me`, carga concurrente y exportaciones | `/me`: **435–521 req/s** (`p95 136–155 ms`); 450 000 filas exportadas en **1,06 s** (Parquet, `35,3 MiB`) / **1,52 s** (CSV, `135,8 MiB`); cerrojo `audit_log` **p95 2,2 ms** | 50 clientes `/me`; trabajador DuckDB con derrame en `api-spill` (`576–591 MiB` pico, sin swap) | [api.md](docs/api.md#memoria-y-rendimiento), [performance.md](docs/performance.md#esta-pr-frente-al-día-simulado) |
+| API `/me`, carga concurrente y exportaciones | `/me`: **435–521 req/s** (`p95 136–155 ms`); 450 000 filas exportadas en **1,06 s** (Parquet, `35,3 MiB`) / **1,52 s** (CSV, `135,8 MiB`); cerrojo `audit_log` **p95 2,2 ms** | 50 clientes `/me`; trabajador DuckDB con derrame en `api-spill` (`576,8–590,5 MiB` pico, sin swap) | [api.md](docs/api.md#memoria-y-rendimiento), [performance.md](docs/performance.md#esta-pr-frente-al-día-simulado) |
 | Cuadro de mando bajo concurrencia | **0 páginas fallidas**, pico **465 MiB / 768 MiB** (`p50 0,30 s`, `p95 0,47 s`), parada del driver visible en **≤ 11,2 s** | 6 sesiones WebSocket simultáneas durante 4 min sobre 30 días de Gold (4 740 páginas) | [dashboard.md](docs/dashboard.md#lo-medido-con-un-mes-de-gold) |
 | Paridad DuckDB–Spark / Databricks | **11 / 11 tablas `ok`** (`92` métricas exactas o dentro de `1e-9`) | Muestra determinista `fixtures-20261101-06d307bf` (`sample 0,50 s`, `expected 25,97 s`, `load 7,45 s`, `aggregate 6,25 s`, `parity 4,32 s`) | [databricks.md](docs/databricks.md#tabla-de-paridad) |
-| Tiempos del CI y baterías de tests | Mediana **20 min 39 s** (15 runs, `14m05s–32m59s`); **6 204** unitarios (`≥ 85 %` cobertura) + **241** DAG + **104** dbt + **76** integración + **12** e2e | `ubuntu-24.04` (`Calidad` + `Repositorio`, `docs-check < 1 s`); medido el 20-11-2026 | [performance.md](docs/performance.md#tiempos-del-ci) |
+| Tiempos del CI y baterías de tests | Mediana **20 min 39 s** (15 runs, `14m05s–32m59s`); **6 209** unitarios (`≥ 85 %` cobertura) + **241** DAG + **104** dbt + **76** integración + **12** e2e | `ubuntu-24.04` (`Calidad` + `Repositorio`, `docs-check < 1 s`); medido el 20-11-2026 | [performance.md](docs/performance.md#tiempos-del-ci) |
 
 Qué cubre exactamente-una-vez y qué queda fuera: [Garantías y límites](docs/streaming.md#garantías-y-límites).
 
@@ -143,8 +143,8 @@ Qué cubre exactamente-una-vez y qué queda fuera: [Garantías y límites](docs/
   Edition (`0 €`).
 - **GitHub Actions y GHCR**: CI de PR `≈ 0,14 $` por ejecución (mediana `20 min 39 s`, solo en PR) y publicación de una
   versión `≈ 0,30–0,37 $` ([release.md](docs/release.md#coste-estimado-en-github-actions)).
-- **Proyección a ×10 (20 000 ev/s, 9 servidores + 4 TB Object Storage en Hetzner)**: **153,67 €/mes sin IVA**
-  (**185,94 €/mes** con 21 % IVA). Desglose pieza a pieza, fechas de consulta de tarifas y exclusiones en
+- **Proyección a ×10 (20 000 ev/s, 9 servidores + 4 TB Object Storage en Hetzner)**: **153,57 €/mes sin IVA**
+  (**185,82 €/mes** con 21 % IVA). Desglose pieza a pieza, fechas de consulta de tarifas y exclusiones en
   [docs/costs.md](docs/costs.md).
 
 ## 🚀 Ejecutarlo en local
@@ -174,7 +174,7 @@ Guía completa de perfiles, puertos, credenciales y `make e2e`: [docs/local-dev.
 ├── infra/terraform/       # Provisión declarativa del servidor CX53, IP primaria, cortafuegos y cloud-init en Hetzner
 ├── schemas/               # JSON Schema Draft 2020-12 de los 6 eventos OCPP (verificados contra deriva en CI)
 ├── scripts/               # Herramientas operativas y verificación: chaos, perf, prod_soak, release, deploy_check, check_docs
-├── tests/                 # 6 204 unitarios, 241 DAG, 76 integración, 12 e2e, micro-benchmarks y fixtures deterministas
+├── tests/                 # 6 209 unitarios, 241 DAG, 76 integración, 12 e2e, micro-benchmarks y fixtures deterministas
 └── docs/                  # Arquitectura, rendimiento (+ JSON en docs/perf/), costes, cumplimiento, runbook, guion de demo, 20 ADR y OpenAPI
 ```
 

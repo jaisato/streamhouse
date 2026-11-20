@@ -173,7 +173,8 @@ arranque. En `compose.prod.yaml`, `deploy/seaweedfs/entrypoint.sh` genera seis i
    estrella (`s3://lakehouse/gold/`), y cada noche los DAG de Great Expectations y del Art. 10 validan las cuatro capas
    y publican resultados, Data Docs e informe de sesgos en `s3://quality/`.
 5. **Consumo en vivo.** El cuadro de mando (`dashboard`, tras Caddy en `<dominio>`) lee Gold y `quality/` con DuckDB,
-   consulta `/health` y `/metrics` del driver con token de solo lectura y muestra la demostración de portabilidad; la API
+   consulta `/health` del driver (con token de solo lectura) y `/ready` y `/metrics` de la API (con
+   `STREAMHOUSE_API_METRICS_TOKEN`) y muestra la demostración de portabilidad; la API
    (`api`, tras Caddy en `api.<dominio>`) sirve al titular y a terceros autorizados directamente desde Silver y
    `charging_sessions` en JSON, NDJSON, CSV, Parquet o exportaciones firmadas (`files.<dominio>/exports/*`), dejando cada
    acceso encadenado en `audit_log` con ancla horaria en `s3://quality/audit/anchors/`.

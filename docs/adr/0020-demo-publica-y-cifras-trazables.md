@@ -45,7 +45,7 @@ explícito.
    diseño por defecto del Art. 3(1) para productos puestos en el mercado después de esa fecha, acompañados siempre de
    «sin valor de asesoramiento legal».
 5. **Proyección de coste ×10 sobre precios verificados de Hetzner (`docs/costs.md`):** tanto el coste actual en
-   producción (`CX53`, `35,89 €/mes` sin IVA) como la proyección a `20 000 ev/s` (`153,67 €/mes` sin IVA) citan URL y
+   producción (`CX53`, `35,89 €/mes` sin IVA) como la proyección a `20 000 ev/s` (`153,57 €/mes` sin IVA) citan URL y
    fecha de consulta de tarifas; las alternativas gestionadas en otras nubes se mencionan sin inventar precios.
 
 ## Alternativas consideradas

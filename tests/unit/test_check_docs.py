@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import importlib.util
 import sys
 import urllib.error
@@ -45,6 +46,11 @@ def test_slugify_matches_github_anchors_with_accents_symbols_and_inline_code(
     )
     assert check_docs.slugify("`--target ci` y [dbt](docs/data-model.md)") == "--target-ci-y-dbt"
     assert check_docs.slugify("Garantías y límites") == "garantías-y-límites"
+    assert check_docs.slugify("🏗️ Arquitectura") == "-arquitectura"
+    assert check_docs.slugify("⚖️ Cumplimiento") == "-cumplimiento"
+    assert check_docs.slugify("Configurar `<dominio>` y <span>nota</span>") == (
+        "configurar-dominio-y-nota"
+    )
 
 
 def test_headings_handles_duplicates_and_ignores_code_fences(
@@ -282,3 +288,104 @@ def test_real_repository_documentation_passes_check_docs(check_docs: ModuleType)
     findings = check_docs.check_repo(ROOT)
     details = [f"{f.path.relative_to(ROOT).as_posix()}:{f.line}: {f.message}" for f in findings]
     assert details == []
+
+
+def test_relative_root_and_query_string_links_resolve_cleanly(
+    check_docs: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "guide.md").write_text("# Guía\n\n## Sección\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text(
+        "# Inicio\n\n- [local](#inicio)\n- [query](docs/guide.md?plain=1#sección)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    assert check_docs.check_repo(Path(".")) == []
+
+
+def test_metric_source_blocks_parent_traversal_and_empty_table(
+    check_docs: ModuleType, tmp_path: Path
+) -> None:
+    (tmp_path / "docs" / "sub").mkdir(parents=True)
+    (tmp_path / "README.md").write_text(
+        "# Inicio\n\n"
+        "## 📏 Cifras medidas\n\n"
+        "| Qué | Medido | Fuente |\n"
+        "|-|-|-|\n"
+        "| Escape | 1 | [trampa](docs/sub/../../README.md#inicio) |\n",
+        encoding="utf-8",
+    )
+    findings = check_docs.check_repo(tmp_path)
+    assert len(findings) == 1
+    assert "Fuente" in findings[0].message
+
+    (tmp_path / "README.md").write_text(
+        "# Inicio\n\n## 📏 Cifras medidas\n\n| Qué | Fuente |\n|---|---|\n\nTexto.\n",
+        encoding="utf-8",
+    )
+    empty_findings = check_docs.check_repo(tmp_path)
+    assert len(empty_findings) == 1
+    assert "no contiene filas" in empty_findings[0].message
+
+
+def test_secrets_like_detects_extended_token_families(
+    check_docs: ModuleType, tmp_path: Path
+) -> None:
+    (tmp_path / "docs").mkdir()
+    tokens = [
+        "dapi" + "ABCDEF0123456789" * 2,
+        "ghs_" + "A1b2C3d4E5f6G7h8I9j0K1",
+        "sk_live_" + "A1b2C3d4E5f6G7h8I9j0K1",
+        "sk-proj-" + "A1b2C3d4E5f6G7h8I9j0K1",
+    ]
+    (tmp_path / "docs" / "tokens.md").write_text(
+        "# Tokens\n\n" + "\n".join(tokens) + "\n",
+        encoding="utf-8",
+    )
+    findings = check_docs.check_repo(tmp_path)
+    assert [f.line for f in findings] == [3, 4, 5, 6]
+
+
+def test_external_check_handles_non_ascii_url_501_fallback_and_http_exception(
+    check_docs: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "README.md").write_text(
+        "# Proyecto\n\n"
+        "- [iri](https://example.org/wiki/Vehículo#ancla)\n"
+        "- [not-impl](https://example.org/not-impl)\n"
+        "- [drop](https://example.org/drop)\n"
+        "- [ipv6-local](http://[::1]:8000/health)\n",
+        encoding="utf-8",
+    )
+
+    class _Resp:
+        def __init__(self, status: int) -> None:
+            self.status = status
+
+        def __enter__(self) -> _Resp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    seen: list[tuple[str, str]] = []
+
+    def _fake_urlopen(req: Any, timeout: float = 10.0) -> _Resp:
+        seen.append((req.method, req.full_url))
+        if "Veh%C3%ADculo" in req.full_url:
+            assert "#" not in req.full_url
+            return _Resp(200)
+        if req.full_url.endswith("/not-impl"):
+            if req.method == "HEAD":
+                raise urllib.error.HTTPError(req.full_url, 501, "Not Implemented", {}, None)
+            return _Resp(200)
+        raise http.client.RemoteDisconnected("Remote end closed connection")
+
+    monkeypatch.setattr(check_docs.urllib.request, "urlopen", _fake_urlopen)
+
+    findings = check_docs.check_repo(tmp_path, check_external=True)
+    assert len(findings) == 1
+    assert findings[0].line == 5
+    assert "error de red" in findings[0].message
+    assert ("GET", "https://example.org/not-impl") in seen
+    assert all("::1" not in url for _, url in seen)

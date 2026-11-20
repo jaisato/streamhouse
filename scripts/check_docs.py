@@ -8,6 +8,7 @@ job without installing project dependencies.
 from __future__ import annotations
 
 import argparse
+import http.client
 import re
 import unicodedata
 import urllib.error
@@ -51,8 +52,8 @@ STALE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
 ) + tuple((word, re.compile(rf"\b{re.escape(word)}\b")) for word in STALE_EXACT_WORDS)
 
 SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("token tipo dapi", re.compile(r"\bdapi[0-9a-f]{32}\b")),
-    ("token tipo ghp_", re.compile(r"\bghp_[A-Za-z0-9]{20,}\b")),
+    ("token tipo dapi", re.compile(r"\bdapi[0-9a-fA-F]{32}\b")),
+    ("token de GitHub", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
     ("token tipo github_pat_", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
     (
         "bloque de clave privada PEM/PGP",
@@ -61,7 +62,14 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?:RSA|OPENSSH|EC|DSA|PGP) (?:PRIVATE|PUBLIC|MESSAGE))"
         ),
     ),
-    ("clave tipo sk_/pk_", re.compile(r"\b(?:sk|pk)_[A-Za-z0-9]{20,}\b")),
+    (
+        "clave tipo sk_/pk_",
+        re.compile(r"\b(?:sk|pk)_(?:live_|test_)?[A-Za-z0-9]{20,}\b"),
+    ),
+    (
+        "clave tipo sk-",
+        re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b"),
+    ),
 )
 
 FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
@@ -74,7 +82,7 @@ REF_DEF_RE = re.compile(r"^\s{0,3}\[([^\]]+)\]:\s*<?(\S+?)>?(?:\s+.*)?$")
 MD_LINK_IN_HEADING_RE = re.compile(r"!?\[([^\]]*)\]\([^)]+\)")
 HTML_TAG_RE = re.compile(r"<[^>]+>")
 NON_URL_SCHEMES = ("mailto:", "tel:", "javascript:", "data:")
-EXTERNAL_SKIP_HOSTS = frozenset({"localhost", "127.0.0.1", "0.0.0.0"})  # noqa: S104
+EXTERNAL_SKIP_HOSTS = frozenset({"localhost", "127.0.0.1", "0.0.0.0", "::1"})  # noqa: S104
 
 
 @dataclass(frozen=True)
@@ -131,18 +139,34 @@ def _strip_inline_code(line: str) -> str:
     return INLINE_CODE_RE.sub(lambda m: " " * len(m.group(0)), line)
 
 
+def _is_variation_selector(ch: str) -> bool:
+    code = ord(ch)
+    return 0xFE00 <= code <= 0xFE0F or 0xE0100 <= code <= 0xE01EF or code == 0x20E3
+
+
 def slugify(heading: str) -> str:
     """Compute the GitHub anchor slug for a Markdown heading."""
     cleaned = heading.strip()
     cleaned = MD_LINK_IN_HEADING_RE.sub(r"\1", cleaned)
-    cleaned = INLINE_CODE_RE.sub(r"\2", cleaned)
+    # Strip raw HTML tags only outside inline code so headings like `` `<dominio>` `` keep text.
+    code_spans: list[str] = []
+
+    def _stash_code(match: re.Match[str]) -> str:
+        code_spans.append(match.group(2))
+        return f"\x00CODE{len(code_spans) - 1}\x00"
+
+    cleaned = INLINE_CODE_RE.sub(_stash_code, cleaned)
     cleaned = HTML_TAG_RE.sub("", cleaned)
+    for idx, span in enumerate(code_spans):
+        cleaned = cleaned.replace(f"\x00CODE{idx}\x00", span)
     cleaned = cleaned.replace("**", "").replace("__", "").replace("~~", "")
 
     chars: list[str] = []
     for ch in cleaned.lower():
         if ch in (" ", "-", "_"):
             chars.append(ch)
+            continue
+        if _is_variation_selector(ch):
             continue
         category = unicodedata.category(ch)
         if category[0] in ("L", "M", "N"):
@@ -206,7 +230,7 @@ def _split_table_row(line: str) -> list[str]:
 
 
 def _is_separator_row(cells: Sequence[str]) -> bool:
-    return bool(cells) and all(re.fullmatch(r":?-{2,}:?", c.strip()) is not None for c in cells)
+    return bool(cells) and all(re.fullmatch(r":?-{1,}:?", c.strip()) is not None for c in cells)
 
 
 def metric_rows(readme: Path) -> tuple[int | None, bool, list[Row]]:
@@ -233,7 +257,7 @@ def metric_rows(readme: Path) -> tuple[int | None, bool, list[Row]]:
             continue
         stripped = line.strip()
         if not stripped.startswith("|"):
-            if table_header_line is not None and rows:
+            if table_header_line is not None and not expect_sep:
                 break
             continue
         cells = _split_table_row(stripped)
@@ -256,14 +280,22 @@ def metric_rows(readme: Path) -> tuple[int | None, bool, list[Row]]:
     return table_header_line, source_col is not None, rows
 
 
-def _is_valid_metric_source(target: str) -> bool:
+def _is_valid_metric_source(readme: Path, root: Path, target: str) -> bool:
     if target.startswith(("http://", "https://", "#")) or target.startswith(NON_URL_SCHEMES):
         return False
     path_part, _, fragment = target.partition("#")
-    norm = path_part.lstrip("./")
-    if norm.startswith("docs/perf/") and norm.endswith(".json"):
+    decoded_path = urllib.parse.unquote(path_part.partition("?")[0])
+    if not decoded_path:
+        return False
+    dest = (readme.parent / decoded_path).resolve()
+    try:
+        rel = dest.relative_to(root.resolve())
+    except ValueError:
+        return False
+    parts = rel.parts
+    if len(parts) >= 3 and parts[0] == "docs" and parts[1] == "perf" and rel.suffix == ".json":
         return True
-    return norm.startswith("docs/") and norm.endswith(".md") and bool(fragment)
+    return len(parts) >= 2 and parts[0] == "docs" and rel.suffix == ".md" and bool(fragment)
 
 
 def check_metrics(readme: Path, root: Path, heading_cache: dict[Path, set[str]]) -> list[Finding]:
@@ -281,6 +313,14 @@ def check_metrics(readme: Path, root: Path, heading_cache: dict[Path, set[str]])
                 message="La tabla de «Cifras medidas» debe incluir una columna «Fuente»",
             )
         ]
+    if not rows:
+        return [
+            Finding(
+                path=readme,
+                line=header_line,
+                message="La tabla de «Cifras medidas» no contiene filas de datos",
+            )
+        ]
 
     findings: list[Finding] = []
     for row in rows:
@@ -288,7 +328,7 @@ def check_metrics(readme: Path, root: Path, heading_cache: dict[Path, set[str]])
             m.group(2) or m.group(3) or ""
             for m in INLINE_LINK_RE.finditer(_strip_inline_code(row.source_cell))
         ]
-        valid_sources = [t for t in cell_links if _is_valid_metric_source(t)]
+        valid_sources = [t for t in cell_links if _is_valid_metric_source(readme, root, t)]
         if not valid_sources:
             findings.append(
                 Finding(
@@ -384,10 +424,10 @@ def _check_relative_target(
     heading_cache: dict[Path, set[str]],
 ) -> list[Finding]:
     path_part, has_hash, fragment = target.partition("#")
-    decoded_path = urllib.parse.unquote(path_part)
+    decoded_path = urllib.parse.unquote(path_part.partition("?")[0])
     decoded_fragment = urllib.parse.unquote(fragment)
 
-    dest = md if not decoded_path else (md.parent / decoded_path).resolve()
+    dest = md.resolve() if not decoded_path else (md.parent / decoded_path).resolve()
     try:
         dest.relative_to(root.resolve())
     except ValueError:
@@ -423,10 +463,26 @@ def _should_check_external(url: str) -> bool:
     return not host.endswith((".localhost", ".example.test", ".test", ".invalid"))
 
 
+def _normalize_external_url(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    ascii_host = host.encode("idna").decode("ascii")
+    if ":" in ascii_host and not ascii_host.startswith("["):
+        ascii_host = f"[{ascii_host}]"
+    netloc = f"{ascii_host}:{parts.port}" if parts.port is not None else ascii_host
+    path = urllib.parse.quote(parts.path, safe="/:@!$&'()*+,;=-._~%")
+    query = urllib.parse.quote(parts.query, safe="=&/:@!$'()*+,;?-._~%")
+    return urllib.parse.urlunsplit((parts.scheme, netloc, path, query, ""))
+
+
 def _probe_external(url: str, timeout: float = 10.0) -> str | None:
     headers = {"User-Agent": "streamhouse-docs-check/1.0"}
+    try:
+        normalized = _normalize_external_url(url)
+    except (ValueError, UnicodeError) as exc:
+        return f"URL no válida ({exc})"
     for method in ("HEAD", "GET"):
-        req = urllib.request.Request(url, headers=headers, method=method)  # noqa: S310
+        req = urllib.request.Request(normalized, headers=headers, method=method)  # noqa: S310
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
                 status = getattr(resp, "status", 200)
@@ -434,23 +490,30 @@ def _probe_external(url: str, timeout: float = 10.0) -> str | None:
                     return None
                 return f"HTTP {status}"
         except urllib.error.HTTPError as exc:
-            if method == "HEAD" and exc.code in (403, 405):
+            if method == "HEAD" and exc.code in (403, 405, 501):
                 continue
             return f"HTTP {exc.code}"
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+            ValueError,
+        ) as exc:
             return f"error de red ({exc})"
     return "sin respuesta"
 
 
 def check_repo(root: Path, *, check_external: bool = False) -> list[Finding]:
     """Run all documentation checks across ``root`` and return sorted findings."""
+    resolved_root = root.resolve()
     findings: list[Finding] = []
     heading_cache: dict[Path, set[str]] = {}
     external_cache: dict[str, str | None] = {}
 
-    for md in _markdown_files(root):
+    for md in _markdown_files(resolved_root):
         findings.extend(secrets_like(md))
-        if _is_stale_scope(md, root):
+        if _is_stale_scope(md, resolved_root):
             findings.extend(stale(md))
 
         for link in links(md):
@@ -471,9 +534,11 @@ def check_repo(root: Path, *, check_external: bool = False) -> list[Finding]:
                             )
                         )
                 continue
-            findings.extend(_check_relative_target(md, link.line, target, root, heading_cache))
+            findings.extend(
+                _check_relative_target(md, link.line, target, resolved_root, heading_cache)
+            )
 
-    findings.extend(check_metrics(root / "README.md", root, heading_cache))
+    findings.extend(check_metrics(resolved_root / "README.md", resolved_root, heading_cache))
     findings.sort(key=lambda f: (f.path.as_posix(), f.line, f.message))
     return findings
 
