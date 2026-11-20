@@ -85,6 +85,8 @@ OK     postgres       6 ms  postgres localhost:5432/streamhouse: PostgreSQL 17.1
 | `make image-scan` | Escanea con Trivy (`--ignore-unfixed`, `.trivyignore.yaml`) las tres imágenes propias (`app` y `airflow` bloquean HIGH/CRITICAL; `spark` bloquea CRITICAL) e informa de las de terceros. |
 | `make e2e` | Levanta el stack completo de producción en local en un proyecto aislado (`streamhouse-e2e`, Caddy con `tls internal` en `127.0.0.1:18443`, seis identidades S3 y rol `streamhouse_app`, sin tocar `streamhouse-*:local`), pasa por el guardián `ssh-gate` y ejecuta `tests/e2e` ([más abajo](#verificación-de-producción-en-local-make-e2e)). `KEEP=1` conserva el stack al acabar; `make e2e-down` lo destruye. |
 | `make prod-soak` | Con el stack de `make e2e KEEP=1` en marcha, mide 60 minutos a 50 ev/s en los 14 servicios de larga duración (`docker stats` + cgroup v2: `memory.peak`, `anon`, `max`, `oom_kill`, swap) y escribe `docs/perf/perf-prod-local.json`. |
+| `make dab-sample`, `make dab-expected` | Exportan una muestra de paridad (`SOURCE=fixtures\|lakehouse`) a `target/parity/<sample_id>/` con DuckDB y calculan `expected.json` en local con Spark + dbt-duckdb ([databricks.md](databricks.md)). |
+| `make dab-cli`, `dab-validate`, `dab-deploy`, `dab-upload`, `dab-run`, `dab-parity`, `dab-destroy` | Instalan el Databricks CLI fijado por SHA-256 en `.tools/bin/` y gestionan el ciclo completo del bundle de paridad sobre Databricks Free Edition ([databricks.md](databricks.md)). |
 | `make ps` | Estado de todos los servicios, también los parados. |
 | `make logs` | Sigue los logs: `make logs SERVICE=objectstore` para un solo servicio. |
 | `make down` | Para todos los servicios y conserva los volúmenes. |

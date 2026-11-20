@@ -1,18 +1,18 @@
 version: 2
 
-# Las fuentes son de solo lectura (un solo escritor Delta: el driver de streaming). DuckDB las lee
-# con delta_scan y read_parquet en external_location (dbt-duckdb, sin el plugin delta). {name} es el
-# nombre de cada tabla. Los agregados están donde los escribe el driver: STREAMHOUSE_DBT_AGGREGATES_URI
-# es s3://<bucket de streaming> (STREAMHOUSE_STREAMING_BUCKET) en prod. La referencia, donde la exporta
-# el productor: STREAMHOUSE_DBT_LAKEHOUSE_URI es s3://<lakehouse> (STREAMHOUSE_S3_LAKEHOUSE_BUCKET) en
-# prod y STREAMHOUSE_DBT_REFERENCE_PREFIX su prefijo (STREAMHOUSE_STREAMING_REFERENCE_PREFIX; reference
-# en ci). En ci las dos URI son la ruta absoluta de tests/fixtures/lakehouse.
+# Las fuentes son de solo lectura (un solo escritor Delta: el driver de streaming en local/prod, o
+# el job batch sobre Unity Catalog en Databricks). En DuckDB se leen con delta_scan y read_parquet
+# mediante external_location (dbt-duckdb, sin el plugin delta); en Databricks se resuelven como
+# tablas de Unity Catalog mediante var('source_catalog'), var('aggregates_schema') y
+# var('sample_schema'), despachando únicamente por target.type.
 sources:
   - name: lakehouse
     description: Agregados Delta que escribe el driver de streaming.
+    database: "{{ var('source_catalog') if target.type == 'databricks' else none }}"
+    schema: "{{ var('aggregates_schema') if target.type == 'databricks' else none }}"
     config:
       meta:
-        external_location: "delta_scan('{{ env_var('STREAMHOUSE_DBT_AGGREGATES_URI') }}/aggregates/{name}')"
+        external_location: "{% if target.type == 'duckdb' %}delta_scan('{{ env_var('STREAMHOUSE_DBT_AGGREGATES_URI') }}/aggregates/{name}'){% endif %}"
     tables:
       - name: charging_sessions
         description: >
@@ -23,9 +23,11 @@ sources:
 
   - name: reference
     description: Tablas de referencia que exporta el productor al arrancar (un Parquet por tabla).
+    database: "{{ var('source_catalog') if target.type == 'databricks' else none }}"
+    schema: "{{ var('sample_schema') if target.type == 'databricks' else none }}"
     config:
       meta:
-        external_location: "read_parquet('{{ env_var('STREAMHOUSE_DBT_LAKEHOUSE_URI') }}/{{ env_var('STREAMHOUSE_DBT_REFERENCE_PREFIX', 'reference') }}/{name}/*.parquet')"
+        external_location: "{% if target.type == 'duckdb' %}read_parquet('{{ env_var('STREAMHOUSE_DBT_LAKEHOUSE_URI') }}/{{ env_var('STREAMHOUSE_DBT_REFERENCE_PREFIX', 'reference') }}/{name}/*.parquet'){% endif %}"
     tables:
       - name: charge_points
         description: Puntos de carga de la red simulada, con su emplazamiento y su modelo.

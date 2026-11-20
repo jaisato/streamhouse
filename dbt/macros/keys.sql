@@ -2,7 +2,7 @@
   Claves suplentes de las dimensiones y los hechos (ADR-0009): md5 de la clave natural.
 
   Cada macro despacha a su implementación por adaptador: duckdb__ (targets prod y ci) y
-  databricks__ (PR 20). Los modelos llaman solo al despachador: streamhouse.surrogate_key(...).
+  databricks__ (Unity Catalog). Los modelos llaman solo al despachador: streamhouse.surrogate_key(...).
 #}
 
 {#

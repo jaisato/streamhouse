@@ -60,6 +60,10 @@ make ci                      # lo mismo que el CI: lint, tipos, tests (también 
 - `.github/workflows/release.yml` se dispara únicamente al empujar una etiqueta `v*.*.*` o por `workflow_dispatch` (modo
   de ensayo `rehearsal=true` o redespliegue/vuelta atrás sobre una etiqueta existente). Procedimiento completo en
   [docs/release.md](docs/release.md).
+- `.github/workflows/databricks.yml` se dispara solo a mano (`workflow_dispatch`, entorno `databricks`, `--no-wait`)
+  para validar, desplegar y lanzar el bundle de paridad en Databricks Free Edition. Sin cuenta de Databricks, toda la
+  lógica del bundle y del job (`streamhouse-dbx` sobre `spark_catalog`, dbt multi-target y guardas YAML) se verifica en
+  local con `make ci`; con una cuenta de Free Edition, con `make dab-*` ([docs/databricks.md](docs/databricks.md)).
 - Ningún workflow se ejecuta al fusionar en `main`: la fusión no repite el CI porque GitHub solo deja fusionar una PR
   cuyos dos checks pasaron sobre una rama al día con `main` (`strict: true` en la protección), y el árbol que llega a
   `main` es el que probó el CI. Lo que cuesta: cuando `main` avanza, las PR abiertas se quedan atrás y actualizarlas

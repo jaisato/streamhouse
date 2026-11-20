@@ -7,6 +7,6 @@ select
     model,
     max_power_kw,
     connectors,
-    "current",
+    {{ adapter.quote('current') }},
     firmware_version
 from {{ source('reference', 'charge_points') }}

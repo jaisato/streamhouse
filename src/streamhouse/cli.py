@@ -25,6 +25,7 @@ from streamhouse.dashboard.cli import dashboard_app
 from streamhouse.gold.cli import gold_app
 from streamhouse.lakehouse.cli import lakehouse_app
 from streamhouse.logging import configure_logging
+from streamhouse.parity.cli import parity_app
 from streamhouse.producer.cli import produce, topics_app
 from streamhouse.quality.cli import quality_app
 from streamhouse.streaming.cli import streaming_app
@@ -53,6 +54,8 @@ app.add_typer(quality_app, name="quality")
 app.add_typer(api_app, name="api")
 # Streamlit loads in the process `dashboard serve` hands over to, never in this one.
 app.add_typer(dashboard_app, name="dashboard")
+# PySpark loads lazily inside `parity expected`, never when invoking the CLI or help.
+app.add_typer(parity_app, name="parity")
 
 
 def _print_version(value: bool) -> None:

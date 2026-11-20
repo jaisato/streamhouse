@@ -1,9 +1,9 @@
 """The dialect macros of ``dbt/macros``: one dispatcher and a DuckDB and a Databricks body each.
 
 The marts call only the dispatchers, so a target is added by writing its ``<adapter>__`` bodies
-(the Databricks target arrives in PR 20). The file analysis checks every macro has the three
-definitions; the DuckDB bodies are also run through ``dbt show`` on the ``ci`` target. The
-Databricks bodies cannot run here.
+(DuckDB locally/production, Databricks over Unity Catalog). The file analysis checks every macro
+has the three definitions; the DuckDB bodies are also run through ``dbt show`` on the ``ci``
+target. The Databricks bodies run in the Databricks serverless job.
 """
 
 from __future__ import annotations
@@ -81,6 +81,18 @@ def test_the_databricks_bodies_use_its_functions() -> None:
         if name.startswith("databricks__"):
             assert "strftime" not in body, name
             assert "epoch(" not in body, name
+
+
+def test_no_dbt_model_or_macro_depends_on_target_name() -> None:
+    """Databricks generates its own dbt profile name: dispatch only on target.type."""
+    dbt_root = ROOT / "dbt"
+    for path in sorted(dbt_root.rglob("*")):
+        if (
+            path.is_file()
+            and path.suffix in {".sql", ".yml", ".yaml"}
+            and path.name != "profiles.yml"
+        ):
+            assert "target.name" not in path.read_text(encoding="utf-8"), path
 
 
 # --- the DuckDB bodies, run by dbt on the ci target ----------------------------------------------
