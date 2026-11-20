@@ -302,14 +302,18 @@ class ProgressListener(StreamingQueryListener):
             self._heartbeats_withheld += 1
 
     def register(self, name: str, query_id: str) -> None:
-        """Track the query ``name``; its start counts as its first progress."""
+        """Track the query ``name``; its start counts as its first progress and its first input.
+
+        So ``last_input_age_s`` grows from the start until the first batch with rows: a driver
+        that never receives a row shows it, instead of waiting for a first batch to count from.
+        """
         now = self._clock.now()
         mono = self._monotonic()
         with self._lock:
             self._names[query_id] = name
             self._last[name] = now
             self._last_mono[name] = mono
-            self._last_input_mono.pop(name, None)
+            self._last_input_mono[name] = mono
             self._batch.pop(name, None)
             self._report.pop(name, None)
             self._dropped.pop(name, None)
@@ -333,8 +337,7 @@ class ProgressListener(StreamingQueryListener):
                 return None
             last = self._last[name]
             age_s = max(0.0, mono_now - self._last_mono[name])
-            last_input = self._last_input_mono.get(name)
-            last_input_age_s = None if last_input is None else max(0.0, mono_now - last_input)
+            last_input_age_s = max(0.0, mono_now - self._last_input_mono[name])
             report = self._report.get(name)
             dropped = self._dropped.get(name)
             healthy = age_s <= self._window(name, window).total_seconds()

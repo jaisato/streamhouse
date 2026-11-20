@@ -143,7 +143,8 @@ def driver_families(
         ),
         MetricFamily(
             "streamhouse_query_last_input_age_seconds",
-            "Monotonic seconds since each query last completed a batch with input rows.",
+            "Monotonic seconds since each query last completed a batch with input rows, "
+            "or since it started if none yet.",
             "gauge",
             tuple(input_age),
         ),

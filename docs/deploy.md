@@ -93,18 +93,24 @@ Ejecuta estos pasos en orden desde tu estación de trabajo:
    huella `ED25519` coincide y lanza la verificación remota:
 
    ```bash
+   ssh-add ~/.ssh/streamhouse_admin   # pide la frase una vez; sin agente, antes: eval "$(ssh-agent -s)"
    ssh -i ~/.ssh/streamhouse_admin deploy@<ipv4> true
    SSH_OPTS="-i ~/.ssh/streamhouse_admin" make server-check DEPLOY_HOST=<ipv4>
    ```
+
+   `server-check` entra con `BatchMode=yes`, que no puede pedir la frase: si la clave no está cargada en el agente,
+   imprime `FALLA ssh deploy@<ipv4>: no se pudo entrar o la sesión se cortó (¿clave sin cargar? ssh-add <clave>)` y
+   sale con `1` sin comprobar nada más (si la sesión se cortó a medias, antes enseña las líneas que llegaron).
 
    **Qué se ve al acabar**: nueve líneas `OK` y código de salida `0` (`ssh root@<ipv4> denegado`, `docker 29.9.3`,
    `swap 2.0G` reservado al anfitrión, `sudo denegado` para `deploy`, `PasswordAuthentication no` en `sshd`, `fail2ban
    active`, temporizador `streamhouse-backup.timer` habilitado, zona horaria `Etc/UTC` y `/opt/streamhouse` con
    `deploy:deploy 750`). El cortafuegos perimetral de Hetzner restringe la entrada externa a `22/80/443` TCP e ICMP.
 
-7. **Registros DNS del dominio**: crea en tu proveedor DNS los registros `A` y `AAAA` de los cuatro nombres que muestra
+7. **Registros DNS del dominio**: crea en tu proveedor DNS solo los registros `A` de los cuatro nombres que muestra
    `make tf-output` (`streamhouse.<dominio>`, `api.streamhouse.<dominio>`, `airflow.streamhouse.<dominio>` y
-   `files.streamhouse.<dominio>`) apuntando a `ipv4` e `ipv6`:
+   `files.streamhouse.<dominio>`) apuntando a `ipv4`. No crees registros `AAAA`: `v0.1.0` se sirve solo por IPv4
+   (la `ipv6` del servidor queda reservada, sin anunciar):
 
    ```bash
    make tf-output
@@ -112,8 +118,8 @@ Ejecuta estos pasos en orden desde tu estación de trabajo:
      airflow.streamhouse.jasato.com files.streamhouse.jasato.com
    ```
 
-   **Qué se ve al acabar**: las cuatro consultas `dig +short A` devuelven la `ipv4` del servidor (y `dig +short AAAA`
-   devuelve la dirección `::1` dentro del `/64` asignado).
+   **Qué se ve al acabar**: las cuatro consultas `dig +short A` devuelven la `ipv4` del servidor, y
+   `dig +short AAAA` con los mismos nombres no devuelve nada.
 
 8. **Token de lectura de paquetes en GHCR**: en GitHub → *Settings* → *Developer settings* → *Personal access tokens
    (Tokens classic)* → genera un token con **solo** el permiso `read:packages` y caducidad de 90 días.
@@ -167,7 +173,7 @@ Antes de etiquetar en `main`, comprueba en local sobre el commit que vas a etiqu
 | 20 | Redespliegue idempotente | `gh workflow run release.yml --repo jaisato/streamhouse --ref v0.1.0` | Jobs «Digests publicados» y «Despliegue» en verde; `make deploy-status` conserva `.previous-tag` sin alterar | 8–10 min ≈ 0,05 $ | Salida `2` del guardián (el árbol remoto difiere del paquete): no tocar a mano e inspeccionar `/opt/streamhouse/releases/v0.1.0` |
 | 21 | Siguiente versión (`vX.Y.Z`) | Cuando se fusione la PR que cierre la versión siguiente con su preparación: `git tag -a vX.Y.Z -m 'streamhouse vX.Y.Z' <sha> && git push origin vX.Y.Z` | Igual que el paso 16, mostrando `anterior: v0.1.0` en `status` | 45–55 min ≈ 0,30 $ | Igual que el paso 16 |
 | 22 | Vuelta atrás y avance de ensayo | `gh workflow run release.yml --repo jaisato/streamhouse --ref v0.1.0`, `make deploy-check DOMAIN=streamhouse.jasato.com VERSION=0.1.0`, y de nuevo con `--ref vX.Y.Z` y `VERSION=X.Y.Z` | Ambas ejecuciones en verde; la primera reutiliza las imágenes conservadas de `v0.1.0` sin descargar capas | 2 × 8–10 min ≈ 0,10 $ | Salida `1`: el servidor volvió automáticamente a la versión previa; revisar `/opt/streamhouse/logs/` |
-| 23 | Primera copia nocturna | Tras las `04:50 UTC` siguientes: `SSH_OPTS="-i ~/.ssh/streamhouse_admin" make deploy-status DEPLOY_HOST=<ipv4>` | La última línea JSON de `backup.jsonl` muestra `started_at` de esa madrugada y estado limpio | 0 | Salida `6` (coincidió con un despliegue): esperar a la noche siguiente; cualquier otro código, ver [Copia nocturna y restauración](runbook.md#copia-nocturna-y-restauración) |
+| 23 | Primera copia nocturna | Tras las `04:50 UTC` siguientes: `SSH_OPTS="-i ~/.ssh/streamhouse_admin" make deploy-status DEPLOY_HOST=<ipv4>` | La última línea JSON de `backup.jsonl` muestra `started_at` de esa madrugada y estado limpio, y existe `/opt/streamhouse/state/backup.json` con esa misma línea (`ssh -i ~/.ssh/streamhouse_admin deploy@<ipv4> cat /opt/streamhouse/state/backup.json`) | 0 | Salida `6` (coincidió con un despliegue): esperar a la noche siguiente; cualquier otro código, ver [Si la copia falla](runbook.md#si-la-copia-falla) |
 | 24 | Grupo mensual de Dependabot | Tras el día 1 del mes: *Insights → Dependency graph → Dependabot* | Ejecución limpia del grupo unificado (`uv` + `github-actions`) sin errores de configuración | ~21 min de CI por la PR generada | Si el grupo fallara, separar de nuevo los dos ecosistemas en `.github/dependabot.yml` |
 | 25 | Webhook opcional de alertas | Solo si se configura un receptor: añadir `STREAMHOUSE_ALERTS_WEBHOOK_URL` y `STREAMHOUSE_ALERTS_WEBHOOK_SECRET` en `prod.env`, `make deploy-env` y recrear `caddy` y `airflow-scheduler` | Notificación firmada recibida en una prueba controlada | 0 | Verificar firma HMAC y conectividad saliente en `caddy` ([runbook](runbook.md#alertas-y-cómo-silenciar-el-webhook)) |
 
@@ -189,4 +195,7 @@ publicaciones).
   GHCR (cubiertos en el paso 14), publicación de etiquetas de versión y Releases en GHCR/GitHub, política del entorno
   `production`, conexión SSH del runner al guardián instalado por `cloud-init`, certificados públicos de Let's Encrypt
   contra DNS real, tiempos y memoria reales de despliegue en el CX53 y primera ejecución programada de
-  `streamhouse-backup.timer`.
+  `streamhouse-backup.timer`. También solo en el servidor: que `ss -ltn` enseñe a Caddy escuchando solo en
+  `0.0.0.0:80` y `0.0.0.0:443`, que exista `streamhouse-backup-failed.service`, que `deploy` (grupo
+  `systemd-journal`) lea `journalctl -t streamhouse-backup` y `journalctl -u streamhouse-backup.service`, y que
+  `/health` enseñe `host` con el uso del disco y la edad de la copia en cifras.

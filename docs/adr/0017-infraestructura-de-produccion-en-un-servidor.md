@@ -60,7 +60,9 @@ intervención manual exigía resolver seis problemas a la vez:
 - En producción SeaweedFS genera seis identidades S3 distintas: `admin` (arranque y copias), `lakehouse` (productor y
   streaming), `api` (lectura de `lakehouse` y `quality`, lectura/escritura de `exports`), `signer` (solo
   `Read:exports`, dedicada exclusivamente a firmar enlaces de descarga), `dashboard` (solo lectura de `lakehouse` y
-  `quality`) y `tasks` (tareas de Airflow).
+  `quality`) y `tasks` (tareas de Airflow). Master, volúmenes y filer (y sus gRPC) escuchan solo en el loopback del
+  contenedor: desde la red interna solo responde la pasarela S3 (`8333`), y su gRPC (`18333`) rechaza la
+  administración que no sea local.
 - `deploy/postgres/init/02-app-role.sh` crea el rol `streamhouse_app` cuando recibe `STREAMHOUSE_DB_APP_PASSWORD`, y la
   migración `0003` revoca sobre él `UPDATE, DELETE, TRUNCATE` en `audit_log` e `INSERT, UPDATE, DELETE` en
   `alembic_version`. `api` y el barrido corren como `streamhouse_app` (que tampoco es propietario y no puede borrar los
@@ -130,13 +132,18 @@ intervención manual exigía resolver seis problemas a la vez:
   `29.9.3`, `fail2ban`, reinicio automático de parches a las `05:45 UTC`, temporizador `streamhouse-backup.timer`
   a las `04:50 UTC`, clave del dueño con `from=` y clave de CI restringida a `/usr/local/lib/streamhouse/ssh-gate`,
   propiedad de `root:root` fuera de `/opt/streamhouse`). No se define una variable `backup_offsite` vacía.
+- `v0.1.0` se sirve solo por IPv4: Caddy publica `80` y `443` en `0.0.0.0` y `dns_records` da solo registros `A` (la
+  IPv6 primaria se queda reservada, sin anunciar). Con el contenedor de Caddy solo en IPv4, Docker entregaría las
+  conexiones IPv6 con la dirección del puente y el límite de fallos de autenticación por IP las vería como un único
+  cliente.
 - El guardián acepta `sync vX.Y.Z` (idempotente si el contenido coincide; código `2` si difiere en la versión activa),
   `deploy vX.Y.Z`, `rollback` y `status` tanto por `SSH_ORIGINAL_COMMAND` como por argumentos. `deploy.sh`, `backup.sh`
   y `restore.sh` comparten un cerrojo `flock` (`deploy` y `restore` fallan al instante con código `6`; `backup` espera
-  hasta `600 s`), leen la etiqueta desplegada de `.deployed-tag`, preservan `.previous-tag` al redesplegar la misma
-  versión, vuelven atrás automáticamente sin migrar la base hacia abajo si fallan `/health` o `/ready`, y limpian
-  imágenes antiguas conservando por ID la actual y la anterior. `restore.sh` aparta en
-  `audit/anchors-set-aside/restore-<UTC>/` cualquier ancla posterior a la copia, soporta `--fresh-kafka` con
+  hasta `600 s`). `backup.sh` y `restore.sh` trabajan con la versión a la que apunta `current`, y `deploy.sh` para el
+  driver de `current` antes de cambiarla; `.deployed-tag` solo guarda la última versión verificada, a la que vuelve
+  `deploy.sh` sin migrar la base hacia abajo si fallan `/health` o `/ready`. `deploy.sh` preserva `.previous-tag` al
+  redesplegar la misma versión y limpia imágenes antiguas conservando por ID la actual y la anterior. `restore.sh`
+  aparta en `audit/anchors-set-aside/restore-<UTC>/` cualquier ancla posterior a la copia, soporta `--fresh-kafka` con
   `FAIL_ON_DATA_LOSS=false` solo hasta el primer progreso y cierra ejecutando `api audit verify`.
 
 ## Alternativas consideradas
@@ -166,6 +173,9 @@ intervención manual exigía resolver seis problemas a la vez:
 - **Estabilidad medida durante 60 minutos a 50 ev/s (`docs/perf/perf-prod-local.json`):** los catorce servicios de larga
   duración corrieron una hora completa con **0 eventos `max`, 0 `oom_kill` y 0 MiB de swap** (`spark-worker` pico de
   `3 412,0 MiB` sobre `5 760 MiB`, `streaming` `2 669,6 MiB` sobre `3 712 MiB`, `api` `180,9 MiB` sobre `1 536 MiB`).
+- **Memoria aún abierta:** en esa hora la anónima de `spark-worker` subió de 2 004 a 2 997 MiB sin meseta, `api` no tuvo
+  lecturas (169 → 181 MiB en `docker stats`) y no se midió el `MERGE` de sesiones. Falta medir ≥ 4 h a 50 ev/s con
+  lectura sostenida y criterio de pendiente; hasta entonces, vigilar la primera semana `memory.events` de los dos.
 - **Historia de 90 días dentro del presupuesto (`docs/perf/perf-history.json`):** con `46 656 000` lecturas de un minuto
   y `1 892 160` sesiones sembradas, `gold build --target prod` completó los 104 nodos en **`163,2 s`** con pico anónimo
   de **`1 085,6 MiB`** (`70,7 %` de `1 536 MiB`, `0` `oom_kill`, `0` swap), las seis páginas del cuadro de mando

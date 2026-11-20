@@ -111,7 +111,10 @@ operación en [docs/runbook.md](docs/runbook.md#producción) y diseño en el
     sale a Internet ni publica puertos en el host; `docker-socket-proxy` aislado en `docker-api` solo para el scheduler.
   - **Separación de privilegios en datos**: seis identidades S3 (`admin`, `lakehouse`, `api`, `signer` de solo lectura
     sobre `exports`, `dashboard` y `tasks`) y rol PostgreSQL `streamhouse_app` sin propiedad de tablas ni permiso para
-    borrar o truncar `audit_log` ni alterar `alembic_version`.
+    borrar o truncar `audit_log` ni alterar `alembic_version`. El master, el servidor de volúmenes y el filer de
+    SeaweedFS (y sus gRPC), que no piden credenciales, escuchan solo en el loopback de su contenedor: desde la red
+    interna solo responde la pasarela S3 (`8333`, con las seis identidades), y su gRPC (`18333`) rechaza las llamadas
+    de administración que no sean locales.
   - **Endurecimiento de contenedores e imágenes**: imágenes base y de terceros fijadas por digest SHA-256, constraints
     de Airflow verificadas por suma SHA-256, escaneo con Trivy (cero HIGH/CRITICAL sin corregir en `app` y `airflow`,
     cero CRITICAL en `spark`), usuarios no root, `cap_drop: ALL`, `no-new-privileges`, `memswap_limit = memory` (cero
@@ -123,7 +126,8 @@ operación en [docs/runbook.md](docs/runbook.md#producción) y diseño en el
     `/usr/local/lib/streamhouse/ssh-gate` (`root:root`, fuera del árbol sincronizado), que solo admite `sync`, `deploy`,
     `rollback` y `status`; cerrojo `flock` entre despliegue y copia nocturna; copias de 7 días con anclas verificadas.
 - **Riesgos aceptados en `v0.1.0`**:
-  - pertenecer al grupo `docker` en el servidor equivale en la práctica a `root` local para el usuario `deploy`;
+  - pertenecer al grupo `docker` en el servidor equivale en la práctica a `root` local para el usuario `deploy`
+    (también está en `systemd-journal`, que solo le da lectura del journal para revisar la copia nocturna sin `sudo`);
   - `~deploy/.docker/config.json` guarda sin cifrar en el servidor un PAT clásico de GHCR limitado a `read:packages` y
     90 días de validez;
   - el puerto `22/tcp` permanece abierto en el cortafuegos de Hetzner (mitigado con solo `ed25519`, `fail2ban`, `from=`
@@ -137,7 +141,10 @@ operación en [docs/runbook.md](docs/runbook.md#producción) y diseño en el
   - todo el sistema reside en un único servidor y tanto el disco vivo como las copias automáticas del proveedor están en
     la misma cuenta de Hetzner Cloud (aceptable para datos sintéticos de demostración);
   - publicar las credenciales de solo lectura del usuario `demo` de Airflow (o en el futuro una clave de demostración de
-    la API) expone esas vistas a cualquier visitante dentro de las cuotas configuradas.
+    la API) expone esas vistas a cualquier visitante dentro de las cuotas configuradas;
+  - el servicio solo se ofrece por IPv4 (sin registros `AAAA` y con Caddy publicado en `0.0.0.0`): con su contenedor
+    solo en IPv4, Docker entregaría las conexiones IPv6 con la dirección del puente y el límite de fallos de
+    autenticación por IP las vería como un único cliente.
 
 ### Release y despliegue
 

@@ -46,7 +46,7 @@ recreaba, y la primera página, que monta la conexión y llena la caché, tardó
 
 - **Lo que recibe**: las variables del almacén (endpoint, claves, región y los buckets `lakehouse` y `quality`), la URL
   del plano de control (`STREAMHOUSE_ORCHESTRATION_CONTROL_URL=http://streaming:8090`), el token de solo lectura del
-  driver, el token de `/metrics` de la API (`STREAMHOUSE_API_METRICS_TOKEN`), los cuatro umbrales de alertas
+  driver, el token de `/metrics` de la API (`STREAMHOUSE_API_METRICS_TOKEN`), los siete umbrales de alertas
   (`STREAMHOUSE_ALERTS_MAX_*`, el mismo ancla `*alert-thresholds` que `streaming_health`), la clave de demostración y el
   enlace a las Data Docs (los tokens, la clave y el enlace con `:-`, vacíos si no están en `.env`). **No recibe** ni el
   pepper de las claves de la API, ni la contraseña de la base, ni el token completo del plano de control.
@@ -117,9 +117,10 @@ primera sesión tras arrancar recibía su menú antes que el de la aplicación
   64 `[a-z0-9._-]` en los topics); si no, «(nombre no válido)». El plano de control y `streamhouse streaming control`
   siguen dando el texto entero a quien opera.
 - **Las alertas de Salud** aplican exactamente las mismas reglas y umbrales (`streamhouse.orchestration.alerts`) que el
-  DAG `streaming_health`: las críticas (`driver_unreachable`, `query_unhealthy`, `api_not_ready` y
-  `audit_anchor_unreadable`) con `st.error`, las de aviso (`kafka_lag_high`, `ingest_idle`, `maintenance_failed`,
-  `api_metrics_unreadable`, `export_queue_stalled` y `sweep_stale`) con `st.warning`, y «Sin alertas.» cuando ninguna
+  DAG `streaming_health`: las críticas (`driver_unreachable`, `query_unhealthy`, `api_not_ready`,
+  `audit_anchor_unreadable` y `disk_high` por encima del 85 %) con `st.error`, las de aviso (`kafka_lag_high`,
+  `ingest_idle`, `maintenance_failed`, `api_metrics_unreadable`, `export_queue_stalled`, `export_bucket_large`,
+  `sweep_stale`, `disk_high` hasta ese 85 % y `backup_stale`) con `st.warning`, y «Sin alertas.» cuando ninguna
   salta ([observability.md](observability.md#reglas-de-alerta)). Sin `STREAMHOUSE_API_METRICS_TOKEN`, la API no se
   vigila en ese bloque y la página dice «Métricas de la API sin configurar.».
 
@@ -208,7 +209,7 @@ toda lectura de Gold y de los resultados de calidad pasa por una puerta:
 | `STREAMHOUSE_STREAMING_CONTROL_READ_TOKEN` | ninguno (secreto) | El token de solo lectura del plano de control ([streaming.md](streaming.md#el-token-de-solo-lectura)). Sin él, vacío o mal formado, Salud dice «Plano de control sin configurar.» y el log lleva un aviso `dashboard_control_plane_not_configured` que nombra la variable (`missing` o `invalid`), nunca su valor |
 | `STREAMHOUSE_ORCHESTRATION_CONTROL_URL` | `http://streaming:8090` | La URL del plano de control, la misma variable que lee Airflow. Una que el cliente rechaza es también «sin configurar» |
 | `STREAMHOUSE_API_METRICS_TOKEN` | ninguno (secreto) | El token Bearer de `GET /metrics` de la API (el mismo que lee `streaming_health`). Sin él, vacío o mal formado, Salud dice «Métricas de la API sin configurar.», omite las alertas de la API y escribe un aviso `dashboard_api_metrics_not_configured` con `missing` o `invalid`, nunca el valor |
-| `STREAMHOUSE_ALERTS_MAX_OFFSETS_BEHIND`, `…_MAX_IDLE_S`, `…_MAX_EXPORT_WAIT_S`, `…_MAX_ANCHOR_AGE_S` | `100000`, `1800`, `1800`, `7200` | Los umbrales de alertas que comparten Salud y el DAG `streaming_health` (ancla `*alert-thresholds` en `compose.yaml`): no negativos; un valor no numérico o negativo muestra el texto fijo de configuración no válida en el bloque Alertas |
+| `STREAMHOUSE_ALERTS_MAX_OFFSETS_BEHIND`, `…_MAX_IDLE_S`, `…_MAX_EXPORT_WAIT_S`, `…_MAX_ANCHOR_AGE_S`, `…_MAX_EXPORT_BUCKET_BYTES`, `…_MAX_DISK_USED_PCT`, `…_MAX_BACKUP_AGE_S` | `100000`, `1800`, `1800`, `7200`, `10737418240`, `75`, `93600` | Los umbrales de alertas que comparten Salud y el DAG `streaming_health` (ancla `*alert-thresholds` en `compose.yaml`): no negativos; un valor no numérico o negativo muestra el texto fijo de configuración no válida en el bloque Alertas. `disk_high` y `backup_stale` enseñan solo cifras (el uso del disco y la edad de la copia), nunca una ruta ni un error del servidor; en local `disk_high` mira el disco del desarrollador (`…_MAX_DISK_USED_PCT=0` la apaga) y `backup_stale` no salta nunca, porque allí no hay copias que vigilar |
 | `STREAMHOUSE_S3_ENDPOINT`, `…_ACCESS_KEY`, `…_SECRET_KEY`, `…_REGION`, `…_LAKEHOUSE_BUCKET`, `…_QUALITY_BUCKET` | los de `S3Settings` | El almacén, siempre obligatorio. El endpoint, con un puerto numérico si lo lleva |
 
 Un puerto que no es numérico o está fuera de rango, en `STREAMHOUSE_DASHBOARD_API_URL`,

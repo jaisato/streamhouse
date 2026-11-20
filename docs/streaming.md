@@ -249,9 +249,9 @@ Queda abierto:
   42 MiB en Silver, con 93 de pico) y no crecía. En la verificación de la PR 17, el desglose `worker_processes` aisló el
   crecimiento dentro del contenedor: el demonio (~328 MiB) y los trabajadores Python (~427 MiB) permanecen planos, y
   toda la subida (~2,3 GiB en 40 min, de 1 148 a 3 412 MiB, y 3 797 MiB durante la compactación) es memoria nativa fuera
-  del heap en `CoarseGrainedExecutorBackend` (`-Xmx1500m`). Qué subsistema nativo la retiene y el recorte de límites a
-  50 ev/s pasan a la PR 18
-  ([Dimensionamiento para producción](performance.md#dimensionamiento-para-producción),
+  del heap en `CoarseGrainedExecutorBackend` (`-Xmx1500m`). Qué subsistema nativo la retiene y el ajuste de límites a
+  50 ev/s siguen abiertos («Qué sigue abierto», en
+  [Dimensionamiento para producción](performance.md#dimensionamiento-para-producción);
   [Esta PR frente al día simulado](performance.md#esta-pr-frente-al-día-simulado), [Memoria](#memoria)).
 - **El retraso de Kafka en offsets (cerrado en la PR 17).** Además de `max_offsets_behind_latest`, `bronze` expone ahora
   en `query_progress`, `/queries` y `/health` el desglose exacto por topic (`offsets_behind_by_topic`, suma por
@@ -954,12 +954,25 @@ Cada query de `--queries` aparece desde el arranque. Una que aún no ha arrancad
 `last_progress: null`, y la respuesta es 503 hasta que **todas** han arrancado y están sanas. También es 503 si una
 query arrancada se ha parado o lleva más que su ventana sin progresar. `batch_id`, `input_rows` y `batch_duration_ms`
 son `null` hasta el primer lote. La ventana de salud (`healthy`), `age_s` (segundos desde el último evento de progreso o
-inactividad) y `last_input_age_s` (segundos desde el último lote con filas) se miden con reloj monótono
-(`time.monotonic`), inmunes a saltos del reloj de pared. `last_progress` lleva también `max_offsets_behind_latest` y
+inactividad) y `last_input_age_s` (segundos desde el último lote con filas o, hasta el primero, desde el arranque de la
+query: nunca es `null` en una query arrancada) se miden con reloj monótono (`time.monotonic`), inmunes a saltos del
+reloj de pared. `last_progress` lleva también `max_offsets_behind_latest` y
 `offsets_behind_by_topic` (`{topic: offsets}` en `bronze`; `null` en las queries que leen tablas Delta), y en las tres
 queries con estado (`silver`, `cp_metrics_1m` y `site_power_15m`), `state_memory_bytes`, `state_rows` y
 `rows_dropped_by_watermark_total` (`null` en las demás; el ejemplo de arriba es anterior a estos campos). La raíz de
-`/health` añade `driver: {"jvm_heap_used_bytes": …, "jvm_heap_max_bytes": …}` (o `null` si la JVM no responde).
+`/health` añade `driver: {"jvm_heap_used_bytes": …, "jvm_heap_max_bytes": …}` (o `null` si la JVM no responde) y
+`host: {"disk": {"total_bytes": …, "available_bytes": …, "used_percent": …}, "backup": {"last_success_age_s": …}}`,
+solo cifras. `disk` es el uso, como lo da `df`, del sistema de ficheros del directorio del latido (en los contenedores,
+el volumen `/tmp` del driver, en el disco del anfitrión: el de los volúmenes de Docker, que en un servidor de un disco
+es también el de las copias), o `null` si no se puede leer. `backup` es `null` donde no se vigilan copias, como en
+local; en producción `compose.prod.yaml` monta de solo lectura en `/host-state` el directorio de estado de la copia
+nocturna del anfitrión (`STREAMHOUSE_STREAMING_BACKUP_STATE_DIR`), y `last_success_age_s` son los segundos desde la
+última copia completada (la fecha de modificación de su marcador `backup.json`) o, hasta la primera, desde la fecha de
+modificación del propio directorio (su `mtime`); `null` si no se puede leer, también si el driver no puede consultar el
+marcador. Esa fecha es la de su creación solo mientras nada se crea, se borra o se renombra dentro: cualquier cambio la
+rejuvenece y retrasaría la alerta, así que en ese directorio solo escribe la copia que termina bien. Ninguno de los dos
+cambia el 200 o el 503: los vigilan las reglas `disk_high` y `backup_stale`
+([observability.md](observability.md#reglas-de-alerta)).
 `maintenance.last` guarda la última operación (`op`, `started_at`, `duration_ms` y `result` o `error`), y vuelve a
 `null` al reiniciar el driver, como en el ejemplo (tomado tras un reinicio y recortado a dos de las cinco queries).
 `maintenance.last_by_op` guarda lo
@@ -1362,8 +1375,10 @@ en el [ADR-0016](adr/0016-observabilidad-y-memoria-del-worker.md). El muestreado
 carga de 40 minutos ([Esta PR frente al día simulado](performance.md#esta-pr-frente-al-día-simulado)) que el demonio
 (~328 MiB) y los trabajadores Python (~427 MiB; 553 MiB durante el `backfill`) permanecen planos y que todo el
 crecimiento (~2,3 GiB, hasta 3 412 MiB en streaming y 3 797 MiB en la compactación) es memoria nativa fuera del heap en
-`CoarseGrainedExecutorBackend`; la PR 18 fija los límites finales midiendo a 50 ev/s. Vigílalo con `docker stats` y
-`make streaming-metrics`.
+`CoarseGrainedExecutorBackend`. Los límites de producción
+([ADR-0017](adr/0017-infraestructura-de-produccion-en-un-servidor.md)) son provisionales y su ajuste a 50 ev/s sigue
+abierto («Qué sigue abierto», en [Dimensionamiento para producción](performance.md#dimensionamiento-para-producción)).
+Vigílalo con `docker stats` y `make streaming-metrics`.
 
 El driver es de solo lectura salvo `/tmp`, que es un volumen con nombre (`streaming-tmp`) y no un `tmpfs`: ahí van el
 latido, los directorios locales del driver y, solo con un master `local[*]`, el estado de RocksDB, y un `tmpfs` contaría

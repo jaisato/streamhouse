@@ -53,7 +53,7 @@ con valores fijos o los de `.env`:
 | `STREAMHOUSE_ORCHESTRATION_CONTROL_URL` | `http://streaming:8090` | El plano de control dentro de la red de compose. |
 | `STREAMHOUSE_ALERTS_API_URL` | `${STREAMHOUSE_ALERTS_API_URL-http://api:8000}` | La URL base de la API para `/ready` y `/metrics` en `streaming_health`; fijada explícitamente vacía (`STREAMHOUSE_ALERTS_API_URL=`), apaga la vigilancia de la API. |
 | `STREAMHOUSE_API_METRICS_TOKEN` | `${STREAMHOUSE_API_METRICS_TOKEN:-}` | El token propio de `GET /metrics` de la API (compartido con `api` y `dashboard`). Sin él, `streaming_health` solo comprueba `/ready`. |
-| `STREAMHOUSE_ALERTS_MAX_*` | ancla `x-alert-thresholds` (`100000` offsets, `1800` s de inactividad, `1800` s en cola de exportación, `7200` s de edad del ancla) | Umbrales comunes fusionados en `airflow-scheduler` y `dashboard` para que ambos evalúen las mismas reglas (`MAX_IDLE_S=0` desactiva `ingest_idle`). |
+| `STREAMHOUSE_ALERTS_MAX_*` | ancla `x-alert-thresholds` (`100000` offsets, `1800` s de inactividad, `1800` s en cola de exportación, `7200` s de edad del ancla, `10737418240` bytes del bucket `exports`, `75` % de disco, `93600` s de edad de la copia nocturna) | Umbrales comunes fusionados en `airflow-scheduler` y `dashboard` para que ambos evalúen las mismas reglas (`MAX_IDLE_S=0` desactiva `ingest_idle`; `MAX_DISK_USED_PCT=0`, `disk_high`, que en local mira el disco del desarrollador; `MAX_BACKUP_AGE_S=0`, `backup_stale`). Con `MAX_DISK_USED_PCT` por encima de 85, `disk_high` es crítica por encima del 85 % y su resumen cita ese nivel. |
 | `STREAMHOUSE_ALERTS_WEBHOOK_URL`, `STREAMHOUSE_ALERTS_WEBHOOK_SECRET` | `${…:-}` (solo en `airflow-scheduler`) | Destino HTTPS opcional y secreto HMAC-SHA256 (mínimo 32 caracteres) de `notify_if_unhealthy`. |
 | `STREAMHOUSE_APP_IMAGE` | `${STREAMHOUSE_IMAGE:-streamhouse-app}:${IMAGE_TAG:-local}` | La imagen de las tareas Docker; nunca se descarga: si falta, la tarea falla y pide `make docker-build`. |
 | `STREAMHOUSE_DOCKER_URL` | `tcp://docker-socket-proxy:2375` | El proxy del socket. |
@@ -127,8 +127,12 @@ Todos en UTC, con `catchup=False`, `max_active_runs=1`, `start_date` 2026-11-01 
 Las reglas evaluadas (ordenadas siempre con `critical` primero, luego nombre de regla y etiquetas) son:
 `driver_unreachable` (critical, oculta las demás del driver), `query_unhealthy` (critical, una por consulta no sana, con
 `maintenance=<op>` y «durante `<op>`» cuando hay una pasada en curso), `kafka_lag_high` (warning, por topic de `bronze`
-sobre `MAX_OFFSETS_BEHIND`), `ingest_idle` (warning, `last_input_age_s` monótona de `bronze` sobre `MAX_IDLE_S`),
-`maintenance_failed` (warning, etiqueta `op` desde `last_by_op` cuando la última ejecución dejó error), `api_not_ready`
+sobre `MAX_OFFSETS_BEHIND`), `ingest_idle` (warning, `last_input_age_s` monótona de `bronze` sobre `MAX_IDLE_S`,
+contada desde el arranque de la query mientras no llega ningún lote con filas),
+`maintenance_failed` (warning, etiqueta `op` desde `last_by_op` cuando la última ejecución dejó error), `disk_high`
+(warning sobre `MAX_DISK_USED_PCT`, critical por encima del 85 % al que se niegan `deploy.sh` y `backup.sh`, con el uso
+del disco de los volúmenes de Docker en `host.disk` de `/health`), `backup_stale` (warning, solo donde `host.backup`
+no es nulo: edad de la última copia nocturna completada sobre `MAX_BACKUP_AGE_S`, o ilegible), `api_not_ready`
 (critical, `/ready` distinto de 200 o sin respuesta), `api_metrics_unreadable` (warning, hay token de métricas pero
 `/metrics` falla), `export_queue_stalled` (warning, `cause=wait` o `cause=worker`), `sweep_stale` (warning, edad del
 ancla sobre `MAX_ANCHOR_AGE_S`) y `audit_anchor_unreadable` (critical, `streamhouse_api_audit_anchor_readable = 0`).

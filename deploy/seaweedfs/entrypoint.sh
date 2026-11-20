@@ -4,6 +4,16 @@
 # identidades acotadas por bucket (`lakehouse`, `api`, `signer`, `dashboard`, `tasks`) cuando su par
 # `STREAMHOUSE_S3_<ROL>_ACCESS_KEY` / `_SECRET_KEY` está definido. Un par a medias o una clave con
 # caracteres no alfanuméricos detiene el arranque con código 1.
+#
+# En la red del contenedor solo escucha la pasarela S3: el 8333, con estas identidades, y su gRPC,
+# el 18333, que rechaza las llamadas de administración que no lleguen desde el propio contenedor.
+# El master (9333 y 19333), el servidor de volúmenes (8080 y 18080) y el filer (8888 y 18888)
+# atienden sin credenciales a quien los alcance, así que escuchan solo en 127.0.0.1. Hacen falta
+# las dos banderas: `-ip.bind` elige dónde escuchan y `-ip`, la dirección con la que se anuncian
+# entre ellos. Con solo `-ip.bind` el almacén pasa el healthcheck, pero el master reparte la IP de
+# red del servidor de volúmenes, donde ya no escucha, y el primer `PUT` de un objeto falla con 500.
+# Los puertos de Iceberg (8181) y Lance (9101), que la pasarela abre por defecto y nadie usa, se
+# apagan.
 set -eu
 
 : "${STREAMHOUSE_S3_ACCESS_KEY:?falta STREAMHOUSE_S3_ACCESS_KEY}"
@@ -150,4 +160,4 @@ else
   SERVER_BIN="entrypoint.sh"
 fi
 
-exec "$SERVER_BIN" server -s3 -s3.port=8333 -s3.config="$CONFIG_FILE" "$@"
+exec "$SERVER_BIN" server -s3 -s3.port=8333 -s3.config="$CONFIG_FILE" -ip=127.0.0.1 -ip.bind=127.0.0.1 -s3.ip.bind=0.0.0.0 -s3.port.iceberg=0 -s3.port.lance=0 "$@"

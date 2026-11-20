@@ -13,13 +13,17 @@ x-restart: &restart
   restart: unless-stopped
 
 # Umbrales comunes de alerta compartidos por `airflow-scheduler` (DAG `streaming_health`) y `dashboard`
-# (página Salud), para que ambos evalúen exactamente las mismas reglas.
+# (página Salud), para que ambos evalúen exactamente las mismas reglas. El de disco vigila también, en
+# local, el disco del desarrollador (`STREAMHOUSE_ALERTS_MAX_DISK_USED_PCT=0` lo apaga); el de la copia
+# solo cuenta en producción, donde el driver lee el estado de la copia nocturna.
 x-alert-thresholds: &alert-thresholds
   STREAMHOUSE_ALERTS_MAX_OFFSETS_BEHIND: ${STREAMHOUSE_ALERTS_MAX_OFFSETS_BEHIND:-100000}
   STREAMHOUSE_ALERTS_MAX_IDLE_S: ${STREAMHOUSE_ALERTS_MAX_IDLE_S:-1800}
   STREAMHOUSE_ALERTS_MAX_EXPORT_WAIT_S: ${STREAMHOUSE_ALERTS_MAX_EXPORT_WAIT_S:-1800}
   STREAMHOUSE_ALERTS_MAX_ANCHOR_AGE_S: ${STREAMHOUSE_ALERTS_MAX_ANCHOR_AGE_S:-7200}
   STREAMHOUSE_ALERTS_MAX_EXPORT_BUCKET_BYTES: ${STREAMHOUSE_ALERTS_MAX_EXPORT_BUCKET_BYTES:-10737418240}
+  STREAMHOUSE_ALERTS_MAX_DISK_USED_PCT: ${STREAMHOUSE_ALERTS_MAX_DISK_USED_PCT:-75}
+  STREAMHOUSE_ALERTS_MAX_BACKUP_AGE_S: ${STREAMHOUSE_ALERTS_MAX_BACKUP_AGE_S:-93600}
 
 # Imagen de Spark (docker/spark/Dockerfile) común a spark-master, spark-worker y streaming; el
 # entrypoint elige el papel por el primer argumento. `make docker-build-spark` la construye, y

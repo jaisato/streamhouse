@@ -7,14 +7,16 @@ talks HTTP to the real :class:`~streamhouse.streaming.control.ControlServer` in 
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import socket
 import threading
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
@@ -29,6 +31,7 @@ from streamhouse.observability.exposition import CONTENT_TYPE, parse
 from streamhouse.streaming import control
 from streamhouse.streaming.context import StreamingContext
 from streamhouse.streaming.control import ControlServer, control_plane
+from streamhouse.streaming.host import BACKUP_MARKER, DiskUsage
 from streamhouse.streaming.maintenance import BackfillResult, MaintenanceBusyError, MaintenanceOps
 from streamhouse.streaming.metrics import JvmMemory
 
@@ -510,8 +513,53 @@ def test_health_is_200_with_each_query_and_the_maintenance_state(plane: Plane) -
             "jvm_heap_used_bytes": None,
             "jvm_heap_max_bytes": None,
         },
+        "host": {"disk": None, "backup": None},
     }
     assert set(plane.listener.windows) == {WITHIN}
+
+
+def test_health_reports_the_host_disk_and_the_backup_age(ctx: StreamingContext) -> None:
+    def served(
+        disk: Callable[[], DiskUsage | None], backup_age_s: Callable[[], float | None]
+    ) -> dict[str, Any]:
+        listener = FakeListener({"bronze": progress()})
+        handles: dict[str, Any] = {"bronze": SimpleNamespace(isActive=True)}
+        server = ControlServer(
+            ctx,
+            cast(Any, listener),
+            cast(Any, handles),
+            cast(Any, FakeOps()),
+            TOKEN,
+            WITHIN,
+            disk=disk,
+            backup_age_s=backup_age_s,
+            host="127.0.0.1",
+            port=0,
+        )
+        server.start()
+        try:
+            status, health, _ = call(Plane(server, FakeOps(), listener, handles), "GET", "/health")
+        finally:
+            server.stop()
+        assert status == 200  # what the host shows never changes the health of the queries
+        return cast(dict[str, Any], health["host"])
+
+    def broken_disk() -> DiskUsage | None:
+        raise OSError("statvfs failed")
+
+    def broken_backup() -> float | None:
+        raise PermissionError("denied")
+
+    assert served(lambda: DiskUsage(1000, 250, 75.0), lambda: 120.0) == {
+        "disk": {"total_bytes": 1000, "available_bytes": 250, "used_percent": 75.0},
+        "backup": {"last_success_age_s": 120.0},
+    }
+    # A source that raises is unknown, like the heap of a JVM that does not answer; a watched
+    # backup stays an object, so its rule can say that the age cannot be read.
+    assert served(broken_disk, broken_backup) == {
+        "disk": None,
+        "backup": {"last_success_age_s": None},
+    }
 
 
 def test_health_is_503_when_a_query_made_no_recent_progress(plane: Plane) -> None:
@@ -878,8 +926,15 @@ def test_the_server_binds_every_interface_and_the_configured_port_by_default(
 
 
 def test_control_plane_wires_the_real_operations_and_the_token_of_the_settings(
-    ctx: StreamingContext,
+    ctx: StreamingContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    measured: list[Path] = []
+
+    def disk_usage(path: Path) -> DiskUsage:
+        measured.append(path)
+        return DiskUsage(total_bytes=1000, available_bytes=400, used_percent=60.0)
+
+    monkeypatch.setattr(control, "disk_usage", disk_usage)
     token = secrets.token_hex(8)
     settings = ctx.settings.model_copy(update={"control_token": SecretStr(token)})
     ctx = StreamingContext(settings, ctx.kafka, ctx.s3)
@@ -897,17 +952,76 @@ def test_control_plane_wires_the_real_operations_and_the_token_of_the_settings(
     assert server.port == ctx.settings.control_port
     assert token not in repr(server)
     assert server._read_token is None
+    # The disk of the heartbeat's directory (in the containers, the driver's /tmp volume, on the
+    # host's disk); no backup is watched without the state directory.
+    _, body, _ = server.handle("GET", "/health", f"Bearer {token}")
+    assert cast(dict[str, Any], body)["host"] == {
+        "disk": {"total_bytes": 1000, "available_bytes": 400, "used_percent": 60.0},
+        "backup": None,
+    }
+    assert settings.heartbeat_path is not None
+    assert measured == [settings.heartbeat_path.parent]
 
 
-def test_control_plane_wires_the_read_only_token_of_the_settings(ctx: StreamingContext) -> None:
+def test_control_plane_wires_the_read_only_token_of_the_settings(
+    ctx: StreamingContext, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    watched: list[Path] = []
+
+    def backup_age_s(state_dir: Path) -> float:
+        watched.append(state_dir)
+        return 42.0
+
+    monkeypatch.setattr(control, "backup_age_s", backup_age_s)
     read_token = secrets.token_hex(8)
-    settings = ctx.settings.model_copy(update={"control_read_token": SecretStr(read_token)})
+    settings = ctx.settings.model_copy(
+        update={
+            "control_read_token": SecretStr(read_token),
+            "heartbeat_path": None,
+            "backup_state_dir": tmp_path,
+        }
+    )
     ctx = StreamingContext(settings, ctx.kafka, ctx.s3)
 
     server = control_plane(ctx, MagicMock(), MagicMock(), {}, WITHIN, ["bronze"])
 
     assert server._read_token == read_token
     assert read_token not in repr(server)
+    # With the state directory the backups are watched; without a heartbeat, no disk is read.
+    _, body, _ = server.handle("GET", "/health", f"Bearer {read_token}")
+    assert cast(dict[str, Any], body)["host"] == {
+        "disk": None,
+        "backup": {"last_success_age_s": 42.0},
+    }
+    assert watched == [tmp_path]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a directory without permissions")
+def test_a_backup_state_the_driver_cannot_read_is_an_unreadable_age(
+    ctx: StreamingContext, tmp_path: Path
+) -> None:
+    # The real reading of the state, refused by the file system: /health keeps watching the
+    # backup and says its age cannot be read, so backup_stale tells the operator.
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / BACKUP_MARKER).write_text("{}", encoding="utf-8")
+    settings = ctx.settings.model_copy(update={"heartbeat_path": None, "backup_state_dir": state})
+    server = control_plane(
+        StreamingContext(settings, ctx.kafka, ctx.s3), MagicMock(), MagicMock(), {}, WITHIN, []
+    )
+    token = settings.control_token.get_secret_value()
+
+    state.chmod(0)
+    try:
+        status, body, _ = server.handle("GET", "/health", f"Bearer {token}")
+    finally:
+        state.chmod(0o755)
+
+    assert status == 503  # no query started: only the queries decide the status
+    assert cast(dict[str, Any], body)["host"] == {
+        "disk": None,
+        "backup": {"last_success_age_s": None},
+    }
 
 
 # --- edges: the scheme, methods and requests that are not served, health at start ------------

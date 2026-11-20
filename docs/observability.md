@@ -142,7 +142,7 @@ muestras se omite:
 | `streamhouse_query_up` | `gauge` | `query` | `1` si el handle de la query está activo, `0` si no | — |
 | `streamhouse_query_healthy` | `gauge` | `query` | `1` si progresó dentro de su ventana de salud, `0` si no | `monotonic` |
 | `streamhouse_query_last_progress_age_seconds` | `gauge` | `query` | Segundos desde el último evento de progreso o de inactividad (`age_s`) | `monotonic` |
-| `streamhouse_query_last_input_age_seconds` | `gauge` | `query` | Segundos desde el último lote con `numInputRows > 0` (`last_input_age_s`) | `monotonic` |
+| `streamhouse_query_last_input_age_seconds` | `gauge` | `query` | Segundos desde el último lote con `numInputRows > 0`, o desde el arranque de la query hasta el primero (`last_input_age_s`) | `monotonic` |
 | `streamhouse_query_batch_duration_seconds` | `gauge` | `query` | `batchDuration` del último micro-lote informado, en segundos | pared (Spark) |
 | `streamhouse_query_input_rows` | `gauge` | `query` | `numInputRows` del último micro-lote informado | — |
 | `streamhouse_query_state_memory_bytes` | `gauge` | `query` | Suma de `stateOperators[].memoryUsedBytes` (`silver`, `cp_metrics_1m`, `site_power_15m`) | — |
@@ -203,8 +203,10 @@ fijas en castellano con cifras o nombres saneados, nunca el texto de una excepci
 | `driver_unreachable` | `critical` | — | `GET /health` del driver no responde o devuelve algo distinto de 200/503 (inhibe las demás reglas del driver) | — |
 | `query_unhealthy` | `critical` | `query`, y `maintenance` si hay una operación en curso | Una por cada query con `healthy: false` (o una sin `query` si un 503 viene vacío); si corre una operación, añade `maintenance=<op>` y «durante `<op>`» | — |
 | `kafka_lag_high` | `warning` | `topic` | Un topic de `offsets_behind_by_topic` en `bronze` supera el umbral | `STREAMHOUSE_ALERTS_MAX_OFFSETS_BEHIND` (`100000`) |
-| `ingest_idle` | `warning` | — | `last_input_age_s` (monótona) de `bronze` supera el umbral (`0` desactiva la regla) | `STREAMHOUSE_ALERTS_MAX_IDLE_S` (`1800`) |
+| `ingest_idle` | `warning` | — | `last_input_age_s` (monótona) de `bronze` supera el umbral; si aún no llegó ningún lote con filas, cuenta desde el arranque de la query, así que un driver que nunca recibe nada también salta (`0` desactiva la regla) | `STREAMHOUSE_ALERTS_MAX_IDLE_S` (`1800`) |
 | `maintenance_failed` | `warning` | `op` | `maintenance.last_by_op[op].error` no es nulo (persiste aunque otra operación corra después, hasta que `op` vuelva a acabar bien) | — |
+| `disk_high` | `warning`, o `critical` por encima del 85 % | — | `host.disk.used_percent` de `/health` supera el umbral (`warning`) o el 85 %, el nivel al que `deploy.sh` y `backup.sh` se niegan a correr (`critical` aunque el umbral sea mayor, y el resumen lo dice). La medida es la de `df` sobre el sistema de ficheros de los volúmenes de Docker (en un servidor de un disco, el mismo que el de las copias); en local es el disco del desarrollador (`0` desactiva la regla) | `STREAMHOUSE_ALERTS_MAX_DISK_USED_PCT` (`75`) |
+| `backup_stale` | `warning` | — | Solo donde se vigilan copias (`host.backup` no es nulo: producción): la última copia nocturna completada tiene más edad que el umbral, o no se puede leer cuándo fue (`0` desactiva la regla) | `STREAMHOUSE_ALERTS_MAX_BACKUP_AGE_S` (`93600`, 26 h) |
 | `api_not_ready` | `critical` | — | `GET /ready` de la API no responde o devuelve un estado distinto de 200 | `STREAMHOUSE_ALERTS_API_URL` (`http://api:8000`; vacía apaga toda la vigilancia de la API) |
 | `api_metrics_unreadable` | `warning` | — | Hay `STREAMHOUSE_API_METRICS_TOKEN`, pero `GET /metrics` no devuelve 200 o su cuerpo no se puede analizar | — |
 | `export_queue_stalled` | `warning` | `cause` (`wait` o `worker`) | `oldest_pending_age_seconds` supera el umbral (`cause=wait`), o `export_worker_up` vale `0` (`cause=worker`) | `STREAMHOUSE_ALERTS_MAX_EXPORT_WAIT_S` (`1800`) |
@@ -212,7 +214,7 @@ fijas en castellano con cifras o nombres saneados, nunca el texto de una excepci
 | `audit_anchor_unreadable` | `critical` | — | `streamhouse_api_audit_anchor_readable` vale `0` (el almacén del ancla no responde o el objeto es inválido) | — |
 | `export_bucket_large` | `warning` | — | `streamhouse_api_export_bucket_bytes` supera el umbral | `STREAMHOUSE_ALERTS_MAX_EXPORT_BUCKET_BYTES` (`10737418240`, 10 GiB) |
 
-`compose.yaml` declara los cinco umbrales numéricos una sola vez en el ancla `x-alert-thresholds` y los inyecta tanto
+`compose.yaml` declara los siete umbrales numéricos una sola vez en el ancla `x-alert-thresholds` y los inyecta tanto
 en `airflow-scheduler` como en `dashboard`, para que el DAG y la página enseñen exactamente lo mismo.
 
 ### Evaluación en `streaming_health`

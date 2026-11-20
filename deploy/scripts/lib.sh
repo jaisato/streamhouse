@@ -7,6 +7,10 @@ export STREAMHOUSE_DEPLOY_ROOT="${STREAMHOUSE_DEPLOY_ROOT:-/opt/streamhouse}"
 export STREAMHOUSE_BACKUP_ROOT="${STREAMHOUSE_BACKUP_ROOT:-/var/backups/streamhouse}"
 export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-streamhouse}"
 export STREAMHOUSE_ENV_FILE="${STREAMHOUSE_DEPLOY_ROOT}/.env"
+# Host state the production driver mounts read-only at /host-state (the nightly backup's marker).
+# Every production `docker compose` call goes through this file, so all of them mount the same
+# path; a different one would make Compose recreate `streaming`.
+export STREAMHOUSE_STATE_DIR="${STREAMHOUSE_STATE_DIR:-${STREAMHOUSE_DEPLOY_ROOT}/state}"
 
 compose_files_for_dir() {
   local release_dir="$1"
@@ -168,23 +172,62 @@ activate_release_env() {
   fi
 }
 
-require_deployed() {
-  local tag
-  tag="$(deployed_tag)"
-  if [[ -z "$tag" ]]; then
-    echo "No hay ninguna versión desplegada en ${STREAMHOUSE_DEPLOY_ROOT}/.deployed-tag" >&2
-    exit 4
-  fi
+# Prints the name of the release directory `current` points to; nothing when it does not exist.
+active_release_tag() {
   local current_dir="${STREAMHOUSE_DEPLOY_ROOT}/current"
-  if [[ ! -d "$current_dir" ]]; then
+  [[ -d "$current_dir" ]] || return 0
+  basename "$(realpath "$current_dir")"
+}
+
+# Activates the environment of the release that `current` points to. `.deployed-tag` only says
+# which release was last verified: a deploy in progress or cut short leaves them apart, and the
+# containers in that case run from `current`, so a mismatch is reported and does not stop the caller.
+require_deployed() {
+  local current_dir="${STREAMHOUSE_DEPLOY_ROOT}/current"
+  local active recorded
+  active="$(active_release_tag)"
+  if [[ -z "$active" ]]; then
     echo "Falta el enlace o directorio activo ${current_dir}" >&2
     exit 4
   fi
-  activate_release_env "$current_dir" "$tag"
+  recorded="$(deployed_tag)"
+  if [[ "$recorded" != "$active" ]]; then
+    echo "Aviso: current apunta a ${active} y .deployed-tag dice ${recorded:-nada}; se usa ${active}" >&2
+  fi
+  activate_release_env "$current_dir" "$active"
 }
 
 run_compose() {
   docker compose --env-file "$STREAMHOUSE_ENV_FILE" "$@"
+}
+
+# Creates the host state directory (or fixes its mode) whatever the caller's umask, and requires it
+# to belong to, and be writable by, the user running the script. The driver reads it as another
+# user, so it must be open to others; the mount never creates it (Docker would make it root's) and
+# the nightly backup writes its marker there as this user. Says what is wrong and returns 1
+# otherwise, so callers can refuse before they stop or change anything.
+ensure_state_dir() {
+  local dir="$STREAMHOUSE_STATE_DIR"
+  local user
+  user="$(id -un)"
+  if [[ -e "$dir" || -L "$dir" ]]; then
+    if [[ ! -d "$dir" ]]; then
+      echo "La ruta del directorio de estado ${dir} existe y no es un directorio" >&2
+      return 1
+    fi
+    if [[ ! -O "$dir" ]]; then
+      echo "El directorio de estado ${dir} no es de ${user}, que es quien ejecuta los guiones" >&2
+      return 1
+    fi
+  fi
+  if ! install -d -m 0755 "$dir"; then
+    echo "No se pudo crear el directorio de estado ${dir} con modo 0755" >&2
+    return 1
+  fi
+  if [[ ! -w "$dir" ]]; then
+    echo "${user} no puede escribir en el directorio de estado ${dir}" >&2
+    return 1
+  fi
 }
 
 acquire_lock() {

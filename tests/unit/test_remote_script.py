@@ -152,10 +152,13 @@ def test_a_bad_tag_or_host_never_reaches_ssh(
 @pytest.mark.parametrize(
     ("code", "expected_snippet"),
     [
-        (1, "volvió automáticamente"),
+        (1, "/opt/streamhouse/logs"),
         (2, "rechazó"),
         (3, "vuelta atrás"),
         (4, "digests"),
+        (4, "descargar"),
+        (4, "versión verificada"),
+        (4, "directorio de estado"),
         (5, "disco"),
         (6, "cerrojo"),
         (255, "ssh"),
@@ -173,6 +176,29 @@ def test_exit_codes_are_explained(tmp_path: Path, code: int, expected_snippet: s
     assert gha.returncode == code
     assert "::error::" in gha.stderr
     assert expected_snippet in gha.stderr.lower()
+
+
+def test_exit_4_only_promises_that_the_last_verified_release_was_not_touched(
+    tmp_path: Path,
+) -> None:
+    # A retried first deploy that fails again stops and brings up `current` before exiting 4:
+    # what was running does not always stay as it was, the last verified release always does.
+    _, _, _, env = _setup(tmp_path, {"ssh_rc": 4})
+
+    res = _run_remote(env, "deploy", "v0.1.0")
+
+    assert res.returncode == 4
+    assert "nunca toca la última versión verificada" in res.stderr.lower()
+    assert "sigue igual" not in res.stderr.lower()
+
+
+def test_exit_1_does_not_claim_the_server_is_healthy(tmp_path: Path) -> None:
+    _, _, _, env = _setup(tmp_path, {"ssh_rc": 1})
+
+    res = _run_remote(env, "deploy", "v0.1.0")
+
+    assert res.returncode == 1
+    assert "sana" not in res.stderr.lower()
 
 
 def test_remote_never_prints_the_key(tmp_path: Path) -> None:

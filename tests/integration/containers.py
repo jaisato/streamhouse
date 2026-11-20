@@ -14,11 +14,7 @@ from typing import ClassVar
 
 from pydantic import SecretStr
 from testcontainers.core.container import DockerContainer
-from testcontainers.core.wait_strategies import (
-    CompositeWaitStrategy,
-    HttpWaitStrategy,
-    LogMessageWaitStrategy,
-)
+from testcontainers.core.wait_strategies import ExecWaitStrategy, LogMessageWaitStrategy
 
 from streamhouse.config import S3Settings
 from streamhouse.storage.s3 import make_s3_client
@@ -45,7 +41,6 @@ KAFKA_HOST_LISTENER_PORT = 9092
 
 ENTRYPOINT_IN_CONTAINER = "/opt/streamhouse/entrypoint.sh"
 S3_PORT = 8333
-MASTER_PORT = 9333
 WARMUP_KEY = "_init/warmup"
 
 
@@ -117,10 +112,13 @@ class ApacheKafkaContainer(DockerContainer):
         return f"localhost:{self._host_port}"
 
 
-def _master_has_a_leader(status: str) -> bool:
-    """Tell from the body of ``/cluster/status`` whether the master leads; a follower omits it."""
-    return '"IsLeader":true' in status
-
+#: Command of the healthcheck of the ``objectstore`` service of ``compose.yaml`` (a unit test keeps
+#: them equal): the master has a raft leader (a follower omits ``IsLeader``) and the S3 gateway
+#: answers. Both are asked on ``127.0.0.1``, from inside the container, as Docker does.
+SEAWEEDFS_HEALTHCHECK = (
+    "wget -qO- http://127.0.0.1:9333/cluster/status | grep -q '\"IsLeader\":true'"
+    " && wget -q -O /dev/null http://127.0.0.1:8333/healthz"
+)
 
 #: SeaweedFS tuning shared with the ``objectstore`` service of ``compose.yaml`` (a unit test keeps
 #: them equal): each bucket grows one volume at a time instead of 7, so few volume slots suffice.
@@ -133,8 +131,9 @@ class SeaweedFSContainer(DockerContainer):
     ``deploy/seaweedfs/entrypoint.sh`` is mounted into the container and builds the S3 identity
     from the fixed test credentials below, exactly as it does in compose.
 
-    The container counts as started when the master has a raft leader and the S3 gateway answers,
-    which is also what the healthcheck of the ``objectstore`` service checks. Even then the first
+    The container counts as started when the healthcheck of the ``objectstore`` service passes
+    inside it: the master has a raft leader and the S3 gateway answers. Only the gateway listens
+    outside the loopback of the container, so it is the one port published. Even then the first
     write blocks for several seconds while the master grows volumes, so :meth:`create_buckets`
     ends with a warm-up write.
     """
@@ -168,14 +167,11 @@ class SeaweedFSContainer(DockerContainer):
         self.with_volume_mapping(
             ROOT / "deploy" / "seaweedfs" / "entrypoint.sh", ENTRYPOINT_IN_CONTAINER
         )
-        self.with_exposed_ports(S3_PORT, MASTER_PORT)
+        self.with_exposed_ports(S3_PORT)
         self.waiting_for(
-            CompositeWaitStrategy(
-                HttpWaitStrategy(MASTER_PORT, "/cluster/status").for_response_predicate(
-                    _master_has_a_leader
-                ),
-                HttpWaitStrategy(S3_PORT, "/healthz"),
-            ).with_startup_timeout(STARTUP_TIMEOUT_S)
+            ExecWaitStrategy(["sh", "-c", SEAWEEDFS_HEALTHCHECK]).with_startup_timeout(
+                STARTUP_TIMEOUT_S
+            )
         )
 
     def get_endpoint(self) -> str:

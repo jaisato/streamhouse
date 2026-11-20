@@ -652,7 +652,7 @@ def _collect_ref_entries(root: Path, ref: str) -> tuple[int, list[tuple[str, int
         raise ValueError(f"Referencia git no válida: {ref!r}")
     git = _git_bin()
     ts_proc = subprocess.run(  # noqa: S603 - validated git ref, no shell
-        [git, "show", "-s", "--format=%ct", ref, "--"],
+        [git, "show", "-s", "--format=%ct", f"{ref}^{{commit}}", "--"],
         cwd=root,
         capture_output=True,
         text=True,

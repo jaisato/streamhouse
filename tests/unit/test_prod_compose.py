@@ -18,6 +18,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[2]
 
 PROD_PROFILES = ("core", "streaming", "orchestration", "serving")
@@ -139,6 +141,22 @@ def _run_compose_config(
     )
 
 
+class _ComposeTagLoader(yaml.SafeLoader):
+    """Safe loader that keeps the value of Compose's own tags (``!reset``, ``!override``)."""
+
+
+def _untagged(loader: yaml.SafeLoader, tag_suffix: str, node: yaml.Node) -> Any:
+    if isinstance(node, yaml.ScalarNode):
+        return loader.construct_scalar(node)
+    if isinstance(node, yaml.SequenceNode):
+        return loader.construct_sequence(node, deep=True)
+    assert isinstance(node, yaml.MappingNode)
+    return loader.construct_mapping(node, deep=True)
+
+
+_ComposeTagLoader.add_multi_constructor("!", _untagged)
+
+
 @functools.lru_cache(maxsize=4)
 def _cached_config(files: tuple[str, ...]) -> dict[str, Any]:
     result = _run_compose_config(files=files)
@@ -172,7 +190,8 @@ def test_only_caddy_publishes_ports_and_only_80_and_443() -> None:
         (port.get("host_ip", ""), int(port["published"]), int(port["target"]), port["protocol"])
         for port in publishing["caddy"]
     ]
-    assert sorted(ports) == [("", 80, 80, "tcp"), ("", 443, 443, "tcp")]
+    ipv4_any = "0.0.0.0"  # noqa: S104 - every IPv4 address of the host and no IPv6 one
+    assert sorted(ports) == [(ipv4_any, 80, 80, "tcp"), (ipv4_any, 443, 443, "tcp")]
 
 
 def test_no_other_service_is_on_a_network_with_egress() -> None:
@@ -545,6 +564,36 @@ def test_silver_keeps_ninety_days_in_production() -> None:
     streaming = prod_config()["services"]["streaming"]["environment"]
 
     assert streaming["STREAMHOUSE_STREAMING_SILVER_RETENTION_DAYS"] == "90"
+
+
+def test_the_driver_reads_the_backup_state_read_only() -> None:
+    # The driver reports the age of the last nightly backup from the host's state directory,
+    # which only `deploy.sh` creates: Docker must not create it (as root) when it mounts it.
+    streaming = prod_config()["services"]["streaming"]
+    [state] = [mount for mount in streaming["volumes"] if mount["target"] == "/host-state"]
+
+    assert streaming["environment"]["STREAMHOUSE_STREAMING_BACKUP_STATE_DIR"] == "/host-state"
+    assert state["type"] == "bind"
+    assert state["source"] == "/opt/streamhouse/state"
+    assert state["read_only"] is True
+    # `create_host_path` is checked in the source file: `docker compose config` cannot tell it
+    # apart, since Compose 2.38 omits `false` and Compose 5 omits `true` (each one's default).
+    # The behavior itself is checked with real Docker in the e2e.
+    source = yaml.load((ROOT / "compose.prod.yaml").read_text(), Loader=_ComposeTagLoader)  # noqa: S506 - safe subclass
+    [source_state] = [
+        mount
+        for mount in source["services"]["streaming"]["volumes"]
+        if mount["target"] == "/host-state"
+    ]
+    assert source_state["bind"]["create_host_path"] is False
+    # The driver's /tmp volume, whose disk it reports, is still there.
+    tmp = "/tmp"  # noqa: S108 - the target of the driver's own volume
+    assert {mount["target"] for mount in streaming["volumes"]} == {tmp, "/host-state"}
+
+    # The local stack watches no backup: neither the variable nor the mount.
+    local = _cached_config(("compose.yaml",))["services"]["streaming"]
+    assert "STREAMHOUSE_STREAMING_BACKUP_STATE_DIR" not in local["environment"]
+    assert [mount["target"] for mount in local["volumes"]] == [tmp]
 
 
 def test_the_airflow_api_server_trusts_only_the_proxy() -> None:

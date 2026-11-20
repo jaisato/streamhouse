@@ -983,6 +983,38 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ### Corregido
 
+- **El paquete de una versión se construye desde una etiqueta anotada, `server-check` ya no da por bueno un servidor en
+  el que no pudo entrar y el servicio se publica solo por IPv4.** Con una etiqueta anotada (`git tag -a`),
+  `git show -s --format=%ct <etiqueta>` imprime primero la cabecera y el mensaje del objeto etiqueta (`tag vX.Y.Z`,
+  `Tagger: …`) y después la fecha del commit, así que `release.py package --ref vX.Y.Z` fallaba al convertir esa salida
+  en número. Ahora pide la fecha del commit al que apunta la etiqueta (`<ref>^{commit}`), y el paquete sale byte a byte
+  igual que con `--ref HEAD`. `server-check.sh` entra primero como `deploy`; si `ssh` no abre la sesión o se le corta
+  (con `BatchMode`, una clave con frase que no está en el agente no entra), enseña lo que hubiera llegado, imprime
+  `FALLA ssh deploy@<host>: no se pudo entrar o la sesión se cortó (¿clave sin cargar? ssh-add <clave>)` y sale con 1,
+  en vez de dar por buena la línea `OK ssh root@<host> denegado`, que sin la clave cargada sale siempre. Caddy publica
+  `80` y `443` solo en `0.0.0.0` y la salida `dns_records` de Terraform da solo registros `A`: con el contenedor de
+  Caddy solo en IPv4, Docker entregaría las conexiones IPv6 con la dirección del puente como origen y el límite de
+  fallos de autenticación por IP vería a todos esos clientes como uno solo. La IPv6 primaria del servidor se conserva,
+  sin anunciar.
+- **Órdenes de la guía y del runbook que fallaban tal como estaban escritas, y textos de memoria al día con las medidas
+  publicadas.** La restauración del runbook ya no lleva `sudo -u deploy`: en el servidor solo entra `deploy`, que no
+  tiene `sudo`. La guía de despliegue carga la clave de administración con `ssh-add` antes de `server-check`, dice qué
+  imprime si no está cargada y pide solo registros `A`. El ADR-0016 y el resumen de esa carga en `docs/performance.md`
+  cuentan que el `backfill` de 4 h de la carga aislada a 500 ev/s empezó con el ejecutor muerto por el cgroup
+  (`memory.peak` en 4 608,1 MiB y `oom_kill = 1` a los ~2 s; Spark lo reintentó en un ejecutor nuevo), así que esa
+  carga no cumple su propio criterio de parada. Lo que la hora a 50 ev/s del stack de producción no midió (el desglose
+  y la meseta de `spark-worker`, la rampa de `api` bajo lectura sostenida y el encarecimiento del `MERGE` de sesiones)
+  consta como abierto en los ADR-0016 y ADR-0017, `docs/performance.md` y `docs/streaming.md`, con los límites de
+  producción como provisionales: falta una medida de ≥ 4 h a 50 ev/s con lectura sostenida y criterio de pendiente, y
+  hasta entonces hay que vigilar la primera semana `memory.events` de `spark-worker` y de `api`.
+- **De SeaweedFS solo la pasarela S3 escucha en la red.** El master, el servidor de volúmenes y el filer (y sus puertos
+  gRPC) atendían sin credenciales a cualquier contenedor de la red interna: a través del filer se podía leer y escribir
+  en cualquier bucket sin pasar por las identidades S3, y su gRPC dejaba crear usuarios y políticas. Ahora escuchan
+  solo en el loopback de su contenedor (`-ip=127.0.0.1` y `-ip.bind=127.0.0.1`: con solo la segunda el almacén pasa el
+  healthcheck, pero el primer `PUT` falla con 500); la pasarela sigue en el `8333` para toda la red, su gRPC (`18333`)
+  rechaza las llamadas de administración que no sean locales y los puertos de Iceberg (`8181`) y Lance (`9101`), que
+  abría por defecto, se apagan. Los datos ya escritos se leen igual, sin recrear el volumen. En producción el
+  despliegue recrea el contenedor al cambiar su entrypoint; en local hay que recrearlo (`make down` y `make up`).
 - **El backfill ya no se queda sin memoria con una ventana de millones de registros.** Cacheaba la lectura decodificada
   de Bronze en el heap del ejecutor (la caché por defecto de `persist()`), y en el día simulado un backfill de 4 horas a
   500 ev/s (5,7 millones de registros) murió por `OutOfMemoryError`. Ahora cachea esa lectura y cada `append` en el
@@ -1001,7 +1033,43 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 - **El cliente del plano de control no enseña su token en una traza**: un token con caracteres que no caben en una
   cabecera (un salto de línea final) se rechaza al construir el cliente con un texto fijo; antes, `http.client` lo
   rechazaba al enviar con un error que citaba la cabecera entera.
-- **`repr` del cliente del plano de control sin las credenciales de la URL** (`user:password@`), con la misma función que el
-  cliente de la demostración.
+- **`repr` del cliente del plano de control sin las credenciales de la URL** (`user:password@`), con la misma
+  función que el cliente de la demostración.
 - **Un cuerpo JSON anidado de más no rompe el cliente del plano de control**: el `RecursionError` de su lectura sale
   como cualquier otro cuerpo que no es JSON, en vez de atravesar el cliente.
+- **El despliegue descarga las imágenes antes de parar el driver y ninguna vuelta atrás depende del registro.**
+  `deploy.sh` paraba `streaming` y conmutaba `current` antes de descargar, y la vuelta atrás automática volvía a
+  descargar. Comprobado con Docker 29.10 y Compose 5.8: las imágenes propias que ya están en disco no se vuelven a
+  pedir al registro (llevan digest y `pull_policy: missing`), pero las cinco de terceros se consultan en Docker Hub en
+  cada descarga, así que con Docker Hub inaccesible la vuelta atrás fallaba igual y el despliegue acababa en salida
+  `3` con el driver ya parado. Ahora, tras el cerrojo y el disco, comprueba el directorio de estado y descarga la
+  versión pedida antes de parar nada; si alguna de las dos cosas falla, sale con `4` sin tocar la versión en marcha
+  (como mucho deja creado el directorio de estado). La vuelta atrás automática y `rollback` usan las imágenes que ya
+  están en disco; un `rollback` sin una versión verificada (`.deployed-tag`) a la que volver se rechaza con `4` sin
+  tocar nada, y uno que no pasa las comprobaciones vuelve a levantar la última versión verificada y sale con `1` (`3`
+  si tampoco vuelve). Un despliegue cortado entre mover `current` y escribir `.deployed-tag`, o un primer despliegue
+  fallido, ya no deja `compose.sh`, `status.sh` ni `restore.sh` en salida `4`, ni se salta la copia nocturna en
+  silencio: todos siguen a `current` y avisan de la diferencia. La copia toma además el cerrojo antes de comprobar el
+  despliegue, y `remote.sh` ya no da por sano el servidor con la salida `1` ni promete con la `4` que lo que estaba en
+  marcha sigue igual ([Desplegar y volver atrás](docs/runbook.md#desplegar-y-volver-atrás)).
+- **Alertas de disco y de copia vieja, e ingesta parada desde el arranque.** Un disco lleno o una copia nocturna que
+  dejaba de completarse no avisaban en ningún sitio hasta que `deploy.sh` o `backup.sh` se negaban a correr, y un
+  driver que arrancaba sin recibir nunca una fila no disparaba `ingest_idle`, porque `last_input_age_s` seguía en
+  `null` hasta el primer lote con filas. Ahora cuenta desde el arranque de la query, `/health` añade `host` con el uso
+  del disco de los volúmenes de Docker y, en producción (que monta de solo lectura el estado de la copia del
+  anfitrión), la edad de la última copia completada, y dos reglas nuevas lo enseñan en `streaming_health` y en la
+  página Salud: `disk_high`, aviso por encima del 75 % y crítica por encima del 85 % al que se niegan los guiones
+  (`STREAMHOUSE_ALERTS_MAX_DISK_USED_PCT`; en local mira el disco del desarrollador y `0` la apaga), y
+  `backup_stale`, aviso si la última copia tiene más de 26 h o no se puede leer cuándo fue
+  (`STREAMHOUSE_ALERTS_MAX_BACKUP_AGE_S`) ([Reglas de alerta](docs/observability.md#reglas-de-alerta)).
+- **La copia nocturna deja constancia para la alerta y un fallo queda en el journal.** Nada en el servidor guardaba
+  cuándo terminó bien la última copia, y una copia fallida solo dejaba la unidad en `failed`. Ahora `deploy.sh`,
+  `backup.sh` y `restore.sh` aseguran `/opt/streamhouse/state/` (del usuario `deploy`, `0755`) antes de parar nada,
+  porque el driver lo monta de solo lectura sin crearlo: lo crean si falta y, si no es un directorio, no es de `deploy`
+  o no admite escritura, se niegan con salida `4`. `backup.sh`, solo si todo fue bien, deja ahí `backup.json` con el
+  mismo resumen que añade a `backup.jsonl`, preparado en el directorio padre y movido de una vez, así que un intento
+  fallido no rejuvenece la edad que vigila `backup_stale`; si la copia termina pero no puede dejar esa marca, lo dice y
+  sale con `1`. `streamhouse-backup.service` lanza al fallar `streamhouse-backup-failed.service`, que escribe una
+  línea fija `daemon.err` con la etiqueta `streamhouse-backup`, y `deploy` entra en el grupo `systemd-journal` para
+  poder leer el journal sin `sudo`. Todas las órdenes de compose de producción toman la ruta del directorio de
+  `lib.sh`, también en el e2e, donde cae en su raíz temporal ([Si la copia falla](docs/runbook.md#si-la-copia-falla)).

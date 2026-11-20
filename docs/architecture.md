@@ -89,7 +89,9 @@ stdout con la query string sustituida por `?REDACTED` (ni cursores ni `X-Amz-Sig
 
 La API confía en `X-Forwarded-For` y `X-Forwarded-Proto` exclusivamente desde la subred interna fija
 (`STREAMHOUSE_API_FORWARDED_ALLOW_IPS=10.231.18.0/24`), de modo que el limitador de fallos de autenticación por IP ve la
-dirección real del cliente que conectó a Caddy.
+dirección real del cliente que conectó a Caddy. Por eso `v0.1.0` se sirve solo por IPv4: Caddy publica `80` y `443` en
+`0.0.0.0` y no hay registros `AAAA`. Su contenedor solo tiene IPv4, así que Docker entregaría las conexiones IPv6 con la
+dirección del puente como origen, y el límite por IP vería a todos esos clientes como uno solo.
 
 ## Quién escribe dónde
 
@@ -142,6 +144,7 @@ arranque. En `compose.prod.yaml`, `deploy/seaweedfs/entrypoint.sh` genera seis i
 | Token de lectura de GHCR | `/home/deploy/.docker/config.json` | `deploy:deploy`, modo `0600`; alcance clásico único `read:packages`, caducidad de 90 días |
 | Guardián SSH de despliegue | `/usr/local/lib/streamhouse/ssh-gate` | `root:root`, modo `0755`, fuera de `/opt/streamhouse`; restringe la clave de CI a `sync`, `deploy`, `rollback` y `status` |
 | Versiones sincronizadas | `/opt/streamhouse/releases/<tag>/`, puntero `current` y marcas `.deployed-tag` / `.previous-tag` | `deploy:deploy`; cada versión contiene solo `compose.yaml`, `compose.prod.yaml`, `deploy/` y `scripts/wait-for-stack.sh` |
+| Estado del anfitrión para las alertas | `/opt/streamhouse/state/` (`backup.json`, la marca de la última copia nocturna completada) | `deploy:deploy`, modo `0755` (la marca, `0644`); lo crean `deploy.sh` y `backup.sh` si falta, y `streaming` lo monta de solo lectura en `/host-state` para la alerta `backup_stale` |
 | Certificados TLS y cuenta ACME | Volumen Docker `caddy-data` | Gestionado automáticamente por Caddy; persistente entre despliegues |
 | Datos vivos y derrames a disco | Volúmenes Docker `kafka-data`, `objectstore-data`, `postgres-data`, `spark-work`, `spark-worker-tmp`, `streaming-tmp`, `api-spill`, `dashboard-spill` | En `/var/lib/docker/volumes/`; los contenedores de larga duración tienen `memswap_limit = memory` (cero swap) |
 | Copias nocturnas locales | `/var/backups/streamhouse/{current,snapshots,postgres,logs}/` | `deploy:deploy`, modo `0750`; instantáneas de 7 días con enlaces duros a las 04:50 UTC + Hetzner Backups del disco |

@@ -503,8 +503,8 @@ ejecución, 14,5. Eso deja tres cosas:
   **50 ev/s** de producción entran unas diez veces menos sesiones al día, así que ese encarecimiento rondaría **+0,03 s
   por hora (~+0,7 s al cabo de 24 horas)**: la métrica
   `streamhouse_query_batch_duration_seconds{query="charging_sessions"}` de `/metrics` lo vigila en vivo
-  ([observability.md](observability.md#catálogo-de-métricas-del-driver)), y la decisión se toma sobre la medida a 50
-  ev/s de la PR 18.
+  ([observability.md](observability.md#catálogo-de-métricas-del-driver)); la medida a 50 ev/s sigue pendiente («Qué
+  sigue abierto», en [Dimensionamiento para producción](#dimensionamiento-para-producción)).
 - **Las pasadas.** Cada una junta sobre todo lo de la última hora, así que su duración no debería crecer con la hora del
   día; tres pasadas, de las que solo la primera es limpia con carga, no bastan para comprobarlo.
 
@@ -562,8 +562,9 @@ da la fórmula de la regla:
   minutos 115 y 190) hasta 964. La pendiente de la tabla, 6,05 MiB por minuto, es la de la regla (minutos 90–190) y
   lleva dentro ese escalón. En línea recta sobre el tramo del 115 al 190 llegaría a su límite de 1 536 MiB hacia el
   minuto 300. El informe no dice qué crece (937 MiB de pico de memoria anónima); desde la PR 17, `GET /metrics` de la
-  API expone `process_resident_memory_bytes` y `streamhouse_api_arrow_allocated_bytes` para observarlo en caliente, y se
-  medirá a 50 ev/s en la PR 18.
+  API expone `process_resident_memory_bytes` y `streamhouse_api_arrow_allocated_bytes` para observarlo en caliente, y la
+  medida a 50 ev/s con lectura sostenida sigue pendiente («Qué sigue abierto», en
+  [Dimensionamiento para producción](#dimensionamiento-para-producción)).
 - **`objectstore`**, sin límite, llegó a 4 834 MiB en `docker stats` y 6 578 en el cgroup, casi todo caché de páginas
   (1 043 de memoria anónima).
 - Las pendientes del worker y del driver salen negativas, pero no dicen nada: los minutos 90–190 incluyen los
@@ -656,11 +657,19 @@ en total):
     `producer` 320 MiB)**: `14 528 + 3 648 + 1 536 = 19 712 MiB` (**19,25 GiB**) → **no cabe**, se pasa en
     **+6 400 MiB (+6,25 GiB)** (sin `producer`, 19 392 MiB / 18,94 GiB, +6 080 MiB).
 - **Resolución en el stack de producción** (`compose.prod.yaml` e `infra/terraform/variables.tf`,
-  [ADR-0017](adr/0017-infraestructura-de-produccion-en-un-servidor.md)): los límites de `compose.prod.yaml` fijan el
-  suelo de `spark-worker` (`5 760 MiB`), `streaming` (`3 712 MiB`), `objectstore` (`4 736 MiB`) y `kafka` (`1 728 MiB`),
+  [ADR-0017](adr/0017-infraestructura-de-produccion-en-un-servidor.md)): los límites de `compose.prod.yaml`,
+  provisionales hasta la medida de ≥ 4 h que sigue pendiente («Qué sigue abierto», más abajo), fijan el suelo de
+  `spark-worker` (`5 760 MiB`), `streaming` (`3 712 MiB`), `objectstore` (`4 736 MiB`) y `kafka` (`1 728 MiB`),
   sin swap (`memswap_limit = memory`), y `server_type` pasa por defecto a Hetzner `cx53` (32 GB de RAM; presupuesto de
   29 696 MiB tras reservar 3 GiB al anfitrión). Las medidas reales a 50 ev/s y con 30 y 90 días de historia están
   [más abajo](#producción-en-local-60-minutos-a-50-evs-y-presupuesto-de-memoria).
+- **Qué sigue abierto** (la prueba de 60 minutos a 50 ev/s no lo midió): (a) el desglose por proceso
+  (`worker_processes`) de `spark-worker` a 50 ev/s y si llega a meseta: en esos 60 minutos su memoria anónima pasó de
+  2 004 a 2 997 MiB sin estabilizarse; (b) el escalón y la rampa de `api` bajo lectura sostenida, porque esa prueba no
+  leía de la API (169 → 181 MiB en `docker stats`); y (c) el encarecimiento del `MERGE` de sesiones
+  (`charging_sessions`), del que no registró la duración de los lotes. Queda pendiente una medida de ≥ 4 h a 50 ev/s
+  con lectura sostenida de la API y criterio de pendiente; hasta entonces, hay que vigilar la primera semana
+  `memory.events` de `spark-worker` y de `api` ([cómo leerlo](runbook.md#oom-y-memoria-sin-swap)).
 
 ### Esta PR frente al día simulado
 
@@ -677,8 +686,11 @@ compactación en el minuto 40 (`--compact-every 40`) y `--baseline docs/perf/per
   minuto 40 tardó **49,4 s** (`0` `tables_skipped`, `0` `merge_conflict_retry`, `0` `merge_waited_for_compaction`;
   `bronze_events` `1 783 → 6`, `silver_meter_values` `327 → 2`, las demás de Silver y la cuarentena `326–328 → 1`,
   `cp_metrics_1m` `32 → 1`, `site_power_15m` `6 → 1` y `charging_sessions` `63 → 2`); el `backfill` final de 4 horas
-  leyó **1 244 270 filas en 27,3 s** y respondió **200** (frente al 500 por `OutOfMemoryError` del 13-11); y la
-  reconciliación estricta cerró con **0 perdidos, 0 duplicados, 0 `pending_late` y 6 340 / 6 340 en cuarentena**.
+  leyó **1 244 270 filas en 27,3 s** y respondió **200** (frente al 500 por `OutOfMemoryError` del 13-11), pero empezó
+  con el ejecutor muerto por el cgroup (`memory.peak` en 4 608,1 MiB y `oom_kill = 1` a los ~2 s; Spark lo reintentó
+  en un ejecutor nuevo), así que esta carga no cumple su propio criterio de parada (que ningún ejecutor muera por
+  memoria); y la reconciliación estricta cerró con **0 perdidos, 0 duplicados, 0 `pending_late` y 6 340 / 6 340 en
+  cuarentena**.
 
 **Comparación de memoria frente a la base** (`memory_drift`, ventana monótona `[10, 39]` min, margen
 `máx(10 %, 64 MiB)`):
@@ -713,8 +725,8 @@ compactación en el minuto 40 (`--compact-every 40`) y `--baseline docs/perf/per
 | Arranque con lotes (`t = 0,0 min`) | 316,4 | 1 148,2 | 360,2 | 0,0 | Primeros lotes de las cinco queries |
 | Inicio de ventana (`t = 10,8 min`) | 324,3 | 2 611,0 | 418,9 | 0,0 | `daemon` y `python` ya estables |
 | Fin de ventana (`t = 37,1 min`) | 327,8 | 3 412,3 | 427,1 | 0,0 | Todo el crecimiento está en `executor` |
-| Pasada de compactación (`t = 41,6 min`) | 328,3 | 3 797,0 | 431,3 | 0,0 | Pico del contenedor: 4 379,6 MiB (2 180 `max`, 0 OOM) |
-| `backfill` tras relevar ejecutor (`t = 42,7 min`) | 329,0 | 1 982,8 | 553,1 | 0,0 | Ejecutor 1 fresco leyendo y escribiendo en disco |
+| Pasada de compactación (`t = 41,6 min`) | 328,3 | 3 797,0 | 431,3 | 0,0 | Contenedor: 4 379,6 MiB en `docker stats` y `memory.peak` en 4 608,1 MiB, el techo (2 180 `max`, aún 0 OOM) |
+| `backfill` tras relevar ejecutor (`t = 42,7 min`) | 329,0 | 1 982,8 | 553,1 | 0,0 | Ejecutor 1 fresco tras el `oom_kill` del 0, leyendo y escribiendo en disco |
 
 El desglose despeja dos de los tres sospechosos: el demonio del worker (~328 MiB) y los dos trabajadores Python de
 `mapInArrow` (~427 MiB en streaming, 553 MiB durante el `backfill`) permanecen planos; **el 100 % de la subida de
@@ -858,7 +870,7 @@ si algún día se bajara a `cx43`):
 | Kafka (retención 2 / 7 / 30 días por topic) + Postgres en vivo (`audit_log`, Airflow) | **~8–12 GB** | ~6–8 GB de segmentos KRaft + ~2–4 GB en Postgres |
 | Imágenes Docker (actual + `.previous-tag` + terceras partes) | **~15 GB** | `2 × (1,85 + 3,3 + 1,1 GB)` propias + Kafka, SeaweedFS, Postgres, Caddy y proxy |
 | Volúmenes de derrame (`api-spill` ≤ 8 GB, `dashboard-spill` ≤ 2 GB, `spark-worker-tmp`) + sistema y logs rotados | **~8–10 GB** | `json-file` acotado (`20m × 5`), journald (`500M`) y logs de ejecutores podados a 7 días |
-| **Total estimado en régimen permanente** | **~85–95 GB** | **27–30 % de los 320 GB de `cx53`** (53–59 % sobre 160 GB; umbral de aviso: 85 %) |
+| **Total estimado en régimen permanente** | **~85–95 GB** | **27–30 % de los 320 GB de `cx53`** (53–59 % sobre 160 GB; `disk_high` avisa al 75 % y por encima del 85 % no se hacen copias ni despliegues) |
 
 ## Proyección a ×10 (20 000 ev/s)
 

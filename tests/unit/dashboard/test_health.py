@@ -689,3 +689,28 @@ def test_platform_alerts_evaluates_rules_and_sanitizes_every_label_with_plain(
         assert marker not in alert.tag()
         assert "s3a" not in alert.summary
         assert "objectstore" not in alert.summary
+
+
+def test_platform_alerts_show_the_disk_and_backup_rules() -> None:
+    body = {
+        "status": "ok",
+        "queries": {"bronze": _query(healthy=True)},
+        "maintenance": {"running": None, "last": None, "last_by_op": {}},
+        "host": {
+            "disk": {"total_bytes": 1000, "available_bytes": 100, "used_percent": 90.0},
+            "backup": {"last_success_age_s": 100_000.0},
+        },
+    }
+    health = HealthSnapshot(
+        ok=True, queries=(), maintenance_running=None, error=None, kafka_lag=(), body=body
+    )
+
+    alerts = platform_alerts(health, None, AlertThresholds())
+
+    assert [alert.tag() for alert in alerts] == ["disk_high", "backup_stale"]
+    # Numbers only: the page is public, and neither the paths nor the errors of the host reach it.
+    assert [alert.summary for alert in alerts] == [
+        "El disco del servidor está al 90.0 % de uso (umbral: 75 %). "
+        "Por encima del 85 % no se hacen copias ni despliegues.",
+        "La última copia nocturna completada tiene 27.8 h (umbral: 26.0 h).",
+    ]
