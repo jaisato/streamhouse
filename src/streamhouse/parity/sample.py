@@ -12,7 +12,6 @@ from types import MappingProxyType
 from typing import Any, Literal
 
 from streamhouse.config import S3Settings
-from streamhouse.lakehouse import duck
 from streamhouse.lakehouse.specs import (
     SILVER_METER_VALUES,
     SILVER_PAYMENT_RECEIPTS,
@@ -188,6 +187,8 @@ def export_sample(
 
     start_iso = utc_iso(start_utc)
     end_iso = utc_iso(end_utc)
+    from streamhouse.lakehouse import duck
+
     base_uri = duck.delta_uri(lakehouse_uri).rstrip("/")
     out.mkdir(parents=True, exist_ok=True)
 

@@ -1,7 +1,7 @@
 {#
   Diferencias de dialecto entre DuckDB y Databricks (ADR-0009): fechas, horas y series.
 
-  Cada macro despacha a duckdb__ (targets prod y ci) o databricks__ (PR 20). Todo en UTC,
+  Cada macro despacha a duckdb__ (targets prod y ci) o databricks__ (Unity Catalog). Todo en UTC,
   independientemente de la zona de la sesión: DuckDB pasa el TIMESTAMP WITH TIME ZONE a UTC con
   timezone('UTC', ...); Databricks, con convert_timezone('UTC', ...).
 

@@ -7,11 +7,12 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from types import MappingProxyType
-from typing import Any, Literal, TypedDict
-
-import duckdb
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 from streamhouse.parity.sample import utc_iso
+
+if TYPE_CHECKING:
+    import duckdb
 
 Dialect = Literal["duckdb", "spark"]
 MetricValue = int | float | str | None

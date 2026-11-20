@@ -1,0 +1,161 @@
+# Bundle de Databricks Free Edition para demostrar paridad DuckDB-Databricks (ADR-0019).
+# Sin host, sin id de workspace ni de warehouse y sin tokens: el host llega por DATABRICKS_HOST
+# o por el perfil del CLI, y el warehouse se resuelve por nombre mediante lookup.
+bundle:
+  name: streamhouse
+
+sync:
+  paths:
+    - "."
+    - "../dbt"
+
+artifacts:
+  streamhouse:
+    type: whl
+    path: ..
+    build: uv build --wheel --out-dir databricks/dist
+    dynamic_version: true
+
+variables:
+  catalog:
+    description: Catálogo de Unity Catalog donde viven los schemas y el volume de la muestra.
+    default: workspace
+  warehouse_name:
+    description: Nombre del SQL warehouse serverless de Free Edition.
+    default: Serverless Starter Warehouse
+  warehouse_id:
+    description: Identificador resuelto del SQL warehouse a partir de warehouse_name.
+    lookup:
+      warehouse: ${var.warehouse_name}
+  sample_id:
+    description: Identificador de la muestra subida al volume (obligatorio al lanzar el job).
+    default: ""
+
+resources:
+  schemas:
+    sample:
+      name: streamhouse_sample
+      catalog_name: ${var.catalog}
+    aggregates:
+      name: streamhouse_aggregates
+      catalog_name: ${var.catalog}
+    gold:
+      name: streamhouse_gold
+      catalog_name: ${var.catalog}
+
+  volumes:
+    samples:
+      name: samples
+      catalog_name: ${var.catalog}
+      schema_name: ${resources.schemas.sample.name}
+      volume_type: MANAGED
+
+  jobs:
+    streamhouse_parity:
+      name: streamhouse_parity
+      parameters:
+        - name: sample_id
+          default: ${var.sample_id}
+      environments:
+        - environment_key: spark
+          spec:
+            environment_version: "6"
+            dependencies:
+              - ./dist/*.whl
+        - environment_key: dbt
+          spec:
+            environment_version: "6"
+            dependencies:
+              - dbt-core==1.12.6
+              - dbt-databricks==1.13.0
+      tasks:
+        - task_key: load
+          environment_key: spark
+          max_retries: 0
+          timeout_seconds: 1800
+          python_wheel_task:
+            package_name: streamhouse
+            entry_point: streamhouse-dbx
+            parameters:
+              - load
+              - --catalog
+              - ${var.catalog}
+              - --sample-schema
+              - ${resources.schemas.sample.name}
+              - --aggregates-schema
+              - ${resources.schemas.aggregates.name}
+              - --gold-schema
+              - ${resources.schemas.gold.name}
+              - --volume-root
+              - /Volumes/${var.catalog}/${resources.schemas.sample.name}/samples
+              - --sample-id
+              - "{{job.parameters.sample_id}}"
+        - task_key: aggregate
+          depends_on:
+            - task_key: load
+          environment_key: spark
+          max_retries: 0
+          timeout_seconds: 1800
+          python_wheel_task:
+            package_name: streamhouse
+            entry_point: streamhouse-dbx
+            parameters:
+              - aggregate
+              - --catalog
+              - ${var.catalog}
+              - --sample-schema
+              - ${resources.schemas.sample.name}
+              - --aggregates-schema
+              - ${resources.schemas.aggregates.name}
+              - --gold-schema
+              - ${resources.schemas.gold.name}
+              - --volume-root
+              - /Volumes/${var.catalog}/${resources.schemas.sample.name}/samples
+              - --sample-id
+              - "{{job.parameters.sample_id}}"
+        - task_key: gold
+          depends_on:
+            - task_key: aggregate
+          environment_key: dbt
+          max_retries: 0
+          timeout_seconds: 1800
+          dbt_task:
+            project_directory: ${workspace.file_path}/dbt
+            warehouse_id: ${var.warehouse_id}
+            catalog: ${var.catalog}
+            schema: ${resources.schemas.gold.name}
+            commands:
+              - >-
+                dbt build --vars
+                '{"source_catalog": "${var.catalog}",
+                "aggregates_schema": "${resources.schemas.aggregates.name}",
+                "sample_schema": "${resources.schemas.sample.name}"}'
+        - task_key: parity
+          depends_on:
+            - task_key: gold
+          environment_key: spark
+          max_retries: 0
+          timeout_seconds: 1800
+          python_wheel_task:
+            package_name: streamhouse
+            entry_point: streamhouse-dbx
+            parameters:
+              - parity
+              - --catalog
+              - ${var.catalog}
+              - --sample-schema
+              - ${resources.schemas.sample.name}
+              - --aggregates-schema
+              - ${resources.schemas.aggregates.name}
+              - --gold-schema
+              - ${resources.schemas.gold.name}
+              - --volume-root
+              - /Volumes/${var.catalog}/${resources.schemas.sample.name}/samples
+              - --sample-id
+              - "{{job.parameters.sample_id}}"
+
+targets:
+  dev:
+    mode: development
+    default: true
+  free: {}

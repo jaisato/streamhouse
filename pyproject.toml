@@ -21,6 +21,7 @@ dependencies = [
 
 [project.scripts]
 streamhouse = "streamhouse.cli:app"
+streamhouse-dbx = "streamhouse.parity.jobs:main"
 
 [project.optional-dependencies]
 producer = [

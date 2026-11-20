@@ -46,6 +46,11 @@ dbt/dbt_packages/
 /target/
 gx/uncommitted/
 
+# Databricks CLI y artefactos locales del bundle
+.tools/
+databricks/.databricks/
+databricks/dist/
+
 # Terraform
 .terraform/
 *.tfstate

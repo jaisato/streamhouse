@@ -14,10 +14,15 @@ test-paths: ["tests"]
 clean-targets: ["target", "logs"]
 
 # Las macros de dialecto (macros/keys.sql y dialect.sql) despachan en el espacio de nombres del
-# proyecto: duckdb__ hoy, databricks__ para el target de la PR 20.
+# proyecto: duckdb__ (targets prod y ci) y databricks__ (bundle sobre Unity Catalog).
 dispatch:
   - macro_namespace: streamhouse
     search_order: ["streamhouse"]
+
+vars:
+  source_catalog: workspace
+  aggregates_schema: streamhouse_aggregates
+  sample_schema: streamhouse_sample
 
 flags:
   send_anonymous_usage_stats: false
@@ -36,9 +41,9 @@ models:
     # no tiene. Los marts y los tests singulares leen solo ref() de staging (ADR-0009).
     staging:
       +materialized: table
-    # Marts: el esquema en estrella, un Parquet por modelo en <external_root>/<modelo>.parquet,
-    # reconstruido entero en cada ejecución (ADR-0009). Sin partition_by: sustituir un objeto de S3
-    # es atómico, así que un lector ve la versión anterior o la nueva.
+    # Marts: el esquema en estrella. En DuckDB cada modelo es un Parquet en
+    # <external_root>/<modelo>.parquet (external, format parquet; ADR-0009); en Databricks es una
+    # tabla gestionada en Unity Catalog.
     marts:
-      +materialized: external
-      +format: parquet
+      +materialized: "{{ 'external' if target.type == 'duckdb' else 'table' }}"
+      +format: "{{ 'parquet' if target.type == 'duckdb' else none }}"
