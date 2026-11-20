@@ -6,6 +6,20 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+### Añadido
+
+- **Paridad DuckDB–Databricks y bundle de Databricks Free Edition** (`src/streamhouse/streaming/batch.py`,
+  `src/streamhouse/streaming/aggregations/session_rows.py`, `src/streamhouse/parity/`, `databricks/`,
+  `scripts/install-databricks-cli.sh`, `.github/workflows/databricks.yml`, [docs/databricks.md](docs/databricks.md) y
+  [ADR-0019](docs/adr/0019-databricks-free-edition-y-paridad.md)): extracción de `session_rows` sin imports de Delta y
+  composición en batch (`aggregate_batch`) de los tres agregados; exportador determinista de muestras de Silver y
+  referencia con manifiesto firmado por SHA-256 (`streamhouse parity sample`), oráculo local con Spark + dbt-duckdb
+  (`streamhouse parity expected`), métricas por tabla en dos dialectos (`METRIC_SPECS` sobre las once tablas sin
+  columnas no deterministas), comparador con tolerancia `1e-9` en dobles y exactitud en enteros/decimales/instantes UTC,
+  punto de entrada serverless `streamhouse-dbx` (`probe`, `load`, `aggregate`, `parity`), soporte multi-target en `dbt/`
+  despachando por `target.type`, instalador del Databricks CLI 1.24.0 verificado por SHA-256, objetivos `make dab-*` y
+  workflow manual de despliegue del bundle.
+
 ## [0.1.0] - 2026-11-16
 
 ### Cambiado
