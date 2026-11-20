@@ -95,7 +95,7 @@ SOAK_OUT ?= docs/perf/perf-prod-local.json
 HISTORY_DAYS ?= 30
 HISTORY_UNTIL ?= $(shell date -u +%Y-%m-%d)
 
-.PHONY: help install lock lint format typecheck test test-dags test-integration e2e e2e-down prod-soak history-measure bench bench-save perf perf-day audit prod-config caddy-validate tf-init tf-fmt tf-validate tf-plan tf-apply tf-output tf-lock cloud-init-check repo-checks ci clean env env-prod deploy-bootstrap deploy-env deploy-sync deploy-run deploy-status deploy-check deploy-check-e2e server-check release-check release-notes release-prepare up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-smoke image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-store chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard
+.PHONY: help install lock lint format typecheck test test-dags test-integration e2e e2e-down prod-soak history-measure bench bench-save perf perf-day audit prod-config caddy-validate tf-init tf-fmt tf-validate tf-plan tf-apply tf-output tf-lock cloud-init-check repo-checks ci clean env env-prod deploy-bootstrap deploy-env deploy-sync deploy-run deploy-status deploy-check deploy-check-e2e server-check release-check release-notes release-prepare up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-smoke image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-store chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard dab-sample dab-expected
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -585,6 +585,21 @@ api-sweep: ## Barre una vez: caducidades, exportaciones abandonadas, ficheros de
 # perfil serving levantado, el contenedor `dashboard` ya ocupa 127.0.0.1:8501.
 dashboard: ## Sirve el cuadro de mando en 127.0.0.1:8501 desde el host (lee .env; requiere make up)
 	$(UV) run streamhouse dashboard serve
+
+# Paridad local y Databricks Free Edition.
+SOURCE ?= fixtures
+FROM ?=
+TO ?=
+SAMPLE_ID ?=
+PARITY_DIR ?= target/parity
+
+dab-sample: ## Exporta una muestra de paridad (SOURCE=fixtures|lakehouse [FROM=... TO=...]) en target/parity/<sample_id>/
+	$(UV) run streamhouse parity sample --source "$(SOURCE)" --out "$(PARITY_DIR)" \
+		$(if $(FROM),--from "$(FROM)",) $(if $(TO),--to "$(TO)",)
+
+dab-expected: ## Calcula expected.json en local (Spark + dbt-duckdb) para SAMPLE_ID=<id>
+	@test -n "$(SAMPLE_ID)" || { echo "uso: make dab-expected SAMPLE_ID=<id>" >&2; exit 2; }
+	$(UV) run streamhouse parity expected --sample "$(PARITY_DIR)/$(SAMPLE_ID)"
 
 # PySpark, delta-spark y DuckDB vienen con el extra `streaming` (fase 2); `--with` los fija a las versiones
 # con las que se midió esta prueba (DuckDB 1.5.5; el extra pide 1.5.6 o posterior). La primera ejecución
