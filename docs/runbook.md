@@ -57,7 +57,7 @@ Tanto el DAG `streaming_health` (cada 15 minutos) como la página Salud evalúan
 | `kafka_lag_high` | `warning` | `make streaming-metrics` (`streamhouse_kafka_offsets_behind{topic}`) y la duración de lote de `bronze` y `silver`. Comprueba si hubo una ráfaga o parada previa y si el retraso baja entre lotes; si no baja, revisa CPU/memoria de `spark-worker` y latencia de `objectstore`. |
 | `ingest_idle` | `warning` | `bronze` lleva más de `STREAMHOUSE_ALERTS_MAX_IDLE_S` (30 min por defecto) sin lotes con filas; si desde que arrancó la query no ha llegado ninguno, cuenta desde ese arranque, así que también salta un driver recién levantado al que nunca llega nada: mira `make ps` y `docker compose logs --no-log-prefix producer kafka`. En un entorno sin tráfico esperado, pon `STREAMHOUSE_ALERTS_MAX_IDLE_S=0` para apagar esta regla. |
 | `maintenance_failed` | `warning` | `make streaming-health` enseña en `maintenance.last_by_op.<op>.error` la clase y la primera línea del fallo (la alerta nunca expone ese texto). Revisa el intento fallido del DAG correspondiente en Airflow y relanza la operación (`make <op>`) cuando la causa esté resuelta: la alerta se limpia en cuanto `<op>` termina bien. |
-| `disk_high` | `warning`; `critical` por encima del 85 % | El sistema de ficheros de los volúmenes de Docker pasa de `STREAMHOUSE_ALERTS_MAX_DISK_USED_PCT` (75 % por defecto; con un umbral por encima de 85, la alerta es crítica desde el 85 % y su resumen cita ese nivel). Por encima del 85 %, `deploy.sh` y `backup.sh` se niegan a correr: haz sitio antes de la copia de las `04:50 UTC`. Mira `df -h /` y `du -xh --max-depth=2 /var/lib/docker /var/backups/streamhouse`; se pueden borrar las imágenes que no son de `.deployed-tag` ni de `.previous-tag` (`docker image ls`, `docker image rm`), y los DAG que podan los datos (`lakehouse_maintenance_daily`, `lakehouse_vacuum_weekly` y `portability_sweep`) no deberían estar en rojo ni pausados ([Disco lleno](#disco-lleno-umbral-del-85-)). En local la regla mira tu propio disco: `STREAMHOUSE_ALERTS_MAX_DISK_USED_PCT=0` la apaga. |
+| `disk_high` | `warning`; `critical` por encima del 85 % | El sistema de ficheros de los volúmenes de Docker pasa de `STREAMHOUSE_ALERTS_MAX_DISK_USED_PCT` (75 % por defecto; con un umbral por encima de 85, la alerta es crítica por encima del 85 % y su resumen cita ese nivel). Por encima del 85 %, `deploy.sh` y `backup.sh` se niegan a correr: haz sitio antes de la copia de las `04:50 UTC`. Mira `df -h /` y `du -xh --max-depth=2 /var/lib/docker /var/backups/streamhouse`; se pueden borrar las imágenes que no son de `.deployed-tag` ni de `.previous-tag` (`docker image ls`, `docker image rm`), y los DAG que podan los datos (`lakehouse_maintenance_daily`, `lakehouse_vacuum_weekly` y `portability_sweep`) no deberían estar en rojo ni pausados ([Disco lleno](#disco-lleno-umbral-del-85-)). En local la regla mira tu propio disco: `STREAMHOUSE_ALERTS_MAX_DISK_USED_PCT=0` la apaga. |
 | `backup_stale` | `warning` | Solo en producción: la última copia nocturna completada tiene más de `STREAMHOUSE_ALERTS_MAX_BACKUP_AGE_S` (26 h por defecto) o el driver no puede leer cuándo fue. Mira por qué no terminó con `ssh -i ~/.ssh/streamhouse_admin deploy@<ipv4> 'journalctl -u streamhouse-backup.service -n 100'` (salida `5`: disco; `6`: cerrojo ocupado) y, resuelta la causa, relánzala a mano: `ssh -i ~/.ssh/streamhouse_admin deploy@<ipv4> /opt/streamhouse/current/deploy/scripts/backup.sh` ([Copia nocturna y restauración](#copia-nocturna-y-restauración)). La alerta se va en cuanto una copia termina bien. |
 | `api_not_ready` | `critical` | `curl -i http://127.0.0.1:8000/ready` y `docker compose logs --no-log-prefix api postgres objectstore`. Si el stack acaba de arrancar sin sesiones aún, `lakehouse: no Delta table` desaparece tras el primer minuto de `streaming`; si falla `postgres`, comprueba `make api-migrate`. |
 | `api_metrics_unreadable` | `warning` | Comprueba que `STREAMHOUSE_API_METRICS_TOKEN` coincide en `api`, `dashboard` y `airflow-scheduler` (`docker compose up -d api dashboard airflow-scheduler` tras editar `.env`) y que `api` responde en `/health`. |
@@ -570,10 +570,10 @@ dominical), con `TimeoutStartSec=40min` y hasta 600 s de espera sobre `/opt/stre
   fallida o cortada no toca nada ahí. `streaming` monta el directorio de solo lectura en `/host-state` y `/health`
   enseña en `host.backup.last_success_age_s` los segundos desde la fecha de modificación de `backup.json` (hasta la
   primera copia, desde la del propio directorio), que es lo que vigila `backup_stale`. Lo crean, si falta, `deploy.sh`
-  (antes de descargar nada) y `backup.sh` (antes de parar `streaming`, que sin él no volvería a arrancar), del usuario
-  `deploy` y con permisos `0755` (el driver lo lee con otro usuario); si no es un directorio, no es de `deploy` o no
-  admite escritura, los dos salen con `4` sin parar nada. No lo crees como root, no lo borres y no escribas ni borres
-  nada dentro, porque cualquier cambio reinicia esa edad.
+  (antes de descargar nada), `backup.sh` (antes de parar `streaming`, que sin él no volvería a arrancar) y
+  `restore.sh` (antes de parar o levantar nada), del usuario `deploy` y con permisos `0755` (el driver lo lee con otro
+  usuario); si no es un directorio, no es de `deploy` o no admite escritura, los tres salen con `4` sin parar nada.
+  No lo crees como root, no lo borres y no escribas ni borres nada dentro, porque cualquier cambio reinicia esa edad.
 - **Cómo restaurar una copia (`restore.sh`):**
 
   ```bash
@@ -614,7 +614,10 @@ dominical), con `TimeoutStartSec=40min` y hasta 600 s de espera sobre `/opt/stre
   copia completada pasa de 26 h (`STREAMHOUSE_ALERTS_MAX_BACKUP_AGE_S`), unas dos horas después de la hora a la que
   falló la primera copia. Como un intento fallido no toca `/opt/streamhouse/state/`, no la retrasa. La excepción es
   un `state/` borrado: la copia lo vuelve a crear antes de parar `streaming`, y si después falla, la edad cuenta desde
-  esa creación y la alerta tarda unas 26 h más en saltar.
+  esa creación y la alerta tarda unas 26 h más en saltar. Al revés, hasta la primera copia la edad cuenta desde la
+  última modificación de `state/`, y un primer intento de despliegue ya lo crea aunque falle: si falló días antes del
+  bueno, `backup_stale` puede saltar en el servidor recién desplegado hasta que llegue la primera copia nocturna. Se
+  apaga sola con esa copia o lanzando `backup.sh` a mano (abajo).
 - **Qué mirar según la salida:** `5`, el disco de `/var/backups/streamhouse` pasa del 85 % ([Disco
   lleno](#disco-lleno-umbral-del-85-)); `6`, el cerrojo seguía ocupado tras 600 s por un despliegue o una restauración
   ([Salida 6](#salida-6-cerrojo-ocupado)); `4`, `current` o su `images.env` no son válidos (`status`), o el directorio

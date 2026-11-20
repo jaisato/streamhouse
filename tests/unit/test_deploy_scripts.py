@@ -660,6 +660,33 @@ def test_backup_without_a_deployment_does_nothing_and_says_so(tmp_path: Path) ->
 
     assert res.returncode == 0
     assert "nada desplegado" in (res.stdout + res.stderr).lower()
+    assert "se omite la copia nocturna" in res.stdout
+    assert h.calls("docker") == []
+
+
+@pytest.mark.parametrize(
+    ("current", "verified"),
+    [
+        pytest.param("dangling", True, id="a-dangling-current-and-a-verified-release"),
+        pytest.param("missing", True, id="no-current-and-a-verified-release"),
+        pytest.param("dangling", False, id="a-dangling-current-and-no-verified-release"),
+    ],
+)
+def test_backup_with_a_broken_current_fails_instead_of_skipping(
+    tmp_path: Path, current: str, verified: bool
+) -> None:
+    h = Harness(tmp_path)
+    # No script removes them: someone deleted the release under `current`, or `current` itself.
+    rel = h.install_release("v0.1.0", make_current=True, deployed=verified)
+    shutil.rmtree(rel)
+    if current == "missing":
+        (h.deploy_root / "current").unlink()
+
+    res = h.run("backup.sh")
+
+    assert res.returncode == 4, res.stdout + res.stderr
+    assert "nada desplegado" not in (res.stdout + res.stderr).lower()
+    assert f"Falta el enlace o directorio activo {h.deploy_root / 'current'}" in res.stderr
     assert h.calls("docker") == []
 
 
@@ -790,10 +817,7 @@ def test_a_backup_that_cannot_leave_its_marker_says_so_and_leaves_the_state_dire
     )
 
     assert res.returncode not in (0, 4, 5, 6), res.stdout + res.stderr
-    assert (
-        f"la copia se completó, pero no se pudo dejar constancia en {state_dir}"
-        in res.stderr.lower()
-    )
+    assert f"La copia se completó, pero no se pudo dejar constancia en {state_dir}" in res.stderr
     assert (h.backup_root / "logs" / "backup.jsonl").is_file()
     [attempted] = attempts.read_text(encoding="utf-8").splitlines()
     assert Path(attempted).parent == state_dir.parent
@@ -895,6 +919,46 @@ def test_restore_with_fresh_kafka_starts_the_driver_once_without_failing_on_data
     # Final steady-state up restores normal mode (no false override)
     up_calls = [c for c in h.calls("docker") if c["argv"][:1] == ["compose"] and "up" in c["argv"]]
     assert up_calls[-1]["env"].get("STREAMHOUSE_STREAMING_FAIL_ON_DATA_LOSS", "true") != "false"
+
+
+def test_restore_recreates_a_missing_state_directory_before_stopping_anything(
+    tmp_path: Path,
+) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0", make_current=True, deployed=True)
+    _prepare_backup_for_restore(h, "2026-11-15")
+    state_dir = h.deploy_root / "state"
+    assert not state_dir.exists()
+
+    res = h.run("restore.sh", "2026-11-15", "--yes", from_release="v0.1.0")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    # The driver's mount needs it: without it, the stack would stay stopped after the restore.
+    steps = [
+        c
+        for c in h.calls("docker")
+        if c["argv"][:1] == ["compose"] and _compose_subcommand(c["argv"]) in _COMPOSE_STEP_COMMANDS
+    ]
+    assert _compose_subcommand(steps[0]["argv"]) == "stop"
+    assert all(c["state_dir_exists"] is True for c in steps)
+    assert stat.S_IMODE(state_dir.stat().st_mode) == 0o755
+
+
+def test_restore_refuses_a_state_path_that_is_not_a_directory_before_touching_anything(
+    tmp_path: Path,
+) -> None:
+    h = Harness(tmp_path)
+    h.install_release("v0.1.0", make_current=True, deployed=True)
+    _prepare_backup_for_restore(h, "2026-11-15")
+    state_path = _make_state_path_unusable(h, "a-file")
+
+    res = h.run("restore.sh", "2026-11-15", "--yes", from_release="v0.1.0")
+
+    assert res.returncode == 4, res.stdout + res.stderr
+    assert h.calls("docker") == []
+    assert state_path.read_text(encoding="utf-8") == "not a directory\n"
+    assert f"directorio de estado {state_path}" in res.stderr
+    assert list(h.deploy_root.glob(".rclone-env.*")) == []
 
 
 def test_bootstrap_refuses_an_open_or_in_repo_env_file(tmp_path: Path) -> None:

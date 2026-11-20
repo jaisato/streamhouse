@@ -57,6 +57,12 @@ if [[ ! -d "$snap_dir" || ! -f "${pg_dir}/streamhouse.dump" || ! -f "${pg_dir}/a
   echo "No existe una copia completa para la fecha ${snap_date} en ${STREAMHOUSE_BACKUP_ROOT}" >&2
   exit 4
 fi
+# The driver's mount needs the state directory: without it, bringing the stack up again after the
+# restore would fail and leave it stopped. Checked before anything is stopped or started.
+if ! ensure_state_dir; then
+  echo "Directorio de estado inservible: no se ha parado nada y no se restaura la copia" >&2
+  exit 4
+fi
 
 rclone_env=""
 empty_anchors_dir=""

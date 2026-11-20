@@ -1033,8 +1033,8 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 - **El cliente del plano de control no enseña su token en una traza**: un token con caracteres que no caben en una
   cabecera (un salto de línea final) se rechaza al construir el cliente con un texto fijo; antes, `http.client` lo
   rechazaba al enviar con un error que citaba la cabecera entera.
-- **`repr` del cliente del plano de control sin las credenciales de la URL** (`user:password@`), con la misma función que el
-  cliente de la demostración.
+- **`repr` del cliente del plano de control sin las credenciales de la URL** (`user:password@`), con la misma
+  función que el cliente de la demostración.
 - **Un cuerpo JSON anidado de más no rompe el cliente del plano de control**: el `RecursionError` de su lectura sale
   como cualquier otro cuerpo que no es JSON, en vez de atravesar el cliente.
 - **El despliegue descarga las imágenes antes de parar el driver y ninguna vuelta atrás depende del registro.**
@@ -1063,13 +1063,13 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
   `backup_stale`, aviso si la última copia tiene más de 26 h o no se puede leer cuándo fue
   (`STREAMHOUSE_ALERTS_MAX_BACKUP_AGE_S`) ([Reglas de alerta](docs/observability.md#reglas-de-alerta)).
 - **La copia nocturna deja constancia para la alerta y un fallo queda en el journal.** Nada en el servidor guardaba
-  cuándo terminó bien la última copia, y una copia fallida solo dejaba la unidad en `failed`. Ahora `deploy.sh` y
-  `backup.sh` aseguran `/opt/streamhouse/state/` (del usuario `deploy`, `0755`) antes de parar nada, porque el driver
-  lo monta de solo lectura sin crearlo: lo crean si falta y, si no es un directorio, no es de `deploy` o no admite
-  escritura, se niegan con salida `4`. `backup.sh`, solo si todo fue bien, deja ahí `backup.json` con el mismo resumen
-  que añade a `backup.jsonl`, preparado en el directorio padre y movido de una vez, así que un intento fallido no
-  rejuvenece la edad que vigila `backup_stale`; si la copia termina pero no puede dejar esa marca, lo dice y sale con
-  `1`. `streamhouse-backup.service` lanza al fallar `streamhouse-backup-failed.service`, que escribe una línea fija
-  `daemon.err` con la etiqueta `streamhouse-backup`, y `deploy` entra en el grupo `systemd-journal` para poder leer el
-  journal sin `sudo`. Todas las órdenes de compose de producción toman la ruta del directorio de `lib.sh`, también en
-  el e2e, donde cae en su raíz temporal ([Si la copia falla](docs/runbook.md#si-la-copia-falla)).
+  cuándo terminó bien la última copia, y una copia fallida solo dejaba la unidad en `failed`. Ahora `deploy.sh`,
+  `backup.sh` y `restore.sh` aseguran `/opt/streamhouse/state/` (del usuario `deploy`, `0755`) antes de parar nada,
+  porque el driver lo monta de solo lectura sin crearlo: lo crean si falta y, si no es un directorio, no es de `deploy`
+  o no admite escritura, se niegan con salida `4`. `backup.sh`, solo si todo fue bien, deja ahí `backup.json` con el
+  mismo resumen que añade a `backup.jsonl`, preparado en el directorio padre y movido de una vez, así que un intento
+  fallido no rejuvenece la edad que vigila `backup_stale`; si la copia termina pero no puede dejar esa marca, lo dice y
+  sale con `1`. `streamhouse-backup.service` lanza al fallar `streamhouse-backup-failed.service`, que escribe una
+  línea fija `daemon.err` con la etiqueta `streamhouse-backup`, y `deploy` entra en el grupo `systemd-journal` para
+  poder leer el journal sin `sudo`. Todas las órdenes de compose de producción toman la ruta del directorio de
+  `lib.sh`, también en el e2e, donde cae en su raíz temporal ([Si la copia falla](docs/runbook.md#si-la-copia-falla)).

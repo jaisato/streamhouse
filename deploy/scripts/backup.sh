@@ -15,7 +15,10 @@ RCLONE_IMAGE="rclone/rclone:1.76.0@sha256:7cbeec24a44f206067597c0368be4de90ae19a
 
 # Like every other script, this one follows `current`: a first deploy that failed leaves it, and
 # perhaps part of the stack, without `.deployed-tag`, and that is copied too (with a warning).
-if [[ -z "$(active_release_tag)" ]]; then
+# Only a server where nothing was ever deployed skips the copy: no `current`, not even a broken
+# link, and no `.deployed-tag`. Any other `current` that is not valid fails in `require_deployed`.
+current_link="${STREAMHOUSE_DEPLOY_ROOT}/current"
+if [[ ! -e "$current_link" && ! -L "$current_link" && -z "$(deployed_tag)" ]]; then
   echo "Nada desplegado todavía en ${STREAMHOUSE_DEPLOY_ROOT}; se omite la copia nocturna"
   exit 0
 fi
