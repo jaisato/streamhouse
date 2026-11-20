@@ -53,6 +53,7 @@ resources:
   jobs:
     streamhouse_parity:
       name: streamhouse_parity
+      max_concurrent_runs: 1
       parameters:
         - name: sample_id
           default: ${var.sample_id}

@@ -289,5 +289,17 @@ def main(argv: Sequence[str] | None = None, *, spark: SparkSession | None = None
     )
 
 
+def entrypoint(argv: Sequence[str] | None = None) -> None:
+    """Console/wheel entry point: raise ``SystemExit`` on non-zero return codes.
+
+    Databricks ``python_wheel_task`` calls the entry-point function directly rather than running
+    the generated console script wrapper, so returning a non-zero integer would mark the task as
+    succeeded unless raised.
+    """
+    code = main(argv)
+    if code != 0:
+        raise SystemExit(code)
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    entrypoint()

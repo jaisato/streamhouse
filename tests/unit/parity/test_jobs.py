@@ -72,6 +72,18 @@ def test_validation_rejects_empty_sample_id_and_invalid_identifier(
     assert "Identificador SQL no válido" in capsys.readouterr().err
 
 
+def test_entrypoint_raises_system_exit_on_nonzero_and_returns_on_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(jobs, "main", lambda _argv=None: 0)
+    jobs.entrypoint(["probe"])
+
+    monkeypatch.setattr(jobs, "main", lambda _argv=None: 3)
+    with pytest.raises(SystemExit) as exc:
+        jobs.entrypoint(["parity"])
+    assert exc.value.code == 3
+
+
 def test_main_falls_back_to_spark_builder_when_spark_is_none(
     spark: SparkSession, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

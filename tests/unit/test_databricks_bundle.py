@@ -71,6 +71,7 @@ def test_bundle_environments_tasks_and_sync_paths_match_contract() -> None:
     assert bundle["targets"]["dev"]["mode"] == "development"
 
     job = bundle["resources"]["jobs"]["streamhouse_parity"]
+    assert job["max_concurrent_runs"] == 1
     envs = {env["environment_key"]: env["spec"] for env in job["environments"]}
     assert set(envs) == {"spark", "dbt"}
     assert envs["spark"]["environment_version"] == "6"
