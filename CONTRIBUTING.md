@@ -47,8 +47,9 @@ make ci                      # lo mismo que el CI: lint, tipos, tests (también 
 - `.github/workflows/ci.yml` corre en cada PR (y como flujo reutilizable `workflow_call` invocado desde `release.yml`,
   nunca en `push` a ramas) con dos jobs, que son los checks obligatorios de `main`: **Calidad** (uv, ruff, mypy, tests
   con cobertura ≥ 85 %, tests de los DAG de Airflow y pip-audit, que avisa sin bloquear) y **Repositorio** (hadolint,
-  actionlint, shellcheck sobre los scripts, validación de los ficheros compose, Caddyfile, Terraform y `cloud-init`, y
-  gitleaks sobre todo el historial). Motivos del diseño en el [ADR-0002](docs/adr/0002-ci-en-un-solo-job-con-uv.md) y el
+  actionlint, shellcheck sobre los scripts, validación de los ficheros compose, Caddyfile, Terraform, `cloud-init`,
+  documentación con `scripts/check_docs.py` y gitleaks sobre todo el historial). Motivos del diseño en el
+  [ADR-0002](docs/adr/0002-ci-en-un-solo-job-con-uv.md) y el
   [ADR-0018](docs/adr/0018-release-por-etiqueta-y-despliegue-por-digest.md).
 - `make ci` reproduce en local las mismas comprobaciones, con una diferencia: en local la auditoría de dependencias
   bloquea y en el CI solo avisa.
@@ -131,12 +132,26 @@ rendimiento a propósito (o la referencia se queda vieja tras cambiar de tipo de
 `make bench-save` genera el mismo fichero en local; sirve para mirar los números, no para hacer commit de ellos
 (salvo que se ejecute en un runner equivalente).
 
+## Cifras del README: siempre con fuente
+
+Toda cifra medida que aparezca en la tabla `## 📏 Cifras medidas` de [README.md](README.md#-cifras-medidas) debe llevar
+en su columna `Fuente` al menos un enlace relativo que resuelva a la sección donde se documenta la medición
+(`docs/**/*.md#ancla`) o al informe JSON correspondiente (`docs/perf/*.json`). Lo que no se haya medido no se añade
+como medición; las extrapolaciones se marcan explícitamente como proyección.
+
+- `make docs-check` (`python3 scripts/check_docs.py`) valida en menos de un segundo todos los enlaces relativos y anclas
+  de GitHub, las fuentes de `Cifras medidas`, la ausencia de frases caducadas (`en construcción`, `provisional`, `TODO`,
+  `TBD`, etc.) y posibles secretos en los ficheros Markdown. Forma parte de `make repo-checks` y del job **Repositorio**
+  del CI.
+- Para comprobar también enlaces `https://` externos desde local (nunca en el CI):
+  `python3 scripts/check_docs.py --external`.
+
 ## Estilo
 
 - Python 3.12, ruff con `line-length = 100` y mypy estricto sobre `src/`, `tests/e2e` y los guiones `scripts/_stack.py`,
   `scripts/_perf_day.py`, `scripts/chaos.py`, `scripts/perf.py`, `scripts/prod_soak.py`, `scripts/history_seed.py`,
-  `scripts/release.py`, `scripts/deploy_check.py`, `scripts/bench_compare.py` y `scripts/lakehouse_fixtures.py`
-  (`files` de `[tool.mypy]` en `pyproject.toml`).
+  `scripts/release.py`, `scripts/deploy_check.py`, `scripts/check_docs.py`, `scripts/bench_compare.py` y
+  `scripts/lakehouse_fixtures.py` (`files` de `[tool.mypy]` en `pyproject.toml`).
 - Identificadores, docstrings y comentarios de código en inglés; documentación y mensajes de commit en castellano.
 - Cobertura mínima del 85 % de líneas y ramas sobre `tests/unit`.
 - Ningún secreto en el repositorio: `.env` está ignorado y gitleaks revisa cada commit cuando los ganchos de

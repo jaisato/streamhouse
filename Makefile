@@ -95,7 +95,7 @@ SOAK_OUT ?= docs/perf/perf-prod-local.json
 HISTORY_DAYS ?= 30
 HISTORY_UNTIL ?= $(shell date -u +%Y-%m-%d)
 
-.PHONY: help install lock lint format typecheck test test-dags test-integration e2e e2e-down prod-soak history-measure bench bench-save perf perf-day audit prod-config caddy-validate tf-init tf-fmt tf-validate tf-plan tf-apply tf-output tf-lock cloud-init-check repo-checks ci clean env env-prod deploy-bootstrap deploy-env deploy-sync deploy-run deploy-status deploy-check deploy-check-e2e server-check release-check release-notes release-prepare up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-smoke image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-store chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard dab-cli dab-sample dab-expected dab-upload dab-validate dab-deploy dab-run dab-parity dab-destroy
+.PHONY: help install lock lint format typecheck test test-dags test-integration e2e e2e-down prod-soak history-measure bench bench-save perf perf-day audit prod-config caddy-validate tf-init tf-fmt tf-validate tf-plan tf-apply tf-output tf-lock cloud-init-check docs-check repo-checks ci clean env env-prod deploy-bootstrap deploy-env deploy-sync deploy-run deploy-status deploy-check deploy-check-e2e server-check release-check release-notes release-prepare up down down-volumes ps logs streaming-logs airflow-logs smoke s3-compat schemas docker-build docker-build-spark docker-build-airflow image-smoke image-scan image-digests hadolint topics produce lakehouse-show lakehouse-fixtures dbt-test gold-build gx-validate art10-report optimize compact vacuum retention backfill streaming-health streaming-metrics chaos chaos-store chaos-plan api-serve api-migrate api-audit-verify api-keys export-run api-sweep openapi dashboard dab-cli dab-sample dab-expected dab-upload dab-validate dab-deploy dab-run dab-parity dab-destroy
 
 help: ## Muestra esta ayuda
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort \
@@ -321,7 +321,10 @@ cloud-init-check: ## Renderiza cloud-init sin proveedores y valida el esquema en
 		docker run --rm -v "$$tmp/cloud-init.yaml:/tmp/cloud-init.yaml:ro" \
 			$(CLOUD_INIT_IMAGE) sh -eu -c 'export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq --no-install-recommends cloud-init >/dev/null && cloud-init schema --config-file /tmp/cloud-init.yaml --annotate'
 
-repo-checks: hadolint prod-config caddy-validate tf-fmt tf-validate cloud-init-check ## Comprobaciones de ficheros: hadolint, actionlint, shellcheck, compose, Caddyfile, Terraform y cloud-init (gitleaks corre en pre-commit)
+docs-check: ## Comprueba enlaces, anclas, fuentes de cifras medidas, frases caducadas y posibles secretos en la documentación
+	python3 scripts/check_docs.py
+
+repo-checks: hadolint prod-config caddy-validate tf-fmt tf-validate cloud-init-check docs-check ## Comprobaciones de ficheros: hadolint, actionlint, shellcheck, compose, Caddyfile, Terraform, cloud-init y documentación (gitleaks corre en pre-commit)
 	$(UV) tool run --from 'actionlint-py==1.7.12.25' --with 'shellcheck-py==0.11.0.1' actionlint -no-color
 	$(UV) tool run --from 'shellcheck-py==0.11.0.1' shellcheck -x -S warning scripts/*.sh deploy/caddy/*.sh deploy/seaweedfs/*.sh deploy/postgres/init/*.sh deploy/ssh/*.sh deploy/scripts/*.sh docker/spark/*.sh docker/airflow/*.sh
 	$(COMPOSE_DUMMY_ENV) $(COMPOSE) --profile '*' config -q

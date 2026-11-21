@@ -1,124 +1,236 @@
 # streamhouse
 
-Plataforma de streaming en tiempo real (Kafka + Spark Structured Streaming) con lakehouse Delta, modelo en estrella
-con dbt, calidad de datos con Great Expectations y una API de portabilidad de datos alineada con el EU Data Act, sobre
-una red simulada de puntos de carga de vehículos eléctricos.
+![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-blue)
+![Python: 3.12](https://img.shields.io/badge/python-3.12-blue)
 
-> 🚧 **En construcción.** El proyecto se implementa por fases, una PR por feature. Esta README crece con cada fase y
-> la versión final incluirá métricas medidas, coste y demo en vivo.
+Plataforma de streaming en tiempo real (Kafka + Spark Structured Streaming) con lakehouse Delta Lake, esquema en
+estrella con dbt y DuckDB, calidad de datos con Great Expectations e informe de sesgos (AI Act Art. 10), API de
+portabilidad alineada con el EU Data Act y el RGPD, cuadro de mando en Streamlit, paridad verificada en local con bundle
+listo para Databricks Free Edition y despliegue reproducible en un único servidor Linux.
 
-## ✨ Qué hará
+## 🎯 El problema
 
-- Ingesta de eventos OCPP en Kafka y procesado con Spark Structured Streaming con garantías exactly-once.
-- Lakehouse Delta en capas Bronze, Silver y Gold, con el modelo en estrella construido con dbt.
-- Calidad de datos con Great Expectations y un informe de representatividad y sesgos (AI Act, Art. 10).
-- API de portabilidad (EU Data Act y GDPR Art. 20) y cuadro de mando analítico.
-- Despliegue en local y en producción con Docker, CI/CD y documentación completa.
+Un operador de puntos de carga de vehículos eléctricos (CPO) procesa telemetría OCPP continua de cientos o miles de
+cargadores con fallos reales de campo: paquetes duplicados, relojes desfasados, mensajes tardíos o corruptos y cortes de
+conectividad con tormentas de reconexión. Al mismo tiempo necesita responder a tres frentes distintos sobre los mismos
+datos sin duplicar plataformas ni disparar la factura:
 
-## 🚀 Puesta en marcha
+- **Operación e ingeniería de datos**: ingesta en tiempo real sin pérdidas ni duplicados, recuperación automática ante
+  caídas de broker, worker o almacén, retención acotada y mantenimiento sin detener la escritura.
+- **Analítica y gobierno**: modelo dimensional fiable, validación diaria por capa y seguimiento de representatividad y
+  sesgos sobre la flota y las regiones.
+- **Portabilidad y transparencia**: entregar a cada conductor (o a un tercero autorizado por él) sus lecturas y sesiones
+  en formatos abiertos con metadatos, revocación inmediata y auditoría criptográfica verificable.
 
-Requisitos: [uv](https://docs.astral.sh/uv/) 0.13 o superior y, para la plataforma local, Docker Engine con Compose.
+## 💡 Hipótesis de valor
 
-```bash
-make install    # dependencias con uv (Python 3.12)
-make ci         # lint, tipos, tests con cobertura, auditoría y comprobaciones del repo
-uv run streamhouse --version
+`streamhouse` demuestra que una arquitectura de lakehouse completa —con garantías medidas de extremo a extremo,
+observabilidad, calidad automatizada y portabilidad regulada— puede diseñarse con estándares abiertos, verificarse con
+paridad real frente a Databricks y operarse en un único servidor por **35,89 €/mes sin IVA**, sin renunciar a:
 
-make env        # crea .env con secretos aleatorios (no se versiona)
-make up         # Kafka, SeaweedFS (almacén S3) y Postgres en local, y espera a que estén listos
-make smoke      # comprueba que los tres responden
-make down       # los para y conserva los datos
+1. **Integridad demostrable**: reconciliación estricta `0` perdidos / `0` duplicados tras caídas con `SIGKILL`, y cadena
+   de auditoría SHA-256 con ancla externa fuera de PostgreSQL.
+2. **Portabilidad real del código**: las mismas funciones puras PySpark y los mismos modelos dbt corren tanto en local /
+   producción (Spark + DuckDB) como en Databricks Free Edition sobre Unity Catalog.
+3. **Trazabilidad total**: ninguna afirmación de rendimiento, memoria o coste sin fuente en el propio repositorio; un
+   comprobador automático (`make docs-check`) bloquea en CI cualquier enlace roto o cifra sin origen.
 
-COMPOSE_PROFILES=core,streaming make up   # además, el simulador en Kafka y Spark escribiendo Bronze, Silver y los agregados en Delta
-make docker-build                         # construye la imagen de la aplicación (streamhouse-app:local)
-make docker-build-spark                   # construye la imagen de Spark (streamhouse-spark:local)
-make produce                              # el simulador desde el host (RATE=<eventos/s>), manifiesto en ./manifests
-make streaming-logs                       # sigue el driver de streaming (progreso de cada micro-lote)
-make lakehouse-show                       # las once tablas del lakehouse con sus filas y su versión (DuckDB)
-make streaming-health                     # salud de las cinco queries del driver (plano de control, 127.0.0.1:8090)
-make streaming-metrics                    # métricas Prometheus del driver (127.0.0.1:8090/metrics)
-make optimize                             # mantenimiento dentro del driver; también make compact, vacuum, retention y backfill HOURS=2
+## 🌐 En vivo
 
-make docker-build-airflow   # imagen de Airflow con los DAG horneados (streamhouse-airflow:local)
-COMPOSE_PROFILES=core,streaming,orchestration WAIT_TIMEOUT=600 make up   # además, Airflow en 127.0.0.1:8088
+El despliegue de producción publica cuatro superficies HTTPS tras Caddy (TLS automático, HSTS, CSP por superficie, sin
+puertos internos expuestos) más la prueba de paridad en Databricks Free Edition. Las cuatro URL públicas quedan activas
+al completar el aprovisionamiento del servidor Hetzner, DNS y primera etiqueta `v0.1.0` ([docs/deploy.md](docs/deploy.md)):
 
-COMPOSE_PROFILES=core,serving make up     # la API de portabilidad en 127.0.0.1:8000 y el cuadro de mando en 127.0.0.1:8501
-docker compose exec api streamhouse api keys create --role operator      # una clave, que se muestra una sola vez
-docker compose exec -T api streamhouse api keys demo                     # con datos: una clave de cada rol
+| Superficie | URL | Acceso y contenido |
+|---|---|---|
+| Cuadro de mando | `https://streamhouse.jasato.com` | Público (solo lectura): Red, Punto de carga, Sesiones, Calidad, Salud viva cada 10 s y Portabilidad (con clave de demo revocable y `curl` listos) |
+| API de portabilidad (Swagger) | `https://api.streamhouse.jasato.com/docs` | Swagger UI fijado con SRI y contrato versionado en [docs/openapi.json](docs/openapi.json); nunca hay claves de API en el repositorio |
+| Orquestación (Airflow) | `https://airflow.streamhouse.jasato.com` | Solo lectura externa (`GET`/`HEAD` + login) con el usuario `demo` (credenciales en la página de información del cuadro de mando, nunca en git) |
+| Data Docs y calidad | `https://streamhouse.jasato.com/quality/data_docs/index.html` | Informes estáticos de Great Expectations y auditoría del Art. 10 servidos por lista blanca |
+| Paridad Databricks Free Edition | [docs/databricks.md](docs/databricks.md#tabla-de-paridad) | Bundle declarativo y tabla de paridad de las 11 tablas entre DuckDB/Spark local y Unity Catalog |
+
+Si el entorno público no responde, el despliegue vive en un único VPS sin alta disponibilidad activo-activo: comprueba
+`https://api.streamhouse.jasato.com/health` y consulta el [runbook de producción](docs/runbook.md#producción).
+
+## 🏗️ Arquitectura
+
+Topología completa de producción (redes internas `streamhouse` y `docker-api` sin salida a Internet, Caddy como único
+borde y el driver `streaming` como único escritor Delta; detalle completo en [docs/architecture.md](docs/architecture.md)):
+
+```mermaid
+flowchart LR
+    Prod["Simulador OCPP<br/>(50 ev/s, defectos)"] --> Kafka["Kafka 4.4<br/>(KRaft)"]
+    Kafka --> Stream["Spark 4.1.4 + Delta 4.4.1<br/>(driver único)"]
+    Stream -->|"Bronze · Silver · Agregados"| S3["SeaweedFS 4.51<br/>(S3)"]
+    Airflow["Airflow 3.3.2<br/>(11 DAG + Docker tasks)"] -->|"backfill · compact · optimize"| Stream
+    Airflow -->|"dbt 1.12 + GX 1.24 + Art. 10"| S3
+    S3 -->|"Gold Parquet + Quality"| Dash["Streamlit 1.67<br/>(6 páginas)"]
+    S3 -->|"Silver + Sesiones + Exports"| API["FastAPI 0.136<br/>(Portabilidad)"]
+    API <--> PG["PostgreSQL 17<br/>(audit_log SHA-256)"]
+    Caddy["Caddy 2.11<br/>(TLS + HSTS + CSP)"] --> Dash
+    Caddy --> API
+    Caddy --> Airflow
+    Caddy -->|"files./exports/* (SigV4)"| S3
+    S3 -.->|"muestra Parquet (solo lectura)"| DBX["Databricks Free Edition<br/>(Unity Catalog, aislado)"]
 ```
 
-Puertos, perfiles, credenciales y solución de problemas de la plataforma local: [docs/local-dev.md](docs/local-dev.md).
-Qué hacer cuando algo del streaming falla: [docs/runbook.md](docs/runbook.md). Airflow programa el backfill y el
-mantenimiento del lakehouse contra el plano de control del driver: [docs/orchestration.md](docs/orchestration.md).
+| Pieza | Tecnología y versión | Papel en la plataforma | ADR |
+|---|---|---|---|
+| Mensajería | Apache Kafka `4.4.0` (KRaft) | Seis topics (`ev.*` y `ev.dlq`), retención por tipo, productor idempotente `acks=all` | [ADR-0001](docs/adr/0001-stack-y-alcance.md), [ADR-0004](docs/adr/0004-defectos-por-defecto-del-simulador.md) |
+| Almacén de objetos | SeaweedFS `4.51` | Buckets `lakehouse`, `quality` y `exports` con seis identidades S3 de mínimo privilegio en producción | [ADR-0003](docs/adr/0003-seaweedfs-como-almacen-s3.md), [ADR-0017](docs/adr/0017-infraestructura-de-produccion-en-un-servidor.md) |
+| Streaming y lakehouse | Apache Spark `4.1.4` + Delta Lake `4.4.1` | Driver único con cinco queries (Bronze, Silver + cuarentena/DLQ y tres agregados) y plano de control HTTP | [ADR-0005](docs/adr/0005-un-solo-escritor-delta-y-driver-unico.md), [ADR-0006](docs/adr/0006-silver-valida-con-el-decodificador-del-contrato.md), [ADR-0007](docs/adr/0007-ventanas-sesiones-y-backfill.md) |
+| Orquestación | Apache Airflow `3.3.2` + `docker-socket-proxy` | Once DAG por horario y assets (backfill, compactación horaria, mantenimiento nocturno, Gold, calidad, barrido y alertas) | [ADR-0008](docs/adr/0008-airflow-por-componentes-y-proxy-del-socket.md), [ADR-0015](docs/adr/0015-compactacion-horaria-de-las-particiones-recientes.md) |
+| Modelado Gold | dbt Core `1.12.6` + `dbt-duckdb 1.11.1` + DuckDB `1.5.6` | Esquema en estrella (2 hechos, 6 dimensiones), 86 tests de datos y 5 unitarios, marts Parquet deterministas | [ADR-0009](docs/adr/0009-dbt-duckdb-y-marts-parquet.md) |
+| Calidad y AI Act | Great Expectations `1.24.1` | Suites diarias en las cuatro capas, Data Docs estáticos e informe de representatividad y sesgos (Art. 10) | [ADR-0010](docs/adr/0010-great-expectations-y-metodologia-del-art-10.md) |
+| API de portabilidad | FastAPI `0.136.3` + PostgreSQL `17` + Alembic `1.20.1` | Acceso del titular en 4 formatos, concesiones a terceros, exportaciones con firma SigV4 y `audit_log` SHA-256 con ancla | [ADR-0011](docs/adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md), [ADR-0012](docs/adr/0012-acceso-del-titular-fuentes-frescura-y-formatos.md), [ADR-0013](docs/adr/0013-concesiones-exportaciones-y-barrido.md) |
+| Cuadro de mando | Streamlit `1.67.0` | Seis páginas sobre Gold, calidad, salud viva cada 10 s y demostración de la API con puerta de 4 consultas DuckDB | [ADR-0014](docs/adr/0014-cuadro-de-mando-streamlit-sobre-gold.md) |
+| Borde, provisión y release | Caddy `2.11.9` + Terraform `1.17.1` + BuildKit `0.34.2` | TLS automático, servidor Hetzner `CX53`, copias verificadas, imágenes por digest con SBOM SPDX y procedencia SLSA | [ADR-0017](docs/adr/0017-infraestructura-de-produccion-en-un-servidor.md), [ADR-0018](docs/adr/0018-release-por-etiqueta-y-despliegue-por-digest.md) |
+| Paridad Databricks | Databricks CLI `1.24.0` + `dbt-databricks 1.13.0` | Bundle declarativo serverless sobre Unity Catalog con las mismas funciones PySpark y modelos dbt (0 €) | [ADR-0019](docs/adr/0019-databricks-free-edition-y-paridad.md) |
 
-## 📏 Cifras medidas (provisionales, en local)
+## ⚖️ Decisiones y trade-offs
 
-En un portátil con WSL 2 (12 núcleos lógicos), un worker de Spark de 2 núcleos y SeaweedFS como almacén S3; la versión
-final de esta README las pondrá al día. Método y condiciones: [docs/performance.md](docs/performance.md).
+Todas las decisiones con alternativas reales viven en [docs/adr/](docs/adr/README.md):
 
-| Qué | Medido |
-|---|---|
-| Latencia de Kafka a Silver (`make perf`) | p50 ≈ 17 s y p95 ≈ 24 s, plana entre 500 y unos 2 400 ev/s (el techo del simulador) |
-| Lote de Silver a 1 000 ev/s | 7,2 s de mediana (42,7 s antes de las optimizaciones de la fase 2) |
-| Caos (`make chaos`, 200 ev/s) | Worker, driver y broker tumbados con `SIGKILL`: 68 220 eventos, 0 perdidos y 0 duplicados; de vuelta en 6,0, 41,9 y 24,0 s |
-| Resistencia (45 minutos a 500 ev/s) | Latencia plana; el driver se queda en 2,1–2,65 GiB y el worker llega a 3,45 de 3,5 GB. En el día simulado (190 minutos a 500 ev/s, con 4,5 GB solo para medir) el worker pasó de 3,5 GB y tuvo cuatro OOM de ejecutores; el dimensionamiento queda cerrado en `compose.prod.yaml` ([detalle](docs/performance.md#dimensionamiento-para-producción)) |
-| Stack de producción en local (60 min a 50 ev/s e historia a 90 días) | Los 14 servicios sin swap (`22 976 + 1 536 = 24 512 MiB` sobre `cx53`), `0` eventos `max` y `0` OOM (`spark-worker` 3 412 MiB, `streaming` 2 670 MiB); con 90 días sembrados (46,7 M de filas en `cp_metrics_1m`, 1,89 M de sesiones), `gold build --target prod` tarda `163,2 s` (`1 085,6 MiB` anónimos), las 6 páginas de `dashboard` cargan en `3,15 s` (`637,5 / 768 MiB`) y `/me/sessions` sin `since` responde en `402,8 ms` p50 / `473,2 ms` p95 ([detalle](docs/performance.md#producción-en-local-60-minutos-a-50-evs-y-presupuesto-de-memoria)) |
-| API base, 50 clientes a la vez sobre `/me` | 435–520 peticiones/s con p95 ≈ 136–155 ms y 131–143 MiB de memoria ([método](docs/api.md#memoria-y-rendimiento)) |
-| Datos del titular, 40 clientes × 5 páginas de 4 000 filas y exportaciones a la vez | 1 174–1 203 MiB de pico sobre 1 536 MiB con el contenedor ya usado, el peor caso (789 MiB recién creado); en la PR 14, con páginas de 10 000 y solo recién creado, 623–684 MiB sobre 1 024 ([detalle](docs/api.md#memoria-y-límites-de-las-concesiones-y-las-exportaciones-pr-15)); `live` con 15–28 s de retraso en una ronda y 1,5–17 s en otra, sin contar el corte de emisión del simulador (PR 14); 200 consultas a 10/s sin ningún 503 del lakehouse, aunque 33 y 73 de 200, según la tanda, recibieron 503 `busy`: el semáforo, no el almacén (PR 14); una consulta cuesta ≈ 0,7 ms por fichero sin compactar del día (PR 14) ([detalle](docs/api.md#memoria-y-rendimiento-del-acceso-a-los-datos-pr-14)) |
-| Cuadro de mando, seis sesiones a la vez con un mes de Gold | Ninguna página fallida; 465 MiB de pico sobre 768 con el contenedor ya usado (586 la carga de DuckDB sola); Salud refresca sola cada 10 s sus bloques vivos (como mucho 3 peticiones HTTP cada 10 s para todo el proceso) y enseñó la parada del driver en 11,2 s como mucho ([detalle](docs/dashboard.md#memoria)) |
+| ADR | Decisión | Coste o límite aceptado |
+|---|---|---|
+| [0001](docs/adr/0001-stack-y-alcance.md) | Un solo servidor Linux con Docker Compose y pila abierta | Sin alta disponibilidad activo-activo ni escalado automático |
+| [0002](docs/adr/0002-ci-en-un-solo-job-con-uv.md) | CI en un único job `Calidad` con `uv` solo en PR (nunca en `push` a `main`) | Obliga a rama al día (`strict: true`) y a lanzar integración a mano |
+| [0003](docs/adr/0003-seaweedfs-como-almacen-s3.md) | SeaweedFS como almacén S3 en lugar de MinIO archivado | Un único nodo S3; calentamiento inicial de volúmenes y limpieza de directorios vacíos |
+| [0004](docs/adr/0004-defectos-por-defecto-del-simulador.md) | Simulador con defectos realistas y tormentas de reconexión activos por defecto | Las ráfagas retienen emisión 270 s cada 10 min; caos y rendimiento usan `faults-steady.yaml` |
+| [0005](docs/adr/0005-un-solo-escritor-delta-y-driver-unico.md) | Un único driver Spark como exclusivo escritor Delta (protocolo 1/2) | No aprovecha deletion vectors ni liquid clustering en local; el mantenimiento serializa en su plano de control |
+| [0006](docs/adr/0006-silver-valida-con-el-decodificador-del-contrato.md) | Silver valida con el mismo decodificador Pydantic v2 vía `mapInArrow` | Coste de serialización Arrow/Python en el worker (~51 000 msg/s por núcleo) |
+| [0007](docs/adr/0007-ventanas-sesiones-y-backfill.md) | Ventanas, `MERGE` de sesiones y backfill idempotente dentro del driver único | Los eventos más viejos que la marca de agua de 10 min no entran retroactivamente en `cp_metrics_1m` |
+| [0008](docs/adr/0008-airflow-por-componentes-y-proxy-del-socket.md) | Airflow 3.3 por componentes + `docker-socket-proxy` aislado | Mayor consumo base de RAM que un cron simple a cambio de reintentos, pools y linaje por assets |
+| [0009](docs/adr/0009-dbt-duckdb-y-marts-parquet.md) | Gold con dbt-duckdb reconstruido entero como un Parquet por mart | No es incremental; exige acotar historia a 90 días y memoria de DuckDB con derrame en disco |
+| [0010](docs/adr/0010-great-expectations-y-metodologia-del-art-10.md) | Great Expectations en contexto efímero + informe estadístico del Art. 10 | Validación diaria en lote (no en línea por evento) y sin valor de certificación legal |
+| [0011](docs/adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md) | FastAPI en un proceso, claves HMAC y `audit_log` SHA-256 en PostgreSQL | Bloqueo consultivo secuencial en escritura de auditoría (medido: p95 `2,2 ms`) |
+| [0012](docs/adr/0012-acceso-del-titular-fuentes-frescura-y-formatos.md) | API lee Silver y `charging_sessions` con `settled` (−2 h) y `live` en 4 formatos | No lee Gold; las sesiones en curso pueden actualizarse hasta completar los tres eventos |
+| [0013](docs/adr/0013-concesiones-exportaciones-y-barrido.md) | Concesiones revocables, exportaciones asíncronas, barrido horario y ancla S3 | Tope de 4 000 filas por página y 1 536 MiB de contenedor; ventana de hasta 1 h entre anclas |
+| [0014](docs/adr/0014-cuadro-de-mando-streamlit-sobre-gold.md) | Cuadro de mando Streamlit sobre Gold con puerta de 4 consultas DuckDB | No lee Silver ni Postgres; orientado a demo y consulta moderada (6–12 sesiones concurrentes) |
+| [0015](docs/adr/0015-compactacion-horaria-de-las-particiones-recientes.md) | Compactación horaria sin Z-order de hoy y ayer + `optimizeWrite` | Un barajado adicional por lote y ~50–80 s de compactación cada hora en el clúster |
+| [0016](docs/adr/0016-observabilidad-y-memoria-del-worker.md) | Logs JSON de 5 claves, `/metrics` Prometheus, 10 reglas de alerta y `OPTIMIZE` acotado a ayer | La memoria nativa fuera de heap del ejecutor Spark a 50 ev/s en ≥ 4 h sigue pendiente de confirmar meseta |
+| [0017](docs/adr/0017-infraestructura-de-produccion-en-un-servidor.md) | Producción en Hetzner `CX53`, Caddy, 6 identidades S3, rol `streamhouse_app` y retención 90 d | Sube de `CX43` (16 GB) a `CX53` (32 GB) para cumplir el presupuesto sin swap (`24 512 MiB`) |
+| [0018](docs/adr/0018-release-por-etiqueta-y-despliegue-por-digest.md) | Release por etiqueta `v*`, digests SHA-256, SBOM/SLSA, `ssh-gate` y vuelta atrás sin registro | Sin firma `cosign` sin claves (evita exponer repo privado en Rekor); depende de la huella SSH fijada |
+| [0019](docs/adr/0019-databricks-free-edition-y-paridad.md) | Databricks Free Edition aislado con bundle declarativo y 0 dependencias de Databricks en `uv.lock` | Sin cuenta de pago ni OIDC (PAT de 90 días en Actions); cuotas diarias sin SLA en Free Edition |
+| [0020](docs/adr/0020-demo-publica-y-cifras-trazables.md) | Cifras del README trazables por CI (`make docs-check`), demo sin secretos en git y coste ×10 verificado | Exige actualizar antes el doc/JSON fuente de cada medición y no publica insignias de CI en repo privado |
 
-Qué es exactamente una vez y qué no: [Garantías y límites](docs/streaming.md#garantías-y-límites).
+## 📏 Cifras medidas
+
+Todas las cifras provienen de ejecuciones reales registradas en el repositorio. Ninguna estimación aparece sin marcarla
+como proyección:
+
+| Qué | Medido | Condiciones | Fuente |
+|---|---|---|---|
+| Latencia Kafka → Silver (matriz) | p50 **16,5–17,9 s**, p95 **23,5–24,4 s** (plana) | 500, 1 000, 2 000 y 2 450 ev/s (techo del simulador), 6 min, worker 2 núcleos, SeaweedFS | [performance.md](docs/performance.md#la-matriz-500-1-000-y-2-000-evs-y-2-450-el-techo-del-simulador), [perf-2000.json](docs/perf/perf-2000.json) |
+| Lote de Silver (antes / después) | **42,7 s → 7,2 s** de mediana (latencia p95 **85,9 s → 24,1 s**) | 1 000 ev/s, 6 min, misma semilla (`42`), commits paralelos y `snapshotPartitions=4` | [performance.md](docs/performance.md#las-optimizaciones-de-silver-antes-y-después), [perf-1000-despues.json](docs/perf/perf-1000-despues.json) |
+| Caos (`make chaos` y `make chaos-store`) | **0 perdidos / 0 duplicados** (`68 220` y `69 232` ev; `92 502` ev en corte S3 de 60 s) | `SIGKILL` a worker (`6,0–8,3 s`), driver (`30,7–41,9 s`) y broker (`23,4–24,0 s`); parada S3 (`46,5 s`) | [runbook.md](docs/runbook.md#caos-reproducible) |
+| Resistencia (45 min) y día simulado (190 min) | 45 min: latencia plana, driver `2,65 GiB`, worker `3,45 GiB`; 190 min: compactación `483 → 29` ficheros (`0` `busy` en `7 600` lecturas), pero 4 OOM de ejecutor → subió a `CX53` | 500 ev/s; verificación posterior de 40 min con backfill en disco cerró `ok: true` (`0/0` reconciliación, `OPTIMIZE` 2.ª pasada `1,8 s`, con 1 `oom_kill` de ejecutor al iniciar el backfill reintentado por Spark) | [performance.md](docs/performance.md#prueba-de-resistencia-45-minutos-a-500-evs), [perf-day.json](docs/perf/perf-day.json), [perf-verify-observability.json](docs/perf/perf-verify-observability.json) |
+| Stack de producción en local (60 min, 14 servicios) | **`0` `max_events`, `0` OOM, `0,0 MiB` swap** (`spark-worker` `3 412 MiB`, `streaming` `2 670 MiB`, suma picos `9 171 MiB` sobre `24 512 MiB`) | `compose.prod.yaml` sin swap (`memswap_limit = memory`), 50 ev/s, 11 DAG despausados | [performance.md](docs/performance.md#producción-en-local-60-minutos-a-50-evs-y-presupuesto-de-memoria), [perf-prod-local.json](docs/perf/perf-prod-local.json) |
+| Historia a 90 días (`dbt build`, dashboard, API) | `gold build --target prod`: **163,2 s** (`1 085,6 MiB` anón., `104/104` PASS); dashboard 6 págs: **3,15 s** (`637,5 / 768 MiB`); `/me/sessions` sin `since`: **402,8 ms** p50 / **473,2 ms** p95 | 90 días sembrados (`46,7 M` filas `cp_metrics_1m`, `1,89 M` sesiones, `2,84 GiB` Gold), contenedor de tarea `1 536 MiB` sin swap | [performance.md](docs/performance.md#historia-sembrada-30-y-90-días-y-proyección-de-disco-a-90-días), [perf-history.json](docs/perf/perf-history.json) |
+| Micro-benchmarks (`make bench`, runner CI) | Decodificador **264 ms** (`37 900 msg/s`), Silver 20k **7,8 s**, hash auditoría **9,5 µs**, página 1k sobre 1 M filas **18,9–19,1 ms** | Runner `ubuntu-24.04` AMD EPYC 9V74 (`tests/perf/baseline.json`, umbral CI `3×`) | [performance.md](docs/performance.md#micro-benchmarks-make-bench) |
+| `dbt build` en CI y en stack local | En local: tarea Airflow **6,3–8,2 s** (`1,9–2,5 s` dbt, `227 MiB` pico, `0` errores en `21 332` lecturas concurrentes) | 8 marts Parquet, `104` nodos (86 tests de datos + 5 unitarios), DuckDB | [data-model.md](docs/data-model.md#medido) |
+| API `/me`, carga concurrente y exportaciones | `/me`: **435–521 req/s** (`p95 136–155 ms`); 450 000 filas exportadas en **1,06 s** (Parquet, `35,3 MiB`) / **1,52 s** (CSV, `135,8 MiB`); cerrojo `audit_log` **p95 2,2 ms** | 50 clientes `/me`; trabajador DuckDB con derrame en `api-spill` (`576,8–590,5 MiB` pico, sin swap) | [api.md](docs/api.md#memoria-y-rendimiento), [performance.md](docs/performance.md#esta-pr-frente-al-día-simulado) |
+| Cuadro de mando bajo concurrencia | **0 páginas fallidas**, pico **465 MiB / 768 MiB** (`p50 0,30 s`, `p95 0,47 s`), parada del driver visible en **≤ 11,2 s** | 6 sesiones WebSocket simultáneas durante 4 min sobre 30 días de Gold (4 740 páginas) | [dashboard.md](docs/dashboard.md#lo-medido-con-un-mes-de-gold) |
+| Paridad DuckDB–Spark / Databricks | **11 / 11 tablas `ok`** (`92` métricas exactas o dentro de `1e-9`) | Muestra determinista `fixtures-20261101-06d307bf` (`sample 0,50 s`, `expected 25,97 s`, `load 7,45 s`, `aggregate 6,25 s`, `parity 4,32 s`) | [databricks.md](docs/databricks.md#tabla-de-paridad) |
+| Tiempos del CI y baterías de tests | Mediana **20 min 39 s** (15 runs, `14m05s–32m59s`); **6 210** unitarios (`≥ 85 %` cobertura) + **241** DAG + **104** dbt + **76** integración + **12** e2e | `ubuntu-24.04` (`Calidad` + `Repositorio`, `docs-check < 1 s`); medido el 20-11-2026 | [performance.md](docs/performance.md#tiempos-del-ci) |
+
+Qué cubre exactamente-una-vez y qué queda fuera: [Garantías y límites](docs/streaming.md#garantías-y-límites).
+
+## 💶 Coste
+
+- **Producción actual (50 ev/s, 90 días de historia, 1 servidor)**: Hetzner `CX53` (`29,99 €`) + Hetzner Backups
+  (`5,90 €`) = **35,89 €/mes sin IVA** (**43,43 €/mes** con 21 % IVA). Dominio existente (`0 €`) y Databricks Free
+  Edition (`0 €`).
+- **GitHub Actions y GHCR**: CI de PR `≈ 0,14 $` por ejecución (mediana `20 min 39 s`, solo en PR) y publicación de una
+  versión `≈ 0,30–0,37 $` ([release.md](docs/release.md#coste-estimado-en-github-actions)).
+- **Proyección a ×10 (20 000 ev/s, 9 servidores + 1,5 TB Cloud Volumes Kafka 24 h + 10 TB Object Storage en Hetzner)**:
+  **275,31 €/mes sin IVA** (**333,13 €/mes** con 21 % IVA). Desglose pieza a pieza, fechas de consulta de tarifas y
+  exclusiones en [docs/costs.md](docs/costs.md).
+
+## 🚀 Ejecutarlo en local
+
+Requisitos: [uv](https://docs.astral.sh/uv/) `≥ 0.13`, Docker Engine con Compose v2 y Java 17 o 21 (para los tests de
+PySpark). Cinco órdenes ponen en marcha toda la plataforma en local:
+
+```bash
+make install                                                      # dependencias fijadas en uv.lock (Python 3.12)
+make env                                                          # genera .env local con secretos aleatorios (0600)
+COMPOSE_PROFILES=core,streaming,orchestration,serving make up     # Kafka, SeaweedFS, Postgres, Spark, Airflow, API y Dashboard
+make produce                                                      # simulador OCPP desde el host (RATE=50 por defecto)
+# Abrir http://127.0.0.1:8501 (Dashboard), http://127.0.0.1:8000/docs (Swagger) y http://127.0.0.1:8088 (Airflow)
+```
+
+Guía completa de perfiles, puertos, credenciales y `make e2e`: [docs/local-dev.md](docs/local-dev.md).
+
+## 🗂️ Mapa del repositorio
+
+```text
+.
+├── src/streamhouse/       # Paquete Python: contracts, producer, streaming, lakehouse, gold, quality, orchestration, api, dashboard, parity
+├── airflow/dags/          # 11 DAG de Airflow 3.3 + streamhouse_common (horneados en la imagen de Airflow)
+├── dbt/                   # Proyecto dbt multi-target (duckdb y databricks): staging, 8 marts Gold y 91 tests
+├── databricks/            # Bundle declarativo (databricks.yml) y versión fijada del CLI (cli.env)
+├── deploy/                # Caddyfile, SeaweedFS multi-identidad, Postgres rol app, systemd, ssh-gate y guiones de despliegue/copia
+├── infra/terraform/       # Provisión declarativa del servidor CX53, IP primaria, cortafuegos y cloud-init en Hetzner
+├── schemas/               # JSON Schema Draft 2020-12 de los 6 eventos OCPP (verificados contra deriva en CI)
+├── scripts/               # Herramientas operativas y verificación: chaos, perf, prod_soak, release, deploy_check, check_docs
+├── tests/                 # 6 210 unitarios, 241 DAG, 76 integración, 12 e2e, micro-benchmarks y fixtures deterministas
+└── docs/                  # Arquitectura, rendimiento (+ JSON en docs/perf/), costes, cumplimiento, runbook, guion de demo, 20 ADR y OpenAPI
+```
+
+## 🧭 Límites y hoja de ruta
+
+Lo que queda abiertamente acotado o fuera del alcance actual:
+
+- **Confirmar meseta de memoria de `spark-worker` a 50 ev/s en ≥ 4 h**: la prueba local de 60 min cerró con `0` OOM y
+  `0` `max_events`, pero la memoria nativa del ejecutor seguía subiendo despacio (`2 004 → 2 997 MiB`); falta confirmar
+  meseta en producción o en una corrida de ≥ 4 h con lectura sostenida de API
+  ([performance.md](docs/performance.md#dimensionamiento-para-producción),
+  [ADR-0016](docs/adr/0016-observabilidad-y-memoria-del-worker.md)).
+- **Despliegue real en la cuenta de Hetzner y ejecución viva en Databricks Free Edition**: todo el código, Terraform,
+  `release.yml`, `deploy_check.py`, el bundle y los tests están verificados en local; falta ejecutar los pasos del
+  propietario (provisión Hetzner + DNS + etiqueta `v0.1.0` en [docs/deploy.md](docs/deploy.md), y cuenta Free Edition
+  en [docs/databricks.md](docs/databricks.md#con-una-cuenta-de-databricks-free-edition)).
+- **Servidor único sin HA activo-activo ni copias fuera del proveedor activadas por defecto**: el despliegue soporta
+  `backup_offsite` opcional con `rclone`, pero parte de copia local + Hetzner Backups
+  ([ADR-0017](docs/adr/0017-infraestructura-de-produccion-en-un-servidor.md)).
+- **Airflow `3.3.2` y FastAPI `0.136.3`**: fijados hasta que Airflow `3.4+` retire la cota `fastapi<0.137`.
+- **Exportaciones asíncronas solo para el titular (`holder`)**: los terceros acceden por paginación con concesión
+  revocable; las exportaciones firmadas para terceros no están implementadas
+  ([ADR-0013](docs/adr/0013-concesiones-exportaciones-y-barrido.md)).
+- **Databricks Free Edition sin SLA ni OIDC**: sujeto a cuotas diarias de cómputo serverless y PAT rotado cada 90 días
+  ([ADR-0019](docs/adr/0019-databricks-free-edition-y-paridad.md)).
+
+## ⚖️ Cumplimiento
+
+> **Sin valor de asesoramiento legal.** La documentación y la API son una implementación técnica sobre datos sintéticos;
+> no certifican cumplimiento normativo ni sustituyen una evaluación jurídica.
+
+- **EU Data Act (Reglamento (UE) 2023/2854) y RGPD (Reglamento (UE) 2016/679)**: el Data Act es aplicable desde el
+  **12-09-2025** (Art. 50), incluidos el acceso del usuario (Art. 4) y el reparto con terceros (Art. 5); la obligación
+  de diseño por defecto del Art. 3(1) alcanza a productos y servicios puestos en el mercado después del **12-09-2026**.
+  Cada ruta de la API declara su base legal (`x-legal-basis`) en [docs/openapi.json](docs/openapi.json) y se mapea
+  artículo por artículo en [docs/data-act-compliance.md](docs/data-act-compliance.md).
+- **EU AI Act (Art. 10 — gobernanza de datos)**: el DAG diario `art10_bias_report` evalúa representatividad por región,
+  tarifa, potencia y tipo de identificación, tasas de nulos, deriva frente a los 7 días anteriores y distribución de
+  rechazos en cuarentena ([docs/ai-act-art10-audit.md](docs/ai-act-art10-audit.md)).
 
 ## 📚 Documentación
 
-- [Especificación de diseño](docs/design/2026-11-02-streamhouse-design.md): arquitectura, decisiones, fases y riesgos.
-- [Arquitectura de producción](docs/architecture.md): topología en un servidor, redes internas, cuatro subdominios, seis
-  identidades S3, rol de servicio en Postgres y ubicación de secretos.
-- [Despliegue en Hetzner](docs/deploy.md): pasos manuales del propietario (Terraform, DNS, secretos, entorno de GitHub y
-  primera etiqueta) y verificación local frente al servidor real.
-- [Publicación y despliegue](docs/release.md): preparar una versión, ensayar, publicar por etiqueta con SBOM y
-  procedencia, desplegar por digest, verificar desde fuera y volver atrás.
-- [Plataforma local](docs/local-dev.md): requisitos, comandos, puertos, `make e2e` y solución de problemas.
-- [Contratos de eventos](docs/contracts.md): campos, versionado, topics, esquemas JSON y DDL de Spark.
-- [Streaming](docs/streaming.md): el driver de Spark, las tablas Bronze y Silver, la cuarentena y la DLQ, los agregados por conector, sitio y sesión, el plano de control (mantenimiento y backfill), el latido y cómo inspeccionar el lakehouse.
-- [Modelo de datos](docs/data-model.md): Gold, el esquema en estrella de dbt (dos hechos y seis dimensiones), sus
-  claves, sus tests, cómo consultarlo y lo medido.
-- [Paridad con Databricks Free Edition](docs/databricks.md): bundle declarativo, muestra con manifiesto, job serverless
-  de cuatro tareas sobre Unity Catalog, tolerancias y tabla de paridad.
-- [Calidad de datos](docs/quality.md): las suites de Great Expectations por capa, dónde quedan los resultados y las
-  Data Docs, cómo leer un fallo y cómo añadir una expectativa.
-- [Auditoría del Art. 10](docs/ai-act-art10-audit.md): qué mira el informe de representatividad y sesgos, su
-  metodología y sus límites (sin valor de asesoramiento legal).
-- [Orquestación](docs/orchestration.md): Airflow, sus once DAG, los pools y el 409, el proxy del socket de Docker,
-  los usuarios `admin` y `demo`, la memoria medida y qué hacer cuando un DAG se atasca.
-- [API de portabilidad](docs/api.md): claves con roles, errores, límite de peticiones, auditoría encadenada con su
-  verificación, su ancla diaria y sus límites, el acceso del titular a sus datos (formatos, frescura, cursor), las
-  concesiones a terceros, las exportaciones, el barrido, la memoria y el rendimiento medidos y su runbook.
-- [Cuadro de mando](docs/dashboard.md): las seis páginas de Streamlit con sus fuentes, su caché y su frescura, los
-  ajustes, lo que enseña cuando una fuente falla, la memoria medida, sus límites y su runbook.
-- [Observabilidad](docs/observability.md): logs JSON con cinco claves fijas, catálogo de `/metrics` del driver y de la
-  API, relojes, reglas de alerta compartidas, webhook firmado y la página Salud.
-- [Cumplimiento del Data Act y del RGPD](docs/data-act-compliance.md): qué artículo cubre cada operación, con su
-  evidencia, qué es dato del titular, qué demuestra la auditoría y sus límites (sin valor de asesoramiento legal).
-- [Runbook](docs/runbook.md): arrancar y parar, salud, recuperación de cada pieza, backfill, reinicios, mantenimiento,
-  caos y rendimiento.
-- [Rendimiento](docs/performance.md): latencias, lotes, memoria y CPU medidos, y la proyección a ×10.
-- [Decisiones de arquitectura (ADR)](docs/adr/README.md).
-- [Cómo contribuir](CONTRIBUTING.md) y [política de seguridad](SECURITY.md).
-- [Changelog](CHANGELOG.md).
-
-## 🗺️ Estado
-
-| Fase | Estado |
-|---|---|
-| 0 Fundaciones: tooling y CI | hecha |
-| 1 Plataforma local, contratos de eventos y simulador | hecha |
-| 2 Streaming: Bronze, Silver, agregaciones, resiliencia | hecha (abierto: memoria del worker en ejecuciones largas) |
-| 3 Orquestación, modelado y calidad | hecha: Airflow con el backfill y el mantenimiento (PR 10), Gold con dbt tras cada backfill (PR 11) y calidad de datos con Great Expectations más el informe del Art. 10 (PR 12) |
-| 4 API de portabilidad y cuadro de mando | hecha: la base de la API, con claves, auditoría encadenada, `/health` y `/ready` (PR 13); el acceso del titular a sus datos en cuatro formatos (PR 14); las concesiones a terceros, las exportaciones con enlaces firmados, el barrido y el ancla diaria de la auditoría (PR 15); y el cuadro de mando en Streamlit sobre Gold, la calidad, la salud del streaming con un token de solo lectura y una demostración de la API (PR 16) |
-| 5 Producción: observabilidad, infraestructura, despliegue | hecha en código y verificada en local: observabilidad unificada con `/metrics` y alertas, stack de producción tras Caddy con redes internas, identidades S3 separadas, Terraform en Hetzner, copia nocturna verificada, presupuesto medido a 50 ev/s y 90 días y flujo automático de publicación por etiqueta y despliegue por digest; pendiente ejecutar en la cuenta del propietario los pasos manuales de Hetzner, DNS y primera etiqueta `v0.1.0` ([deploy.md](docs/deploy.md)) |
-| 6 Databricks y cierre | en curso: bundle de Databricks Free Edition, paridad DuckDB–Databricks y workflow manual hechos en código y verificados en local ([databricks.md](docs/databricks.md)) |
+- **Arquitectura y costes**: [architecture.md](docs/architecture.md), [costs.md](docs/costs.md),
+  [especificación de diseño](docs/design/2026-11-02-streamhouse-design.md) y [registro de ADR](docs/adr/README.md).
+- **Operación y despliegue**: [deploy.md](docs/deploy.md), [release.md](docs/release.md),
+  [runbook.md](docs/runbook.md), [observability.md](docs/observability.md) y [local-dev.md](docs/local-dev.md).
+- **Datos y lakehouse**: [contracts.md](docs/contracts.md), [streaming.md](docs/streaming.md),
+  [data-model.md](docs/data-model.md), [orchestration.md](docs/orchestration.md), [quality.md](docs/quality.md) y
+  [databricks.md](docs/databricks.md).
+- **Servicio y cumplimiento**: [api.md](docs/api.md), [openapi.json](docs/openapi.json),
+  [dashboard.md](docs/dashboard.md), [data-act-compliance.md](docs/data-act-compliance.md) y
+  [ai-act-art10-audit.md](docs/ai-act-art10-audit.md).
+- **Rendimiento y calidad del repo**: [performance.md](docs/performance.md), [docs/perf/](docs/perf/README.md),
+  [guion del vídeo de demo](docs/video-script.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) y
+  [CHANGELOG.md](CHANGELOG.md).
 
 ## 📄 Licencia
 
-[MIT](LICENSE).
+Distribuido bajo licencia [MIT](LICENSE).

@@ -1376,7 +1376,7 @@ carga de 40 minutos ([Esta PR frente al día simulado](performance.md#esta-pr-fr
 (~328 MiB) y los trabajadores Python (~427 MiB; 553 MiB durante el `backfill`) permanecen planos y que todo el
 crecimiento (~2,3 GiB, hasta 3 412 MiB en streaming y 3 797 MiB en la compactación) es memoria nativa fuera del heap en
 `CoarseGrainedExecutorBackend`. Los límites de producción
-([ADR-0017](adr/0017-infraestructura-de-produccion-en-un-servidor.md)) son provisionales y su ajuste a 50 ev/s sigue
+([ADR-0017](adr/0017-infraestructura-de-produccion-en-un-servidor.md)) son iniciales de producción y su ajuste fino a 50 ev/s sigue
 abierto («Qué sigue abierto», en [Dimensionamiento para producción](performance.md#dimensionamiento-para-producción)).
 Vigílalo con `docker stats` y `make streaming-metrics`.
 

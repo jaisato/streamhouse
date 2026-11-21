@@ -859,3 +859,17 @@ def test_databricks_workflow_follows_security_and_cost_rules() -> None:
     assert "databricks bundle deploy -t free" in run_texts
     assert "databricks bundle run -t free streamhouse_parity --no-wait" in run_texts
     assert "^[a-z0-9-]{1,64}$" in run_texts
+
+
+def test_docs_check_runs_in_repo_checks_and_ci() -> None:
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+    repo_checks_header = re.search(r"^repo-checks: ([^#]*)##", makefile, re.M)
+    assert repo_checks_header is not None
+    assert "docs-check" in repo_checks_header.group(1).split()
+    assert re.search(r"^\.PHONY:.* docs-check( |$)", makefile, re.M)
+    assert _recipe("docs-check").strip() == "python3 scripts/check_docs.py"
+
+    steps = _load("ci.yml")["jobs"]["repo-checks"]["steps"]
+    doc_step = next(step for step in steps if step.get("name") == "Documentación (check_docs)")
+    assert doc_step["run"] == "python3 scripts/check_docs.py"
+    assert "--external" not in doc_step["run"]

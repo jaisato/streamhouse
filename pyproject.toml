@@ -144,6 +144,7 @@ files = [
   "scripts/history_seed.py",
   "scripts/release.py",
   "scripts/deploy_check.py",
+  "scripts/check_docs.py",
   "scripts/bench_compare.py",
   "scripts/lakehouse_fixtures.py",
   "tests/e2e",

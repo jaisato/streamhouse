@@ -6,8 +6,22 @@ Los cambios relevantes de este proyecto se documentan aquí. El formato sigue
 
 ## [Unreleased]
 
+Fase 6 (Databricks y cierre): portabilidad verificada de los agregados PySpark y los modelos dbt sobre Databricks Free
+Edition (Unity Catalog), comprobación automática de documentación y trazabilidad en CI (`make docs-check`), `README.md`
+de cartera con cifras trazables, proyección de costes a ×10 y guion de demostración.
+
 ### Añadido
 
+- **Documentación de cierre, trazabilidad automática y proyección de costes** (`scripts/check_docs.py`,
+  `tests/unit/test_check_docs.py`, `README.md`, [docs/costs.md](docs/costs.md),
+  [docs/video-script.md](docs/video-script.md), [docs/architecture.md](docs/architecture.md),
+  [docs/performance.md](docs/performance.md#tiempos-del-ci) y
+  [ADR-0020](docs/adr/0020-demo-publica-y-cifras-trazables.md)): comprobador `make docs-check` en `make repo-checks` y
+  en el job `Repositorio` del CI que verifica enlaces relativos, anclas de GitHub, columna `Fuente` en cada fila de
+  «Cifras medidas», ausencia de frases caducadas y posibles secretos en `< 1 s`; `README.md` reescrito con trazabilidad
+  completa y los 20 ADR; desglose de coste real en `CX53` (`35,89 €/mes` sin IVA) y proyección razonada a `20 000 ev/s`
+  (`275,31 €/mes` sin IVA en Hetzner); tiempos medidos del CI (`20 min 39 s` de mediana sobre 15 runs); y guion de vídeo
+  de 3 min 30 s.
 - **Paridad DuckDB–Databricks y bundle de Databricks Free Edition** (`src/streamhouse/streaming/batch.py`,
   `src/streamhouse/streaming/aggregations/session_rows.py`, `src/streamhouse/parity/`, `databricks/`,
   `scripts/install-databricks-cli.sh`, `.github/workflows/databricks.yml`, [docs/databricks.md](docs/databricks.md) y
