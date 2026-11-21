@@ -294,6 +294,8 @@ def test_relative_root_and_query_string_links_resolve_cleanly(
     check_docs: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (tmp_path / "docs").mkdir()
+    (tmp_path / ".superpowers").mkdir()
+    (tmp_path / ".superpowers" / "notes.md").write_text("[roto](no-existe.md)\n", encoding="utf-8")
     (tmp_path / "docs" / "guide.md").write_text("# Guía\n\n## Sección\n", encoding="utf-8")
     (tmp_path / "README.md").write_text(
         "# Inicio\n\n- [local](#inicio)\n- [query](docs/guide.md?plain=1#sección)\n",
