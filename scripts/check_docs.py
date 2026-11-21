@@ -472,9 +472,7 @@ def _markdown_files(root: Path) -> list[Path]:
     files: list[Path] = []
     for path in sorted(root.rglob("*.md")):
         rel_parts = path.relative_to(root).parts
-        if any(part in SKIP_DIRS for part in rel_parts[:-1]):
-            continue
-        if rel_parts[0] == ".github":
+        if any(part.startswith(".") or part in SKIP_DIRS for part in rel_parts[:-1]):
             continue
         files.append(path)
     return files
