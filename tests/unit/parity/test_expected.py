@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 
 import pytest
 from pyspark.sql import SparkSession
@@ -12,16 +11,13 @@ from pyspark.sql import SparkSession
 from streamhouse.lakehouse import duck
 from streamhouse.lakehouse.specs import CHARGING_SESSIONS
 from streamhouse.parity import expected as expected_mod
+from streamhouse.parity.compare import compare
 from streamhouse.parity.expected import compute_expected
 from streamhouse.parity.metrics import METRIC_SPECS
 from streamhouse.parity.sample import FIXTURES_END, FIXTURES_START, export_sample
 
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURES = ROOT / "tests" / "fixtures" / "lakehouse"
-
-
-def _without_computed_at(doc: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in doc.items() if k != "computed_at"}
 
 
 def test_compute_expected_matches_fixture_sessions_and_is_timezone_invariant(
@@ -44,15 +40,19 @@ def test_compute_expected_matches_fixture_sessions_and_is_timezone_invariant(
     doc_madrid = compute_expected(sample_dir, out_madrid, spark=spark)
     assert spark.conf.get("spark.sql.session.timeZone") == "Europe/Madrid"
 
-    # Second run with timezone unset produces identical expected.json except computed_at.
+    # Second run with timezone unset: the same expected.json except computed_at.
     spark.conf.unset("spark.sql.session.timeZone")
     monkeypatch.delenv("DBT_TARGET_PATH")
     monkeypatch.delenv("DBT_LOG_PATH")
     out_utc = tmp_path / "out_utc"
     doc_utc = compute_expected(sample_dir, out_utc, spark=spark)
 
-    assert _without_computed_at(dict(doc_madrid)) == _without_computed_at(dict(doc_utc))
-    assert doc_utc["manifest_sha256"] == manifest.sha256()
+    # Not ``==``: DuckDB adds the doubles of a table on several threads, and the last bit of the
+    # sum depends on the order they finish in. The parity check itself compares them like this.
+    parity = compare(doc_madrid, doc_utc)
+    assert parity.ok, [row for row in parity.rows if row.status != "ok"]
+    assert doc_madrid["engine"] == doc_utc["engine"]
+    assert doc_madrid["manifest_sha256"] == doc_utc["manifest_sha256"] == manifest.sha256()
     assert set(doc_utc["tables"]) == {spec.table for spec in METRIC_SPECS}
 
     on_disk = json.loads((out_utc / "expected.json").read_text(encoding="utf-8"))
