@@ -160,8 +160,9 @@ el [ADR-0018](docs/adr/0018-release-por-etiqueta-y-despliegue-por-digest.md).
     fijado por digest (`make image-scan`) y publica con procedencia SLSA v1 (`mode=max`) y SBOM SPDX generada con
     `docker/buildkit-syft-scanner:1.12.1` fijado por digest, verificando después que el manifiesto `linux/amd64`
     publicado coincide con la imagen local escaneada.
-  - No se firma con Sigstore público (`cosign` sin claves registraría en Rekor la identidad del repositorio privado) ni
-    con atestaciones nativas de GitHub (requieren Enterprise Cloud en repositorios privados). En su lugar, los tres
+  - No se firma con Sigstore público ni con atestaciones nativas de GitHub. La decisión se tomó con el repositorio
+    privado (`cosign` sin claves habría registrado su identidad en Rekor y las atestaciones exigían Enterprise Cloud);
+    desde que es público, el 4-12-2026, ambas son posibles y quedan como mejora pendiente. En su lugar, los tres
     digests SHA-256 viajan en `deploy/images.env` dentro del paquete sincronizado por SSH con clave de host fijada
     (`StrictHostKeyChecking=yes`), `ssh-gate` rechaza paquetes sin `deploy/images.env` (salida `2`), `lib.sh` los valida
     sin `source` (salida `4`), `compose.prod.yaml` los exige en las doce unidades propias y `airflow-scheduler` pasa

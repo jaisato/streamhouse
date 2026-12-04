@@ -20,7 +20,7 @@ make ci                      # lo mismo que el CI: lint, tipos, tests (también 
 2. TDD: primero el test que falla, después el código mínimo que lo hace pasar.
 3. Commits convencionales con ámbito y descripción en castellano, por ejemplo
    `feat(streaming): dedup por event_id con watermark`.
-4. Antes de empujar, `make ci` en local: en un repositorio privado cada ejecución del CI consume minutos de pago.
+4. Antes de empujar, `make ci` en local: así el CI de la PR no gasta una ejecución en lo que ya falla en local.
    Si el cambio toca `src/`, `deploy/` o `compose*.yaml`, ejecuta también `make test-integration` (necesita
    Docker): las PR no lanzan los tests de integración. Si cambias un modelo de `streamhouse.contracts` o actualizas
    Pydantic, ejecuta `make schemas` y haz commit de `schemas/`: el test de deriva de `make ci` compara esos ficheros con
