@@ -1670,13 +1670,16 @@ def test_every_script_runs_compose_with_the_state_directory_of_the_deploy(
     # recreate `streaming` with a different host directory.
     h = Harness(tmp_path)
     h.install_release("v0.1.0")
-    _prepare_backup_for_restore(h, "2026-11-15")
+    # Yesterday's, not a fixed day: backup.sh runs before restore.sh and purges, by the real
+    # clock, the copies of more than seven days ago.
+    backup_day = (dt.datetime.now(dt.UTC).date() - dt.timedelta(days=1)).isoformat()
+    _prepare_backup_for_restore(h, backup_day)
     runs = [
         ("deploy.sh", "v0.1.0"),
         ("compose.sh", "ps"),
         ("status.sh",),
         ("backup.sh",),
-        ("restore.sh", "2026-11-15", "--yes"),
+        ("restore.sh", backup_day, "--yes"),
     ]
 
     state_dirs_by_script: dict[str, set[str | None]] = {}
