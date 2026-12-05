@@ -745,6 +745,11 @@ Procedimiento completo de publicación y tabla por job en [release.md](release.m
 - **Excepciones caducadas en `.trivyignore.yaml` bloquean el release**: cada entrada lleva `expired_at` a ≤ 90 días; al
   vencer, `make image-scan` vuelve a fallar en el job `images` de `release.yml` (y en el ensayo `rehearsal=true`),
   obligando a subir la imagen base o renovar motivadamente la excepción en una PR antes de etiquetar.
+- **Parches de Debian fijados en los `Dockerfile`**: mientras una imagen base no traiga un arreglo que Debian ya
+  publicó, `Dockerfile` (`apt-get install --only-upgrade`) y la etapa `debs` de `docker/airflow/Dockerfile` lo instalan
+  a versión exacta. Si la construcción falla con `E: Version '…' for '…' was not found`, Debian publicó una versión
+  posterior: mira con `make image-digests` si hay un digest nuevo de la base que ya la traiga (súbelo y borra el paso);
+  si no, cambia la versión en los dos ficheros (un test exige que coincidan) y repite `make image-scan`.
 
 ### Volver a una versión anterior
 

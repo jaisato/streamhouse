@@ -1011,6 +1011,21 @@ de cartera con cifras trazables, proyección de costes a ×10 y guion de demostr
 
 ### Corregido
 
+- **Las imágenes `app` y `airflow` vuelven a pasar el escaneo de Trivy, con dos excepciones menos y ninguna nueva.**
+  Debian publicó en `bookworm-security` los arreglos de linux-pam (CVE-2025-6020), zstd (CVE-2026-124851) y zlib
+  (CVE-2026-85091) y, como el escaneo usa `--ignore-unfixed`, seis paquetes de las dos imágenes pasaron a contar como
+  HIGH; ningún digest publicado de `python:3.12-slim-bookworm` ni la imagen de Airflow 3.3.2 los trae. `Dockerfile`
+  los actualiza con `apt`, solo si ya estaban instalados y a versiones exactas. `docker/airflow/Dockerfile` los
+  descarga en una etapa `debs` con el `apt` 2.6.2 de `python:3.12-slim-bookworm` y los instala sin red
+  (`RUN --network=none`) en el único paso que corre como root, junto con el propio `apt` 2.6.2: el `apt` 2.6.1 de la
+  imagen de Airflow es el vulnerable a CVE-2026-109518 al descargar por HTTP y no llega a tocar la red. En Airflow,
+  además, `certifi` sube a 2026.10.23 por encima de las constraints oficiales (su línea se filtra, como las de los
+  providers) y `pip` a 26.2.2, que lleva dentro un `certifi` ya corregido: CVE-2026-144304 es el mismo aviso que
+  `.trivyignore.yaml` exceptuaba como GHSA-6q48-6c7w-9gw2, y la excepción dejó de coincidir cuando la base de Trivy
+  pasó a darle identificador CVE. Las excepciones de `certifi` y de `apt` se borran de `.trivyignore.yaml` (quedan
+  51) y los umbrales del escáner no cambian. Si Debian retira una de las versiones fijadas, la construcción falla con
+  `Version … was not found`: el [runbook](docs/runbook.md#release-fallido-registros-de-despliegue-y-trivyignoreyaml)
+  dice qué hacer.
 - **El paquete de una versión se construye desde una etiqueta anotada, `server-check` ya no da por bueno un servidor en
   el que no pudo entrar y el servicio se publica solo por IPv4.** Con una etiqueta anotada (`git tag -a`),
   `git show -s --format=%ct <etiqueta>` imprime primero la cabecera y el mensaje del objeto etiqueta (`tag vX.Y.Z`,
