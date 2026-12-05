@@ -15,11 +15,6 @@ vulnerabilities:
       streamhouse no usa el metastore Derby ni expone autenticación LDAP de Derby.
 
   # --- apache/airflow:slim-3.3.2-python3.12: paquetes Debian 12 heredados de la imagen oficial ---
-  - id: CVE-2026-109518
-    expired_at: 2027-02-10
-    statement: >-
-      Paquete apt heredado de apache/airflow:slim-3.3.2-python3.12; la imagen corre como usuario airflow
-      sin privilegios root y no ejecuta apt en construcción propia ni en producción.
   - id: CVE-2026-111497
     expired_at: 2027-02-10
     statement: >-
@@ -192,10 +187,6 @@ vulnerabilities:
     statement: >-
       Go stdlib en /usr/bin/docker preinstalado en apache/airflow:slim-3.3.2-python3.12;
       los DAG usan el SDK de Python contra docker-socket-proxy y no invocan ese binario.
-  - id: GHSA-6q48-6c7w-9gw2
-    expired_at: 2027-02-10
-    statement: >-
-      certifi fijado por las constraints oficiales de Apache Airflow 3.3.2; Airflow solo habla por red interna.
   - id: CVE-2026-114605
     expired_at: 2027-02-10
     statement: >-

@@ -75,6 +75,7 @@ def test_the_stages_start_from_the_tags_of_versions_env() -> None:
         "FROM ghcr.io/astral-sh/uv:${UV_VERSION}@${UV_IMAGE_DIGEST} AS uv",
         "FROM python:3.12-slim-bookworm@${PYTHON_IMAGE_DIGEST} AS wheel",
         "FROM python:3.12-slim-bookworm@${PYTHON_IMAGE_DIGEST} AS constraints",
+        "FROM python:3.12-slim-bookworm@${PYTHON_IMAGE_DIGEST} AS debs",
         "FROM apache/airflow:${AIRFLOW_IMAGE_TAG}@${AIRFLOW_IMAGE_DIGEST}",
     ]
 
@@ -83,7 +84,7 @@ def test_every_from_is_pinned_by_digest() -> None:
     pinned = re.compile(r"^FROM \S+@(?:\$\{\w+_DIGEST\}|sha256:[0-9a-f]{64})(?: AS \w+)?$")
     froms = [line for line in INSTRUCTIONS if line.startswith("FROM ")]
 
-    assert len(froms) == 4
+    assert len(froms) == 5
     assert [line for line in froms if not pinned.fullmatch(line)] == []
 
 
@@ -152,6 +153,48 @@ def test_the_rest_of_the_resolution_follows_airflows_official_constraints() -> N
     assert "--constraint " in install
 
 
+def test_certifi_and_pip_are_pinned_ahead_of_what_airflow_ships() -> None:
+    # CVE-2026-144304 (fixed in certifi 2026.10.18): the official constraints pin an affected
+    # certifi and the pip of the base image vendors another one, which pip 26.2.2 replaces. The
+    # certifi pin only wins because its line is filtered out of the constraints.
+    install = next(line for line in RUNTIME if "pip install" in line)
+    filtered = next(line for line in _stage("constraints") if line.startswith("RUN grep -v "))
+    certifi = re.search(r'"certifi==(\d+)\.(\d+)\.(\d+)"', install)
+    pip = re.search(r'"pip==(\d+)\.(\d+)\.(\d+)"', install)
+
+    assert certifi
+    assert pip
+    assert tuple(map(int, certifi.groups())) >= (2026, 10, 18)
+    assert tuple(map(int, pip.groups())) >= (26, 2, 2)
+    assert "|certifi)==" in filtered
+
+
+def test_the_debian_fixes_are_downloaded_at_exact_versions_by_the_python_image() -> None:
+    # The apt of the Airflow image (2.6.1) is the one CVE-2026-109518 is about, so the fixed
+    # packages are fetched by the apt of the python image, the same Debian 12, in its own stage.
+    download = next(line for line in _stage("debs") if "apt-get download " in line)
+    packages = download.split("apt-get download ")[1].split(" && ")[0].split()
+    app = re.sub(r"\\\n\s*", " ", (ROOT / "Dockerfile").read_text())
+    app_packages = app.split(" --only-upgrade ")[1].split(" && ")[0].split()
+
+    assert [p for p in packages if not re.fullmatch(r"[a-z0-9.+-]+=\d[^\s=]*", p)] == []
+    # The application image upgrades the same linux-pam, zstd and zlib; only apt itself is extra.
+    extra = {p.split("=")[0] for p in set(packages) - set(app_packages)}
+    assert extra == {"apt", "apt-transport-https", "apt-utils", "libapt-pkg6.0"}
+    assert set(app_packages) <= set(packages)
+
+
+def test_root_only_installs_the_downloaded_fixes_and_without_network() -> None:
+    root = RUNTIME.index("USER 0")
+
+    assert " ".join(RUNTIME[root + 1].split()) == (
+        "RUN --network=none --mount=type=bind,from=debs,source=/debs,target=/tmp/debs "
+        "apt-get install --yes --no-install-recommends --only-upgrade /tmp/debs/*.deb"
+    )
+    assert RUNTIME[root + 2] == "USER 50000"
+    assert sum("apt-get" in line for line in RUNTIME) == 1
+
+
 def test_pip_check_runs_before_the_wheel_without_dependencies() -> None:
     # The wheel is installed with --no-deps on purpose, so `pip check` would fail after it: it
     # validates Airflow's own resolution first and the build stops if it is inconsistent.
@@ -194,7 +237,9 @@ def test_the_image_ends_as_the_airflow_user() -> None:
     users = [line for line in RUNTIME if line.startswith("USER ")]
     last_layer = max(i for i, line in enumerate(RUNTIME) if line.startswith(("RUN ", "COPY ")))
 
-    assert users == ["USER airflow"]
+    # Root (0) covers one step, the Debian security fixes; pip and the rest run as airflow (50000).
+    assert users == ["USER 0", "USER 50000", "USER airflow"]
+    assert RUNTIME.index("USER 50000") < next(i for i, x in enumerate(RUNTIME) if "pip " in x)
     assert RUNTIME.index("USER airflow") > last_layer
 
 
