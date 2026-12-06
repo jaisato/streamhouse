@@ -87,8 +87,20 @@ def test_the_image_starts_the_cli_and_stays_slim() -> None:
     assert 'ENTRYPOINT ["streamhouse"]' in INSTRUCTIONS
     assert 'CMD ["--help"]' in INSTRUCTIONS
     runtime = DOCKERFILE.split("FROM ")[-1]
-    assert "apt-get" not in runtime
+    assert runtime.count("apt-get install") == 1
     assert "astral-sh/uv" not in runtime
+
+
+def test_apt_only_upgrades_packages_of_the_base_to_exact_versions() -> None:
+    # The one use of apt in the runtime stage: Debian security fixes the pinned base still lacks.
+    # No new package, no floating version, no package lists left in the layer.
+    step = " ".join(next(x for x in JOINED_INSTRUCTIONS if "apt-get install" in x).split())
+    packages = step.split(" --only-upgrade ")[1].split(" && ")[0].split()
+
+    assert step.startswith("RUN apt-get update && apt-get install --yes --no-install-recommends ")
+    assert packages
+    assert [p for p in packages if not re.fullmatch(r"[a-z0-9.+-]+=\d[^\s=]*", p)] == []
+    assert step.endswith(" && rm -rf /var/lib/apt/lists/*")
 
 
 def test_the_builder_uses_a_pinned_uv_and_the_lock_file() -> None:

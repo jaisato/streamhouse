@@ -43,6 +43,22 @@ RUN uv sync --locked --no-dev --no-editable --extra producer --extra serving --e
 
 FROM python:3.12-slim-bookworm@${PYTHON_IMAGE_DIGEST}
 
+# Parches de seguridad de Debian 12 (bookworm-security) que ningún digest publicado de python:3.12-slim-bookworm
+# trae todavía: linux-pam (CVE-2025-6020), zstd (CVE-2026-124851) y zlib (CVE-2026-85091). Solo se actualizan
+# paquetes que la base ya tiene y a versiones exactas: no entra ninguno nuevo y, si la base trajera una posterior,
+# apt se niega a bajarla y la construcción falla. Va antes de los ARG para que la capa no cambie con cada commit.
+# Las mismas versiones van en docker/airflow/Dockerfile. Cuando un digest nuevo de la base las incluya, se sube
+# PYTHON_IMAGE_DIGEST y se borra este paso.
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends --only-upgrade \
+        libpam-modules=1.5.2-6+deb12u3 \
+        libpam-modules-bin=1.5.2-6+deb12u3 \
+        libpam-runtime=1.5.2-6+deb12u3 \
+        libpam0g=1.5.2-6+deb12u3 \
+        libzstd1=1.5.4+dfsg2-5+deb12u1 \
+        zlib1g=1:1.2.13.dfsg-1+deb12u1 \
+    && rm -rf /var/lib/apt/lists/*
+
 ARG VERSION=dev
 ARG REVISION=unknown
 
