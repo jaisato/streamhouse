@@ -82,7 +82,7 @@ def _without_head(route: BaseRoute) -> BaseRoute:
     One operation per method would give a ``HEAD`` operation with the body of the ``GET`` and the
     same operationId; the route itself, which serves the requests, keeps both methods.
     """
-    if not isinstance(route, APIRoute) or "HEAD" not in route.methods:
+    if not isinstance(route, APIRoute) or route.methods is None or "HEAD" not in route.methods:
         return route
     shown = copy.copy(route)
     shown.methods = route.methods - {"HEAD"}
