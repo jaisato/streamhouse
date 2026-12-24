@@ -99,7 +99,7 @@ dev = [
 # Airflow for the DAG tests (tests/dags); the Airflow image installs the same pins with pip.
 # src/streamhouse/orchestration/versions.py is their source and tests/unit/test_versions.py checks it.
 airflow = [
-  "apache-airflow==3.4.0",
+  "apache-airflow==3.4.1",
   "apache-airflow-providers-docker==4.6.1",
 ]
 

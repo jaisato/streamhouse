@@ -71,11 +71,11 @@ def test_docker_versions_env_matches_the_python_constants() -> None:
 def test_the_airflow_values() -> None:
     env = orchestration_versions.versions_env()
 
-    assert env["AIRFLOW_VERSION"] == "3.4.0"
-    assert env["AIRFLOW_IMAGE_TAG"] == "slim-3.4.0-python3.12"
-    # The one in Airflow's constraints-3.4.0/constraints-3.12.txt.
+    assert env["AIRFLOW_VERSION"] == "3.4.1"
+    assert env["AIRFLOW_IMAGE_TAG"] == "slim-3.4.1-python3.12"
+    # The one in Airflow's constraints-3.4.1/constraints-3.12.txt.
     assert env["AIRFLOW_PROVIDERS_DOCKER_VERSION"] == "4.6.1"
-    assert env["AIRFLOW_PROVIDERS_POSTGRES_VERSION"] == "7.1.1"
+    assert env["AIRFLOW_PROVIDERS_POSTGRES_VERSION"] == "7.1.2"
     assert env["DOCKER_SOCKET_PROXY_TAG"] == "v0.5.0"
     assert SHA256_DIGEST.fullmatch(env["AIRFLOW_IMAGE_DIGEST"])
     assert SHA256_DIGEST.fullmatch(env["DOCKER_SOCKET_PROXY_DIGEST"])
