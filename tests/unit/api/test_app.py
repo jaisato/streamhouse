@@ -18,6 +18,7 @@ import duckdb
 import pyarrow
 import pytest
 from fastapi import HTTPException
+from fastapi.routing import APIRoute, iter_route_contexts
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import Engine, create_engine, select, update
@@ -136,10 +137,10 @@ def test_every_route_with_personal_data_answers_no_store_and_no_other_route_does
     legal basis but holds no personal data."""
     app = create_app(ctx)
     marked = {
-        (method, route.path)
-        for route in app.routes
-        if answers_personal_data(route)
-        for method in route.methods
+        (method, rc.route.path)
+        for rc in iter_route_contexts(app.routes)
+        if isinstance(rc.route, APIRoute) and answers_personal_data(rc.route) and rc.route.methods
+        for method in rc.route.methods
     }
     holder, operator = bearer(holder_key(ctx)), bearer(operator_key(ctx))
     third_party = bearer(third_party_key(ctx))

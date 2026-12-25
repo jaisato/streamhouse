@@ -29,8 +29,8 @@ import anyio.to_thread
 import pyarrow
 from fastapi import FastAPI
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import HTMLResponse
-from fastapi.routing import APIRoute
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.routing import APIRoute, iter_route_contexts
 from starlette.routing import BaseRoute
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
@@ -65,7 +65,7 @@ class _Api(FastAPI):
                 terms_of_service=self.terms_of_service,
                 contact=self.contact,
                 license_info=self.license_info,
-                routes=[_without_head(route) for route in self.routes],
+                routes=[_without_head(rc.route) for rc in iter_route_contexts(self.routes)],
                 webhooks=self.webhooks.routes,
                 tags=self.openapi_tags,
                 servers=self.servers,
@@ -82,7 +82,7 @@ def _without_head(route: BaseRoute) -> BaseRoute:
     One operation per method would give a ``HEAD`` operation with the body of the ``GET`` and the
     same operationId; the route itself, which serves the requests, keeps both methods.
     """
-    if not isinstance(route, APIRoute) or "HEAD" not in route.methods:
+    if not isinstance(route, APIRoute) or route.methods is None or "HEAD" not in route.methods:
         return route
     shown = copy.copy(route)
     shown.methods = route.methods - {"HEAD"}
@@ -143,6 +143,14 @@ def create_app(ctx: ApiContext) -> FastAPI:
     app.add_middleware(NoStoreMiddleware)
     app.add_middleware(RequestContextMiddleware, metrics=ctx.metrics)
     app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=ctx.settings.forwarded_allow_ips)
+
+    if app.openapi_url:
+        openapi_url = app.openapi_url
+        app.routes[:] = [r for r in app.routes if getattr(r, "path", None) != openapi_url]
+
+        @app.api_route(openapi_url, methods=["GET", "HEAD"], include_in_schema=False)
+        def openapi_document() -> JSONResponse:
+            return JSONResponse(app.openapi())
 
     @app.get("/docs", include_in_schema=False)
     def swagger_docs() -> HTMLResponse:

@@ -21,7 +21,7 @@ from typing import Any, get_args
 import pytest
 from fastapi import FastAPI
 from fastapi.openapi.utils import get_openapi
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, iter_route_contexts
 from fastapi.utils import generate_unique_id
 
 from streamhouse.api import app as app_module
@@ -212,7 +212,11 @@ def _errors(operation: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def _documented_routes(app: FastAPI) -> list[APIRoute]:
-    return [r for r in app.routes if isinstance(r, APIRoute) and r.include_in_schema]
+    return [
+        rc.route
+        for rc in iter_route_contexts(app.routes)
+        if isinstance(rc.route, APIRoute) and rc.route.include_in_schema
+    ]
 
 
 def _resolved(document: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
