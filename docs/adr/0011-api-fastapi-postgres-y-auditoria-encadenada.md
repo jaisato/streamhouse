@@ -10,8 +10,8 @@ La fase 4 pide una API de portabilidad: el titular descarga sus datos y puede d�
 la base: quién pregunta, con qué rol, cuánto puede preguntar, y un registro de cada acceso que no se pueda alterar en
 silencio. Varias restricciones condicionan cómo:
 
-- **FastAPI está fijado.** Airflow 3.3.x exige `fastapi<0.137`, y `uv sync --locked --all-extras --group airflow` tiene
-  que seguir instalando todo junto: FastAPI 0.136.3.
+- **FastAPI está fijado.** Airflow 3.4.1 exige `fastapi>=0.142.0`, y `uv sync --locked --all-extras --group airflow`
+  tiene que seguir instalando todo junto: FastAPI 0.165.2, la versión de las constraints oficiales de Airflow 3.4.1.
 - **Las bibliotecas que leen datos bloquean.** DuckDB, que leerá Delta y Parquet desde la PR 14, y psycopg no tienen una
   interfaz asíncrona que sirva aquí.
 - **Postgres ya está en el stack**, con la base y el rol `streamhouse` creados por `deploy/postgres/init`.
@@ -22,7 +22,7 @@ silencio. Varias restricciones condicionan cómo:
 
 ## Decisión
 
-**FastAPI 0.136.3 con rutas síncronas, servido por un único proceso de uvicorn** (`workers=1`, `access_log=False`,
+**FastAPI 0.165.2 con rutas síncronas, servido por un único proceso de uvicorn** (`workers=1`, `access_log=False`,
 `log_config=None`, `proxy_headers=True`); el threadpool de Starlette basta para lo que bloquea. La excepción es
 `/health`, asíncrona porque no bloquea en nada: no ocupa un hilo del pool y responde aunque `/ready` los tenga todos;
 admite también `HEAD`. Sin redirección de barras finales (`redirect_slashes=False`): `/me/` es un 404, no un 307

@@ -62,10 +62,10 @@ flowchart LR
     Prod["Simulador OCPP<br/>(50 ev/s, defectos)"] --> Kafka["Kafka 4.4<br/>(KRaft)"]
     Kafka --> Stream["Spark 4.1.4 + Delta 4.4.1<br/>(driver único)"]
     Stream -->|"Bronze · Silver · Agregados"| S3["SeaweedFS 4.51<br/>(S3)"]
-    Airflow["Airflow 3.3.2<br/>(11 DAG + Docker tasks)"] -->|"backfill · compact · optimize"| Stream
+    Airflow["Airflow 3.4.1<br/>(11 DAG + Docker tasks)"] -->|"backfill · compact · optimize"| Stream
     Airflow -->|"dbt 1.12 + GX 1.24 + Art. 10"| S3
     S3 -->|"Gold Parquet + Quality"| Dash["Streamlit 1.67<br/>(6 páginas)"]
-    S3 -->|"Silver + Sesiones + Exports"| API["FastAPI 0.136<br/>(Portabilidad)"]
+    S3 -->|"Silver + Sesiones + Exports"| API["FastAPI 0.165<br/>(Portabilidad)"]
     API <--> PG["PostgreSQL 17<br/>(audit_log SHA-256)"]
     Caddy["Caddy 2.11<br/>(TLS + HSTS + CSP)"] --> Dash
     Caddy --> API
@@ -79,10 +79,10 @@ flowchart LR
 | Mensajería | Apache Kafka `4.4.0` (KRaft) | Seis topics (`ev.*` y `ev.dlq`), retención por tipo, productor idempotente `acks=all` | [ADR-0001](docs/adr/0001-stack-y-alcance.md), [ADR-0004](docs/adr/0004-defectos-por-defecto-del-simulador.md) |
 | Almacén de objetos | SeaweedFS `4.51` | Buckets `lakehouse`, `quality` y `exports` con seis identidades S3 de mínimo privilegio en producción | [ADR-0003](docs/adr/0003-seaweedfs-como-almacen-s3.md), [ADR-0017](docs/adr/0017-infraestructura-de-produccion-en-un-servidor.md) |
 | Streaming y lakehouse | Apache Spark `4.1.4` + Delta Lake `4.4.1` | Driver único con cinco queries (Bronze, Silver + cuarentena/DLQ y tres agregados) y plano de control HTTP | [ADR-0005](docs/adr/0005-un-solo-escritor-delta-y-driver-unico.md), [ADR-0006](docs/adr/0006-silver-valida-con-el-decodificador-del-contrato.md), [ADR-0007](docs/adr/0007-ventanas-sesiones-y-backfill.md) |
-| Orquestación | Apache Airflow `3.3.2` + `docker-socket-proxy` | Once DAG por horario y assets (backfill, compactación horaria, mantenimiento nocturno, Gold, calidad, barrido y alertas) | [ADR-0008](docs/adr/0008-airflow-por-componentes-y-proxy-del-socket.md), [ADR-0015](docs/adr/0015-compactacion-horaria-de-las-particiones-recientes.md) |
+| Orquestación | Apache Airflow `3.4.1` + `docker-socket-proxy` | Once DAG por horario y assets (backfill, compactación horaria, mantenimiento nocturno, Gold, calidad, barrido y alertas) | [ADR-0008](docs/adr/0008-airflow-por-componentes-y-proxy-del-socket.md), [ADR-0015](docs/adr/0015-compactacion-horaria-de-las-particiones-recientes.md) |
 | Modelado Gold | dbt Core `1.12.6` + `dbt-duckdb 1.11.1` + DuckDB `1.5.6` | Esquema en estrella (2 hechos, 6 dimensiones), 86 tests de datos y 5 unitarios, marts Parquet deterministas | [ADR-0009](docs/adr/0009-dbt-duckdb-y-marts-parquet.md) |
 | Calidad y AI Act | Great Expectations `1.24.1` | Suites diarias en las cuatro capas, Data Docs estáticos e informe de representatividad y sesgos (Art. 10) | [ADR-0010](docs/adr/0010-great-expectations-y-metodologia-del-art-10.md) |
-| API de portabilidad | FastAPI `0.136.3` + PostgreSQL `17` + Alembic `1.20.1` | Acceso del titular en 4 formatos, concesiones a terceros, exportaciones con firma SigV4 y `audit_log` SHA-256 con ancla | [ADR-0011](docs/adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md), [ADR-0012](docs/adr/0012-acceso-del-titular-fuentes-frescura-y-formatos.md), [ADR-0013](docs/adr/0013-concesiones-exportaciones-y-barrido.md) |
+| API de portabilidad | FastAPI `0.165.2` + PostgreSQL `17` + Alembic `1.20.1` | Acceso del titular en 4 formatos, concesiones a terceros, exportaciones con firma SigV4 y `audit_log` SHA-256 con ancla | [ADR-0011](docs/adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md), [ADR-0012](docs/adr/0012-acceso-del-titular-fuentes-frescura-y-formatos.md), [ADR-0013](docs/adr/0013-concesiones-exportaciones-y-barrido.md) |
 | Cuadro de mando | Streamlit `1.67.0` | Seis páginas sobre Gold, calidad, salud viva cada 10 s y demostración de la API con puerta de 4 consultas DuckDB | [ADR-0014](docs/adr/0014-cuadro-de-mando-streamlit-sobre-gold.md) |
 | Borde, provisión y release | Caddy `2.11.9` + Terraform `1.17.1` + BuildKit `0.34.2` | TLS automático, servidor Hetzner `CX53`, copias verificadas, imágenes por digest con SBOM SPDX y procedencia SLSA | [ADR-0017](docs/adr/0017-infraestructura-de-produccion-en-un-servidor.md), [ADR-0018](docs/adr/0018-release-por-etiqueta-y-despliegue-por-digest.md) |
 | Paridad Databricks | Databricks CLI `1.24.0` + `dbt-databricks 1.13.0` | Bundle declarativo serverless sobre Unity Catalog con las mismas funciones PySpark y modelos dbt (0 €) | [ADR-0019](docs/adr/0019-databricks-free-edition-y-paridad.md) |
@@ -100,7 +100,7 @@ Todas las decisiones con alternativas reales viven en [docs/adr/](docs/adr/READM
 | [0005](docs/adr/0005-un-solo-escritor-delta-y-driver-unico.md) | Un único driver Spark como exclusivo escritor Delta (protocolo 1/2) | No aprovecha deletion vectors ni liquid clustering en local; el mantenimiento serializa en su plano de control |
 | [0006](docs/adr/0006-silver-valida-con-el-decodificador-del-contrato.md) | Silver valida con el mismo decodificador Pydantic v2 vía `mapInArrow` | Coste de serialización Arrow/Python en el worker (~51 000 msg/s por núcleo) |
 | [0007](docs/adr/0007-ventanas-sesiones-y-backfill.md) | Ventanas, `MERGE` de sesiones y backfill idempotente dentro del driver único | Los eventos más viejos que la marca de agua de 10 min no entran retroactivamente en `cp_metrics_1m` |
-| [0008](docs/adr/0008-airflow-por-componentes-y-proxy-del-socket.md) | Airflow 3.3 por componentes + `docker-socket-proxy` aislado | Mayor consumo base de RAM que un cron simple a cambio de reintentos, pools y linaje por assets |
+| [0008](docs/adr/0008-airflow-por-componentes-y-proxy-del-socket.md) | Airflow 3.4 por componentes + `docker-socket-proxy` aislado | Mayor consumo base de RAM que un cron simple a cambio de reintentos, pools y linaje por assets |
 | [0009](docs/adr/0009-dbt-duckdb-y-marts-parquet.md) | Gold con dbt-duckdb reconstruido entero como un Parquet por mart | No es incremental; exige acotar historia a 90 días y memoria de DuckDB con derrame en disco |
 | [0010](docs/adr/0010-great-expectations-y-metodologia-del-art-10.md) | Great Expectations en contexto efímero + informe estadístico del Art. 10 | Validación diaria en lote (no en línea por evento) y sin valor de certificación legal |
 | [0011](docs/adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md) | FastAPI en un proceso, claves HMAC y `audit_log` SHA-256 en PostgreSQL | Bloqueo consultivo secuencial en escritura de auditoría (medido: p95 `2,2 ms`) |
@@ -194,7 +194,7 @@ Lo que queda abiertamente acotado o fuera del alcance actual:
 - **Servidor único sin HA activo-activo ni copias fuera del proveedor activadas por defecto**: el despliegue soporta
   `backup_offsite` opcional con `rclone`, pero parte de copia local + Hetzner Backups
   ([ADR-0017](docs/adr/0017-infraestructura-de-produccion-en-un-servidor.md)).
-- **Airflow `3.3.2` y FastAPI `0.136.3`**: fijados hasta que Airflow `3.4+` retire la cota `fastapi<0.137`.
+- **Airflow `3.4.1` y FastAPI `0.165.2`**: FastAPI queda alineado con las constraints oficiales de Airflow 3.4.1.
 - **Exportaciones asíncronas solo para el titular (`holder`)**: los terceros acceden por paginación con concesión
   revocable; las exportaciones firmadas para terceros no están implementadas
   ([ADR-0013](docs/adr/0013-concesiones-exportaciones-y-barrido.md)).
