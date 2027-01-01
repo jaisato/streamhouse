@@ -10,6 +10,14 @@ Fase 6 (Databricks y cierre): portabilidad verificada de los agregados PySpark y
 Edition (Unity Catalog), comprobación automática de documentación y trazabilidad en CI (`make docs-check`), `README.md`
 de cartera con cifras trazables, proyección de costes a ×10 y guion de demostración.
 
+### Cambiado
+
+- **FastAPI 0.165.2, alineado con Apache Airflow 3.4.1** (`pyproject.toml`, `uv.lock`, `README.md` y
+  [ADR-0011](docs/adr/0011-api-fastapi-postgres-y-auditoria-encadenada.md)): el extra `serving` pasa de FastAPI
+  `0.162.0` a `0.165.2`, la versión que resuelven las constraints oficiales de Airflow 3.4.1, para que
+  `uv sync --locked --all-extras --group airflow` instale la API y Airflow juntos. Starlette sigue en `1.11.2`,
+  Pydantic en `2.14.2` y uvicorn en `0.54.0`.
+
 ### Añadido
 
 - **Documentación de cierre, trazabilidad automática y proyección de costes** (`scripts/check_docs.py`,
